@@ -8,6 +8,11 @@ const routes: RouteRecordRaw[] = [
     component: () => import('./views/AgentView.vue'),
     meta: { title: 'SO-101 智能体控制' },
   },
+  {
+    path: '/arm',
+    component: () => import('./views/ArmView.vue'),
+    meta: { title: 'SO-101 机械臂姿态仿真' },
+  },
 
   {
     path: '/camera',

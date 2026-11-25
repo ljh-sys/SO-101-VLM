@@ -111,10 +111,21 @@ class ServoBus:
                 self._serial.reset_input_buffer()
                 self._serial.write(build_frame(sid, instruction, params))
                 self._serial.flush()
-                deadline = time.monotonic() + self._serial.timeout + 0.02
+                deadline = time.monotonic() + float(self._serial.timeout or 0.05) + 0.015
                 buffer = b""
                 while time.monotonic() < deadline:
-                    chunk = self._serial.read(64)
+                    waiting = self._serial.in_waiting
+                    if waiting > 0:
+                        chunk = self._serial.read(waiting)
+                    else:
+                        idx_hdr = buffer.find(HEADER)
+                        if idx_hdr > 0:
+                            buffer = buffer[idx_hdr:]
+                        if len(buffer) >= 4 and buffer[:2] == HEADER:
+                            need = max(1, min(64, (4 + buffer[3]) - len(buffer)))
+                        else:
+                            need = 1
+                        chunk = self._serial.read(need)
                     if chunk:
                         buffer += chunk
                     # Frame sync: find HEADER and verify sid

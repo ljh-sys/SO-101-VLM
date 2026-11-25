@@ -103,7 +103,7 @@ export interface LlmConfigResponse {
 export interface HeightsConfigResponse {
   ok: boolean
   cruise_height_z: number
-  grasp_height_z: number
+  grasp_height_z?: number | null
   step_size_mm: number
   current_z?: number
   current_xyz?: { x: number; y: number; z: number }
@@ -111,7 +111,7 @@ export interface HeightsConfigResponse {
 
 export interface HeightsSaveRequest {
   cruise_height_z: number
-  grasp_height_z: number
+  grasp_height_z?: number
   step_size_mm: number
 }
 
@@ -120,7 +120,7 @@ export interface HeightCaptureResponse {
   captured_target: 'cruise' | 'grasp'
   captured_z: number
   cruise_height_z: number
-  grasp_height_z: number
+  grasp_height_z?: number | null
   step_size_mm: number
 }
 
@@ -151,9 +151,21 @@ export interface VerticalTeachingResponse {
   current_servos: Record<string, number>
 }
 
+export interface TcpPose {
+  x_mm: number
+  y_mm: number
+  z_mm: number
+  pitch_deg: number
+  roll_deg: number
+  gripper_pct: number
+  gripper_tick: number
+}
+
 export interface SocketMessage {
   type: string
+  connected?: boolean
   servos?: Record<string, ServoState>
+  pose?: TcpPose
   text?: string
   level?: string
 }
@@ -187,11 +199,81 @@ export interface AgentStateResponse {
   running: boolean
   servos: Record<string, number>
   cartesian: { x: number; y: number; z: number }
+  pose?: TcpPose
   cruise_height_z?: number
   grasp_height_z?: number
   step_size_mm?: number
   at_cruise_height?: boolean
   gripper_open: boolean
+  holding?: boolean
+}
+
+export interface AgentLoopStep {
+  step: number
+  tool: string
+  args: Record<string, unknown>
+  thought: string
+  result: Record<string, unknown>
+  xyz: { x: number; y: number; z: number }
+  holding: boolean
+  blocked: boolean
+  latency_ms: number
+  move_s?: number
+  image_url?: string
+}
+
+export interface AgentRunStatusResponse {
+  session_id: string | null
+  running: boolean
+  status: 'idle' | 'running' | 'success' | 'failed' | 'aborted' | 'error'
+  instruction: string
+  dry_run: boolean
+  step_count: number
+  max_steps: number
+  motion_s: number
+  max_motion_s: number
+  elapsed_s: number
+  summary: string
+  error: string
+  steps: AgentLoopStep[]
+}
+
+export interface AgentSessionRecord {
+  id: string
+  instruction: string
+  model_name: string
+  dry_run: number
+  status: 'running' | 'success' | 'failed' | 'aborted' | 'error'
+  summary: string
+  total_steps: number
+  started_at: string
+  ended_at: string | null
+}
+
+export interface AgentSessionsResponse {
+  ok: boolean
+  sessions: AgentSessionRecord[]
+}
+
+export interface AgentSessionStepRow {
+  step_index: number
+  tool_name: string
+  tool_args: string
+  thought: string
+  result: string
+  tcp_x: number
+  tcp_y: number
+  tcp_z: number
+  holding: number
+  blocked: number
+  latency_ms: number
+  created_at: string
+}
+
+export interface AgentSessionDetailResponse {
+  ok: boolean
+  session: AgentSessionRecord
+  steps: AgentSessionStepRow[]
 }
 
 export interface ManualCommandResponse {
@@ -199,7 +281,10 @@ export interface ManualCommandResponse {
   description: string
   action: string
   value_mm: number
+  elapsed_s?: number
+  holding?: boolean
+  blocked?: boolean
   before: { x: number; y: number; z: number }
   after: { x: number; y: number; z: number }
-  target_servos: Record<string, number>
+  target_servos?: Record<string, number>
 }

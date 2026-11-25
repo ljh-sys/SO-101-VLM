@@ -1,0 +1,297 @@
+"""Shared non-blocking CameraHub: one GStreamer reader feeds both browser MJPEG and Agent snapshots.
+
+Fixes the hardware contention bug where capturing an AI frame killed the browser's live video stream.
+"""
+from __future__ import annotations
+
+import logging
+import shutil
+import subprocess
+import threading
+import time
+from typing import Iterator
+
+import teach
+
+logger = logging.getLogger(__name__)
+
+CAMERA_GST = shutil.which("gst-launch-1.0")
+
+
+class _StreamWorker:
+    """Single background GStreamer pipeline broadcasting JPEG frames to multiple consumers."""
+
+    def __init__(self, device: str, width: int, height: int, fps: int, rotate: int) -> None:
+        self.device = device
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.rotate = rotate
+
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+
+        self._latest_jpeg: bytes | None = None
+        self._frame_seq = 0
+        self._last_frame_ts = 0.0
+        self._last_demand_ts = time.monotonic()
+        self._stream_clients = 0
+        self._error: str | None = None
+
+    def matches(self, device: str, width: int, height: int, fps: int, rotate: int) -> bool:
+        return (
+            self.device == device
+            and self.width == width
+            and self.height == height
+            and self.fps == fps
+            and self.rotate == rotate
+        )
+
+    def _build_cmd(self) -> list[str]:
+        if CAMERA_GST is None:
+            raise RuntimeError("主机未安装 GStreamer (gst-launch-1.0)")
+        out_w, out_h = (self.height, self.width) if self.rotate in (90, 270) else (self.width, self.height)
+        direction = {90: "1", 180: "2", 270: "3"}.get(self.rotate)
+        cmd = [CAMERA_GST, "-q", "v4l2src", f"device={self.device}", "!", "videoconvert"]
+        if direction is not None:
+            cmd += ["!", "videoflip", f"video-direction={direction}"]
+        cmd += [
+            "!",
+            "videoscale",
+            "!",
+            "videorate",
+            "!",
+            f"video/x-raw,width={out_w},height={out_h},framerate={self.fps}/1",
+            "!",
+            "jpegenc",
+            "quality=85",
+            "!",
+            "multipartmux",
+            "boundary=frame",
+            "!",
+            "fdsink",
+            "fd=1",
+        ]
+        return cmd
+
+    def ensure_started(self) -> None:
+        with self._lock:
+            self._last_demand_ts = time.monotonic()
+            if self._thread is not None and self._thread.is_alive() and self._proc is not None and self._proc.poll() is None:
+                return
+            self._stop_locked()
+            self._stop_event.clear()
+            self._error = None
+            cmd = self._build_cmd()
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+            self._thread = threading.Thread(target=self._reader_loop, daemon=True)
+            self._thread.start()
+
+    def _reader_loop(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        buf = bytearray()
+        try:
+            while not self._stop_event.is_set():
+                chunk = proc.stdout.read(32768)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while True:
+                    start = buf.find(b"\xff\xd8")
+                    if start == -1:
+                        if len(buf) > 16:
+                            del buf[:-2]
+                        break
+                    end = buf.find(b"\xff\xd9", start + 2)
+                    if end == -1:
+                        if start > 0:
+                            del buf[:start]
+                        break
+                    jpg = bytes(buf[start : end + 2])
+                    del buf[: end + 2]
+                    with self._cond:
+                        self._latest_jpeg = jpg
+                        self._frame_seq += 1
+                        self._last_frame_ts = time.monotonic()
+                        self._cond.notify_all()
+                # Auto-stop pipeline when no browser viewer and idle > 15s
+                with self._lock:
+                    if self._stream_clients <= 0 and (time.monotonic() - self._last_demand_ts > 15.0):
+                        break
+        except Exception as exc:
+            logger.warning("CameraHub reader stopped (%s): %s", self.device, exc)
+            with self._cond:
+                self._error = str(exc)
+                self._cond.notify_all()
+        finally:
+            self._terminate_proc(proc)
+            with self._cond:
+                if self._proc is proc:
+                    self._proc = None
+                self._cond.notify_all()
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[bytes] | None) -> None:
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
+    def _stop_locked(self) -> None:
+        self._stop_event.set()
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            self._terminate_proc(proc)
+        self._cond.notify_all()
+
+    def stop(self) -> None:
+        with self._cond:
+            self._stop_locked()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def current_seq(self) -> int:
+        with self._lock:
+            return self._frame_seq
+
+    def capture_fresh(self, min_seq: int = 0, timeout_s: float = 3.0) -> bytes:
+        """Start pipeline if needed and return a fresh JPEG with seq > min_seq."""
+        self.ensure_started()
+        deadline = time.monotonic() + timeout_s
+        with self._cond:
+            target_seq = max(min_seq, self._frame_seq) if min_seq == 0 else min_seq
+            while True:
+                self._last_demand_ts = time.monotonic()
+                if self._latest_jpeg is not None and (
+                    (min_seq == 0 and self._frame_seq > 0 and time.monotonic() - self._last_frame_ts < 0.5)
+                    or self._frame_seq > target_seq
+                ):
+                    return self._latest_jpeg
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    if self._latest_jpeg is not None:
+                        return self._latest_jpeg
+                    raise RuntimeError(self._error or f"相机 {self.device} 在 {timeout_s}s 内未输出图像帧")
+                self._cond.wait(timeout=min(rem, 0.2))
+
+    def iter_mjpeg(self) -> Iterator[bytes]:
+        """Yield multipart MJPEG frames for an HTTP StreamingResponse without killing existing viewers."""
+        self.ensure_started()
+        with self._lock:
+            self._stream_clients += 1
+        last_sent_seq = 0
+        try:
+            while True:
+                with self._cond:
+                    self._last_demand_ts = time.monotonic()
+                    if self._frame_seq <= last_sent_seq:
+                        self._cond.wait(timeout=1.0)
+                    if self._proc is None and self._frame_seq <= last_sent_seq:
+                        break
+                    if self._latest_jpeg is None or self._frame_seq <= last_sent_seq:
+                        continue
+                    jpg = self._latest_jpeg
+                    last_sent_seq = self._frame_seq
+                header = (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
+                )
+                yield header + jpg + b"\r\n"
+        finally:
+            with self._lock:
+                self._stream_clients = max(0, self._stream_clients - 1)
+
+
+class CameraHub:
+    """Global coordinator for shared non-conflicting camera streams."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._workers: dict[str, _StreamWorker] = {}
+
+    def get_default_camera_params(self) -> tuple[str, int, int, int]:
+        device = teach.get_setting("camera_device") or "/dev/video0"
+        res = teach.get_setting("camera_resolution") or "640x480"
+        rot_raw = teach.get_setting("camera_rotation") or "0"
+        try:
+            w_s, h_s = res.lower().split("x")
+            width, height = int(w_s), int(h_s)
+        except Exception:
+            width, height = 640, 480
+        try:
+            rotate = int(rot_raw)
+        except ValueError:
+            rotate = 0
+        if rotate not in (0, 90, 180, 270):
+            rotate = 0
+        return device, width, height, rotate
+
+    def get_worker(
+        self,
+        device: str,
+        width: int = 640,
+        height: int = 480,
+        fps: int = 30,
+        rotate: int = 0,
+    ) -> _StreamWorker:
+        with self._lock:
+            existing = self._workers.get(device)
+            if existing is not None:
+                if existing.matches(device, width, height, fps, rotate):
+                    return existing
+                existing.stop()
+            worker = _StreamWorker(device, width, height, fps, rotate)
+            self._workers[device] = worker
+            return worker
+
+    def current_seq(self, device: str | None = None) -> int:
+        dev = device or self.get_default_camera_params()[0]
+        with self._lock:
+            worker = self._workers.get(dev)
+            return worker.current_seq() if worker is not None else 0
+
+    def capture_fresh_jpeg(
+        self,
+        device: str | None = None,
+        after_seq: int = 0,
+        timeout_s: float = 3.0,
+    ) -> bytes:
+        default_dev, width, height, rotate = self.get_default_camera_params()
+        dev = device or default_dev
+        with self._lock:
+            existing = self._workers.get(dev)
+            if existing is not None:
+                worker = existing
+            else:
+                worker = _StreamWorker(dev, width, height, 30, rotate)
+                self._workers[dev] = worker
+        return worker.capture_fresh(min_seq=after_seq, timeout_s=timeout_s)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            workers = list(self._workers.values())
+            self._workers.clear()
+        for w in workers:
+            w.stop()
+
+
+camera_hub = CameraHub()

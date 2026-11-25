@@ -1,33 +1,33 @@
 <template>
-  <AppHeader :connected="connected" status-text="智能体已就绪">
-    <a-button danger type="primary" :disabled="!connected" @click="emergencyStop">
-      软件急停
-    </a-button>
+  <AppHeader :connected="connected" :status-text="connected ? '串口已连接' : '未连接'">
+    <a-space :size="8">
+      <a-button size="small" :disabled="!connected || busy" :loading="resetting" @click="safeResetArm">
+        安全归位
+      </a-button>
+      <a-button size="small" :disabled="!connected || busy" :loading="parking" @click="parkArm">
+        让开视野
+      </a-button>
+      <a-button size="small" danger type="primary" :disabled="!connected && !loopRunning" @click="emergencyStop">
+        急停
+      </a-button>
+    </a-space>
   </AppHeader>
 
   <main class="page agent-page">
-    <a-alert
-      v-if="!connected"
-      class="notice-alert"
-      type="warning"
-      show-icon
-      message="机械臂尚未连接"
-      description="请先到「设置」页面检查串口连接，连接成功后方可使用智能体驱动。"
-    />
-
     <div class="agent-layout">
-      <!-- 左栏：视觉画面与当前空间位姿 -->
-      <div class="left-col">
-        <!-- 实时相机画面卡片 -->
-        <a-card :bordered="false" class="panel-card vision-card">
+      <!-- 左栏（桌面端吸顶）：实时视觉 + 真实位姿 + 完整手控微调 -->
+      <aside class="left-col">
+        <a-card :bordered="false" size="small" class="panel-card">
           <template #title>
-            <span class="card-title">实时视觉感知</span>
-            <a-tag :color="cameraOnline ? 'green' : 'default'">
-              {{ cameraOnline ? '画面正常' : '视频流载入中' }}
-            </a-tag>
+            <div class="card-head">
+              <span class="card-title">实时视觉</span>
+              <a-tag :color="cameraOnline ? 'green' : 'default'" class="compact-tag">
+                {{ cameraOnline ? `${camDevice} · ${camRotation}°` : '载入中' }}
+              </a-tag>
+            </div>
           </template>
           <template #extra>
-            <a-button size="small" @click="refreshCamera">刷新画面</a-button>
+            <a-button size="small" type="text" @click="refreshCamera">刷新</a-button>
           </template>
 
           <div class="camera-stage">
@@ -35,247 +35,316 @@
               ref="cameraImg"
               class="camera-stream"
               :src="streamUrl"
-              alt="机械臂视觉感知画面"
+              alt="实时相机画面"
               @load="cameraOnline = true"
               @error="cameraOnline = false"
             >
-            <div class="view-overlay">
-              <span class="overlay-tag">单目俯视视点 (0°)</span>
-            </div>
           </div>
         </a-card>
 
-        <!-- 当前末端空间坐标与示教高度卡片 -->
-        <a-card :bordered="false" class="panel-card pos-card">
+        <a-card :bordered="false" size="small" class="panel-card">
           <template #title>
-            <span class="card-title">末端工具中心 (TCP) 与示教高度</span>
-            <a-tag color="cyan">第五轴固定 · 第四轴垂直补偿</a-tag>
+            <div class="card-head">
+              <span class="card-title">末端状态 (TCP)</span>
+              <a-tag v-if="holding" color="success" class="compact-tag">已夹持 Holding</a-tag>
+              <a-tag v-else-if="gripperOpen" color="blue" class="compact-tag">张开 {{ gripperPct }}%</a-tag>
+              <a-tag v-else color="orange" class="compact-tag">未持物 {{ gripperPct }}%</a-tag>
+            </div>
+          </template>
+          <template #extra>
+            <a-button size="small" type="link" @click="showManualJog = !showManualJog">
+              {{ showManualJog ? '收起微调' : '手动微调' }}
+            </a-button>
           </template>
 
           <div class="coord-grid">
             <div class="coord-box">
-              <span class="coord-label">X 轴 (前后)</span>
-              <span class="coord-val">{{ cartesian.x }}<small> mm</small></span>
+              <span class="coord-label">X 前方</span>
+              <span class="coord-val">{{ cartesian.x }}<small>mm</small></span>
             </div>
             <div class="coord-box">
-              <span class="coord-label">Y 轴 (左右)</span>
-              <span class="coord-val">{{ cartesian.y }}<small> mm</small></span>
+              <span class="coord-label">Y +左/-右</span>
+              <span class="coord-val">{{ cartesian.y }}<small>mm</small></span>
             </div>
             <div class="coord-box">
-              <span class="coord-label">Z 轴 (垂直高度)</span>
-              <span class="coord-val">{{ cartesian.z }}<small> mm</small></span>
+              <span class="coord-label">Z 高度</span>
+              <span class="coord-val">{{ cartesian.z }}<small>mm</small></span>
+            </div>
+            <div class="coord-box">
+              <span class="coord-label">Pitch</span>
+              <span class="coord-val">{{ posePitch }}<small>°</small></span>
             </div>
           </div>
 
-          <!-- 示教高度指示与下降控制 -->
-          <div class="cruise-height-bar">
-            <div class="cruise-info">
-              <span>巡航搜索高度: <strong>{{ cruiseHeightZ.toFixed(1) }} mm</strong></span>
-              <span>抓取下探深度: <strong>{{ graspHeightZ.toFixed(1) }} mm</strong></span>
-              <a-tag :color="atCruiseHeight ? 'green' : 'orange'">
-                {{ atCruiseHeight ? '已就位巡航高度' : '未在巡航高度' }}
-              </a-tag>
-            </div>
+          <div class="quick-bar">
+            <span class="cruise-meta">
+              巡航 {{ cruiseHeightZ.toFixed(1) }}mm · 抓取 {{ graspHeightZ.toFixed(1) }}mm
+            </span>
             <a-button
               size="small"
-              type="primary"
-              ghost
+              :disabled="!connected || busy"
               :loading="descendingCruise"
               @click="descendToCruise"
             >
-              下降至巡航高度
+              移至巡航
             </a-button>
           </div>
 
-          <div class="gripper-indicator">
-            <span>末端夹爪状态：</span>
-            <a-tag :color="gripperOpen ? 'blue' : 'orange'">
-              {{ gripperOpen ? '张开中 (Open)' : '闭合抓取中 (Grip)' }}
-            </a-tag>
-          </div>
-        </a-card>
+          <!-- 可折叠：全向点动 + 增量上下遥控 + 快捷抓取/抬起 -->
+          <div v-if="showManualJog" class="jog-drawer">
+            <div class="jog-drawer-head">
+              <span class="jog-label">微调步长</span>
+              <a-radio-group v-model:value="stepDistance" size="small">
+                <a-radio-button :value="5">5mm</a-radio-button>
+                <a-radio-button :value="10">10mm</a-radio-button>
+                <a-radio-button :value="20">20mm</a-radio-button>
+                <a-radio-button :value="30">30mm</a-radio-button>
+              </a-radio-group>
+            </div>
 
-        <!-- 纯两字原子点动控制板 -->
-        <a-card :bordered="false" class="panel-card jog-card">
-          <template #title>
-            <span class="card-title">纯 2 字原子点动微调</span>
-          </template>
-          <template #extra>
-            <a-radio-group v-model:value="stepDistance" size="small">
-              <a-radio-button :value="10">10mm</a-radio-button>
-              <a-radio-button :value="20">20mm</a-radio-button>
-              <a-radio-button :value="30">30mm</a-radio-button>
-            </a-radio-group>
-          </template>
-
-          <div class="jog-grid">
-            <div class="jog-section">
-              <span class="jog-section-title">平面两点对齐</span>
+            <div class="jog-grid">
               <div class="jog-dpad">
                 <div class="dpad-row">
-                  <a-button :loading="jogging" @click="manualMove('向前')">向前 ↑</a-button>
-                </div>
-                <div class="dpad-row dpad-middle">
-                  <a-button :loading="jogging" @click="manualMove('向左')">← 向左</a-button>
-                  <a-button :loading="jogging" @click="manualMove('向右')">向右 →</a-button>
+                  <a-button size="small" :disabled="!connected || busy" :loading="jogAction === '向前'" @click="manualMove('向前')">向前 ↑</a-button>
                 </div>
                 <div class="dpad-row">
-                  <a-button :loading="jogging" @click="manualMove('向后')">向后 ↓</a-button>
+                  <a-button size="small" :disabled="!connected || busy" :loading="jogAction === '向左'" @click="manualMove('向左')">← 左</a-button>
+                  <a-button size="small" :disabled="!connected || busy" :loading="jogAction === '向右'" @click="manualMove('向右')">右 →</a-button>
+                </div>
+                <div class="dpad-row">
+                  <a-button size="small" :disabled="!connected || busy" :loading="jogAction === '向后'" @click="manualMove('向后')">向后 ↓</a-button>
                 </div>
               </div>
-            </div>
 
-            <div class="jog-section">
-              <span class="jog-section-title">下探与闭爪抓取</span>
               <div class="jog-vertical">
-                <a-button block type="dashed" :loading="jogging" @click="manualMove('下探')">
-                  下探 ▼ (张爪降至抓取深度)
-                </a-button>
                 <div class="gripper-buttons">
-                  <a-button type="primary" :loading="jogging" @click="manualMove('闭爪')">闭爪抓紧</a-button>
-                  <a-button :loading="jogging" @click="manualMove('抬起')">抬起拿取 ▲</a-button>
+                  <a-button size="small" :disabled="!connected || busy" :loading="jogAction === '向上'" @click="manualMove('向上')">上升 ▲</a-button>
+                  <a-button size="small" :disabled="!connected || busy" :loading="jogAction === '向下'" @click="manualMove('向下')">下降 ▼</a-button>
                 </div>
-                <a-button block size="small" :loading="jogging" @click="manualMove('张爪')">
-                  张爪释放
-                </a-button>
+                <div class="gripper-buttons">
+                  <a-button size="small" type="dashed" :disabled="!connected || busy" :loading="jogAction === '下探'" @click="manualMove('下探')">至抓取深</a-button>
+                  <a-button size="small" :disabled="!connected || busy" :loading="jogAction === '抬起'" @click="manualMove('抬起')">至安全高</a-button>
+                </div>
+                <div class="gripper-buttons">
+                  <a-button size="small" type="primary" :disabled="!connected || busy" :loading="jogAction === '闭爪'" @click="manualMove('闭爪')">闭爪</a-button>
+                  <a-button size="small" :disabled="!connected || busy" :loading="jogAction === '张爪'" @click="manualMove('张爪')">张爪</a-button>
+                </div>
               </div>
             </div>
           </div>
         </a-card>
-      </div>
+      </aside>
 
-      <!-- 右栏：大模型多模态自主闭环决策 -->
-      <div class="right-col">
-        <!-- 指令输入与决策触发 -->
-        <a-card :bordered="false" class="panel-card agent-control-card">
+      <!-- 右栏：任务控制台 + 实时/历史监控 + 最近记录 -->
+      <section class="right-col">
+        <a-card :bordered="false" size="small" class="panel-card">
           <template #title>
-            <span class="card-title">大模型纯大脑决策 (无计算 · 纯2字指令)</span>
-            <a-tag v-if="inferring" color="processing">模型思考推理中...</a-tag>
-          </template>
-
-          <!-- 推荐快捷指令标签 -->
-          <div class="preset-chips">
-            <span class="chip-label">快捷指令推荐：</span>
-            <a-tag class="chip" color="blue" @click="setInstruction('观察画面，对齐网球并在重合后抓取抬起')">
-              抓取网球全流程
-            </a-tag>
-            <a-tag class="chip" color="cyan" @click="setInstruction('向前向右微调对齐网球')">
-              微调对齐两点
-            </a-tag>
-            <a-tag class="chip" color="purple" @click="setInstruction('两点已重合，下探并闭爪抓紧网球')">
-              下探并闭爪
-            </a-tag>
-            <a-tag class="chip" @click="setInstruction('垂直向上抬起拿取')">
-              抬起网球
-            </a-tag>
-          </div>
-
-          <a-form layout="vertical">
-            <a-form-item label="自然语言任务指令">
-              <a-textarea
-                v-model:value="instruction"
-                :rows="3"
-                placeholder="例如：观察画面，将夹爪点B与物品点A在平面上重合，然后下探闭爪抬起"
-              />
-            </a-form-item>
-
-            <div class="agent-actions-row">
-              <a-checkbox v-model:checked="autoExecute">
-                推理后立即自动执行生成的动作序列
-              </a-checkbox>
-
-              <a-space :size="12">
-                <a-button
-                  type="primary"
-                  size="large"
-                  :loading="inferring"
-                  :disabled="!instruction.trim() || !connected"
-                  @click="runAgentInference"
-                >
-                  <template #icon><ThunderboltOutlined /></template>
-                  视觉推理与执行
-                </a-button>
-              </a-space>
+            <div class="card-head">
+              <span class="card-title">视觉闭环控制</span>
+              <a-tag :color="llmReady ? 'blue' : 'warning'" class="compact-tag">
+                {{ llmReady ? llmModel : '未配置 API Key' }}
+              </a-tag>
+              <a-tag v-if="loopRunning" color="processing" class="compact-tag">
+                第 {{ runStatus.step_count }}/{{ runStatus.max_steps }} 步
+              </a-tag>
             </div>
-          </a-form>
-        </a-card>
-
-        <!-- 二维平面两点对齐状态卡片 -->
-        <a-card v-if="lastPlan.thought || lastPlan.target_point" :bordered="false" class="panel-card align-card">
-          <template #title>
-            <span class="card-title">二维平面两点对齐状态</span>
-            <a-tag :color="lastPlan.coincided ? 'success' : 'processing'">
-              {{ lastPlan.coincided ? '两点已重合 (下探条件成立)' : '尚未重合 (平面对齐中)' }}
-            </a-tag>
           </template>
-
-          <div class="points-grid">
-            <div class="point-box point-a">
-              <span class="point-tag">点 A (目标物品)</span>
-              <span class="point-val">{{ lastPlan.target_point || lastPlan.target_object || '未识别' }}</span>
+          <template #extra>
+            <div class="preset-chips">
+              <a-tag class="chip" color="blue" @click="setInstruction('观察桌面画面，对准并抓起目标小球，确认稳稳夹住后垂直抬起')">
+                抓球抬起
+              </a-tag>
+              <a-tag class="chip" color="cyan" @click="setInstruction('把桌上的目标物体抓起来放到机械臂左侧桌面上')">
+                抓放左侧
+              </a-tag>
+              <a-tag class="chip" @click="setInstruction('只调整机械臂到目标物体正上方悬停，不要闭爪')">
+                悬停对准
+              </a-tag>
+              <RouterLink to="/settings?tab=llm" class="cfg-link">模型设置</RouterLink>
             </div>
-            <div class="point-vs">⟷</div>
-            <div class="point-box point-b">
-              <span class="point-tag">点 B (夹爪中心投影)</span>
-              <span class="point-val">{{ lastPlan.gripper_point || '俯视夹爪中心' }}</span>
+          </template>
+
+          <a-textarea
+            v-model:value="instruction"
+            :rows="2"
+            :disabled="loopRunning"
+            placeholder="输入抓取或操作指令，例如：抓起前方黄色小球并抬起"
+            class="instruction-box"
+          />
+
+          <div class="control-footer">
+            <div class="options-row">
+              <a-select v-model:value="cameraView" size="small" style="width: 170px" :disabled="loopRunning">
+                <a-select-option value="front_facing">正前对拍 (桌面回望底座)</a-select-option>
+                <a-select-option value="top_down_base_bottom">高空俯视 (底座在下)</a-select-option>
+                <a-select-option value="top_down_base_top">高空俯视 (底座在上)</a-select-option>
+                <a-select-option value="side_left">左侧旁视</a-select-option>
+                <a-select-option value="side_right">右侧旁视</a-select-option>
+              </a-select>
+              <span class="opt-item">
+                步数 <a-input-number v-model:value="maxSteps" :min="3" :max="30" size="small" style="width: 58px" :disabled="loopRunning" />
+              </span>
+              <a-checkbox v-model:checked="dryRun" :disabled="loopRunning">仿真试跑</a-checkbox>
+              <a-checkbox v-model:checked="autoCruise" :disabled="loopRunning">先至巡航</a-checkbox>
             </div>
-          </div>
-        </a-card>
 
-        <!-- 大模型视觉思考与空间观察 -->
-        <a-card v-if="lastPlan.thought" :bordered="false" class="panel-card thought-card">
-          <template #title>
-            <span class="card-title">大模型纯大脑思考决策</span>
-            <span v-if="lastPlan.latency_ms" class="latency-tag">耗时: {{ lastPlan.latency_ms }} ms</span>
-          </template>
-
-          <div class="thought-content">
-            {{ lastPlan.thought }}
-          </div>
-        </a-card>
-
-        <!-- 生成的动作指令序列卡片 -->
-        <a-card v-if="normalizedCommands.length" :bordered="false" class="panel-card commands-card">
-          <template #title>
-            <span class="card-title">下发的纯 2 字动作序列</span>
-            <a-tag color="green">共 {{ normalizedCommands.length }} 步</a-tag>
-          </template>
-
-          <div class="command-flow">
-            <div
-              v-for="(cmd, i) in normalizedCommands"
-              :key="i"
-              class="command-item"
+            <a-button
+              v-if="loopRunning"
+              danger
+              type="primary"
+              @click="emergencyStop"
             >
-              <div class="cmd-badge">{{ i + 1 }}</div>
-              <div class="cmd-info">
-                <span class="cmd-name">{{ cmd.action }}</span>
-                <span class="cmd-val">{{ cmd.desc }}</span>
+              急停中断
+            </a-button>
+            <a-button
+              v-else
+              type="primary"
+              :disabled="!instruction.trim() || !llmReady || (!connected && !dryRun)"
+              @click="startClosedLoop"
+            >
+              <template #icon><ThunderboltOutlined /></template>
+              {{ dryRun ? '启动仿真' : '开始执行' }}
+            </a-button>
+          </div>
+        </a-card>
+
+        <a-card v-if="displayedStatus.status !== 'idle'" :bordered="false" size="small" class="panel-card">
+          <template #title>
+            <div class="card-head">
+              <span class="card-title">{{ historyView ? '历史记录回放' : '执行监控' }}</span>
+              <a-tag :color="statusColor(displayedStatus.status)" class="compact-tag">
+                {{ statusLabel(displayedStatus.status) }}
+              </a-tag>
+              <a-tag v-if="displayedStatus.dry_run" color="purple" class="compact-tag">仿真</a-tag>
+            </div>
+          </template>
+          <template #extra>
+            <a-space :size="8">
+              <span class="metrics-text">
+                {{ displayedStatus.step_count }}/{{ displayedStatus.max_steps }} 步
+                <template v-if="!historyView">
+                  · 运动 {{ displayedStatus.motion_s }}s · 总耗时 {{ displayedStatus.elapsed_s }}s
+                </template>
+              </span>
+              <a-button v-if="historyView" size="small" type="link" @click="historyView = null">返回最新</a-button>
+            </a-space>
+          </template>
+
+          <a-alert
+            v-if="displayedStatus.summary || displayedStatus.error"
+            :type="displayedStatus.status === 'success' ? 'success' : (displayedStatus.status === 'running' ? 'info' : 'warning')"
+            show-icon
+            :message="displayedStatus.summary || displayedStatus.error"
+            style="margin-bottom: 12px"
+          />
+
+          <div v-if="displayedStatus.steps.length === 0 && displayedStatus.running" class="waiting-step">
+            正在抓取实拍画面并请求大模型首轮决策...
+          </div>
+
+          <a-timeline v-else class="loop-timeline">
+            <a-timeline-item
+              v-for="s in displayedStatus.steps"
+              :key="s.step"
+              :color="s.blocked ? 'red' : (s.holding ? 'green' : (s.tool === 'done' ? 'blue' : 'gray'))"
+            >
+              <div class="step-card">
+                <div class="step-header">
+                  <div class="step-title-group">
+                    <span class="step-num">Step {{ s.step }}</span>
+                    <a-tag :color="s.tool === 'no_tool' ? 'warning' : 'geekblue'" class="compact-tag">{{ s.tool }}</a-tag>
+                    <code v-if="formatArgs(s.args)" class="step-args">{{ formatArgs(s.args) }}</code>
+                  </div>
+                  <div class="step-badges">
+                    <a-tag v-if="s.holding" color="success" class="compact-tag">已夹住</a-tag>
+                    <a-tag v-if="s.blocked" color="error" class="compact-tag">受阻</a-tag>
+                    <a-tag v-if="s.result && s.result.unreachable" color="warning" class="compact-tag">不可达</a-tag>
+                    <a-tag
+                      v-if="mismatchVal(s.result) > 5"
+                      color="orange"
+                      class="compact-tag"
+                    >
+                      偏差 {{ mismatchVal(s.result) }}mm
+                    </a-tag>
+                    <span class="step-latency">
+                      思考 {{ s.latency_ms }}ms<template v-if="s.move_s !== undefined"> · 运动 {{ s.move_s }}s</template>
+                    </span>
+                  </div>
+                </div>
+
+                <div class="step-body">
+                  <div class="step-info-col">
+                    <div class="step-thought-wrap">
+                      <div class="step-thought" :class="{ expanded: expandedThoughts[s.step] }">
+                        {{ s.thought }}
+                      </div>
+                      <button
+                        v-if="thoughtNeedsToggle(s.thought)"
+                        type="button"
+                        class="thought-toggle"
+                        @click="toggleThought(s.step)"
+                      >
+                        {{ expandedThoughts[s.step] ? '收起' : '展开全文' }}
+                      </button>
+                    </div>
+                    <div class="step-coord">
+                      实到 ({{ s.xyz.x }}, {{ s.xyz.y }}, {{ s.xyz.z }}) mm
+                      <span v-if="s.result && (s.result.achieved as Record<string, unknown> | undefined)?.gripper_pct !== undefined">
+                        · 开度 {{ (s.result.achieved as Record<string, unknown>).gripper_pct }}%
+                      </span>
+                      <span v-else-if="s.result && s.result.gripper_pct !== undefined">
+                        · 开度 {{ s.result.gripper_pct }}%
+                      </span>
+                    </div>
+                  </div>
+                  <img
+                    v-if="s.image_url"
+                    :src="s.image_url"
+                    class="step-thumb"
+                    alt="本步视觉帧"
+                    title="点击查看大图"
+                    @click="previewImageUrl = s.image_url"
+                  >
+                </div>
+              </div>
+            </a-timeline-item>
+          </a-timeline>
+        </a-card>
+
+        <a-card v-if="sessions.length" :bordered="false" size="small" class="panel-card">
+          <template #title>
+            <span class="card-title">最近运行记录</span>
+          </template>
+          <template #extra>
+            <a-button size="small" type="link" @click="loadSessions">刷新</a-button>
+          </template>
+          <div class="session-list">
+            <div
+              v-for="item in sessions"
+              :key="item.id"
+              class="session-row"
+              :class="{ active: historyView?.session_id === item.id }"
+              @click="openHistorySession(item.id)"
+            >
+              <div class="session-main">
+                <a-tag :color="statusColor(item.status)" class="compact-tag">{{ statusLabel(item.status) }}</a-tag>
+                <a-tag v-if="item.dry_run" color="purple" class="compact-tag">仿真</a-tag>
+                <span class="session-inst">{{ item.instruction }}</span>
+              </div>
+              <div class="session-meta">
+                <span>{{ item.model_name }}</span>
+                <span>{{ item.total_steps }} 步</span>
+                <span class="session-time">{{ item.started_at }}</span>
               </div>
             </div>
           </div>
-
-          <!-- 执行日志记录 -->
-          <div v-if="lastPlan.execution_log && lastPlan.execution_log.length" class="exec-log-section">
-            <a-divider orientation="left">执行反馈详情</a-divider>
-            <a-timeline>
-              <a-timeline-item
-                v-for="log in lastPlan.execution_log"
-                :key="log.step"
-                :color="log.status === 'success' ? 'green' : 'red'"
-              >
-                <div class="timeline-entry">
-                  <strong>第 {{ log.step }} 步：{{ log.desc }}</strong>
-                  <span v-if="log.xyz" class="coord-trace">
-                    -> TCP到达: X={{ log.xyz.x }}, Y={{ log.xyz.y }}, Z={{ log.xyz.z }}
-                  </span>
-                </div>
-              </a-timeline-item>
-            </a-timeline>
-          </div>
         </a-card>
-      </div>
+      </section>
     </div>
+
+    <a-modal v-model:open="previewOpen" :footer="null" title="视觉输入帧" width="680px">
+      <img v-if="previewImageUrl" :src="previewImageUrl" style="width: 100%; border-radius: 6px" alt="视觉输入帧大图">
+    </a-modal>
   </main>
 </template>
 
@@ -287,11 +356,12 @@ import {
   Button as AButton,
   Card as ACard,
   Checkbox as ACheckbox,
-  Divider as ADivider,
-  Form as AForm,
-  FormItem as AFormItem,
-  RadioGroup as ARadioGroup,
+  InputNumber as AInputNumber,
+  Modal as AModal,
   RadioButton as ARadioButton,
+  RadioGroup as ARadioGroup,
+  Select as ASelect,
+  SelectOption as ASelectOption,
   Space as ASpace,
   Tag as ATag,
   Textarea as ATextarea,
@@ -302,9 +372,15 @@ import { ThunderboltOutlined } from '@ant-design/icons-vue'
 import AppHeader from '../components/AppHeader.vue'
 import { api, errorMessage } from '../api'
 import type {
-  AgentInferResponse,
+  AgentLoopStep,
+  AgentRunStatusResponse,
+  AgentSessionDetailResponse,
+  AgentSessionRecord,
+  AgentSessionsResponse,
   AgentStateResponse,
+  LlmConfigResponse,
   ManualCommandResponse,
+  SettingsResponse,
   StatusResponse,
 } from '../types'
 
@@ -312,63 +388,215 @@ const { message } = AntApp.useApp()
 
 const connected = ref(false)
 const cameraOnline = ref(true)
-const streamUrl = ref('/api/camera/stream?rotate=0')
+const camDevice = ref('/dev/video0')
+const camRotation = ref(0)
+const streamUrl = ref('/api/camera/stream?device=/dev/video0&rotate=0')
+
+const llmModel = ref('')
+const llmReady = ref(false)
+
 const cartesian = ref({ x: 0, y: 0, z: 0 })
+const posePitch = ref(90)
 const gripperOpen = ref(true)
-const stepDistance = ref(20)
-const jogging = ref(false)
-const inferring = ref(false)
-const autoExecute = ref(true)
-const instruction = ref('观察画面，将夹爪点B与网球点A在平面上重合，然后下探闭爪抬起')
+const gripperPct = ref(100)
+const holding = ref(false)
 
-const cruiseHeightZ = ref<number>(65.0)
-const graspHeightZ = ref<number>(5.0)
-const atCruiseHeight = ref<boolean>(false)
-const descendingCruise = ref<boolean>(false)
+const showManualJog = ref(false)
+const stepDistance = ref(10)
+const jogAction = ref<string | null>(null)
+const resetting = ref(false)
+const parking = ref(false)
+const descendingCruise = ref(false)
 
-const lastPlan = ref<Partial<AgentInferResponse>>({
-  thought: '',
-  target_point: '',
-  gripper_point: '',
-  coincided: false,
-  commands: [],
-  execution_log: [],
-  latency_ms: 0,
+const cruiseHeightZ = ref<number>(70.0)
+const graspHeightZ = ref<number>(12.0)
+
+const instruction = ref('观察桌面画面，对准并抓起目标小球，确认稳稳夹住后垂直抬起')
+const cameraView = ref('front_facing')
+const maxSteps = ref(15)
+const dryRun = ref(false)
+const autoCruise = ref(true)
+
+const previewImageUrl = ref<string | null>(null)
+const previewOpen = computed({
+  get: () => Boolean(previewImageUrl.value),
+  set: (v: boolean) => {
+    if (!v) previewImageUrl.value = null
+  },
 })
 
-const normalizedCommands = computed(() => {
-  const raw = lastPlan.value.commands || []
-  return raw.map((item) => {
-    if (typeof item === 'string') {
-      const descMap: Record<string, string> = {
-        向前: '平面向前靠近',
-        向后: '平面向后微调',
-        向左: '平面向左微调',
-        向右: '平面向右微调',
-        下探: '张爪垂直下探至抓取深度',
-        闭爪: '闭合夹爪紧握物品',
-        抬起: '垂直向上抬起拿取',
-        张爪: '张开末端夹爪',
-        完成: '任务已顺利完成',
-      }
-      return { action: item, desc: descMap[item] || '原子操作' }
-    }
-    return { action: item.action, desc: item.value_mm ? `${item.value_mm} mm` : '原子操作' }
-  })
+const runStatus = ref<AgentRunStatusResponse>({
+  session_id: null,
+  running: false,
+  status: 'idle',
+  instruction: '',
+  dry_run: false,
+  step_count: 0,
+  max_steps: 15,
+  motion_s: 0,
+  max_motion_s: 45,
+  elapsed_s: 0,
+  summary: '',
+  error: '',
+  steps: [],
 })
 
-let pollTimer: ReturnType<typeof setInterval> | null = null
+const historyView = ref<AgentRunStatusResponse | null>(null)
+const sessions = ref<AgentSessionRecord[]>([])
+const expandedThoughts = ref<Record<number, boolean>>({})
+
+function thoughtNeedsToggle(text: string): boolean {
+  return Boolean(text && (text.length > 75 || text.includes('\n')))
+}
+
+function toggleThought(step: number): void {
+  expandedThoughts.value[step] = !expandedThoughts.value[step]
+}
+
+const displayedStatus = computed(() => historyView.value || runStatus.value)
+const loopRunning = computed(() => runStatus.value.running)
+const busy = computed(
+  () =>
+    loopRunning.value ||
+    jogAction.value !== null ||
+    resetting.value ||
+    parking.value ||
+    descendingCruise.value
+)
+
+function statusColor(status: string): string {
+  switch (status) {
+    case 'running':
+      return 'processing'
+    case 'success':
+      return 'success'
+    case 'aborted':
+      return 'warning'
+    case 'failed':
+    case 'error':
+      return 'error'
+    default:
+      return 'default'
+  }
+}
+
+function statusLabel(status: string): string {
+  switch (status) {
+    case 'running':
+      return '运行中'
+    case 'success':
+      return '成功'
+    case 'aborted':
+      return '已急停'
+    case 'failed':
+      return '未完成'
+    case 'error':
+      return '异常'
+    default:
+      return '空闲'
+  }
+}
+
+let pollTimer: ReturnType<typeof setTimeout> | null = null
+let unmounted = false
+
+function updateStreamUrl(): void {
+  const dev = encodeURIComponent(camDevice.value || '/dev/video0')
+  streamUrl.value = `/api/camera/stream?device=${dev}&rotate=${camRotation.value}&t=${Date.now()}`
+}
 
 function refreshCamera(): void {
-  streamUrl.value = `/api/camera/stream?rotate=0&t=${Date.now()}`
+  updateStreamUrl()
 }
 
 function setInstruction(text: string): void {
   instruction.value = text
 }
 
-async function fetchState(): Promise<void> {
+function formatArgs(args: Record<string, unknown> | undefined): string {
+  if (!args || Object.keys(args).length === 0) return ''
+  return Object.entries(args)
+    .filter(([k]) => k !== 'why' && k !== 'summary')
+    .map(([k, v]) => `${k}=${v}`)
+    .join(', ')
+}
+
+function mismatchVal(result: Record<string, unknown> | undefined): number {
+  const v = result?.position_mismatch_mm
+  return typeof v === 'number' ? v : 0
+}
+
+async function loadMeta(): Promise<void> {
   try {
+    const [cfg, llm] = await Promise.all([
+      api<SettingsResponse>('/api/settings'),
+      api<LlmConfigResponse>('/api/llm/config'),
+    ])
+    camDevice.value = cfg.camera_device || '/dev/video0'
+    camRotation.value = cfg.camera_rotation ?? 0
+    updateStreamUrl()
+    llmModel.value = llm.model
+    llmReady.value = llm.api_key_set
+  } catch {
+    // keep defaults
+  }
+}
+
+async function loadSessions(): Promise<void> {
+  try {
+    const res = await api<AgentSessionsResponse>('/api/agent/sessions')
+    sessions.value = res.sessions || []
+  } catch {
+    // silent
+  }
+}
+
+async function openHistorySession(sessionId: string): Promise<void> {
+  try {
+    const res = await api<AgentSessionDetailResponse>(`/api/agent/sessions/${sessionId}`)
+    const s = res.session
+    const steps: AgentLoopStep[] = res.steps.map((row) => {
+      let parsedArgs: Record<string, unknown> = {}
+      let parsedRes: Record<string, unknown> = {}
+      try { parsedArgs = JSON.parse(row.tool_args || '{}') } catch { /* noop */ }
+      try { parsedRes = JSON.parse(row.result || '{}') } catch { /* noop */ }
+      return {
+        step: row.step_index,
+        tool: row.tool_name,
+        args: parsedArgs,
+        thought: row.thought,
+        result: parsedRes,
+        xyz: { x: row.tcp_x, y: row.tcp_y, z: row.tcp_z },
+        holding: Boolean(row.holding),
+        blocked: Boolean(row.blocked),
+        latency_ms: row.latency_ms,
+      }
+    })
+    historyView.value = {
+      session_id: s.id,
+      running: false,
+      status: s.status,
+      instruction: s.instruction,
+      dry_run: Boolean(s.dry_run),
+      step_count: s.total_steps,
+      max_steps: s.total_steps || steps.length,
+      motion_s: 0,
+      max_motion_s: 45,
+      elapsed_s: 0,
+      summary: s.summary,
+      error: '',
+      steps,
+    }
+  } catch (err) {
+    message.error(`加载历史会话失败: ${errorMessage(err)}`)
+  }
+}
+
+async function fetchState(): Promise<void> {
+  // 正在执行手控/归位/让位时不抢串口状态查询
+  if (jogAction.value || resetting.value || parking.value || descendingCruise.value) return
+  try {
+    const wasRunning = loopRunning.value
     const statusData = await api<StatusResponse>('/api/status')
     connected.value = statusData.connected
 
@@ -376,12 +604,78 @@ async function fetchState(): Promise<void> {
       const stateData = await api<AgentStateResponse>('/api/agent/state')
       cartesian.value = stateData.cartesian
       gripperOpen.value = stateData.gripper_open
+      holding.value = Boolean(stateData.holding)
+      if (stateData.pose) {
+        posePitch.value = stateData.pose.pitch_deg
+        gripperPct.value = stateData.pose.gripper_pct
+      }
       if (stateData.cruise_height_z !== undefined) cruiseHeightZ.value = stateData.cruise_height_z
       if (stateData.grasp_height_z !== undefined) graspHeightZ.value = stateData.grasp_height_z
-      atCruiseHeight.value = Boolean(stateData.at_cruise_height)
     }
-  } catch (err) {
+
+    const loopData = await api<AgentRunStatusResponse>('/api/agent/run/status')
+    if (loopData.status !== 'idle' || runStatus.value.status === 'running') {
+      runStatus.value = loopData
+    }
+    if (wasRunning && !loopData.running) {
+      void loadSessions()
+    }
+  } catch {
     // Silent polling failure handling
+  }
+}
+
+function scheduleNextPoll(): void {
+  if (unmounted) return
+  const delayMs = loopRunning.value ? 700 : 2500
+  pollTimer = setTimeout(async () => {
+    await fetchState()
+    scheduleNextPoll()
+  }, delayMs)
+}
+
+async function startClosedLoop(): Promise<void> {
+  if (loopRunning.value) return
+  historyView.value = null
+  try {
+    await api('/api/agent/run', 'POST', {
+      instruction: instruction.value.trim(),
+      max_steps: maxSteps.value,
+      max_motion_s: 45,
+      dry_run: dryRun.value,
+      auto_cruise: autoCruise.value,
+      camera_view: cameraView.value,
+    })
+    message.success(dryRun.value ? '已启动仿真闭环' : '已启动闭环抓取')
+    await fetchState()
+  } catch (err) {
+    message.error(`启动失败: ${errorMessage(err)}`)
+  }
+}
+
+async function safeResetArm(): Promise<void> {
+  resetting.value = true
+  try {
+    const res = await api<{ ok: boolean; message?: string }>('/api/agent/reset', 'POST')
+    message.success(res.message || '机械臂已安全归位')
+  } catch (err) {
+    message.error(`安全归位失败: ${errorMessage(err)}`)
+  } finally {
+    resetting.value = false
+    await fetchState()
+  }
+}
+
+async function parkArm(): Promise<void> {
+  parking.value = true
+  try {
+    const res = await api<{ ok: boolean; message?: string }>('/api/agent/park', 'POST')
+    message.success(res.message || '机械臂已让开视野')
+  } catch (err) {
+    message.error(`让位失败: ${errorMessage(err)}`)
+  } finally {
+    parking.value = false
+    await fetchState()
   }
 }
 
@@ -393,19 +687,19 @@ async function descendToCruise(): Promise<void> {
       'POST'
     )
     if (res.ok) {
-      message.success(`机械臂已平稳下降至示教巡航高度 (Z=${res.new_xyz.z.toFixed(1)} mm)`)
-      await fetchState()
+      message.success(`已移至巡航高度 (Z=${res.new_xyz.z.toFixed(1)} mm)`)
     }
   } catch (err) {
-    message.error(`下降至巡航高度失败: ${errorMessage(err)}`)
+    message.error(`移动失败: ${errorMessage(err)}`)
   } finally {
     descendingCruise.value = false
+    await fetchState()
   }
 }
 
 async function manualMove(action: string): Promise<void> {
-  if (jogging.value || inferring.value) return
-  jogging.value = true
+  if (busy.value) return
+  jogAction.value = action
   try {
     const val = action.includes('爪') || action === '下探' || action === '抬起' ? 0 : stepDistance.value
     const res = await api<ManualCommandResponse>('/api/agent/manual_command', 'POST', {
@@ -414,12 +708,13 @@ async function manualMove(action: string): Promise<void> {
     })
     message.success(res.description)
     cartesian.value = res.after
+    if (res.holding !== undefined) holding.value = res.holding
     if (action.includes('张爪') || action.includes('松爪') || action === '下探') gripperOpen.value = true
     if (action.includes('闭爪') || action.includes('抓爪') || action === '抬起') gripperOpen.value = false
   } catch (err) {
-    message.error(`单步移动失败: ${errorMessage(err)}`)
+    message.error(`执行失败: ${errorMessage(err)}`)
   } finally {
-    jogging.value = false
+    jogAction.value = null
     await fetchState()
   }
 }
@@ -427,79 +722,66 @@ async function manualMove(action: string): Promise<void> {
 async function emergencyStop(): Promise<void> {
   try {
     await api('/api/agent/stop', 'POST')
-    message.warning('已向机械臂下发急停中断指令！')
+    message.warning('已触发急停中断')
+    await fetchState()
   } catch (err) {
     message.error(`急停失败: ${errorMessage(err)}`)
   }
 }
 
-async function runAgentInference(): Promise<void> {
-  if (inferring.value) return
-  inferring.value = true
-  try {
-    message.loading({ content: '大模型正在观察二维平面两点方位并下发2字指令...', key: 'agent_run' })
-    const res = await api<AgentInferResponse>('/api/agent/infer_and_execute', 'POST', {
-      instruction: instruction.value.trim(),
-      auto_execute: autoExecute.value,
-    })
-    lastPlan.value = res
-    if (res.executed) {
-      message.success({ content: `抓取任务执行完成！共下发 ${res.commands.length} 步 2 字指令。`, key: 'agent_run' })
-    } else {
-      message.info({ content: '大模型已完成 2 字指令规划，等待执行。', key: 'agent_run' })
-    }
-    await fetchState()
-  } catch (err) {
-    message.error({ content: `智能体执行失败: ${errorMessage(err)}`, key: 'agent_run' })
-  } finally {
-    inferring.value = false
-  }
-}
-
 onMounted(async () => {
-  await fetchState()
-  pollTimer = setInterval(fetchState, 1000)
+  await Promise.all([loadMeta(), loadSessions(), fetchState()])
+  scheduleNextPoll()
 })
 
 onBeforeUnmount(() => {
-  if (pollTimer) clearInterval(pollTimer)
+  unmounted = true
+  if (pollTimer) clearTimeout(pollTimer)
 })
 </script>
 
 <style scoped>
-.agent-page {
-  max-width: 1380px;
-  margin: 0 auto;
-  padding: 16px 24px;
-}
-
-.notice-alert {
-  margin-bottom: 16px;
-}
-
 .agent-layout {
   display: grid;
-  grid-template-columns: 500px minmax(0, 1fr);
-  gap: 20px;
+  grid-template-columns: 440px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.left-col {
+  position: sticky;
+  top: 74px;
 }
 
 .panel-card {
-  margin-bottom: 16px;
-  border-radius: 8px;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.05);
+  margin-bottom: 14px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .card-title {
   font-weight: 600;
-  font-size: 15px;
+  font-size: 14px;
+}
+
+.compact-tag {
+  margin-inline-end: 0;
+}
+
+.cfg-link {
+  font-size: 12px;
+  margin-left: 4px;
 }
 
 .camera-stage {
-  position: relative;
-  background: #000;
+  background: #111;
   border-radius: 6px;
   overflow: hidden;
-  height: 340px;
+  aspect-ratio: 4 / 3;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -511,260 +793,332 @@ onBeforeUnmount(() => {
   object-fit: contain;
 }
 
-.view-overlay {
-  position: absolute;
-  bottom: 8px;
-  right: 8px;
-}
-
-.overlay-tag {
-  background: rgba(0, 0, 0, 0.6);
-  color: #fff;
-  padding: 2px 8px;
-  border-radius: 4px;
-  font-size: 12px;
-}
-
 .coord-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 12px;
-  margin-bottom: 12px;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  margin-bottom: 10px;
 }
 
 .coord-box {
-  background: #f7f9fa;
-  border: 1px solid #edf2f5;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 10px 12px;
+  padding: 6px 4px;
   text-align: center;
 }
 
 .coord-label {
   display: block;
-  font-size: 12px;
-  color: #7a889b;
-  margin-bottom: 4px;
+  font-size: 11px;
+  color: var(--text-tertiary);
 }
 
 .coord-val {
-  font-size: 20px;
+  font-size: 15px;
   font-weight: 700;
-  color: #1a2233;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
 }
 
 .coord-val small {
-  font-size: 12px;
-  color: #8c9ba5;
-  font-weight: normal;
+  font-size: 10px;
+  color: var(--text-tertiary);
+  font-weight: 400;
+  margin-left: 1px;
 }
 
-.cruise-height-bar {
+.quick-bar {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  background: #f0f7ff;
-  border: 1px solid #d6e4ff;
+  padding: 6px 10px;
+  background: var(--surface-muted);
   border-radius: 6px;
-  padding: 8px 12px;
-  margin-bottom: 12px;
   font-size: 12px;
+  color: var(--text-secondary);
 }
 
-.cruise-info {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  color: #1d39c4;
+.jog-drawer {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
 }
 
-.gripper-indicator {
+.jog-drawer-head {
   display: flex;
+  justify-content: space-between;
   align-items: center;
-  justify-content: flex-end;
-  font-size: 13px;
-  color: #555;
+  margin-bottom: 8px;
+}
+
+.jog-label {
+  font-size: 12px;
+  color: var(--text-secondary);
 }
 
 .jog-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 16px;
-}
-
-.jog-section-title {
-  display: block;
-  font-size: 12px;
-  font-weight: 600;
-  color: #64748b;
-  margin-bottom: 10px;
-  text-align: center;
+  gap: 10px;
+  align-items: center;
 }
 
 .jog-dpad {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
 }
 
 .dpad-row {
   display: flex;
-  gap: 8px;
+  gap: 4px;
 }
 
 .jog-vertical {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .gripper-buttons {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
-.preset-chips {
-  margin-bottom: 14px;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
   gap: 6px;
 }
 
-.chip-label {
-  font-size: 12px;
-  color: #64748b;
+.preset-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .chip {
   cursor: pointer;
   user-select: none;
-  transition: transform 0.15s ease;
+  margin-inline-end: 0;
 }
 
-.chip:hover {
-  transform: translateY(-1px);
+.instruction-box {
+  margin-bottom: 10px;
 }
 
-.agent-actions-row {
+.control-footer {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-top: 8px;
-}
-
-.latency-tag {
-  font-size: 12px;
-  color: #8c9ba5;
-  margin-left: 8px;
-}
-
-.align-card {
-  border: 1px solid #b7eb8f;
-  background: #f6ffed;
-}
-
-.points-grid {
-  display: flex;
-  align-items: center;
-  justify-content: space-around;
-  padding: 8px 0;
-}
-
-.point-box {
-  background: #fff;
-  border-radius: 6px;
-  padding: 10px 16px;
-  border: 1px solid #d9d9d9;
-  text-align: center;
-  min-width: 160px;
-}
-
-.point-tag {
-  display: block;
-  font-size: 12px;
-  color: #8c8c8c;
-  margin-bottom: 4px;
-}
-
-.point-val {
-  font-size: 15px;
-  font-weight: 600;
-  color: #262626;
-}
-
-.point-vs {
-  font-size: 20px;
-  font-weight: 700;
-  color: #52c41a;
-}
-
-.thought-content {
-  background: #f8fafc;
-  border-left: 4px solid #1677ff;
-  padding: 12px 16px;
-  border-radius: 4px;
-  line-height: 1.6;
-  color: #334155;
-  white-space: pre-wrap;
-}
-
-.command-flow {
-  display: flex;
   flex-wrap: wrap;
-  gap: 12px;
-  margin-bottom: 16px;
-}
-
-.command-item {
-  background: #f0f7ff;
-  border: 1px solid #bae0ff;
-  border-radius: 6px;
-  padding: 8px 14px;
-  display: flex;
-  align-items: center;
   gap: 10px;
 }
 
-.cmd-badge {
-  background: #1677ff;
-  color: #fff;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
+.options-row {
   display: flex;
   align-items: center;
-  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.opt-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-secondary);
+}
+
+.metrics-text {
   font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.waiting-step {
+  padding: 24px;
+  text-align: center;
+  color: var(--text-tertiary);
+}
+
+.loop-timeline {
+  margin-top: 12px;
+}
+
+.step-card {
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.step-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.step-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.step-num {
   font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.cmd-name {
-  font-weight: 600;
-  color: #0958d9;
-  display: block;
-}
-
-.cmd-val {
+.step-args {
+  background: #eaf0f6;
+  padding: 1px 6px;
+  border-radius: 4px;
   font-size: 12px;
-  color: #595959;
+  color: #334155;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  max-width: 100%;
 }
 
-.exec-log-section {
-  margin-top: 16px;
+.step-badges {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
-.timeline-entry {
+.step-latency {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  margin-left: 4px;
+}
+
+.step-body {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.step-info-col {
+  flex: 1;
+  min-width: 0;
+}
+
+.step-thought-wrap {
+  margin-bottom: 4px;
+}
+
+.step-thought {
+  font-size: 13px;
+  color: #334155;
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.step-thought.expanded {
+  display: block;
+  overflow: visible;
+}
+
+.thought-toggle {
+  margin-top: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #1677ff;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.step-coord {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.step-thumb {
+  width: 112px;
+  height: 84px;
+  object-fit: cover;
+  border-radius: 4px;
+  border: 1px solid #cbd5e1;
+  flex-shrink: 0;
+  cursor: zoom-in;
+}
+
+.session-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
 }
 
-.coord-trace {
+.session-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.session-row:hover,
+.session-row.active {
+  background: #f5f9ff;
+  border-color: #91caff;
+}
+
+.session-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.session-inst {
+  font-size: 13px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.session-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   font-size: 12px;
-  color: #8c8c8c;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+.session-time {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 1024px) {
+  .agent-layout {
+    grid-template-columns: 1fr;
+  }
+  .left-col {
+    position: static;
+  }
+  .session-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
 }
 </style>

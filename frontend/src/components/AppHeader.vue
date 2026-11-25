@@ -4,7 +4,7 @@
       <RobotLogo :size="34" />
       <span class="brand-text">
         <strong>SO-101</strong>
-        <span class="brand-subtitle">LLM驱动机械臂数据采集系统</span>
+        <span class="brand-subtitle">具身视觉控制台</span>
       </span>
     </RouterLink>
 
@@ -15,6 +15,11 @@
         class="app-tab"
         :class="{ active: route.path === '/agent' }"
       >智能体</RouterLink>
+      <RouterLink
+        to="/arm"
+        class="app-tab"
+        :class="{ active: route.path === '/arm' }"
+      >机械臂</RouterLink>
 
       <RouterLink
         to="/camera"
@@ -62,9 +67,9 @@ withDefaults(defineProps<{
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 28px;
-  height: 64px;
-  padding: 0 28px;
+  gap: 24px;
+  height: 56px;
+  padding: 0 24px;
   background: rgba(255, 255, 255, 0.94);
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--border);
@@ -76,6 +81,7 @@ withDefaults(defineProps<{
   gap: 12px;
   color: inherit;
   text-decoration: none;
+  flex-shrink: 0;
 }
 
 .brand-text {
@@ -89,6 +95,7 @@ withDefaults(defineProps<{
   font-weight: 700;
   color: #1f2329;
   letter-spacing: 0.2px;
+  white-space: nowrap;
 }
 
 .brand-subtitle {
@@ -102,6 +109,13 @@ withDefaults(defineProps<{
   align-items: center;
   gap: 6px;
   flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.app-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .app-tab {
@@ -112,6 +126,8 @@ withDefaults(defineProps<{
   font-weight: 500;
   text-decoration: none;
   transition: background-color 0.2s, color 0.2s;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .app-tab:hover {
@@ -128,11 +144,19 @@ withDefaults(defineProps<{
   display: flex;
   align-items: center;
   gap: 12px;
+  flex-shrink: 0;
 }
 
 @media (max-width: 720px) {
-  .app-header { gap: 14px; padding: 0 16px; }
+  .app-header { gap: 10px; padding: 0 12px; }
+  .brand { gap: 8px; }
   .brand-subtitle { display: none; }
-  .app-tab { padding: 6px 10px; font-size: 13px; }
+  .app-tab { padding: 6px 9px; font-size: 13px; }
+  .header-right { gap: 8px; }
+}
+
+@media (max-width: 480px) {
+  .header-right :deep(.ant-badge-status-text) { display: none; }
+  .app-tab { padding: 6px 7px; }
 }
 </style>
