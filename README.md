@@ -56,7 +56,7 @@ It unifies **low-latency serial bus servo control**, **hand-guided teach & playb
 | **Robotic Arm** | SO-101 (desktop or mobile chassis mount), 6x Feetech STS3215 bus servos (ID `1-6`) |
 | **Serial Port** | `/dev/ttyACM0` or `/dev/ttyUSB*` (auto-detection and hot-reconnection supported) |
 | **Serial Protocol** | `1000000` baud, frame header `FF FF`, single 8-byte block read from `0x38` |
-| **Gripper Range** | `2700` ticks (100% open) to `1890` ticks (0% closed); object-held detection zone `[1975, 2580]` |
+| **Gripper Range** | `2850` ticks (100% open) to `1450` ticks (0% closed); object-held detection zone `[1535, 2730]` |
 | **Camera** | USB UVC camera (`/dev/video*`), captured and shared via GStreamer |
 | **Workspace Z-Range** | Cartesian `Z in [-160, 260] mm` (supports negative Z probing below chassis mount) |
 

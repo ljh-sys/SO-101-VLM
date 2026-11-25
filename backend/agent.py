@@ -842,7 +842,7 @@ def create_router(
 
                 holding_now = (
                     close_commanded
-                    and kinematics.GRIPPER_HOLD_MIN <= mr.achieved_ticks.get(6, 2700) <= kinematics.GRIPPER_HOLD_MAX
+                    and kinematics.GRIPPER_HOLD_MIN <= mr.achieved_ticks.get(6, kinematics.GRIPPER_OPEN) <= kinematics.GRIPPER_HOLD_MAX
                 )
                 ap = mr.achieved_pose
                 mismatch_mm = (
@@ -927,7 +927,7 @@ def create_router(
                 curr_joints = kinematics.joints_deg_from_ticks(curr_ticks)
                 holding_est = (
                     close_commanded
-                    and kinematics.GRIPPER_HOLD_MIN <= curr_ticks.get(6, 2700) <= kinematics.GRIPPER_HOLD_MAX
+                    and kinematics.GRIPPER_HOLD_MIN <= curr_ticks.get(6, kinematics.GRIPPER_OPEN) <= kinematics.GRIPPER_HOLD_MAX
                 )
                 alert_line = f"- {last_motion_alert}\n" if last_motion_alert else ""
                 state_text = (
@@ -1119,6 +1119,7 @@ def create_router(
         pose = kinematics.fk_ticks(ticks)
         cruise_z, grasp_z, step_mm = _get_heights()
         g_tick = ticks.get(6, kinematics.GRIPPER_OPEN)
+        g_pct = kinematics.gripper_tick_to_pct(g_tick)
         return {
             "running": _agent_running,
             "servos": ticks,
@@ -1128,7 +1129,7 @@ def create_router(
             "grasp_height_z": grasp_z,
             "step_size_mm": step_mm,
             "at_cruise_height": abs(pose["z_mm"] - cruise_z) <= 8.0,
-            "gripper_open": g_tick > 2350,
+            "gripper_open": g_pct >= 60.0,
             "holding": kinematics.GRIPPER_HOLD_MIN <= g_tick <= kinematics.GRIPPER_HOLD_MAX,
         }
 

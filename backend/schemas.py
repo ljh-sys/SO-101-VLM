@@ -76,8 +76,16 @@ class JointViewCalibration(BaseModel):
 
 
 class GripperViewCalibration(BaseModel):
+    closed_tick: int = Field(1450, ge=0, le=4095)
+    open_tick: int = Field(2850, ge=0, le=4095)
     closed_deg: float = Field(..., ge=-180.0, le=180.0)
     open_deg: float = Field(..., ge=-180.0, le=180.0)
+
+    @model_validator(mode="after")
+    def validate_tick_span(self) -> "GripperViewCalibration":
+        if self.closed_tick == self.open_tick:
+            raise ValueError("夹爪闭合与张开刻度不能相同")
+        return self
 
 
 class ArmViewCalibrationRequest(BaseModel):

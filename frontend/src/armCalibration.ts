@@ -2,8 +2,9 @@
 
 export const TICK_CENTER = 2048
 export const TICKS_PER_RAD = 4096 / (2 * Math.PI)
-export const GRIPPER_CLOSE_TICK = 1890
-export const GRIPPER_OPEN_TICK = 2700
+// 实机机械限位约 1434(闭合端) / 2886(张开端)，控制端点各留少量余量
+export const GRIPPER_CLOSE_TICK = 1450
+export const GRIPPER_OPEN_TICK = 2850
 
 export const JOINT_NAME_BY_SERVO: Record<number, string> = {
   1: 'shoulder_pan',
@@ -22,9 +23,13 @@ export interface JointViewCalibration {
 }
 
 export interface GripperViewCalibration {
-  /** 物理闭合刻度 1890 对应的 URDF 夹爪角（度） */
+  /** 实机完全闭合状态对应的舵机刻度 */
+  closed_tick: number
+  /** 实机完全张开状态对应的舵机刻度 */
+  open_tick: number
+  /** 闭合刻度对应的 URDF 夹爪角（度） */
   closed_deg: number
-  /** 物理张开刻度 2700 对应的 URDF 夹爪角（度） */
+  /** 张开刻度对应的 URDF 夹爪角（度） */
   open_deg: number
 }
 
@@ -45,7 +50,12 @@ export function defaultArmViewCalibration(): ArmViewCalibration {
       '4': { sign: 1, offset_deg: 0 },
       '5': { sign: 1, offset_deg: 2.789 },
     },
-    gripper: { closed_deg: -10, open_deg: 100 },
+    gripper: {
+      closed_tick: GRIPPER_CLOSE_TICK,
+      open_tick: GRIPPER_OPEN_TICK,
+      closed_deg: -10,
+      open_deg: 100,
+    },
   }
 }
 
@@ -63,7 +73,12 @@ export function normalizeArmViewCalibration(raw: unknown): ArmViewCalibration {
   if (!raw || typeof raw !== 'object') return calib
   const data = raw as {
     joints?: Record<string, { sign?: unknown; offset_deg?: unknown }>
-    gripper?: { closed_deg?: unknown; open_deg?: unknown }
+    gripper?: {
+      closed_tick?: unknown
+      open_tick?: unknown
+      closed_deg?: unknown
+      open_deg?: unknown
+    }
   }
 
   for (const sid of ['1', '2', '3', '4', '5']) {
@@ -74,20 +89,28 @@ export function normalizeArmViewCalibration(raw: unknown): ArmViewCalibration {
   }
 
   if (data.gripper && typeof data.gripper === 'object') {
+    const closedTick = Math.round(clamp(finiteOr(data.gripper.closed_tick, GRIPPER_CLOSE_TICK), 0, 4095))
+    const openTick = Math.round(clamp(finiteOr(data.gripper.open_tick, GRIPPER_OPEN_TICK), 0, 4095))
+    if (closedTick !== openTick) {
+      calib.gripper.closed_tick = closedTick
+      calib.gripper.open_tick = openTick
+    }
     calib.gripper.closed_deg = clamp(finiteOr(data.gripper.closed_deg, -10), -180, 180)
     calib.gripper.open_deg = clamp(finiteOr(data.gripper.open_deg, 100), -180, 180)
   }
   return calib
 }
 
-export function gripperFractionFromTick(tick: number): number {
-  return clamp((tick - GRIPPER_CLOSE_TICK) / (GRIPPER_OPEN_TICK - GRIPPER_CLOSE_TICK), 0, 1)
+function gripperFraction(tick: number, calib: ArmViewCalibration): number {
+  const span = calib.gripper.open_tick - calib.gripper.closed_tick
+  if (span === 0) return 0
+  return clamp((tick - calib.gripper.closed_tick) / span, 0, 1)
 }
 
 /** 单轴实际刻度 → 标定后的 URDF 角度（度）。 */
 export function calibratedDegFromTick(sid: number, tick: number, calib: ArmViewCalibration): number {
   if (sid === 6) {
-    const p = gripperFractionFromTick(tick)
+    const p = gripperFraction(tick, calib)
     return calib.gripper.closed_deg + p * (calib.gripper.open_deg - calib.gripper.closed_deg)
   }
   const joint = calib.joints[String(sid)]

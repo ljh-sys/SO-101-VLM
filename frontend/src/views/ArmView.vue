@@ -78,7 +78,7 @@
                 <span class="joint-name"><span class="joint-id">{{ row.sid }}</span>{{ row.label }}</span>
                 <span class="preview-value">
                   {{ row.tick }} tick · {{ row.deg.toFixed(1) }}°
-                  <template v-if="row.sid === 6"> · 开度 {{ gripperPctFromTick(row.tick) }}%</template>
+                  <template v-if="row.sid === 6"> · 开度 {{ gripperPreviewPct(row.tick) }}%</template>
                 </span>
               </div>
               <a-slider
@@ -254,7 +254,18 @@
           </span>
         </div>
         <div class="calib-gripper">
-          <span>闭合刻度 {{ GRIPPER_CLOSE_TICK }} 对应</span>
+          <span>闭合端点</span>
+          <a-input-number
+            size="small"
+            :value="calibration.gripper.closed_tick"
+            :min="0"
+            :max="4095"
+            :step="1"
+            :precision="0"
+            @change="(v) => setGripperTick('closed_tick', v)"
+          />
+          <span class="calib-unit">tick</span>
+          <span class="calib-arrow">→</span>
           <a-input-number
             size="small"
             :value="calibration.gripper.closed_deg"
@@ -263,10 +274,22 @@
             :step="0.1"
             @change="(v) => setGripperAngle('closed_deg', v)"
           />
-          <span>°</span>
+          <span class="calib-unit">°</span>
+          <a-button size="small" @click="captureGripperTick('closed_tick')">取当前</a-button>
         </div>
         <div class="calib-gripper">
-          <span>张开刻度 {{ GRIPPER_OPEN_TICK }} 对应</span>
+          <span>张开端点</span>
+          <a-input-number
+            size="small"
+            :value="calibration.gripper.open_tick"
+            :min="0"
+            :max="4095"
+            :step="1"
+            :precision="0"
+            @change="(v) => setGripperTick('open_tick', v)"
+          />
+          <span class="calib-unit">tick</span>
+          <span class="calib-arrow">→</span>
           <a-input-number
             size="small"
             :value="calibration.gripper.open_deg"
@@ -275,7 +298,11 @@
             :step="0.1"
             @change="(v) => setGripperAngle('open_deg', v)"
           />
-          <span>°</span>
+          <span class="calib-unit">°</span>
+          <a-button size="small" @click="captureGripperTick('open_tick')">取当前</a-button>
+        </div>
+        <div class="calib-gripper-tip">
+          把实机夹爪分别置于完全闭合/完全张开状态，点「取当前」记录刻度，再把对应 URDF 角度调到与实机一致。
         </div>
       </div>
     </div>
@@ -308,7 +335,6 @@ import AppHeader from '../components/AppHeader.vue'
 import RobotViewer from '../components/RobotViewer.vue'
 import { api, errorMessage } from '../api'
 import {
-  GRIPPER_CLOSE_TICK,
   GRIPPER_OPEN_TICK,
   calibratedDegFromTick,
   defaultArmViewCalibration,
@@ -324,8 +350,8 @@ type SocketState = 'connecting' | 'open' | 'closed'
 
 const JOINT_IDS = [1, 2, 3, 4, 5, 6] as const
 // 与后端 kinematics.py 的夹爪持物检测阈值保持一致
-const GRIPPER_HOLD_MIN = 1975
-const GRIPPER_HOLD_MAX = 2580
+const GRIPPER_HOLD_MIN = 1535
+const GRIPPER_HOLD_MAX = 2730
 // 与后端 SAFE_HOME_TICKS 一致，用于尚未收到遥测时的预览初始姿态
 const FALLBACK_TICKS: Record<string, number> = {
   1: 2048,
@@ -429,9 +455,11 @@ function formatTickTip(value?: number): string {
   return `${value ?? 0} tick`
 }
 
-function gripperPctFromTick(tick: number | null | undefined): number | null {
-  if (tick === null || tick === undefined) return null
-  const pct = ((tick - GRIPPER_CLOSE_TICK) / (GRIPPER_OPEN_TICK - GRIPPER_CLOSE_TICK)) * 100
+function gripperPreviewPct(tick: number): number {
+  const g = calibration.value.gripper
+  const span = g.open_tick - g.closed_tick
+  if (span === 0) return 0
+  const pct = ((tick - g.closed_tick) / span) * 100
   return Math.round(Math.max(0, Math.min(100, pct)) * 10) / 10
 }
 
@@ -494,6 +522,22 @@ function setGripperAngle(key: 'closed_deg' | 'open_deg', value: NumberInput): vo
   calibration.value.gripper[key] = Math.max(-180, Math.min(180, numeric))
 }
 
+function setGripperTick(key: 'closed_tick' | 'open_tick', value: NumberInput): void {
+  const numeric = toFiniteNumber(value)
+  if (numeric === null) return
+  calibration.value.gripper[key] = Math.round(Math.max(0, Math.min(4095, numeric)))
+}
+
+function captureGripperTick(key: 'closed_tick' | 'open_tick'): void {
+  const tick = liveTicks.value['6']
+  if (tick === undefined) {
+    message.warning('未读取到夹爪实时刻度')
+    return
+  }
+  setGripperTick(key, tick)
+  message.success(`已取当前刻度 ${tick}`)
+}
+
 function currentCalibratedDeg(sid: number): string {
   const tick = liveTicks.value[String(sid)]
   if (tick === undefined) return '—'
@@ -523,6 +567,11 @@ async function loadCalibration(silent = false): Promise<void> {
 }
 
 async function saveCalibration(): Promise<void> {
+  const g = calibration.value.gripper
+  if (g.closed_tick === g.open_tick) {
+    message.error('夹爪闭合与张开刻度不能相同')
+    return
+  }
   calibSaving.value = true
   try {
     const res = await api<CalibrationResponse>('/api/settings/arm-view', 'POST', calibration.value)
@@ -978,14 +1027,26 @@ onBeforeUnmount(() => {
 .calib-gripper {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
   margin-top: 6px;
   font-size: 12px;
   color: var(--text-secondary);
 }
 
 .calib-gripper :deep(.ant-input-number) {
-  width: 88px;
+  width: 78px;
+}
+
+.calib-arrow {
+  color: var(--text-tertiary);
+}
+
+.calib-gripper-tip {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-tertiary);
 }
 
 .calib-actions {

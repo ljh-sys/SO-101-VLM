@@ -4,7 +4,8 @@ Built on the physical SO-101 (so101_new_calib.urdf) 4x4 transform chain verified
 against real servo telemetry:
   - Ticks center: 2048 == 0.0 deg (4096 ticks / 360 deg, sign = +1)
   - Base frame (+X forward, +Y arm's left, +Z up from table surface z=0)
-  - Gripper ticks: 2700 = open (100%), 1890 = closed (0%)
+  - Gripper ticks (measured mechanical stops ~1434 / ~2886):
+    2850 = fully open (100%), 1450 = fully closed (0%)
 
 Includes:
   1. Exact 3D Forward Kinematics (`fk_ticks`) & 4-DoF Damped-LS IK (`solve_ik`).
@@ -55,11 +56,13 @@ Y_MIN_MM, Y_MAX_MM = -240.0, 240.0
 Z_FLOOR_MM, Z_MAX_MM = -160.0, 260.0
 MAX_STEP_MM = 120.0
 
-# Gripper calibration (verified on user's physical arm)
-GRIPPER_OPEN = 2700
-GRIPPER_CLOSE = 1890
-GRIPPER_HOLD_MIN = 1975   # Stopped >= 1975 after close command => object between jaws
-GRIPPER_HOLD_MAX = 2580
+# Gripper calibration measured on the physical arm:
+# hard stops are ~1434 (closed end, lower ticks) and ~2886 (open end, higher ticks).
+# Keep a small margin from both stops so the servo is not parked on a hard limit.
+GRIPPER_OPEN = 2850     # 100% fully open
+GRIPPER_CLOSE = 1450    # 0% fully closed
+GRIPPER_HOLD_MIN = 1535 # an empty close reaches ~1450; a held object stops above this
+GRIPPER_HOLD_MAX = 2730 # above this the jaws are essentially still open
 
 # Safe closed-loop motion constants (inspired by timzwu/06_general_llm)
 CLAMP_TICKS = 60          # Minimum per-tick step floor (~5.3 deg)
@@ -663,9 +666,10 @@ def execute_gripper(
 ) -> dict[str, Any]:
     """Open or close the gripper safely and detect physical object holding.
 
-    When closing: waits for physical settle/stall, reads actual J6 tick & load.
-    If jaws stopped above GRIPPER_HOLD_MIN (1975), reports holding=True and relieves
-    excess stall torque by clamping goal slightly below achieved position.
+    Closing drives the jaws toward the low-tick closed end (1450). If they stop
+    higher, within [GRIPPER_HOLD_MIN, GRIPPER_HOLD_MAX], an object is trapped
+    between the jaws and the goal is relaxed slightly toward the closed target to
+    relieve excess stall current.
     """
     target_tick = GRIPPER_OPEN if open_gripper else GRIPPER_CLOSE
     try:
