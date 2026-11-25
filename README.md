@@ -2,7 +2,7 @@
 
 # SO-101 Embodied AI Robotic Arm Console
 
-**SO-101 具身智能机械臂控制与多模态视觉闭环抓取系统**
+**Web Control Console & Multimodal Visual Closed-Loop Grasping System for the SO-101 6-Axis Robotic Arm**
 
 [![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![Vue 3](https://img.shields.io/badge/Frontend-Vue%203-4FC08D?style=flat-square&logo=vue.js&logoColor=white)](https://vuejs.org/)
@@ -11,163 +11,165 @@
 [![GStreamer](https://img.shields.io/badge/Video-GStreamer-orange?style=flat-square)](https://gstreamer.freedesktop.org/)
 [![SQLite](https://img.shields.io/badge/Database-SQLite%20WAL-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://www.sqlite.org/)
 
-[核心特性](#核心特性) | [硬件规格](#硬件规格与默认配置) | [快速开始](#快速开始) | [控制台模块](#控制台功能模块) | [项目结构](#项目结构) | [技术文档](#相关文档)
+**English** | [简体中文](./README.zh-CN.md)
+
+[Features](#key-features) | [Tech Stack](#tech-stack) | [Hardware](#hardware--default-configuration) | [Quick Start](#quick-start) | [Web Console](#web-console-modules) | [Structure](#project-structure) | [Safety](#safety-guidelines)
 
 </div>
 
 ---
 
-## 项目简介
+## Overview
 
-本项目是一套面向 **SO-101 六轴机械臂（5 自由度机械臂 + 1 夹爪）** 的全栈 Web 控制台与具身智能视觉闭环系统，基于 **FastAPI + pyserial + GStreamer + Vue 3 + TypeScript + Three.js** 构建。
+This project is a full-stack web control console and embodied AI visual closed-loop grasping system for the **SO-101 6-axis robotic arm (5-DOF arm + 1 gripper)**, built with **FastAPI + pyserial + GStreamer + Vue 3 + TypeScript + Three.js**.
 
-系统将 **低延迟总线舵机控制**、**手掰示教与动作回放**、**25Hz 3D URDF 数字孪生**、**无冲突相机共享推流** 与 **多模态大模型（VLM）自主视觉闭环抓取** 融为一体，所有配置、示教动作序列与智能体会话日志均持久化存储于本地 SQLite（WAL 模式）。
-
----
-
-## 核心特性
-
-- **低延迟总线控制**：直连 Feetech STS3215 串口总线（`1 Mbps`），支持 `Sync Write` 广播同步与 `0x38` 起始 8 字节块读，配合后台高频轮询线程与 WebSocket 实时遥测推送。
-- **卸力示教与动作编排**：支持全轴卸力手掰示教、位姿录制、动作序列保存/覆盖/排序与调速回放。
-- **3D 数字孪生与姿态校准**：基于 Three.js + `urdf-loader` 提供 25Hz 实时 3D 姿态仿真、多视角切换与六轴滑杆预览；支持 J1~J5 逐轴方向/零位校准及夹爪刻度映射（标定结果仅作用于 3D 显示，不影响 TCP 正解与下发指令）。
-- **无冲突相机共享中心（CameraHub）**：基于 `gst-launch-1.0` 单流多路复用分发，彻底解决实时 MJPEG 预览推流与高帧抓拍之间的设备占用冲突。
-- **精确运动学与重力补偿**：内置 SO-101 URDF 正逆运动学（FK / DLS-IK），支持外环重力静差补偿及车载底座安装下的负 Z 桌面下探（`Z ∈ [-160, 260] mm`）。
-- **多模态视觉闭环智能体**：支持自然语言指令驱动、实时相机与 TCP 坐标监控、工具调用闭环、仿真试跑以及安全归位控制。
+It unifies **low-latency serial bus servo control**, **hand-guided teach & playback**, **25Hz 3D URDF digital twin visualization**, **conflict-free camera stream multiplexing**, and **autonomous Vision-Language Model (VLM) closed-loop grasping** into a single platform. All configurations, motion sequences, and agent session logs are persisted in a local SQLite database (WAL mode).
 
 ---
 
-## 技术栈
+## Key Features
 
-| 层级 | 技术选型 |
+- **Low-Latency Serial Bus Control**: Communicates directly with Feetech STS3215 servos (`1 Mbps`) using `Sync Write` broadcasts and 8-byte block reads starting at `0x38`, backed by a high-frequency polling thread and WebSocket telemetry streaming.
+- **Hand-Guided Teach & Playback**: Supports full-axis torque release for manual kinesthetic teaching, pose recording, sequence saving/overwriting/reordering, and variable-speed playback.
+- **3D Digital Twin & Per-Axis Calibration**: Powered by Three.js and `urdf-loader` for 25Hz real-time 3D pose simulation, multi-angle camera presets, and 6-axis slider previews. Supports per-axis direction/zero-offset calibration for J1-J5 and gripper tick mapping (calibration affects 3D rendering only, without altering TCP forward kinematics or hardware commands).
+- **Conflict-Free CameraHub**: Uses `gst-launch-1.0` single-pipeline multiplexing so live MJPEG streaming and high-resolution frame snapshots never contend for the UVC device.
+- **Kinematics & Gravity Compensation**: Built-in SO-101 URDF forward kinematics (FK) and damped least-squares inverse kinematics (DLS-IK), featuring outer-loop gravity compensation and negative-Z desktop reaching (`Z in [-160, 260] mm`) for mobile-base mounts.
+- **Multimodal VLM Closed-Loop Agent**: Supports natural-language task execution, live camera + TCP monitoring, tool-calling closed-loop control, simulation dry-runs, and fixed safe homing.
+
+---
+
+## Tech Stack
+
+| Layer | Technologies |
 |---|---|
-| **后端框架** | Python 3.12 · FastAPI · Pydantic · SQLite (WAL) |
-| **硬件与视频** | `pyserial` (Feetech STS3215) · GStreamer (`gst-launch-1.0`) |
-| **前端框架** | Vue 3 · TypeScript · Vite · Vue Router · Ant Design Vue |
-| **3D 可视化** | Three.js · `urdf-loader` |
+| **Backend** | Python 3.12 · FastAPI · Pydantic · SQLite (WAL) |
+| **Hardware & Video** | `pyserial` (Feetech STS3215) · GStreamer (`gst-launch-1.0`) |
+| **Frontend** | Vue 3 · TypeScript · Vite · Vue Router · Ant Design Vue |
+| **3D Visualization** | Three.js · `urdf-loader` |
 
 ---
 
-## 硬件规格与默认配置
+## Hardware & Default Configuration
 
-| 项目 | 规格 / 默认配置 |
+| Item | Specification / Default |
 |---|---|
-| **机械臂本体** | SO-101（桌面或小车平台底座），6 个 Feetech STS3215 总线舵机（ID `1-6`） |
-| **串口设备** | `/dev/ttyACM0` 或 `/dev/ttyUSB*`（支持自动检测与启动/运行期热重连） |
-| **串口通信参数** | 波特率 `1000000`，协议帧头 `FF FF`，单次块读 `0x38` 起始 8 字节状态 |
-| **夹爪行程** | `2700` tick（100% 全张）～ `1890` tick（0% 闭合），持物有效检测区 `[1975, 2580]` |
-| **摄像头** | USB UVC 摄像头（`/dev/video*`），后端通过 GStreamer 采集并共享分发 |
-| **工作空间高度** | 笛卡尔 `Z ∈ [-160, 260] mm`（兼容车载底座安装高度下的负 Z 桌面下探） |
+| **Robotic Arm** | SO-101 (desktop or mobile chassis mount), 6x Feetech STS3215 bus servos (ID `1-6`) |
+| **Serial Port** | `/dev/ttyACM0` or `/dev/ttyUSB*` (auto-detection and hot-reconnection supported) |
+| **Serial Protocol** | `1000000` baud, frame header `FF FF`, single 8-byte block read from `0x38` |
+| **Gripper Range** | `2700` ticks (100% open) to `1890` ticks (0% closed); object-held detection zone `[1975, 2580]` |
+| **Camera** | USB UVC camera (`/dev/video*`), captured and shared via GStreamer |
+| **Workspace Z-Range** | Cartesian `Z in [-160, 260] mm` (supports negative Z probing below chassis mount) |
 
 ---
 
-## 快速开始
+## Quick Start
 
-### 1. 前端依赖安装与构建
+### 1. Frontend Dependencies & Build
 
-项目内置本地 Node 工具链（`.toolchain/node-v24.22.3-linux-x64`），首次部署或修改前端代码后执行：
+The repository includes a local Node toolchain (`.toolchain/node-v24.22.3-linux-x64`). Run the following on initial setup or after frontend changes:
 
 ```bash
 export PATH="/home/ljh/robot_ljh/.toolchain/node-v24.22.3-linux-x64/bin:$PATH"
 cd /home/ljh/robot_ljh/frontend
-npm install      # 仅首次安装依赖
-npm run build    # 运行 vue-tsc --noEmit 类型检查并打包至 frontend/dist
+npm install      # First-time dependency install
+npm run build    # Runs vue-tsc --noEmit typecheck and builds to frontend/dist
 ```
 
-> 仅执行 TypeScript 类型检查可运行：`npm run typecheck`
+> To run TypeScript type checking only: `npm run typecheck`
 
-### 2. 生产模式启动 / 停止
+### 2. Production Mode (Start / Stop)
 
 ```bash
 cd /home/ljh/robot_ljh
-./shell/start.sh   # 清理旧 uvicorn 进程并在后台启动 FastAPI (:8000)，PID 写入 /tmp/robot_ljh.pid
-./shell/stop.sh    # 停止后台 FastAPI 服务
+./shell/start.sh   # Stops stale uvicorn processes, starts FastAPI (:8000) in background, writes PID to /tmp/robot_ljh.pid
+./shell/stop.sh    # Stops the background FastAPI service
 ```
 
-- 后端日志路径：`/tmp/robot_ljh.log`
-- 生产模式下 FastAPI 直接托管 `frontend/dist`，浏览器访问 `http://<主机IP>:8000`
+- Backend log file: `/tmp/robot_ljh.log`
+- In production mode, FastAPI serves `frontend/dist` directly at `http://<HOST_IP>:8000`.
 
-### 3. 开发模式（前端热更新）
+### 3. Development Mode (HMR)
 
 ```bash
-./shell/start.sh           # 确保后端已在 :8000 运行
-./shell/start-frontend.sh  # 启动 Vite dev server (:5173)，自动将 /api 与 /ws 代理至 127.0.0.1:8000
+./shell/start.sh           # Ensure backend is running on :8000
+./shell/start-frontend.sh  # Starts Vite dev server (:5173) with /api and /ws proxied to 127.0.0.1:8000
 ```
 
-开发模式浏览器访问 `http://localhost:5173`。
+Open `http://localhost:5173` in your browser.
 
 ---
 
-## 控制台功能模块
+## Web Console Modules
 
-| 路由 | 页面名称 | 核心能力 |
+| Route | Page | Capabilities |
 |---|---|---|
-| `/` | **示教** | 六轴实时位姿读写、全轴卸力手掰示教、动作序列保存 / 覆盖 / 排序与调速回放 |
-| `/agent` | **智能体** | 实时相机 + TCP 坐标监控、固定安全归位、手动微调抽屉、自然语言视觉闭环与仿真试跑 |
-| `/arm` | **机械臂** | 25Hz 实时 3D 姿态仿真、多视角取景、关节遥测与夹爪状态、冻结姿态与六轴滑杆预览、逐轴三维姿态校准 |
-| `/camera` | **相机** | UVC 设备识别、分辨率 / 旋转角度切换、低延迟 MJPEG 预览与本地拍照导出 |
-| `/settings` | **设置** | 机械臂串口管理、高度标定（安全归位 + 上下遥控 + 实时相机）、大模型接入配置 |
+| `/` | **Teach** | Real-time 6-axis pose read/write, full-axis torque release teaching, sequence save/overwrite/reorder, and speed-adjustable playback |
+| `/agent` | **Agent** | Live camera + TCP monitor, fixed safe homing, manual jog drawer, natural-language visual closed-loop control, and simulation dry-runs |
+| `/arm` | **Arm** | 25Hz real-time 3D pose simulation, multi-view presets, joint telemetry & gripper status, pose freeze with 6-axis slider preview, and per-axis 3D calibration |
+| `/camera` | **Camera** | UVC device discovery, resolution/rotation switching, low-latency MJPEG preview, and local snapshot export |
+| `/settings` | **Settings** | Serial port management, height calibration (safe home + vertical jog + live camera), and VLM model configuration |
 
 ---
 
-## 项目结构
+## Project Structure
 
 ```text
 robot_ljh/
 ├── backend/
 │   ├── database/
-│   │   └── teach.db          # 统一 SQLite 数据库（WAL 模式：动作序列、配置与智能体会话日志）
+│   │   └── teach.db          # Unified SQLite database (WAL mode: sequences, settings, agent logs)
 │   ├── routers/
-│   │   ├── servo.py          # 串口扫描/连接/断开、单舵机控制、示教模式、/ws 遥测推送
-│   │   ├── settings.py       # 速度/串口/相机/高度/大模型配置路由
-│   │   └── camera.py         # /api/camera/devices、/stream、/snapshot
-│   ├── main.py               # FastAPI 入口、生命周期串口自动重连与静态前端托管
-│   ├── config.py             # SQLite 配置读写与旧版 settings.json 自动迁移
-│   ├── runtime.py            # 线程安全 ArmRuntime 与后台高频状态轮询线程
-│   ├── schemas.py            # Pydantic 请求模型与边界校验
-│   ├── servo_bus.py          # Feetech 帧构建、Sync Write 广播、精准字节读包
-│   ├── camera_hub.py         # GStreamer 单流多路复用共享中心
-│   ├── kinematics.py         # SO-101 URDF 正逆运动学、自适应下探与外环重力静差补偿
-│   ├── teach.py              # 示教动作及智能体会话日志 CRUD 与播放线程
-│   └── agent.py              # 多模态 VLM 工具调用闭环、仿真机械臂与安全归位控制
+│   │   ├── servo.py          # Serial scan/connect/disconnect, single-servo control, teach mode, /ws telemetry
+│   │   ├── settings.py       # Speed, serial, camera, height, and VLM configuration routes
+│   │   └── camera.py         # /api/camera/devices, /stream, /snapshot
+│   ├── main.py               # FastAPI entrypoint, lifecycle serial auto-reconnect, static frontend hosting
+│   ├── config.py             # SQLite config persistence and legacy settings.json migration
+│   ├── runtime.py            # Thread-safe ArmRuntime and background high-frequency polling thread
+│   ├── schemas.py            # Pydantic request schemas and boundary validation
+│   ├── servo_bus.py          # Feetech packet framing, Sync Write broadcast, exact-byte read
+│   ├── camera_hub.py         # GStreamer single-stream multiplexing hub
+│   ├── kinematics.py         # SO-101 URDF FK/DLS-IK, adaptive probing, and outer-loop gravity compensation
+│   ├── teach.py              # Teach sequences & agent session logs CRUD and playback thread
+│   └── agent.py              # Multimodal VLM tool-calling loop, simulated arm, and safe homing
 ├── frontend/
-│   ├── public/robot/         # SO-101 URDF 模型与三维资源
+│   ├── public/robot/         # SO-101 URDF model and STL assets
 │   ├── src/
-│   │   ├── components/       # AppHeader.vue、RobotLogo.vue、RobotViewer.vue
+│   │   ├── components/       # AppHeader.vue, RobotLogo.vue, RobotViewer.vue
 │   │   ├── composables/      # useLog.ts
-│   │   ├── views/            # TeachView.vue、AgentView.vue、ArmView.vue、CameraView.vue、SettingsView.vue
-│   │   ├── api.ts            # REST 请求与错误消息封装
-│   │   ├── armCalibration.ts # 三维显示逐轴标定模型与舵机刻度映射
-│   │   ├── joints.ts         # 1-6 号关节中文标签与中心点定义
-│   │   ├── router.ts         # 前端路由
-│   │   ├── servoError.ts     # 舵机硬件报警位解码
-│   │   ├── styles.css        # 全局样式变量
-│   │   └── types.ts          # 前后端类型接口定义
-│   └── dist/                 # 前端生产构建产物
+│   │   ├── views/            # TeachView.vue, AgentView.vue, ArmView.vue, CameraView.vue, SettingsView.vue
+│   │   ├── api.ts            # REST API client and error handling
+│   │   ├── armCalibration.ts # Per-axis 3D display calibration model and tick mapping
+│   │   ├── joints.ts         # Joint 1-6 labels and center tick definitions
+│   │   ├── router.ts         # Vue Router configuration
+│   │   ├── servoError.ts     # Hardware servo alarm bit decoder
+│   │   ├── styles.css        # Global CSS variables
+│   │   └── types.ts          # Shared TypeScript interfaces
+│   └── dist/                 # Production build output
 ├── docs/
 │   ├── 系统架构与核心技术文档.md
 │   └── 产品设计与接口文档.md
 ├── shell/
-│   ├── start.sh              # 启动后端服务
-│   ├── start-frontend.sh     # 启动 Vite 开发服务器
-│   └── stop.sh               # 停止后端服务
-├── .toolchain/               # 本地 Node v24.22.3 工具链
-└── .venv/                    # Python 3.12 运行环境
+│   ├── start.sh              # Start backend service
+│   ├── start-frontend.sh     # Start Vite dev server
+│   └── stop.sh               # Stop backend service
+├── .toolchain/               # Local Node v24.22.3 toolchain
+└── .venv/                    # Python 3.12 virtual environment
 ```
 
 ---
 
-## 安全使用须知
+## Safety Guidelines
 
-1. **防回弹保护**：从释放扭矩（示教模式）退出恢复使能前，系统会先读取各轴实时位置并写入目标寄存器，防止机械臂突然甩回旧位置。
-2. **固定安全归位**：触发「安全归位」或进入高度标定遥控时，若当前末端 `Z < 35 mm`（含桌面或底盘下方负高度），系统先垂直抬升至安全净空高度（`≥ 55 mm`），再统一运动至固定基准位 `SAFE_HOME_TICKS`（`X≈190, Y≈0, Z≈75 mm`），避免不同起始姿态落点漂移或扫撞物体。
-3. **堵转保护与急停**：运动轨迹全程以 `LEAD_TICKS = 240` 前瞻钳位，并在负载 `≥ 620` 或持续推动无位移时主动停机上报 `blocked`；控制台随时可点击红色 **「急停」** 立即冻结动作。
-4. **物理故障恢复**：若舵机因机械卡阻触发过载或过热保护（接口返回 `502`/`409`），请先排除物理阻挡，再使用单舵机「恢复」功能或断电重启。
+1. **Anti-Snapback Protection**: Before re-enabling torque after teach mode, the system reads each servo's live position and writes it to the goal register to prevent sudden snapback to stale targets.
+2. **Fixed Safe Homing**: When triggering Safe Home or entering height calibration jog mode, if end-effector `Z < 35 mm`, the arm first lifts vertically to a safe clearance (`>= 55 mm`) before moving to `SAFE_HOME_TICKS` (`X~190, Y~0, Z~75 mm`), preventing sweeping collisions.
+3. **Stall Protection & Emergency Stop**: Motion trajectories clamp lookahead to `LEAD_TICKS = 240` and halt with `blocked` status when load `>= 620` or displacement stalls. Click the red **Emergency Stop** button in the console at any time to freeze motion immediately.
+4. **Hardware Fault Recovery**: If a servo triggers overload or overheat protection (API returns `502`/`409`), clear the physical obstruction first, then use single-servo **Recover** or power-cycle the bus.
 
 ---
 
-## 相关文档
+## Documentation
 
-| 文档 | 内容说明 |
+| Document | Description |
 |---|---|
-| [系统架构与核心技术文档](./docs/系统架构与核心技术文档.md) | 运动学 FK / DLS-IK、外环重力补偿、串口零延迟收包、CameraHub 与 VLM 工具闭环技术详解 |
-| [产品设计与接口文档](./docs/产品设计与接口文档.md) | 前端功能模块交互说明、SQLite 数据表结构与完整 REST / WebSocket API 手册 |
+| [System Architecture & Core Tech (zh-CN)](./docs/系统架构与核心技术文档.md) | FK / DLS-IK kinematics, outer-loop gravity compensation, zero-latency serial reads, CameraHub, and VLM tool loop |
+| [Product Design & API Reference (zh-CN)](./docs/产品设计与接口文档.md) | Frontend module workflows, SQLite schema, and full REST / WebSocket API specification |
