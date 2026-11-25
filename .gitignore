@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+*.pid
+
+# Node / Frontend
+node_modules/
+dist/
+.toolchain/
+
+# Runtime & DB
+*.log
+*.tmp
+run.pid
+settings.json.tmp
+backend/database/
+*.db
+*.db-shm
+*.db-wal
+robot.tar.gz
+
+# Editor
+.vscode/
+.idea/
+.zed/
+.DS_Store
