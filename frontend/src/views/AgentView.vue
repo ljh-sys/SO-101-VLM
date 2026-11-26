@@ -538,7 +538,7 @@ async function loadMeta(): Promise<void> {
     llmModel.value = llm.model
     llmReady.value = llm.api_key_set
   } catch {
-    // keep defaults
+    // 保留默认值
   }
 }
 
@@ -547,7 +547,7 @@ async function loadSessions(): Promise<void> {
     const res = await api<AgentSessionsResponse>('/api/agent/sessions')
     sessions.value = res.sessions || []
   } catch {
-    // silent
+    // 静默处理
   }
 }
 
@@ -558,8 +558,8 @@ async function openHistorySession(sessionId: string): Promise<void> {
     const steps: AgentLoopStep[] = res.steps.map((row) => {
       let parsedArgs: Record<string, unknown> = {}
       let parsedRes: Record<string, unknown> = {}
-      try { parsedArgs = JSON.parse(row.tool_args || '{}') } catch { /* noop */ }
-      try { parsedRes = JSON.parse(row.result || '{}') } catch { /* noop */ }
+      try { parsedArgs = JSON.parse(row.tool_args || '{}') } catch { /* 忽略 */ }
+      try { parsedRes = JSON.parse(row.result || '{}') } catch { /* 忽略 */ }
       return {
         step: row.step_index,
         tool: row.tool_name,
@@ -621,7 +621,7 @@ async function fetchState(): Promise<void> {
       void loadSessions()
     }
   } catch {
-    // Silent polling failure handling
+    // 轮询失败静默处理
   }
 }
 

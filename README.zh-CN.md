@@ -118,19 +118,26 @@ robot_ljh/
 ├── backend/
 │   ├── database/
 │   │   └── teach.db          # 统一 SQLite 数据库（WAL 模式：动作序列、配置与智能体会话日志）
-│   ├── routers/
-│   │   ├── servo.py          # 串口扫描/连接/断开、单舵机控制、示教模式、/ws 遥测推送
-│   │   ├── settings.py       # 速度/串口/相机/高度/大模型配置路由
-│   │   └── camera.py         # /api/camera/devices、/stream、/snapshot
-│   ├── main.py               # FastAPI 入口、生命周期串口自动重连与静态前端托管
-│   ├── config.py             # SQLite 配置读写与旧版 settings.json 自动迁移
-│   ├── runtime.py            # 线程安全 ArmRuntime 与后台高频状态轮询线程
-│   ├── schemas.py            # Pydantic 请求模型与边界校验
-│   ├── servo_bus.py          # Feetech 帧构建、Sync Write 广播、精准字节读包
-│   ├── camera_hub.py         # GStreamer 单流多路复用共享中心
-│   ├── kinematics.py         # SO-101 URDF 正逆运动学、自适应下探与外环重力静差补偿
-│   ├── teach.py              # 示教动作及智能体会话日志 CRUD 与播放线程
-│   └── agent.py              # 多模态 VLM 工具调用闭环、仿真机械臂与安全归位控制
+│   ├── src/
+│   │   └── so101/
+│   │       ├── api/              # 应用工厂、路由、请求模型与异常映射
+│   │       ├── services/         # 用例编排：示教回放、智能体生命周期、预设运动
+│   │       ├── domain/           # 纯常量、值对象与标定数学
+│   │       ├── repositories/     # SQLite 连接、迁移与仓储
+│   │       ├── integrations/     # OpenAI 兼容 Chat Completions 客户端
+│   │       ├── hardware/         # Feetech 串口驱动、运行时轮询与 CameraHub
+│   │       ├── kinematics/       # 齐次变换、正逆运动学与夹爪映射
+│   │       ├── motion/           # 闭环轨迹、夹爪控制、预设位姿与指令解析
+│   │       ├── agent/            # VLM 提示词、工具定义、仿真臂、闭环 worker 与完成校验
+│   │       ├── core/             # AppError 异常体系与横切守卫
+│   │       ├── container.py      # 组合根：装配单例与服务
+│   │       ├── config.py         # 部署期路径、默认值与旧版 settings.json 迁移
+│   │       ├── main.py           # ASGI 入口
+│   │       └── __main__.py       # python -m so101
+│   ├── tests/
+│   │   ├── unit/             # 运动学、协议与完成校验回归测试
+│   │   └── integration/      # API 契约测试
+│   └── pyproject.toml        # 依赖声明、ruff、mypy 与 pytest 配置
 ├── frontend/
 │   ├── public/robot/         # SO-101 URDF 模型与三维资源
 │   ├── src/

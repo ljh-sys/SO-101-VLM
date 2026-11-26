@@ -353,7 +353,7 @@ function openSocket(): void {
         servos.value = msg.servos
       }
     } catch {
-      //
+      // 忽略
     }
   }
   ws.onclose = () => {
@@ -402,7 +402,7 @@ async function centerAll(): Promise<void> {
     try {
       await api(`/api/servo/${sid}/goal`, 'POST', { position: CENTER })
     } catch {
-      //
+      // 忽略
     }
   }
   message.success('已向所有舵机下发回中位目标')
@@ -574,7 +574,7 @@ function startPlayPolling(): void {
         stopPlayPolling()
       }
     } catch {
-      //
+      // 忽略
     }
   }, 400)
 }
@@ -615,7 +615,7 @@ async function loadSettings(): Promise<void> {
       baud.value = data.serial_baud
     }
   } catch {
-    //
+    // 忽略
   }
 }
 

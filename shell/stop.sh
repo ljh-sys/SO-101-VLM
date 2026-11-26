@@ -16,7 +16,7 @@ for f in "$PIDFILE" "$OLD_ROOT_PIDFILE"; do
   fi
 done
 
-pkill -9 -f "uvicorn main:app" 2>/dev/null && STOPPED=true || true
+pkill -9 -f "uvicorn (main|so101.main):app" 2>/dev/null && STOPPED=true || true
 
 if [ "$STOPPED" = true ]; then
   echo "服务已停止"

@@ -22,7 +22,7 @@ import {
 } from '../armCalibration'
 import type { ArmViewCalibration } from '../armCalibration'
 
-// ── Props ──────────────────────────────────────────────────────────────────
+// 属性
 const props = withDefaults(defineProps<{
   ticks?: Record<string, number>
   calibration?: ArmViewCalibration
@@ -35,7 +35,7 @@ const props = withDefaults(defineProps<{
   showAxes: true,
 })
 
-// ── Template refs ──────────────────────────────────────────────────────────
+// 模板引用
 const container = ref<HTMLDivElement | null>(null)
 const canvas = ref<HTMLCanvasElement | null>(null)
 const ready = ref(false)
@@ -56,7 +56,7 @@ function buildJointValues(ticks: Record<string, number>): Record<string, number>
   return calibratedJointValues(source, props.calibration ?? defaultArmViewCalibration())
 }
 
-// ── Three.js state ─────────────────────────────────────────────────────────
+// Three.js 状态
 let renderer: THREE.WebGLRenderer | null = null
 let scene: THREE.Scene | null = null
 let camera: THREE.PerspectiveCamera | null = null
@@ -69,7 +69,7 @@ let meshesReady = false
 let autoFitPending = true
 const cleanupFns: Array<() => void> = []
 
-// Orbit state
+// 轨道控制状态
 let isDragging = false
 let prevMouse = { x: 0, y: 0 }
 const DEFAULT_TARGET = { x: 0.08, y: 0.22, z: 0 }
@@ -125,7 +125,7 @@ function maybeAutoFit(): void {
 
 defineExpose({ setView, resetView, fitView })
 
-// ── Material factory ───────────────────────────────────────────────────────
+// 材质工厂
 function materialFor(filename: string): THREE.MeshStandardMaterial {
   if (filename.includes('sts3215') || filename.includes('motor'))
     return new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.5, metalness: 0.3 })
@@ -134,7 +134,7 @@ function materialFor(filename: string): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({ color: 0xfcd34d, roughness: 0.6, metalness: 0.05 })
 }
 
-// ── Init ───────────────────────────────────────────────────────────────────
+// 初始化
 function initScene() {
   if (!canvas.value || !container.value) return
   const w = container.value.clientWidth || 300
@@ -157,7 +157,7 @@ function initScene() {
 
   camera = new THREE.PerspectiveCamera(42, w / h, 0.001, 10)
 
-  // Lighting
+  // 灯光
   scene.add(new THREE.AmbientLight(0xffffff, 0.55))
   const sun = new THREE.DirectionalLight(0xffffff, 1.4)
   sun.position.set(0.6, 1.5, 0.9)
@@ -168,7 +168,7 @@ function initScene() {
   fill.position.set(-1, 0.5, -0.5)
   scene.add(fill)
 
-  // Ground grid & axes
+  // 地面网格与坐标轴
   grid = new THREE.GridHelper(0.9, 18, 0x1e3a5f, 0x162032)
   grid.visible = props.showGrid
   scene.add(grid)
@@ -176,7 +176,7 @@ function initScene() {
   axes.visible = props.showAxes
   scene.add(axes)
 
-  // Load URDF
+  // 加载 URDF
   const manager = new THREE.LoadingManager()
   manager.onLoad = () => {
     meshesReady = true
@@ -217,7 +217,7 @@ function initScene() {
       for (const joint of Object.values(urdfRobot.joints)) {
         joint.ignoreLimits = true
       }
-      // Rotate from ROS frame (Z-up X-forward) to Three.js (Y-up Z-forward)
+      // ROS 坐标系（Z 上 X 前）转 Three.js（Y 上 Z 前）
       const wrapper = new THREE.Group()
       wrapper.rotation.x = -Math.PI / 2
       wrapper.add(robot as unknown as THREE.Object3D)
@@ -233,7 +233,7 @@ function initScene() {
     }
   )
 
-  // Animation loop
+  // 渲染循环
   function animate() {
     rafId = requestAnimationFrame(animate)
     sph.phi += (tgt.phi - sph.phi) * 0.14
@@ -251,7 +251,7 @@ function initScene() {
   }
   animate()
 
-  // Resize
+  // 尺寸变化
   const ro = new ResizeObserver(() => {
     if (!container.value || !renderer || !camera) return
     const w = container.value.clientWidth
@@ -265,7 +265,7 @@ function initScene() {
   cleanupFns.push(() => ro.disconnect())
 }
 
-// ── Orbit interaction ──────────────────────────────────────────────────────
+// 轨道交互
 function onMouseDown(e: MouseEvent) { isDragging = true; prevMouse = { x: e.clientX, y: e.clientY } }
 function onMouseMove(e: MouseEvent) {
   if (!isDragging) return

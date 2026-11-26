@@ -118,19 +118,26 @@ robot_ljh/
 ├── backend/
 │   ├── database/
 │   │   └── teach.db          # Unified SQLite database (WAL mode: sequences, settings, agent logs)
-│   ├── routers/
-│   │   ├── servo.py          # Serial scan/connect/disconnect, single-servo control, teach mode, /ws telemetry
-│   │   ├── settings.py       # Speed, serial, camera, height, and VLM configuration routes
-│   │   └── camera.py         # /api/camera/devices, /stream, /snapshot
-│   ├── main.py               # FastAPI entrypoint, lifecycle serial auto-reconnect, static frontend hosting
-│   ├── config.py             # SQLite config persistence and legacy settings.json migration
-│   ├── runtime.py            # Thread-safe ArmRuntime and background high-frequency polling thread
-│   ├── schemas.py            # Pydantic request schemas and boundary validation
-│   ├── servo_bus.py          # Feetech packet framing, Sync Write broadcast, exact-byte read
-│   ├── camera_hub.py         # GStreamer single-stream multiplexing hub
-│   ├── kinematics.py         # SO-101 URDF FK/DLS-IK, adaptive probing, and outer-loop gravity compensation
-│   ├── teach.py              # Teach sequences & agent session logs CRUD and playback thread
-│   └── agent.py              # Multimodal VLM tool-calling loop, simulated arm, and safe homing
+│   ├── src/
+│   │   └── so101/
+│   │       ├── api/              # App factory, routers, request schemas, error mapping
+│   │       ├── services/         # Use cases: teach playback, agent lifecycle, preset motion
+│   │       ├── domain/           # Pure constants, value objects, calibration math
+│   │       ├── repositories/     # SQLite connection, migrations, and repositories
+│   │       ├── integrations/     # OpenAI-compatible chat completion client
+│   │       ├── hardware/         # Feetech serial driver, runtime polling, CameraHub
+│   │       ├── kinematics/       # Transforms, forward/inverse kinematics, gripper mapping
+│   │       ├── motion/           # Closed-loop trajectories, gripper control, presets, commands
+│   │       ├── agent/            # VLM prompts, tool schemas, dry-run arm, worker, done verifier
+│   │       ├── core/             # AppError hierarchy and cross-cutting guards
+│   │       ├── container.py      # Composition root wiring singletons and services
+│   │       ├── config.py         # Deployment paths, defaults, legacy settings.json migration
+│   │       ├── main.py           # ASGI entrypoint
+│   │       └── __main__.py       # python -m so101
+│   ├── tests/
+│   │   ├── unit/             # Pure kinematics, protocol, and verifier regression tests
+│   │   └── integration/      # API contract tests
+│   └── pyproject.toml        # Dependency declaration, ruff, mypy, and pytest configuration
 ├── frontend/
 │   ├── public/robot/         # SO-101 URDF model and STL assets
 │   ├── src/

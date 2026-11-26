@@ -1,0 +1,606 @@
+"""闭环执行器。"""
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import math
+import time
+from typing import Any, Callable
+
+from so101 import kinematics
+from so101.agent.prompts import build_system_prompt, prune_message_images
+from so101.agent.sim import DryRunArm
+from so101.agent.state import state
+from so101.agent.tools import AGENT_TOOLS
+from so101.agent.verifier import verify_done
+from so101.domain.agent import AgentRunSpec
+from so101.domain.pose import MotionResult
+from so101.hardware.camera_hub import camera_hub
+from so101.hardware.servo_bus import ServoBus
+from so101.integrations.llm import call_llm_step
+from so101.motion import (
+    adjust_to_cruise_height,
+    execute_gripper,
+    execute_safe_trajectory,
+    read_arm_ticks,
+    safe_move_to_preset,
+)
+from so101.repositories import agent_repo
+
+logger = logging.getLogger(__name__)
+
+
+def _placeholder_jpeg() -> bytes:
+    return (
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00H\x00H\x00\x00\xff\xdb"
+        b"\x00C\x00\x08\x06\x06\x07\x06\x05\x08\x07\x07\x07\t\t\x08\n\x0c\x14\r\x0c"
+        b"\x0b\x0b\x0c\x19\x12\x13\x0f\x14\x1d\x1a\x1f\x1e\x1d\x1a\x1c\x1c $.' \",#\x1c\x1c"
+        b"(7),01444\x1f'9=82<.342\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+        b"\xff\xc4\x00\x1f\x00\x00\x01\x05\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00"
+        b"\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\xff\xda\x00\x08\x01\x01\x00\x00"
+        b"?\x00\xbf\x00\xff\xd9"
+    )
+
+
+def capture_fresh_frame(
+    after_seq: int = 0, timeout_s: float = 3.0, allow_placeholder: bool = False
+) -> bytes:
+    """取一帧新图像。"""
+    try:
+        return camera_hub.capture_fresh_jpeg(after_seq=after_seq, timeout_s=timeout_s)
+    except Exception as exc:
+        if allow_placeholder:
+            logger.warning("Dry-Run 模式下相机不可用 (%s)，使用占位图", exc)
+            return _placeholder_jpeg()
+        raise RuntimeError(f"相机采集失败，已安全中止（避免盲目动作）: {exc}") from exc
+
+
+def run_closed_loop(
+    session_id: str,
+    spec: AgentRunSpec,
+    cfg: dict[str, str],
+    *,
+    get_bus: Callable[[], ServoBus],
+    get_ticks: Callable[[], dict[int, int]],
+    get_heights: Callable[[], tuple[float, float, float]],
+    append_step: Callable[[str, dict[str, Any], bytes | None], None],
+) -> None:
+    cruise_z, grasp_z, _ = get_heights()
+    dry_arm: DryRunArm | None = None
+    bus: ServoBus | None = None
+    final_status = "failed"
+    final_summary = "未完成任务"
+
+    try:
+        if spec.dry_run:
+            try:
+                init_ticks = get_ticks()
+            except Exception as exc:
+                logger.warning("Dry-Run 初始化位置读取失败，使用安全归位: %s", exc)
+                init_ticks = dict(kinematics.SAFE_HOME_TICKS)
+            dry_arm = DryRunArm(init_ticks)
+        else:
+            bus = get_bus()
+            init_ticks = get_ticks()
+
+        def read_ticks_now() -> dict[int, int]:
+            if dry_arm is not None:
+                return dry_arm.snapshot_ticks()
+            assert bus is not None
+            return read_arm_ticks(bus, init_ticks)
+
+        close_commanded = False
+        last_holding = False
+        ever_held = False
+        last_blocked = False
+
+        def execute_tool(
+            tool_name: str, args: dict[str, Any], curr_ticks: dict[int, int]
+        ) -> tuple[dict[str, Any], float, bool, bool, bool]:
+            """执行单个工具调用。"""
+            nonlocal close_commanded, last_holding, ever_held, last_blocked
+            curr_pose = kinematics.fk_ticks(curr_ticks)
+            if tool_name == "done":
+                ok = bool(args.get("success", False))
+                summary = str(args.get("summary") or ("任务已完成" if ok else "任务停止"))
+                if not ok:
+                    return {
+                        "ok": True,
+                        "done": True,
+                        "success": False,
+                        "verify_ok": True,
+                        "summary": summary,
+                    }, 0.0, True, False, last_holding
+                pose_now = kinematics.fk_ticks(read_ticks_now())
+                check = verify_done(
+                    success=True,
+                    instruction=spec.instruction,
+                    blocked=last_blocked,
+                    aborted=state.abort_event.is_set(),
+                    close_commanded=close_commanded,
+                    last_holding=last_holding,
+                    ever_held=ever_held,
+                    z_mm=pose_now["z_mm"],
+                    grasp_z=grasp_z,
+                )
+                if not check.ok:
+                    return {
+                        "ok": True,
+                        "done": False,
+                        "success": False,
+                        "verify_ok": False,
+                        "reason": check.reason,
+                        "evidence": check.evidence,
+                        "summary": check.reason,
+                    }, 0.0, False, False, last_holding
+                return {
+                    "ok": True,
+                    "done": True,
+                    "success": True,
+                    "verify_ok": True,
+                    "reason": check.reason,
+                    "evidence": check.evidence,
+                    "summary": summary,
+                }, 0.0, True, True, last_holding
+
+            if tool_name == "open_gripper":
+                close_commanded = False
+                last_holding = False
+                last_blocked = False
+                res = (
+                    dry_arm.gripper(True)
+                    if dry_arm is not None
+                    else execute_gripper(bus, open_gripper=True, abort_fn=state.abort_event.is_set)  # type: ignore[arg-type]
+                )
+                new_ticks = read_ticks_now()
+                return {
+                    "achieved": kinematics.fk_ticks(new_ticks),
+                    "joints_deg": kinematics.joints_deg_from_ticks(new_ticks),
+                    **res,
+                }, float(res["elapsed_s"]), False, False, False
+
+            if tool_name == "close_gripper":
+                close_commanded = True
+                last_blocked = False
+                res = (
+                    dry_arm.gripper(False)
+                    if dry_arm is not None
+                    else execute_gripper(bus, open_gripper=False, abort_fn=state.abort_event.is_set)  # type: ignore[arg-type]
+                )
+                last_holding = bool(res["holding"])
+                ever_held = ever_held or last_holding
+                new_ticks = read_ticks_now()
+                return {
+                    "achieved": kinematics.fk_ticks(new_ticks),
+                    "joints_deg": kinematics.joints_deg_from_ticks(new_ticks),
+                    **res,
+                }, float(res["elapsed_s"]), False, False, bool(res["holding"])
+
+            if tool_name == "park_out_of_view":
+                if dry_arm is not None:
+                    mr = dry_arm.move_to_ticks(kinematics.PARK_OUT_OF_VIEW_TICKS)
+                else:
+                    assert bus is not None
+                    _, mr = safe_move_to_preset(
+                        bus, curr_ticks, kinematics.PARK_OUT_OF_VIEW_TICKS, abort_fn=state.abort_event.is_set
+                    )
+                last_blocked = bool(mr.blocked)
+                return {
+                    "parked": True,
+                    "blocked": mr.blocked,
+                    "aborted": mr.aborted,
+                    "achieved": mr.achieved_pose,
+                    "joints_deg": kinematics.joints_deg_from_ticks(mr.achieved_ticks),
+                }, mr.elapsed_s, False, False, last_holding
+
+            safe_clear_z = min(kinematics.Z_MAX_MM, max(cruise_z, grasp_z + 48.0))
+
+            def run_ticks(src_ticks: dict[int, int], dst_ticks: dict[int, int]) -> MotionResult:
+                if dry_arm is not None:
+                    return dry_arm.move_to_ticks(dst_ticks)
+                assert bus is not None
+                return execute_safe_trajectory(
+                    bus,
+                    src_ticks,
+                    dst_ticks,
+                    timeout_s=4.5,
+                    keep_vertical=False,
+                    abort_fn=state.abort_event.is_set,
+                )
+
+            target_xyz_meta: dict[str, float] | None = None
+            ik_err = 0.0
+            safety_note = ""
+            total_elapsed = 0.0
+
+            if tool_name == "move_joints":
+                joint_map = {1: "shoulder_pan", 2: "shoulder_lift", 3: "elbow_flex", 4: "wrist_flex", 5: "wrist_roll"}
+                updates = {sid: float(args[k]) for sid, k in joint_map.items() if args.get(k) is not None}
+                grip_pct = float(args["gripper_pct"]) if args.get("gripper_pct") is not None else None
+                if not updates and grip_pct is None:
+                    return {"error": "move_joints 至少需指定一个关节角度或 gripper_pct", "achieved": curr_pose}, 0.0, False, False, False
+                target_ticks = kinematics.clamp_joint_targets(updates, grip_pct, curr_ticks)
+                if grip_pct is not None:
+                    close_commanded = grip_pct < 60.0
+                mr = run_ticks(curr_ticks, target_ticks)
+                total_elapsed = mr.elapsed_s
+            else:
+                # 计算 move_to / move_relative 的目标坐标
+                if tool_name == "move_to":
+                    tx = float(args.get("x_mm", curr_pose["x_mm"]))
+                    ty = float(args.get("y_mm", curr_pose["y_mm"]))
+                    tz = float(args.get("z_mm", curr_pose["z_mm"]))
+                    pitch = float(args.get("pitch_deg", 90.0))
+                    roll = float(args.get("roll_deg", 0.0))
+                elif tool_name == "move_relative":
+                    direction = str(args.get("direction", "")).strip().lower()
+                    dist = max(5.0, min(120.0, float(args.get("distance_mm", 20.0))))
+                    tx, ty = curr_pose["x_mm"], curr_pose["y_mm"]
+                    tz = max(kinematics.Z_FLOOR_MM, curr_pose["z_mm"])
+                    pitch = 90.0 if curr_pose["pitch_deg"] > 65.0 else curr_pose["pitch_deg"]
+                    roll = curr_pose["roll_deg"]
+                    if direction in ("forward", "向前"):
+                        tx += dist
+                    elif direction in ("backward", "向后"):
+                        tx -= dist
+                    elif direction in ("left", "向左"):
+                        ty += dist
+                    elif direction in ("right", "向右"):
+                        ty -= dist
+                    elif direction in ("up", "向上", "抬起"):
+                        tz += dist
+                    elif direction in ("down", "向下", "下探"):
+                        tz -= dist
+                    else:
+                        return {"error": f"不支持的移动方向: {direction}", "achieved": curr_pose}, 0.0, False, False, False
+                else:
+                    return {"error": f"未知工具: {tool_name}", "achieved": curr_pose}, 0.0, False, False, False
+
+                xy_dist = math.hypot(tx - curr_pose["x_mm"], ty - curr_pose["y_mm"])
+                low_zone_z = safe_clear_z - 5.0
+                # 低空横移前先抬升，避免撞滚球体
+                if not close_commanded and xy_dist > 15.0 and (curr_pose["z_mm"] < low_zone_z or tz < low_zone_z):
+                    step_ticks = dict(curr_ticks)
+                    if curr_pose["z_mm"] < low_zone_z:
+                        sol_up, _, _ = kinematics.solve_ik_flexible_pitch(
+                            curr_pose["x_mm"], curr_pose["y_mm"], safe_clear_z, pitch, roll, step_ticks
+                        )
+                        if sol_up is not None:
+                            up_target = {**step_ticks, **sol_up, 6: kinematics.GRIPPER_OPEN}
+                            mr_up = run_ticks(step_ticks, up_target)
+                            total_elapsed += mr_up.elapsed_s
+                            step_ticks = mr_up.achieved_ticks
+                    # 低空侧移时保持安全净空
+                    travel_z = safe_clear_z if (tool_name == "move_relative" or tz >= low_zone_z) else tz
+                    if tool_name == "move_relative" and tz < low_zone_z:
+                        tz = safe_clear_z
+                        safety_note = f"为防低空横扫撞滚球体，已先抬升至安全净空高度 Z={safe_clear_z:.1f}mm 再平移，请观察新画面后垂直下探"
+                    if tz < low_zone_z:
+                        # 先在安全高度平移，再垂直下探
+                        sol_xy, _, msg_xy = kinematics.solve_ik_flexible_pitch(tx, ty, safe_clear_z, pitch, roll, step_ticks)
+                        if sol_xy is not None:
+                            mr_xy = run_ticks(step_ticks, {**step_ticks, **sol_xy, 6: kinematics.GRIPPER_OPEN})
+                            total_elapsed += mr_xy.elapsed_s
+                            step_ticks = mr_xy.achieved_ticks
+                    sol, ik_err, msg = kinematics.solve_ik_flexible_pitch(
+                        tx, ty, travel_z if tz >= low_zone_z else tz, preferred_pitch_deg=pitch, roll_deg=roll, seed_ticks=step_ticks
+                    )
+                    if sol is None:
+                        cur_after = kinematics.fk_ticks(step_ticks)
+                        return {
+                            "unreachable": True,
+                            "error": f"目标位置 ({tx:.1f}, {ty:.1f}, {tz:.1f}, pitch={pitch:.0f}) 不可达: {msg}",
+                            "achieved": cur_after,
+                        }, round(total_elapsed, 2), False, False, False
+                    target_xyz_meta = {"x_mm": round(tx, 1), "y_mm": round(ty, 1), "z_mm": round(tz, 1)}
+                    target_ticks = {**step_ticks, **sol, 6: kinematics.GRIPPER_OPEN}
+                    mr = run_ticks(step_ticks, target_ticks)
+                    total_elapsed += mr.elapsed_s
+                else:
+                    sol, ik_err, msg = kinematics.solve_ik_flexible_pitch(
+                        tx, ty, tz, preferred_pitch_deg=pitch, roll_deg=roll, seed_ticks=curr_ticks
+                    )
+                    if sol is None:
+                        return {
+                            "unreachable": True,
+                            "error": f"目标位置 ({tx:.1f}, {ty:.1f}, {tz:.1f}, pitch={pitch:.0f}) 不可达: {msg}",
+                            "achieved": curr_pose,
+                        }, 0.0, False, False, False
+
+                    target_xyz_meta = {"x_mm": round(tx, 1), "y_mm": round(ty, 1), "z_mm": round(tz, 1)}
+                    target_ticks = dict(curr_ticks)
+                    target_ticks.update(sol)
+                    # 接近抓取高度时自动张爪，避免顶飞球体
+                    if not close_commanded and tz <= grasp_z + 25.0:
+                        target_ticks[6] = kinematics.GRIPPER_OPEN
+                    mr = run_ticks(curr_ticks, target_ticks)
+                    total_elapsed = mr.elapsed_s
+
+            holding_now = (
+                close_commanded
+                and kinematics.GRIPPER_HOLD_MIN <= mr.achieved_ticks.get(6, kinematics.GRIPPER_OPEN) <= kinematics.GRIPPER_HOLD_MAX
+            )
+            last_holding = holding_now
+            ever_held = ever_held or holding_now
+            last_blocked = bool(mr.blocked)
+            ap = mr.achieved_pose
+            mismatch_mm = (
+                round(
+                    math.sqrt(
+                        (ap["x_mm"] - target_xyz_meta["x_mm"]) ** 2
+                        + (ap["y_mm"] - target_xyz_meta["y_mm"]) ** 2
+                        + (ap["z_mm"] - target_xyz_meta["z_mm"]) ** 2
+                    ),
+                    1,
+                )
+                if target_xyz_meta is not None
+                else 0.0
+            )
+            out: dict[str, Any] = {
+                "unreachable": False,
+                "blocked": mr.blocked,
+                "aborted": mr.aborted,
+                "ik_error_mm": ik_err,
+                "position_mismatch_mm": mismatch_mm,
+                "achieved": ap,
+                "joints_deg": kinematics.joints_deg_from_ticks(mr.achieved_ticks),
+                "holding": holding_now,
+            }
+            if target_xyz_meta is not None:
+                out["target"] = target_xyz_meta
+            if safety_note:
+                out["safety_note"] = safety_note
+            return out, round(total_elapsed, 2), False, False, holding_now
+
+        # 需要时先移动到巡航高度
+        if spec.auto_cruise:
+            c_ticks = read_ticks_now()
+            target_c, _ = adjust_to_cruise_height(c_ticks, cruise_z)
+            if dry_arm is not None:
+                dry_arm.move_to_ticks(target_c)
+            elif bus is not None:
+                execute_safe_trajectory(
+                    bus, c_ticks, target_c, timeout_s=3.5, abort_fn=state.abort_event.is_set
+                )
+                time.sleep(0.15)
+
+        system_prompt = build_system_prompt(
+            spec.instruction,
+            cruise_z,
+            grasp_z,
+            spec.max_steps,
+            camera_view=spec.camera_view,
+            dry_run=spec.dry_run,
+        )
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+
+        step_idx = 0
+        last_seq = camera_hub.current_seq()
+        no_tool_strikes = 0
+        done_rejects = 0
+        last_motion_alert = ""
+
+        while step_idx < spec.max_steps:
+            if state.abort_event.is_set():
+                final_status = "aborted"
+                final_summary = "用户主动触发急停中断"
+                break
+
+            with state.lock:
+                motion_used = float(state.data["motion_s"])
+            if motion_used >= spec.max_motion_s:
+                final_status = "failed"
+                final_summary = f"达到总运动时间预算上限 ({spec.max_motion_s:.0f}s)"
+                break
+
+            # 等上一步运动结束后再取新帧
+            img_bytes = capture_fresh_frame(
+                after_seq=last_seq if step_idx > 0 else 0,
+                timeout_s=2.5,
+                allow_placeholder=spec.dry_run,
+            )
+            last_seq = camera_hub.current_seq()
+            b64_img = base64.b64encode(img_bytes).decode("utf-8")
+
+            curr_ticks = read_ticks_now()
+            curr_pose = kinematics.fk_ticks(curr_ticks)
+            curr_joints = kinematics.joints_deg_from_ticks(curr_ticks)
+            holding_est = (
+                close_commanded
+                and kinematics.GRIPPER_HOLD_MIN <= curr_ticks.get(6, kinematics.GRIPPER_OPEN) <= kinematics.GRIPPER_HOLD_MAX
+            )
+            alert_line = f"- {last_motion_alert}\n" if last_motion_alert else ""
+            state_text = (
+                f"第 {step_idx + 1}/{spec.max_steps} 步观测：\n"
+                f"- 当前指尖位姿：{json.dumps(curr_pose, ensure_ascii=False)}\n"
+                f"- 当前关节角度：{json.dumps(curr_joints, ensure_ascii=False)}\n"
+                f"- 夹爪估计持物：{holding_est} (开度 {curr_pose['gripper_pct']}%)\n"
+                f"- 剩余运动时间预算：{max(0.0, spec.max_motion_s - motion_used):.1f}s\n"
+                f"{alert_line}"
+                "请结合最新画面与状态，调用 1 个最合适的控制工具。"
+            )
+            last_motion_alert = ""
+
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": state_text},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
+                    ],
+                }
+            )
+
+            llm_res = call_llm_step(cfg, prune_message_images(messages, keep_last=2), AGENT_TOOLS)
+            # 模型只输出文字时补一次工具调用
+            if not llm_res["tool_name"] and not state.abort_event.is_set():
+                nudge_msgs = messages + [
+                    {
+                        "role": "user",
+                        "content": "不要输出大段文字分析或公式推导，请立即调用 1 个最合适的工具（move_relative / move_to / open_gripper / close_gripper / park_out_of_view / done）。",
+                    }
+                ]
+                retry_res = call_llm_step(cfg, prune_message_images(nudge_msgs, keep_last=2), AGENT_TOOLS)
+                if retry_res["tool_name"]:
+                    llm_res = retry_res
+
+            step_idx += 1
+            tool_name = llm_res["tool_name"]
+            tool_args = llm_res["tool_args"]
+            thought = llm_res["thought"]
+            latency_ms = llm_res["latency_ms"]
+
+            if state.abort_event.is_set():
+                final_status = "aborted"
+                final_summary = "模型推理期间收到急停指令"
+                break
+
+            if not tool_name:
+                no_tool_strikes += 1
+                # 历史里不保留大段文字
+                messages.append({"role": "assistant", "content": "（上一轮仅输出文本未触发工具）"})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "请务必直接调用 1 个工具（如 move_relative / move_to / open_gripper / close_gripper / done），不要再输出纯文本。",
+                    }
+                )
+                append_step(
+                    session_id,
+                    {
+                        "step": step_idx,
+                        "tool": "no_tool",
+                        "args": {},
+                        "thought": thought,
+                        "result": {"error": "未输出工具调用"},
+                        "xyz": {"x": curr_pose["x_mm"], "y": curr_pose["y_mm"], "z": curr_pose["z_mm"]},
+                        "holding": holding_est,
+                        "blocked": False,
+                        "latency_ms": latency_ms,
+                        "image_url": f"/api/agent/step_image/{session_id}/{step_idx}",
+                    },
+                    img_bytes,
+                )
+                if no_tool_strikes >= 3:
+                    final_status = "failed"
+                    final_summary = "大模型连续 3 次未返回有效工具调用"
+                    break
+                continue
+
+            no_tool_strikes = 0
+            tool_out, move_s, is_done, done_ok, holding_now = execute_tool(tool_name, tool_args, curr_ticks)
+
+            if tool_name == "close_gripper" and not holding_now:
+                last_motion_alert = (
+                    "【抓空重追提醒】上步闭爪未夹住（holding=false），易滚物体可能已被轻碰并滚离原位！"
+                    "请先张开夹爪并升回安全净空高度，依据本次最新画面重新确定物体当前新位置。"
+                )
+            elif tool_out.get("blocked"):
+                last_motion_alert = (
+                    "【阻挡告警】上步运动受阻（blocked=true），物体可能被碰滚移位或触底，请先抬高并以最新画面重新定位。"
+                )
+            elif tool_name == "done" and tool_out.get("verify_ok") is False:
+                last_motion_alert = (
+                    f"【完成校验未通过】{tool_out.get('reason', '')}。请继续修正后再调用 done(success=true)。"
+                )
+
+            with state.lock:
+                state.data["motion_s"] = round(float(state.data["motion_s"]) + move_s, 2)
+
+            after_pose = tool_out.get("achieved") or kinematics.fk_ticks(read_ticks_now())
+            blocked_flag = bool(tool_out.get("blocked", False))
+
+            step_record = {
+                "step": step_idx,
+                "tool": tool_name,
+                "args": tool_args,
+                "thought": thought,
+                "result": tool_out,
+                "xyz": {
+                    "x": after_pose.get("x_mm", 0.0),
+                    "y": after_pose.get("y_mm", 0.0),
+                    "z": after_pose.get("z_mm", 0.0),
+                },
+                "holding": holding_now,
+                "blocked": blocked_flag,
+                "latency_ms": latency_ms,
+                "move_s": move_s,
+                "image_url": f"/api/agent/step_image/{session_id}/{step_idx}",
+            }
+            append_step(session_id, step_record, img_bytes)
+
+            try:
+                agent_repo.add_step(
+                    session_id=session_id,
+                    step_index=step_idx,
+                    tool_name=tool_name,
+                    tool_args_json=json.dumps(tool_args, ensure_ascii=False),
+                    thought=thought,
+                    result_json=json.dumps(tool_out, ensure_ascii=False),
+                    tcp_xyz=(
+                        float(step_record["xyz"]["x"]),
+                        float(step_record["xyz"]["y"]),
+                        float(step_record["xyz"]["z"]),
+                    ),
+                    holding=holding_now,
+                    blocked=blocked_flag,
+                    latency_ms=latency_ms,
+                )
+            except Exception as exc:
+                logger.warning("记录 agent_step 失败: %s", exc)
+
+            if is_done:
+                final_status = "success" if done_ok else "failed"
+                final_summary = str(tool_out.get("summary", ""))
+                break
+
+            if tool_name == "done" and tool_out.get("verify_ok") is False:
+                done_rejects += 1
+                if done_rejects >= 2:
+                    final_status = "failed"
+                    final_summary = f"完成校验连续未通过: {tool_out.get('reason', '')}"
+                    break
+
+            # 把执行结果回传给模型
+            if llm_res["has_native_tool_call"]:
+                messages.append(llm_res["assistant_message"])
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": llm_res["tool_call_id"],
+                        "content": json.dumps(tool_out, ensure_ascii=False),
+                    }
+                )
+            else:
+                messages.append(llm_res["assistant_message"])
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": f"工具 `{tool_name}` 执行结果: {json.dumps(tool_out, ensure_ascii=False)}",
+                    }
+                )
+
+        else:
+            final_status = "failed"
+            final_summary = f"达到最大步数限制 ({spec.max_steps} 步) 未结束"
+
+    except Exception as exc:
+        logger.exception("Agent 闭环执行异常")
+        final_status = "error"
+        final_summary = f"执行异常: {exc}"
+        with state.lock:
+            state.data["error"] = str(exc)
+    finally:
+        try:
+            agent_repo.finish_session(
+                session_id, final_status, final_summary, int(state.data["step_count"])
+            )
+        except Exception:
+            pass
+        with state.lock:
+            state.data["running"] = False
+            state.data["status"] = final_status
+            state.data["summary"] = final_summary
+            state.data["elapsed_s"] = round(time.monotonic() - state.data["started_at"], 1)
+            state.running = False
