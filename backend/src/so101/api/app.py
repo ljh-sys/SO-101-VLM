@@ -9,22 +9,54 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from so101 import config
-from so101.api.routers import agent, camera, servo, settings, teach
+from so101.api.routers import agent, calibration, camera, grasp_calib, servo, settings, sim, teach
 from so101.container import build_container
 from so101.core.errors import AppError
+from so101.hardware.mujoco_sim import mujoco_sim
 from so101.hardware.runtime import runtime
 
-SPA_ROUTES = ("/", "/teach", "/settings", "/camera", "/agent", "/arm")
+SPA_ROUTES = ("/", "/teach", "/settings", "/camera", "/agent", "/arm", "/sim", "/calibration", "/grasp-calib")
+
+
+def _prewarm_background() -> None:
+    """后台预热 MuJoCo 物理仿真与主相机，确保首次打开页面即秒出画面。"""
+    import logging
+    from pathlib import Path
+    from so101.hardware.camera_hub import CAMERA_GST, camera_hub
+    from so101.repositories import settings_repo
+
+    log = logging.getLogger(__name__)
+    if mujoco_sim.available:
+        try:
+            mujoco_sim.ensure_started()
+        except Exception as exc:
+            log.warning("MuJoCo 预热失败: %s", exc)
+    if CAMERA_GST is not None:
+        try:
+            dev = settings_repo.get("camera_device") or ""
+            if dev.startswith("/dev/video") and Path(dev).exists():
+                res = settings_repo.get("camera_resolution") or "640x480"
+                parts = res.lower().split("x")
+                w = int(parts[0]) if len(parts) == 2 and parts[0].isdigit() else 640
+                h = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else 480
+                rot_s = settings_repo.get("camera_rotation") or "0"
+                rot = int(rot_s) if rot_s.isdigit() else 0
+                camera_hub.get_worker(dev, w, h, 30, rot).ensure_started()
+        except Exception as exc:
+            log.warning("主相机预热失败: %s", exc)
 
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """管理串口自动连接与关闭清理。"""
+    """管理串口自动连接、仿真/相机后台常驻预热与关闭清理。"""
+    import threading
     runtime.startup_autoconnect()
+    threading.Thread(target=_prewarm_background, daemon=True, name="prewarm").start()
     try:
         yield
     finally:
         await camera.shutdown_camera()
+        mujoco_sim.shutdown()
         runtime.shutdown()
 
 
@@ -52,6 +84,9 @@ def create_app() -> FastAPI:
     app.include_router(servo.router)
     app.include_router(settings.router)
     app.include_router(camera.router)
+    app.include_router(sim.router)
+    app.include_router(calibration.router)
+    app.include_router(grasp_calib.router)
     app.include_router(teach.create_router(container.teach_service))
     app.include_router(agent.create_router(container.agent_service))
 

@@ -9,6 +9,11 @@ const routes: RouteRecordRaw[] = [
     meta: { title: 'SO-101 智能体控制' },
   },
   {
+    path: '/sim',
+    component: () => import('./views/SimView.vue'),
+    meta: { title: 'SO-101 MuJoCo 物理仿真' },
+  },
+  {
     path: '/arm',
     component: () => import('./views/ArmView.vue'),
     meta: { title: 'SO-101 机械臂姿态仿真' },
@@ -18,6 +23,16 @@ const routes: RouteRecordRaw[] = [
     path: '/camera',
     component: () => import('./views/CameraView.vue'),
     meta: { title: 'SO-101 相机' },
+  },
+  {
+    path: '/calibration',
+    component: () => import('./views/CalibrationView.vue'),
+    meta: { title: 'SO-101 手眼标定' },
+  },
+  {
+    path: '/grasp-calib',
+    component: () => import('./views/GraspCalibView.vue'),
+    meta: { title: 'SO-101 抓球精校' },
   },
   {
     path: '/settings',

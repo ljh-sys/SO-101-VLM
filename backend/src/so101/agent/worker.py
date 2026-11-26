@@ -9,6 +9,7 @@ import time
 from typing import Any, Callable
 
 from so101 import kinematics
+from so101.agent.harness import HarnessMetrics, LoopGuard, validate_tool_call
 from so101.agent.prompts import build_system_prompt, format_step_history, prune_message_images
 from so101.agent.sim import DryRunArm
 from so101.agent.state import state
@@ -17,6 +18,9 @@ from so101.agent.verifier import verify_done
 from so101.domain.agent import AgentRunSpec
 from so101.domain.pose import MotionResult
 from so101.hardware.camera_hub import camera_hub
+from so101.domain.vision import detect_tabletop_objects, load_handeye_calibration
+from so101.hardware.mujoco_sim import mujoco_sim
+from so101.motion.calibrated_pick import execute_pick_and_place_xy, execute_pick_xy
 from so101.hardware.servo_bus import ServoBus
 from so101.integrations.llm import call_llm_step
 from so101.motion import (
@@ -48,7 +52,12 @@ def capture_fresh_frame(
     timeout_s: float = 3.0,
     allow_placeholder: bool = False,
 ) -> bytes:
-    """取一帧新图像。"""
+    """取一帧新图像（仿真试跑优先使用 MuJoCo 腕部仿真相机）。"""
+    if allow_placeholder and mujoco_sim.available:
+        try:
+            return mujoco_sim.get_jpeg(camera="wrist", timeout_s=timeout_s)
+        except Exception as sim_exc:
+            logger.warning("MuJoCo 腕部相机取帧失败 (%s)，回退真实相机或占位图", sim_exc)
     try:
         return camera_hub.capture_fresh_jpeg(device=device, after_seq=after_seq, timeout_s=timeout_s)
     except Exception as exc:
@@ -79,9 +88,7 @@ def run_closed_loop(
     primary_rotation = _rotation("camera_rotation")
     secondary_rotation = _rotation("camera2_rotation")
     primary_camera = settings_repo.get("camera_device") or "/dev/video0"
-    secondary_camera = settings_repo.get("camera2_device") or ""
-    if secondary_camera == primary_camera:
-        secondary_camera = ""
+    secondary_camera = ""
     dry_arm: DryRunArm | None = None
     bus: ServoBus | None = None
     final_status = "failed"
@@ -98,6 +105,22 @@ def run_closed_loop(
         else:
             bus = get_bus()
             init_ticks = get_ticks()
+        handeye_calib = load_handeye_calibration()
+        surface_z_mm: float | None = None
+        loop_guard = LoopGuard()
+        metrics = HarnessMetrics()
+        scan_ticks_map: dict[int, int] | None = None
+        if handeye_calib is not None:
+            if handeye_calib.get("surface_z_mm") is not None:
+                surface_z_mm = float(handeye_calib["surface_z_mm"])
+                grasp_z = surface_z_mm + 20.0
+                cruise_z = min(kinematics.Z_MAX_MM, max(cruise_z, surface_z_mm + 95.0))
+            raw_st = handeye_calib.get("scan_ticks")
+            if isinstance(raw_st, dict) and len(raw_st) >= 5:
+                scan_ticks_map = {int(k): int(v) for k, v in raw_st.items()}
+                if bus is not None:
+                    _, mr_scan = safe_move_to_preset(bus, init_ticks, scan_ticks_map, abort_fn=state.abort_event.is_set)
+                    init_ticks = dict(mr_scan.achieved_ticks)
 
         def read_ticks_now() -> dict[int, int]:
             if dry_arm is not None:
@@ -108,14 +131,25 @@ def run_closed_loop(
         close_commanded = False
         last_holding = False
         ever_held = False
+        placed_ok = False
         last_blocked = False
 
         def execute_tool(
             tool_name: str, args: dict[str, Any], curr_ticks: dict[int, int]
         ) -> tuple[dict[str, Any], float, bool, bool, bool]:
-            """执行单个工具调用。"""
-            nonlocal close_commanded, last_holding, ever_held, last_blocked
+            """执行单个工具调用（先经 Harness 参数与安全护栏校验）。"""
+            nonlocal close_commanded, last_holding, ever_held, placed_ok, last_blocked
             curr_pose = kinematics.fk_ticks(curr_ticks)
+            val = validate_tool_call(tool_name, args, surface_z_mm=surface_z_mm)
+            if not val.ok:
+                metrics.guardrail_blocks += 1
+                return {
+                    "ok": False,
+                    "guardrail_blocked": True,
+                    "error": val.error,
+                    "achieved": curr_pose,
+                }, 0.0, False, False, last_holding
+            args = val.sanitized_args
             if tool_name == "done":
                 ok = bool(args.get("success", False))
                 summary = str(args.get("summary") or ("任务已完成" if ok else "任务停止"))
@@ -138,6 +172,7 @@ def run_closed_loop(
                     ever_held=ever_held,
                     z_mm=pose_now["z_mm"],
                     grasp_z=grasp_z,
+                    placed_ok=placed_ok,
                 )
                 if not check.ok:
                     return {
@@ -158,6 +193,121 @@ def run_closed_loop(
                     "evidence": check.evidence,
                     "summary": summary,
                 }, 0.0, True, True, last_holding
+
+            if tool_name == "scan_tabletop":
+                move_s = 0.0
+                if scan_ticks_map is not None:
+                    if dry_arm is not None:
+                        mr_sc = dry_arm.move_to_ticks(scan_ticks_map)
+                        move_s = mr_sc.elapsed_s
+                    elif bus is not None:
+                        _, mr_sc = safe_move_to_preset(
+                            bus, curr_ticks, scan_ticks_map, abort_fn=state.abort_event.is_set
+                        )
+                        move_s = mr_sc.elapsed_s
+                new_ticks = read_ticks_now()
+                det_out: dict[str, Any] = {"calibrated": handeye_calib is not None}
+                if handeye_calib is not None:
+                    try:
+                        scan_jpg = capture_fresh_frame(
+                            device=primary_camera,
+                            after_seq=camera_hub.current_seq(primary_camera),
+                            timeout_s=2.5,
+                            allow_placeholder=spec.dry_run,
+                        )
+                        det_out.update(detect_tabletop_objects(scan_jpg, handeye_calib))
+                    except Exception as exc:
+                        det_out["error"] = f"扫描检测失败: {exc}"
+                else:
+                    det_out["error"] = "尚未完成手眼标定，无法将像素映射为机械臂坐标"
+                return {
+                    "ok": "error" not in det_out,
+                    "achieved": kinematics.fk_ticks(new_ticks),
+                    "joints_deg": kinematics.joints_deg_from_ticks(new_ticks),
+                    **det_out,
+                }, round(move_s, 2), False, False, last_holding
+
+            if tool_name == "pick_xy":
+                surface_z_val = float(surface_z_mm) if surface_z_mm is not None else 0.0
+                if dry_arm is not None:
+                    ever_held = True
+                    close_commanded = True
+                    last_holding = True
+                    last_blocked = False
+                    new_ticks = read_ticks_now()
+                    return {
+                        "ok": True,
+                        "dry_run": True,
+                        "holding": True,
+                        "pick_xy_used_mm": [args["pick_x_mm"], args["pick_y_mm"]],
+                        "achieved": kinematics.fk_ticks(new_ticks),
+                        "elapsed_s": 0.9,
+                    }, 0.9, False, False, True
+                if bus is None:
+                    return {"ok": False, "error": "pick_xy 需要已连接机械臂或启用仿真试跑"}, 0.0, False, False, last_holding
+                res_p = execute_pick_xy(
+                    bus,
+                    curr_ticks,
+                    pick_x_mm=float(args["pick_x_mm"]),
+                    pick_y_mm=float(args["pick_y_mm"]),
+                    surface_z_mm=surface_z_val,
+                    roll_deg=float(args["roll_deg"]) if args.get("roll_deg") is not None else None,
+                    camera_device=primary_camera,
+                    abort_fn=state.abort_event.is_set,
+                )
+                close_commanded = True
+                last_holding = bool(res_p.get("holding", False))
+                ever_held = ever_held or last_holding
+                last_blocked = bool(res_p.get("blocked", False))
+                return res_p, float(res_p.get("elapsed_s", 0.0)), False, False, last_holding
+
+            if tool_name == "pick_and_place_xy":
+                surface_z_val = float(surface_z_mm) if surface_z_mm is not None else 0.0
+                if dry_arm is not None:
+                    # Dry-Run 仿真闭环：模拟完整抓放并返回扫描位
+                    if scan_ticks_map is not None:
+                        dry_arm.move_to_ticks(scan_ticks_map)
+                    ever_held = True
+                    placed_ok = True
+                    close_commanded = False
+                    last_holding = False
+                    last_blocked = False
+                    new_ticks = read_ticks_now()
+                    return {
+                        "ok": True,
+                        "dry_run": True,
+                        "holding": False,
+                        "placed": True,
+                        "pick_xy_mm": [args["pick_x_mm"], args["pick_y_mm"]],
+                        "place_xy_mm": [args["place_x_mm"], args["place_y_mm"]],
+                        "achieved": kinematics.fk_ticks(new_ticks),
+                        "elapsed_s": 1.2,
+                    }, 1.2, False, False, False
+                if bus is None:
+                    return {"ok": False, "error": "pick_and_place_xy 需要已连接机械臂或启用仿真试跑"}, 0.0, False, False, last_holding
+                res_pp = execute_pick_and_place_xy(
+                    bus,
+                    curr_ticks,
+                    pick_x_mm=float(args["pick_x_mm"]),
+                    pick_y_mm=float(args["pick_y_mm"]),
+                    place_x_mm=float(args["place_x_mm"]),
+                    place_y_mm=float(args["place_y_mm"]),
+                    surface_z_mm=surface_z_val,
+                    place_z_mm=float(args["place_z_mm"]) if args.get("place_z_mm") is not None else None,
+                    roll_deg=float(args.get("roll_deg", -90.0)),
+                    scan_ticks=scan_ticks_map,
+                    abort_fn=state.abort_event.is_set,
+                )
+                last_blocked = bool(res_pp.get("blocked", False))
+                if res_pp.get("ok"):
+                    ever_held = True
+                    placed_ok = True
+                    close_commanded = False
+                    last_holding = False
+                else:
+                    close_commanded = True
+                    last_holding = False
+                return res_pp, float(res_pp.get("elapsed_s", 0.0)), False, False, False
 
             if tool_name == "open_gripper":
                 close_commanded = False
@@ -376,7 +526,26 @@ def run_closed_loop(
             camera2_view=spec.camera2_view,
             camera_rotation=primary_rotation,
             camera2_rotation=secondary_rotation,
+            cruise_z_mm=cruise_z,
+            grasp_z_mm=grasp_z,
         )
+        if handeye_calib is not None and not spec.dry_run:
+            try:
+                probe_jpg = capture_fresh_frame(device=primary_camera, after_seq=0, timeout_s=2.5, allow_placeholder=False)
+                det0 = detect_tabletop_objects(probe_jpg, handeye_calib)
+                extra = [
+                    "\n【手眼标定已生效 — 优先直接调用 pick_and_place_xy 工具】",
+                    f"- 已标定桌面高度 surface_z = {det0.get('surface_z_mm')} mm。",
+                ]
+                if det0["ball"].get("found") and det0["ball"].get("x_mm") is not None:
+                    extra.append(f"- 实时检测到荧光黄网球：({det0['ball']['x_mm']}, {det0['ball']['y_mm']}) mm。")
+                if det0["cup"].get("found") and det0["cup"].get("x_mm") is not None:
+                    extra.append(f"- 实时检测到酒红色纸杯：({det0['cup']['x_mm']}, {det0['cup']['y_mm']}) mm。")
+                extra.append("- 若指令只要求抓起网球抬起，请直接调用 pick_xy(pick_x_mm, pick_y_mm) 一步完成；")
+                extra.append("- 若指令要求将网球放入纸杯，请直接调用 pick_and_place_xy 一次完成，无需反复 move_relative 试探。")
+                system_prompt += "\n".join(extra)
+            except Exception as exc:
+                logger.warning("初始标定检测注入失败: %s", exc)
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
         step_idx = 0
@@ -524,7 +693,15 @@ def run_closed_loop(
                 continue
 
             no_tool_strikes = 0
+            metrics.record_llm(latency_ms)
             tool_out, move_s, is_done, done_ok, holding_now = execute_tool(tool_name, tool_args, curr_ticks)
+            metrics.record_tool(tool_name, move_s)
+            guard_alert = loop_guard.record(
+                tool_name,
+                tool_args,
+                blocked=bool(tool_out.get("blocked", False)),
+                unreachable=bool(tool_out.get("unreachable", False)),
+            )
 
             if tool_name == "close_gripper" and not holding_now:
                 last_motion_alert = (
@@ -535,13 +712,21 @@ def run_closed_loop(
                 last_motion_alert = (
                     "【阻挡告警】上步运动受阻（blocked=true），物体可能被碰滚移位或触底，请先抬高并以最新画面重新定位。"
                 )
+            elif tool_out.get("guardrail_blocked"):
+                last_motion_alert = (
+                    f"【安全护栏拦截】{tool_out.get('error', '')}。请修正工具参数后重试。"
+                )
             elif tool_name == "done" and tool_out.get("verify_ok") is False:
+                metrics.verify_rejects += 1
                 last_motion_alert = (
                     f"【完成校验未通过】{tool_out.get('reason', '')}。请继续修正后再调用 done(success=true)。"
                 )
+            if guard_alert:
+                last_motion_alert = f"{last_motion_alert}\n{guard_alert}".strip()
 
             with state.lock:
                 state.data["motion_s"] = round(float(state.data["motion_s"]) + move_s, 2)
+                state.data["harness_metrics"] = metrics.to_dict()
 
             after_pose = tool_out.get("achieved") or kinematics.fk_ticks(read_ticks_now())
             blocked_flag = bool(tool_out.get("blocked", False))

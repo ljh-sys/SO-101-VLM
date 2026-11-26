@@ -70,7 +70,7 @@
                   />
                 </a-form-item>
 
-                <a-form-item label="Base URL">
+                <a-form-item label="Base URL" :extra="`实际调用接口：POST ${resolvedEndpoint}`">
                   <a-input v-model:value="llmConfig.baseUrl" :placeholder="BASE_URL_HINT" />
                 </a-form-item>
 
@@ -148,7 +148,7 @@ const BAUD_OPTIONS = [
 ]
 
 const PROVIDERS: ProviderPreset[] = [
-  { key: 'openai', label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', models: ['gpt-4o', 'gpt-4o-mini'] },
+  { key: 'openai', label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', models: ['gpt-6.2-astra', 'gpt-4o', 'gpt-4o-mini'] },
   {
     key: 'anthropic',
     label: 'Anthropic Claude',
@@ -299,6 +299,22 @@ const apiKeySet = ref(false)
 const providerOptions = PROVIDERS.map((item) => ({ label: item.label, value: item.key }))
 const provider = computed(() => PROVIDERS.find((item) => item.key === llmConfig.provider) || PROVIDERS[PROVIDERS.length - 1])
 const modelOptions = computed(() => provider.value.models.map((model) => ({ value: model })))
+const resolvedEndpoint = computed(() => {
+  const rawBase = (llmConfig.baseUrl || 'https://api.openai.com/v1').trim().replace(/\/+$/, '')
+  const model = (llmConfig.model || '').trim().toLowerCase()
+  const useResponses =
+    rawBase.toLowerCase().endsWith('/responses') ||
+    (!rawBase.toLowerCase().endsWith('/chat/completions') && (model.startsWith('gpt-6') || model.includes('astra')))
+  if (useResponses) {
+    if (rawBase.toLowerCase().endsWith('/responses')) return rawBase
+    const base = rawBase.toLowerCase().endsWith('/chat/completions')
+      ? rawBase.slice(0, -'/chat/completions'.length)
+      : rawBase
+    return base.endsWith('/v1') ? `${base}/responses` : `${base}/v1/responses`
+  }
+  if (rawBase.toLowerCase().endsWith('/chat/completions')) return rawBase
+  return rawBase.endsWith('/v1') ? `${rawBase}/chat/completions` : `${rawBase}/v1/chat/completions`
+})
 
 function applyLlmConfig(data: LlmConfigResponse): void {
   Object.assign(llmConfig, {

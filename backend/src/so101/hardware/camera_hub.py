@@ -15,6 +15,31 @@ logger = logging.getLogger(__name__)
 CAMERA_GST = shutil.which("gst-launch-1.0")
 
 
+def _device_supports_mjpg(device: str) -> bool:
+    """检查 V4L2 相机是否支持硬件 MJPG 输出（大幅降低虚拟机 USB 带宽占用，消除 YUYV 丢包花屏）。"""
+    import fcntl, os, struct
+
+    VIDIOC_ENUM_FMT = 0xC0405602
+    V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
+    try:
+        fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        for idx in range(16):
+            buf = bytearray(64)
+            struct.pack_into("<II", buf, 0, idx, V4L2_BUF_TYPE_VIDEO_CAPTURE)
+            try:
+                fcntl.ioctl(fd, VIDIOC_ENUM_FMT, buf, True)
+            except OSError:
+                break
+            if buf[44:48].decode("ascii", "replace").strip() == "MJPG":
+                return True
+    finally:
+        os.close(fd)
+    return False
+
+
 class _StreamWorker:
     """单个 GStreamer 采集进程，向多个消费者分发 JPEG。"""
 
@@ -52,7 +77,31 @@ class _StreamWorker:
             raise RuntimeError("主机未安装 GStreamer (gst-launch-1.0)")
         out_w, out_h = (self.height, self.width) if self.rotate in (90, 270) else (self.width, self.height)
         direction = {90: "1", 180: "2", 270: "3"}.get(self.rotate)
-        # v4l2src 可能输出 MJPEG，也可能输出 raw，decodebin 统一解码
+        # 优先强制使用硬件 MJPG 压缩流（带宽仅为 YUYV 的 1/10），避免虚拟机 USB 透传丢包导致绿紫横条花屏
+        if _device_supports_mjpg(self.device):
+            mjpg_caps = f"image/jpeg,width={self.width},height={self.height},framerate={self.fps}/1"
+            if direction is None:
+                return [
+                    CAMERA_GST, "-q",
+                    "v4l2src", f"device={self.device}",
+                    "!", mjpg_caps,
+                    "!", "jpegparse",
+                    "!", "multipartmux", "boundary=frame",
+                    "!", "fdsink", "fd=1",
+                ]
+            return [
+                CAMERA_GST, "-q",
+                "v4l2src", f"device={self.device}",
+                "!", mjpg_caps,
+                "!", "jpegparse",
+                "!", "jpegdec",
+                "!", "videoconvert",
+                "!", "videoflip", f"video-direction={direction}",
+                "!", "jpegenc", "quality=85",
+                "!", "multipartmux", "boundary=frame",
+                "!", "fdsink", "fd=1",
+            ]
+        # 不支持 MJPG 的设备回退 decodebin
         cmd = [CAMERA_GST, "-q", "v4l2src", f"device={self.device}", "!", "decodebin", "!", "videoconvert"]
         if direction is not None:
             cmd += ["!", "videoflip", f"video-direction={direction}"]
@@ -123,10 +172,7 @@ class _StreamWorker:
                         self._frame_seq += 1
                         self._last_frame_ts = time.monotonic()
                         self._cond.notify_all()
-                # 无浏览器观看且空闲超过 15 秒时自动停止
-                with self._lock:
-                    if self._stream_clients <= 0 and (time.monotonic() - self._last_demand_ts > 15.0):
-                        break
+                # 保持后台常驻采集，避免切换页面后冷启动闪烁（仅在切换参数或服务退出时停止）
         except Exception as exc:
             logger.warning("CameraHub reader stopped (%s): %s", self.device, exc)
             with self._cond:

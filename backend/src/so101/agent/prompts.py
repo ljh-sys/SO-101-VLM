@@ -9,6 +9,13 @@ from so101 import kinematics
 from so101.domain.servo import DEFAULT_CRUISE_Z, DEFAULT_GRASP_Z
 
 CAMERA_VIEW_HINTS: dict[str, str] = {
+    "wrist_eye_in_hand": (
+        "【相机视角方位：单腕部第一视角（Eye-in-Hand，安装在夹爪上方随末端同步移动）】\n"
+        "- 建议策略：先在高位空爪时同时定位目标（如网球）与目的地（如纸杯），再下降对齐抓取，避免抓球后遮挡视野找不到目的地。\n"
+        "- 悬停对准：在目标上方约 10~12 cm 处使目标位于画面中心偏下（双爪之间），然后垂直下降并闭合夹爪。\n"
+        "- 侧向抓取：抓取直径约 6.3cm 的网球或避让杯壁时，可在 `move_to` 或 `pick_and_place_xy` 中传 `roll_deg=-90` 将第 5 轴旋转 90°。\n"
+        "- 标定扫描：若当前画面看不到网球或纸杯，优先调用 `scan_tabletop` 回到标定扫描位并直接获取物体在机械臂底座坐标系下的精确 `(x_mm, y_mm)`。"
+    ),
     "front_facing": (
         "【相机视角方位：正前对拍视角（相机置于桌子前方，正对机械臂底座回望）】\n"
         "- 机械臂底座位于画面深处；桌面物体位于底座前方桌面上（可能高于或低于底座原点 Z=0）。\n"
@@ -108,9 +115,11 @@ def build_system_prompt(
     camera2_view: str = "side_right",
     camera_rotation: int = 0,
     camera2_rotation: int = 0,
+    cruise_z_mm: float | None = None,
+    grasp_z_mm: float | None = None,
 ) -> str:
-    cruise_z = DEFAULT_CRUISE_Z
-    grasp_z = DEFAULT_GRASP_Z
+    cruise_z = float(cruise_z_mm) if cruise_z_mm is not None else DEFAULT_CRUISE_Z
+    grasp_z = float(grasp_z_mm) if grasp_z_mm is not None else DEFAULT_GRASP_Z
     view_hint = CAMERA_VIEW_HINTS.get(camera_view, CAMERA_VIEW_HINTS["front_facing"])
     multi_view = ""
     if secondary_camera:

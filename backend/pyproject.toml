@@ -11,6 +11,9 @@ dependencies = [
     "fastapi>=0.165,<0.166",
     "uvicorn>=0.54,<0.55",
     "pyserial>=3.5,<4.0",
+    "mujoco>=3.3",
+    "numpy>=1.26",
+    "pillow>=10.0",
 ]
 
 [project.optional-dependencies]

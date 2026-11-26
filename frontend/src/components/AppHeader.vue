@@ -16,6 +16,11 @@
         :class="{ active: route.path === '/agent' }"
       >智能体</RouterLink>
       <RouterLink
+        to="/sim"
+        class="app-tab"
+        :class="{ active: route.path === '/sim' }"
+      >物理仿真</RouterLink>
+      <RouterLink
         to="/arm"
         class="app-tab"
         :class="{ active: route.path === '/arm' }"
@@ -26,6 +31,16 @@
         class="app-tab"
         :class="{ active: route.path === '/camera' }"
       >相机</RouterLink>
+      <RouterLink
+        to="/calibration"
+        class="app-tab"
+        :class="{ active: route.path === '/calibration' }"
+      >标定</RouterLink>
+      <RouterLink
+        to="/grasp-calib"
+        class="app-tab"
+        :class="{ active: route.path === '/grasp-calib' }"
+      >抓球精校</RouterLink>
       <RouterLink
         to="/settings"
         class="app-tab"

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 _PICK_PATTERN = re.compile(r"抓|拿|夹|拾取|pick|grab|grasp", re.IGNORECASE)
+_PLACE_PATTERN = re.compile(r"放|入杯|进杯|丢|置|place|drop|put|into", re.IGNORECASE)
 _LIFT_CLEARANCE_MM = 20.0
 
 
@@ -27,13 +28,17 @@ def verify_done(
     ever_held: bool,
     z_mm: float,
     grasp_z: float,
+    placed_ok: bool = False,
 ) -> DoneCheck:
+    is_place_task = bool(_PLACE_PATTERN.search(instruction))
     evidence = {
         "blocked": blocked,
         "aborted": aborted,
         "close_commanded": close_commanded,
         "last_holding": last_holding,
         "ever_held": ever_held,
+        "placed_ok": placed_ok,
+        "is_place_task": is_place_task,
         "z_mm": round(z_mm, 1),
         "grasp_z": round(grasp_z, 1),
     }
@@ -43,11 +48,15 @@ def verify_done(
         return DoneCheck(False, "最近一次运动被急停中断，不能声明成功", evidence)
     if blocked:
         return DoneCheck(False, "最近一次运动受阻（blocked=true），请先抬高并重新定位", evidence)
+    # 若已通过标定 pick_and_place_xy 成功完成抓放闭环，直接放行
+    if placed_ok:
+        return DoneCheck(True, "通过标定抓放闭环校验", evidence)
     if close_commanded and not last_holding:
         return DoneCheck(False, "闭爪后未检测到夹持物体（holding=false），请重新对准并闭爪", evidence)
     if _PICK_PATTERN.search(instruction) and not ever_held:
         return DoneCheck(False, "任务要求抓取，但全程未检测到夹持物体，不能声明成功", evidence)
-    if ever_held and z_mm < grasp_z + _LIFT_CLEARANCE_MM:
+    # 仅对“抓取抬起”类任务强制要求当前仍在抓持且高于安全净空；若是抓放任务且已松爪释放则允许
+    if ever_held and (last_holding or not is_place_task) and z_mm < grasp_z + _LIFT_CLEARANCE_MM:
         return DoneCheck(
             False,
             f"夹持物体尚未抬升到安全净空（Z={z_mm:.1f} < {grasp_z + _LIFT_CLEARANCE_MM:.1f}mm）",

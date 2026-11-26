@@ -1,10 +1,9 @@
 <template>
-  <AppHeader status-text="相机" />
+  <AppHeader status-text="腕部相机" />
 
   <main class="page camera-page">
-    <div class="camera-grid">
-      <CameraPanel :index="1" title="相机 1" />
-      <CameraPanel :index="2" title="相机 2" />
+    <div class="camera-single">
+      <CameraPanel :index="1" title="腕部相机" />
     </div>
   </main>
 </template>
@@ -15,15 +14,12 @@ import CameraPanel from '../components/CameraPanel.vue'
 </script>
 
 <style scoped>
-.camera-page { max-width: 1400px; }
-
-.camera-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+.camera-page {
+  max-width: 980px;
 }
 
-@media (max-width: 960px) {
-  .camera-grid { grid-template-columns: 1fr; }
+.camera-single {
+  display: grid;
+  grid-template-columns: 1fr;
 }
 </style>

@@ -263,3 +263,53 @@ export interface ManualCommandResponse {
   after: { x: number; y: number; z: number }
   target_servos?: Record<string, number>
 }
+
+export interface SimStatusResponse {
+  available: boolean
+  running_demo: boolean
+  loop_demo: boolean
+  phase: string
+  wrist_roll_deg: number
+  sim_time: number
+  ticks: Record<string, number>
+  joints_rad: number[]
+  pose: TcpPose
+  holding: boolean
+  ball_in_cup: boolean
+  ball_xyz: [number, number, number]
+  cup_xyz: [number, number, number]
+  xy_error_mm: number
+  error?: string
+}
+
+export interface CalibrationPointData {
+  u: number | null
+  v: number | null
+  x_mm: number | null
+  y_mm: number | null
+  z_mm: number | null
+}
+
+export interface CalibrationStateResponse {
+  ok: boolean
+  calibration: {
+    calibrated: boolean
+    scan_ticks: Record<string, number> | null
+    image_width: number
+    image_height: number
+    surface_z_mm: number | null
+    points: Record<'P1' | 'P2' | 'P3' | 'P4' | 'P0', CalibrationPointData>
+    homography: number[][] | null
+    mean_error_mm: number | null
+    check_error_mm: number | null
+    updated_at: string | null
+  }
+  has_snapshot: boolean
+  snapshot_ts: number
+  robot: {
+    connected: boolean
+    teach_mode: boolean
+    ticks: Record<string, number>
+    pose: TcpPose | null
+  }
+}

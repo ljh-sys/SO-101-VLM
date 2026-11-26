@@ -17,8 +17,11 @@ from so101.hardware.camera_hub import CAMERA_GST, camera_hub
 router = APIRouter(tags=["camera"])
 
 VIDIOC_QUERYCAP = 0x80685600
+VIDIOC_ENUM_FMT = 0xC0405602
+V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
 V4L2_CAP_VIDEO_CAPTURE = 0x00000001
 V4L2_CAP_DEVICE_CAPS = 0x80000000
+RGB_FOURCCS = {"MJPG", "YUYV", "UYVY", "RGB3", "BGR3", "NV12", "YU12", "H264"}
 
 
 def _camera_device_name(path: str) -> str:
@@ -60,17 +63,50 @@ async def shutdown_camera() -> None:
     camera_hub.shutdown()
 
 
+def _camera_fourccs(path: str) -> list[str]:
+    """枚举 V4L2 节点支持的像素格式 FourCC，用于识别 RGB 彩色节点并排除 Z16 深度节点。"""
+    fourccs: list[str] = []
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        return fourccs
+    try:
+        for idx in range(16):
+            buf = bytearray(64)
+            struct.pack_into("<II", buf, 0, idx, V4L2_BUF_TYPE_VIDEO_CAPTURE)
+            try:
+                fcntl.ioctl(fd, VIDIOC_ENUM_FMT, buf, True)
+            except OSError:
+                break
+            pf = buf[44:48].decode("ascii", "replace").strip()
+            if pf:
+                fourccs.append(pf)
+    finally:
+        os.close(fd)
+    return fourccs
+
+
 @router.get("/api/camera/devices")
 def camera_devices() -> dict[str, Any]:
     paths = sorted(
         glob.glob("/dev/video*"),
         key=lambda path: int(Path(path).name[5:]) if Path(path).name[5:].isdigit() else 0,
     )
-    devices = [
-        {"device": path, "name": _camera_device_name(path) or path}
-        for path in paths
-        if _camera_capture_capable(path)
-    ]
+    rgb_devices: list[dict[str, str]] = []
+    other_devices: list[dict[str, str]] = []
+    for path in paths:
+        if not _camera_capture_capable(path):
+            continue
+        fourccs = _camera_fourccs(path)
+        # 跳过纯 16-bit 深度节点（如 Orbbec Gemini 335 的 /dev/video0 Z16），避免选错黑屏
+        if fourccs and all(f in ("Z16", "Y16", "GREY", "BA81") for f in fourccs):
+            continue
+        base_name = _camera_device_name(path) or path
+        if any(f in ("MJPG", "YUYV", "RGB3", "BGR3") for f in fourccs):
+            rgb_devices.append({"device": path, "name": f"{base_name} [RGB]"})
+        elif any(f in RGB_FOURCCS for f in fourccs) or not fourccs:
+            other_devices.append({"device": path, "name": base_name})
+    devices = rgb_devices if rgb_devices else other_devices
     return {"devices": devices}
 
 

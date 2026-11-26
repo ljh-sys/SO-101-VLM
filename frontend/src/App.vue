@@ -1,7 +1,11 @@
 <template>
   <a-config-provider :locale="zhCN" :theme="theme">
     <a-app :message="messageConfig">
-      <router-view />
+      <router-view v-slot="{ Component }">
+        <keep-alive>
+          <component :is="Component" />
+        </keep-alive>
+      </router-view>
     </a-app>
   </a-config-provider>
 </template>

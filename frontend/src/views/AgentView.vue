@@ -18,12 +18,19 @@
           <template #title>
             <div class="card-head">
               <span class="card-title">实时视觉</span>
+              <a-tag v-if="dryRun" color="purple" class="compact-tag">MuJoCo 单腕部相机</a-tag>
+              <a-tag v-else color="green" class="compact-tag">单腕部主视角</a-tag>
             </div>
           </template>
+          <template #extra>
+            <RouterLink v-if="dryRun" to="/sim" class="cfg-link">物理工作台</RouterLink>
+          </template>
 
-          <div class="camera-pair">
-            <CameraPanel :index="1" title="主视角" compact />
-            <CameraPanel :index="2" title="第二视角" compact />
+          <div v-if="dryRun" class="sim-cam-preview">
+            <img :src="'/api/sim/stream?camera=wrist'" alt="MuJoCo 腕部仿真相机" class="sim-cam-img">
+          </div>
+          <div v-else class="camera-pair single">
+            <CameraPanel :index="1" title="腕部相机" compact />
           </div>
         </a-card>
 
@@ -128,6 +135,9 @@
               <a-tag class="chip" color="cyan" @click="setInstruction('把桌上的目标物体抓起来放到机械臂左侧桌面上')">
                 抓放左侧
               </a-tag>
+              <a-tag class="chip" color="green" @click="setInstruction('先在高位定位桌面网球和酒红色纸杯，再第5轴旋转90度抓起6.3cm网球放入9.2cm纸杯中')">
+                抓网球入纸杯
+              </a-tag>
               <a-tag class="chip" @click="setInstruction('只调整机械臂到目标物体正上方悬停，不要闭爪')">
                 悬停对准
               </a-tag>
@@ -135,35 +145,61 @@
             </div>
           </template>
 
+          <div class="calib-bar">
+            <div class="calib-info">
+              <a-tag v-if="handeyeCalibrated" color="success" class="compact-tag">
+                手眼标定已生效 · Z={{ handeyeSurfaceZ }}mm
+              </a-tag>
+              <a-tag v-else color="warning" class="compact-tag">未手眼标定</a-tag>
+              <RouterLink v-if="!handeyeCalibrated" to="/calibration" class="cfg-link">前往标定</RouterLink>
+              <span v-if="scanResult" class="scan-summary">
+                网球: {{ scanResult.ball?.found ? `(${scanResult.ball.x_mm}, ${scanResult.ball.y_mm})mm` : '未检测到' }}
+                · 纸杯: {{ scanResult.cup?.found ? `(${scanResult.cup.x_mm}, ${scanResult.cup.y_mm})mm` : '未检测到' }}
+              </span>
+            </div>
+            <a-space :size="6">
+              <a-button
+                size="small"
+                :disabled="!handeyeCalibrated || !connected || loopRunning"
+                :loading="scanningDetect"
+                @click="runScanDetect"
+              >
+                扫描识别
+              </a-button>
+              <a-button
+                size="small"
+                type="primary"
+                ghost
+                :disabled="!handeyeCalibrated || !connected || loopRunning"
+                :loading="startingCalibPick"
+                @click="startCalibratedPickPlace"
+              >
+                真机一键抓球入杯
+              </a-button>
+            </a-space>
+          </div>
+
           <a-textarea
             v-model:value="instruction"
             :rows="2"
             :disabled="loopRunning"
-            placeholder="输入抓取或操作指令，例如：抓起前方黄色小球并抬起"
+            placeholder="输入抓取或操作指令，例如：抓起前方黄色小球并放入酒红色纸杯中"
             class="instruction-box"
           />
 
           <div class="control-footer">
             <div class="options-row">
               <span class="opt-label">主视角</span>
-              <a-select v-model:value="cameraView" size="small" style="width: 170px" :disabled="loopRunning">
+              <a-select v-model:value="cameraView" size="small" style="width: 185px" :disabled="loopRunning">
+                <a-select-option value="wrist_eye_in_hand">腕部第一视角 (Eye-in-Hand)</a-select-option>
                 <a-select-option value="front_facing">正前对拍 (桌面回望底座)</a-select-option>
                 <a-select-option value="top_down_base_bottom">高空俯视 (底座在下)</a-select-option>
                 <a-select-option value="top_down_base_top">高空俯视 (底座在上)</a-select-option>
                 <a-select-option value="side_left">左侧旁视</a-select-option>
                 <a-select-option value="side_right">右侧旁视</a-select-option>
               </a-select>
-              <span class="opt-label">第二视角</span>
-              <a-select v-model:value="camera2View" size="small" style="width: 170px" :disabled="loopRunning">
-                <a-select-option value="front_facing">正前对拍 (桌面回望底座)</a-select-option>
-                <a-select-option value="top_down_base_bottom">高空俯视 (底座在下)</a-select-option>
-                <a-select-option value="top_down_base_top">高空俯视 (底座在上)</a-select-option>
-                <a-select-option value="side_left">左侧旁视</a-select-option>
-                <a-select-option value="side_right">右侧旁视</a-select-option>
-              </a-select>
-              <span class="opt-item">
-              </span>
-              <a-checkbox v-model:checked="dryRun" :disabled="loopRunning">仿真试跑</a-checkbox>
+
+              <a-checkbox v-model:checked="dryRun" :disabled="loopRunning">MuJoCo 仿真试跑</a-checkbox>
             </div>
 
             <a-button
@@ -286,16 +322,7 @@
                       >
                       <figcaption>主视角</figcaption>
                     </figure>
-                    <figure v-if="s.image2_url" class="step-thumb-wrap">
-                      <img
-                        :src="s.image2_url"
-                        class="step-thumb"
-                        alt="第二视角"
-                        title="第二视角，点击查看大图"
-                        @click="previewImageUrl = s.image2_url"
-                      >
-                      <figcaption>第二视角</figcaption>
-                    </figure>
+
                   </div>
                 </div>
               </div>
@@ -396,9 +423,60 @@ const jogAction = ref<string | null>(null)
 const resetting = ref(false)
 
 const instruction = ref('观察桌面画面，对准并抓起目标小球，确认稳稳夹住后垂直抬起')
-const cameraView = ref('front_facing')
-const camera2View = ref('side_right')
+const cameraView = ref('wrist_eye_in_hand')
 const dryRun = ref(false)
+const handeyeCalibrated = ref(false)
+const handeyeSurfaceZ = ref<number | null>(null)
+const scanningDetect = ref(false)
+const startingCalibPick = ref(false)
+const scanResult = ref<{
+  ball?: { found: boolean; x_mm?: number; y_mm?: number }
+  cup?: { found: boolean; x_mm?: number; y_mm?: number }
+} | null>(null)
+
+async function loadHandeyeStatus() {
+  try {
+    const res = await api<{ calibration: { calibrated: boolean; surface_z_mm: number | null } }>('/api/calibration/state')
+    handeyeCalibrated.value = !!res.calibration?.calibrated
+    handeyeSurfaceZ.value = res.calibration?.surface_z_mm ?? null
+  } catch {
+    handeyeCalibrated.value = false
+  }
+}
+
+async function runScanDetect() {
+  scanningDetect.value = true
+  try {
+    const res = await api<{
+      ball?: { found: boolean; x_mm?: number; y_mm?: number }
+      cup?: { found: boolean; x_mm?: number; y_mm?: number }
+    }>('/api/agent/scan-detect?move_to_scan=true', 'POST')
+    scanResult.value = res
+    if (res.ball?.found && res.cup?.found) {
+      message.success(`识别成功：网球 (${res.ball.x_mm}, ${res.ball.y_mm})mm，纸杯 (${res.cup.x_mm}, ${res.cup.y_mm})mm`)
+    } else {
+      message.warning('已扫描，请确认网球与酒红纸杯都在腕部相机视野内')
+    }
+  } catch (err) {
+    message.error(errorMessage(err))
+  } finally {
+    scanningDetect.value = false
+  }
+}
+
+async function startCalibratedPickPlace() {
+  startingCalibPick.value = true
+  try {
+    historyView.value = null
+    await api('/api/agent/calibrated-pick-place?roll_deg=-90', 'POST')
+    message.success('已启动真机标定闭环：抓网球入纸杯')
+    await fetchState()
+  } catch (err) {
+    message.error(errorMessage(err))
+  } finally {
+    startingCalibPick.value = false
+  }
+}
 
 const previewImageUrl = ref<string | null>(null)
 const previewOpen = computed({
@@ -608,7 +686,6 @@ async function startClosedLoop(): Promise<void> {
       max_motion_s: 45,
       dry_run: dryRun.value,
       camera_view: cameraView.value,
-      camera2_view: camera2View.value,
     })
     message.success(dryRun.value ? '已启动仿真闭环' : '已启动闭环抓取')
     await fetchState()
@@ -663,6 +740,7 @@ async function emergencyStop(): Promise<void> {
 }
 
 onMounted(async () => {
+  loadHandeyeStatus()
   await Promise.all([loadMeta(), loadSessions(), fetchState()])
   scheduleNextPoll()
 })
@@ -1050,5 +1128,48 @@ onBeforeUnmount(() => {
     flex-direction: column;
     align-items: flex-start;
   }
+}
+.sim-cam-preview {
+  background: #0b1220;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid #1e293b;
+}
+
+.sim-cam-img {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  object-fit: contain;
+  display: block;
+}
+
+.calib-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+}
+
+.calib-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.scan-summary {
+  font-size: 12px;
+  color: #166534;
+  font-variant-numeric: tabular-nums;
+}
+
+.camera-pair.single {
+  grid-template-columns: 1fr;
 }
 </style>
