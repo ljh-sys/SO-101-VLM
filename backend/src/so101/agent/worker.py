@@ -9,7 +9,7 @@ import time
 from typing import Any, Callable
 
 from so101 import kinematics
-from so101.agent.prompts import build_system_prompt, prune_message_images
+from so101.agent.prompts import build_system_prompt, format_step_history, prune_message_images
 from so101.agent.sim import DryRunArm
 from so101.agent.state import state
 from so101.agent.tools import AGENT_TOOLS
@@ -20,13 +20,12 @@ from so101.hardware.camera_hub import camera_hub
 from so101.hardware.servo_bus import ServoBus
 from so101.integrations.llm import call_llm_step
 from so101.motion import (
-    adjust_to_cruise_height,
     execute_gripper,
     execute_safe_trajectory,
     read_arm_ticks,
     safe_move_to_preset,
 )
-from so101.repositories import agent_repo
+from so101.repositories import agent_repo, settings_repo
 
 logger = logging.getLogger(__name__)
 
@@ -44,11 +43,14 @@ def _placeholder_jpeg() -> bytes:
 
 
 def capture_fresh_frame(
-    after_seq: int = 0, timeout_s: float = 3.0, allow_placeholder: bool = False
+    device: str | None = None,
+    after_seq: int = 0,
+    timeout_s: float = 3.0,
+    allow_placeholder: bool = False,
 ) -> bytes:
     """取一帧新图像。"""
     try:
-        return camera_hub.capture_fresh_jpeg(after_seq=after_seq, timeout_s=timeout_s)
+        return camera_hub.capture_fresh_jpeg(device=device, after_seq=after_seq, timeout_s=timeout_s)
     except Exception as exc:
         if allow_placeholder:
             logger.warning("Dry-Run 模式下相机不可用 (%s)，使用占位图", exc)
@@ -63,10 +65,23 @@ def run_closed_loop(
     *,
     get_bus: Callable[[], ServoBus],
     get_ticks: Callable[[], dict[int, int]],
-    get_heights: Callable[[], tuple[float, float, float]],
-    append_step: Callable[[str, dict[str, Any], bytes | None], None],
+    append_step: Callable[[str, dict[str, Any], dict[str, bytes] | None], None],
 ) -> None:
-    cruise_z, grasp_z, _ = get_heights()
+    cruise_z = kinematics.DEFAULT_CRUISE_Z
+    grasp_z = kinematics.DEFAULT_GRASP_Z
+
+    def _rotation(key: str) -> int:
+        try:
+            return int(settings_repo.get(key) or 0)
+        except ValueError:
+            return 0
+
+    primary_rotation = _rotation("camera_rotation")
+    secondary_rotation = _rotation("camera2_rotation")
+    primary_camera = settings_repo.get("camera_device") or "/dev/video0"
+    secondary_camera = settings_repo.get("camera2_device") or ""
+    if secondary_camera == primary_camera:
+        secondary_camera = ""
     dry_arm: DryRunArm | None = None
     bus: ServoBus | None = None
     final_status = "failed"
@@ -353,35 +368,25 @@ def run_closed_loop(
                 out["safety_note"] = safety_note
             return out, round(total_elapsed, 2), False, False, holding_now
 
-        # 需要时先移动到巡航高度
-        if spec.auto_cruise:
-            c_ticks = read_ticks_now()
-            target_c, _ = adjust_to_cruise_height(c_ticks, cruise_z)
-            if dry_arm is not None:
-                dry_arm.move_to_ticks(target_c)
-            elif bus is not None:
-                execute_safe_trajectory(
-                    bus, c_ticks, target_c, timeout_s=3.5, abort_fn=state.abort_event.is_set
-                )
-                time.sleep(0.15)
-
         system_prompt = build_system_prompt(
             spec.instruction,
-            cruise_z,
-            grasp_z,
-            spec.max_steps,
             camera_view=spec.camera_view,
             dry_run=spec.dry_run,
+            secondary_camera=bool(secondary_camera),
+            camera2_view=spec.camera2_view,
+            camera_rotation=primary_rotation,
+            camera2_rotation=secondary_rotation,
         )
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
         step_idx = 0
-        last_seq = camera_hub.current_seq()
+        last_seq_primary = camera_hub.current_seq(primary_camera)
+        last_seq_secondary = camera_hub.current_seq(secondary_camera) if secondary_camera else 0
         no_tool_strikes = 0
         done_rejects = 0
         last_motion_alert = ""
 
-        while step_idx < spec.max_steps:
+        while True:
             if state.abort_event.is_set():
                 final_status = "aborted"
                 final_summary = "用户主动触发急停中断"
@@ -395,13 +400,29 @@ def run_closed_loop(
                 break
 
             # 等上一步运动结束后再取新帧
-            img_bytes = capture_fresh_frame(
-                after_seq=last_seq if step_idx > 0 else 0,
+            img_primary = capture_fresh_frame(
+                device=primary_camera,
+                after_seq=last_seq_primary if step_idx > 0 else 0,
                 timeout_s=2.5,
                 allow_placeholder=spec.dry_run,
             )
-            last_seq = camera_hub.current_seq()
-            b64_img = base64.b64encode(img_bytes).decode("utf-8")
+            last_seq_primary = camera_hub.current_seq(primary_camera)
+            b64_primary = base64.b64encode(img_primary).decode("utf-8")
+
+            img_secondary: bytes | None = None
+            secondary_error = ""
+            if secondary_camera:
+                try:
+                    img_secondary = capture_fresh_frame(
+                        device=secondary_camera,
+                        after_seq=last_seq_secondary if step_idx > 0 else 0,
+                        timeout_s=2.5,
+                        allow_placeholder=spec.dry_run,
+                    )
+                    last_seq_secondary = camera_hub.current_seq(secondary_camera)
+                except RuntimeError as exc:
+                    secondary_error = str(exc)
+                    logger.warning("第二相机取帧失败: %s", exc)
 
             curr_ticks = read_ticks_now()
             curr_pose = kinematics.fk_ticks(curr_ticks)
@@ -411,26 +432,37 @@ def run_closed_loop(
                 and kinematics.GRIPPER_HOLD_MIN <= curr_ticks.get(6, kinematics.GRIPPER_OPEN) <= kinematics.GRIPPER_HOLD_MAX
             )
             alert_line = f"- {last_motion_alert}\n" if last_motion_alert else ""
+            with state.lock:
+                history_text = format_step_history(list(state.data["steps"]))
             state_text = (
-                f"第 {step_idx + 1}/{spec.max_steps} 步观测：\n"
+                f"第 {step_idx + 1} 步观测：\n"
+                f"【本次执行上下文】\n"
+                f"- 用户任务：{spec.instruction}\n"
+                f"- 已完成步骤（最近 6 步）：\n{history_text}\n"
                 f"- 当前指尖位姿：{json.dumps(curr_pose, ensure_ascii=False)}\n"
                 f"- 当前关节角度：{json.dumps(curr_joints, ensure_ascii=False)}\n"
                 f"- 夹爪估计持物：{holding_est} (开度 {curr_pose['gripper_pct']}%)\n"
                 f"- 剩余运动时间预算：{max(0.0, spec.max_motion_s - motion_used):.1f}s\n"
                 f"{alert_line}"
-                "请结合最新画面与状态，调用 1 个最合适的控制工具。"
+                "请先回顾本次执行上下文中的历史步骤与工具结果，再结合最新画面与状态，调用 1 个最合适的控制工具。"
             )
             last_motion_alert = ""
 
-            messages.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": state_text},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
-                    ],
-                }
-            )
+            content: list[dict[str, Any]] = [
+                {"type": "text", "text": state_text},
+                {"type": "text", "text": "【主视角】"},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_primary}"}},
+            ]
+            if secondary_camera:
+                if img_secondary is not None:
+                    b64_secondary = base64.b64encode(img_secondary).decode("utf-8")
+                    content.append({"type": "text", "text": "【第二视角】"})
+                    content.append(
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_secondary}"}}
+                    )
+                else:
+                    content.append({"type": "text", "text": f"【第二视角不可用】{secondary_error}"})
+            messages.append({"role": "user", "content": content})
 
             llm_res = call_llm_step(cfg, prune_message_images(messages, keep_last=2), AGENT_TOOLS)
             # 模型只输出文字时补一次工具调用
@@ -466,22 +498,25 @@ def run_closed_loop(
                         "content": "请务必直接调用 1 个工具（如 move_relative / move_to / open_gripper / close_gripper / done），不要再输出纯文本。",
                     }
                 )
-                append_step(
-                    session_id,
-                    {
-                        "step": step_idx,
-                        "tool": "no_tool",
-                        "args": {},
-                        "thought": thought,
-                        "result": {"error": "未输出工具调用"},
-                        "xyz": {"x": curr_pose["x_mm"], "y": curr_pose["y_mm"], "z": curr_pose["z_mm"]},
-                        "holding": holding_est,
-                        "blocked": False,
-                        "latency_ms": latency_ms,
-                        "image_url": f"/api/agent/step_image/{session_id}/{step_idx}",
-                    },
-                    img_bytes,
-                )
+                no_tool_record = {
+                    "step": step_idx,
+                    "tool": "no_tool",
+                    "args": {},
+                    "thought": thought,
+                    "result": {"error": "未输出工具调用"},
+                    "xyz": {"x": curr_pose["x_mm"], "y": curr_pose["y_mm"], "z": curr_pose["z_mm"]},
+                    "holding": holding_est,
+                    "blocked": False,
+                    "latency_ms": latency_ms,
+                    "image_url": f"/api/agent/step_image/{session_id}/{step_idx}?camera=primary",
+                }
+                step_images = {"primary": img_primary}
+                if img_secondary is not None:
+                    step_images["secondary"] = img_secondary
+                    no_tool_record["image2_url"] = (
+                        f"/api/agent/step_image/{session_id}/{step_idx}?camera=secondary"
+                    )
+                append_step(session_id, no_tool_record, step_images)
                 if no_tool_strikes >= 3:
                     final_status = "failed"
                     final_summary = "大模型连续 3 次未返回有效工具调用"
@@ -526,9 +561,15 @@ def run_closed_loop(
                 "blocked": blocked_flag,
                 "latency_ms": latency_ms,
                 "move_s": move_s,
-                "image_url": f"/api/agent/step_image/{session_id}/{step_idx}",
+                "image_url": f"/api/agent/step_image/{session_id}/{step_idx}?camera=primary",
             }
-            append_step(session_id, step_record, img_bytes)
+            step_images = {"primary": img_primary}
+            if img_secondary is not None:
+                step_images["secondary"] = img_secondary
+                step_record["image2_url"] = (
+                    f"/api/agent/step_image/{session_id}/{step_idx}?camera=secondary"
+                )
+            append_step(session_id, step_record, step_images)
 
             try:
                 agent_repo.add_step(
@@ -580,10 +621,6 @@ def run_closed_loop(
                         "content": f"工具 `{tool_name}` 执行结果: {json.dumps(tool_out, ensure_ascii=False)}",
                     }
                 )
-
-        else:
-            final_status = "failed"
-            final_summary = f"达到最大步数限制 ({spec.max_steps} 步) 未结束"
 
     except Exception as exc:
         logger.exception("Agent 闭环执行异常")

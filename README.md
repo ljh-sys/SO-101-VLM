@@ -168,7 +168,7 @@ robot_ljh/
 ## Safety Guidelines
 
 1. **Anti-Snapback Protection**: Before re-enabling torque after teach mode, the system reads each servo's live position and writes it to the goal register to prevent sudden snapback to stale targets.
-2. **Fixed Safe Homing**: When triggering Safe Home or entering height calibration jog mode, if end-effector `Z < 35 mm`, the arm first lifts vertically to a safe clearance (`>= 55 mm`) before moving to `SAFE_HOME_TICKS` (`X~190, Y~0, Z~75 mm`), preventing sweeping collisions.
+2. **Teach-Bound Safe Homing**: Safe Home uses the initial pose saved on the Teach page (`home` action). If the end-effector `Z < 35 mm`, the arm first lifts vertically to a safe clearance (`>= 55 mm`) before moving, preventing sweeping collisions. Falls back to the built-in safe pose when the `home` action is missing.
 3. **Stall Protection & Emergency Stop**: Motion trajectories clamp lookahead to `LEAD_TICKS = 240` and halt with `blocked` status when load `>= 620` or displacement stalls. Click the red **Emergency Stop** button in the console at any time to freeze motion immediately.
 4. **Hardware Fault Recovery**: If a servo triggers overload or overheat protection (API returns `502`/`409`), clear the physical obstruction first, then use single-servo **Recover** or power-cycle the bus.
 

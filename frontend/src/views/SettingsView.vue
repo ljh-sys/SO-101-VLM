@@ -46,161 +46,6 @@
           </a-card>
         </template>
 
-        <template v-else-if="activeSection === 'heights'">
-          <a-card :bordered="false" class="settings-card">
-            <template #title>
-              <span class="card-title">高度标定</span>
-              <a-tag color="blue">
-                当前 Z: {{ currentZ !== null ? `${currentZ.toFixed(1)} mm` : '--' }}
-              </a-tag>
-            </template>
-            <template #extra>
-              <a-space size="small">
-                <a-button
-                  type="primary"
-                  size="small"
-                  :loading="startingRemote"
-                  :disabled="jogging"
-                  @click="startHeightRemote"
-                >
-                  {{ heightRemoteActive ? '重新归位' : '开始示教（先归位）' }}
-                </a-button>
-                <a-button v-if="heightRemoteActive" size="small" @click="stopHeightRemote">
-                  结束示教
-                </a-button>
-              </a-space>
-            </template>
-
-            <div v-if="heightRemoteActive" class="remote-workbench">
-              <div class="remote-pad">
-                <div class="step-selector">
-                  <span class="remote-coords">
-                    {{
-                      remoteCoords
-                        ? `X=${remoteCoords.x.toFixed(1)} Y=${remoteCoords.y.toFixed(1)} mm`
-                        : '遥控微调'
-                    }}
-                  </span>
-                  <a-radio-group v-model:value="remoteStepMm" button-style="solid" size="small">
-                    <a-radio-button :value="5">5 mm</a-radio-button>
-                    <a-radio-button :value="10">10 mm</a-radio-button>
-                    <a-radio-button :value="20">20 mm</a-radio-button>
-                  </a-radio-group>
-                </div>
-
-                <div class="jog-stack">
-                  <a-button
-                    size="large"
-                    block
-                    class="jog-btn"
-                    :loading="jogDirection === 'up'"
-                    :disabled="jogDirection === 'down' || startingRemote"
-                    @click="manualHeightJog('向上')"
-                  >
-                    ▲ 上升 {{ remoteStepMm }} mm
-                  </a-button>
-
-                  <div class="jog-readout">
-                    <span>当前高度 Z</span>
-                    <strong>{{ currentZ !== null ? `${currentZ.toFixed(1)} mm` : '--' }}</strong>
-                  </div>
-
-                  <a-button
-                    size="large"
-                    type="primary"
-                    ghost
-                    block
-                    class="jog-btn"
-                    :loading="jogDirection === 'down'"
-                    :disabled="jogDirection === 'up' || startingRemote"
-                    @click="manualHeightJog('向下')"
-                  >
-                    ▼ 下探 {{ remoteStepMm }} mm
-                  </a-button>
-                </div>
-
-                <div class="remote-save-row">
-                  <a-button
-                    type="primary"
-                    block
-                    :loading="savingTarget === 'cruise'"
-                    :disabled="jogging || startingRemote"
-                    @click="() => applyCurrentZAsHeight('cruise')"
-                  >
-                    保存为巡航高度
-                  </a-button>
-                </div>
-              </div>
-
-              <div class="remote-camera">
-                <div class="remote-camera-head">
-                  <span>实时相机</span>
-                  <a-button size="small" type="link" @click="refreshRemoteCamera">刷新</a-button>
-                </div>
-                <div class="remote-camera-frame">
-                  <img
-                    v-if="remoteStreamUrl && !remoteCamError"
-                    :src="remoteStreamUrl"
-                    alt="标定实时相机"
-                    @load="remoteCamError = false"
-                    @error="remoteCamError = true"
-                  >
-                  <div v-else class="remote-camera-empty">
-                    <span>{{ remoteCamError ? '相机未连接' : '等待画面...' }}</span>
-                    <a-button size="small" @click="refreshRemoteCamera">重试</a-button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <a-form layout="vertical">
-              <div class="form-grid">
-                <a-form-item label="巡航安全高度 Z (mm)">
-                  <a-input-number
-                    v-model:value="cruiseHeightZ"
-                    :min="-160"
-                    :max="300"
-                    :step="0.5"
-                    :precision="1"
-                    style="width: 100%"
-                    @pressEnter="saveHeights"
-                  />
-                </a-form-item>
-
-                <a-form-item label="桌面抓取深度 Z (mm)">
-                  <a-input-number
-                    v-model:value="graspHeightZ"
-                    :min="-160"
-                    :max="200"
-                    :step="0.5"
-                    :precision="1"
-                    style="width: 100%"
-                    @pressEnter="saveHeights"
-                  />
-                </a-form-item>
-              </div>
-
-              <div class="actions">
-                <a-button
-                  type="primary"
-                  :loading="savingTarget === 'form'"
-                  :disabled="jogging"
-                  @click="saveHeights"
-                >
-                  保存高度
-                </a-button>
-                <a-button
-                  :loading="descendingCruise"
-                  :disabled="jogging || startingRemote"
-                  @click="testDescendCruise"
-                >
-                  移至巡航高度
-                </a-button>
-              </div>
-            </a-form>
-          </a-card>
-        </template>
-
         <template v-else>
           <a-card :bordered="false" class="settings-card">
             <template #title>
@@ -262,11 +107,8 @@ import {
   Form as AForm,
   FormItem as AFormItem,
   Input as AInput,
-  InputNumber as AInputNumber,
   InputPassword as AInputPassword,
   Menu as AMenu,
-  RadioButton as ARadioButton,
-  RadioGroup as ARadioGroup,
   Select as ASelect,
   Space as ASpace,
   Tag as ATag,
@@ -275,9 +117,7 @@ import AppHeader from '../components/AppHeader.vue'
 import { api, errorMessage } from '../api'
 import type {
   ConnectResponse,
-  HeightsConfigResponse,
   LlmConfigResponse,
-  ManualCommandResponse,
   PortsResponse,
   SerialSettingsResponse,
   SettingsResponse,
@@ -347,190 +187,14 @@ const router = useRouter()
 
 const SECTION_ITEMS: MenuProps['items'] = [
   { key: 'serial', label: '机械臂串口' },
-  { key: 'heights', label: '高度标定' },
   { key: 'llm', label: '大模型接入' },
 ]
 
-const activeSection = ref(
-  route.query.tab === 'llm' ? 'llm' : route.query.tab === 'heights' ? 'heights' : 'serial'
-)
+const activeSection = ref(route.query.tab === 'llm' ? 'llm' : 'serial')
 
 const onMenuClick: MenuProps['onClick'] = ({ key }) => {
   activeSection.value = String(key)
   void router.replace({ query: { ...route.query, tab: String(key) } })
-}
-
-// 高度标定与上下遥控
-const cruiseHeightZ = ref<number>(65.0)
-const graspHeightZ = ref<number>(12.0)
-const stepSizeMm = ref<number>(20.0)
-const currentZ = ref<number | null>(null)
-const savingTarget = ref<'cruise' | 'grasp' | 'form' | null>(null)
-const descendingCruise = ref(false)
-
-const heightRemoteActive = ref(false)
-const startingRemote = ref(false)
-const jogDirection = ref<'up' | 'down' | null>(null)
-const jogging = computed(() => jogDirection.value !== null)
-const remoteStepMm = ref<number>(10)
-const remoteCoords = ref<{ x: number; y: number; z: number } | null>(null)
-const camDevice = ref('/dev/video0')
-const camRotation = ref(0)
-const remoteStreamUrl = ref('')
-const remoteCamError = ref(false)
-
-function refreshRemoteCamera(): void {
-  remoteCamError.value = false
-  const dev = encodeURIComponent(camDevice.value || '/dev/video0')
-  remoteStreamUrl.value = `/api/camera/stream?device=${dev}&rotate=${camRotation.value}&t=${Date.now()}`
-}
-
-async function startHeightRemote(): Promise<void> {
-  if (startingRemote.value || jogging.value) return
-  startingRemote.value = true
-  try {
-    const res = await api<{
-      ok: boolean
-      blocked?: boolean
-      message?: string
-      pose?: { x_mm: number; y_mm: number; z_mm: number }
-    }>('/api/agent/reset', 'POST')
-    if (res.pose) {
-      currentZ.value = res.pose.z_mm
-      remoteCoords.value = { x: res.pose.x_mm, y: res.pose.y_mm, z: res.pose.z_mm }
-    }
-    heightRemoteActive.value = true
-    refreshRemoteCamera()
-    if (res.blocked) {
-      message.warning(res.message || '归位存在偏差，已进入遥控')
-    } else {
-      message.success('已回到归位状态')
-    }
-  } catch (err) {
-    message.error(`启动示教失败: ${errorMessage(err)}`)
-  } finally {
-    startingRemote.value = false
-  }
-}
-
-function stopHeightRemote(): void {
-  heightRemoteActive.value = false
-  remoteStreamUrl.value = ''
-  remoteCamError.value = false
-}
-
-async function manualHeightJog(direction: '向上' | '向下'): Promise<void> {
-  if (jogging.value || startingRemote.value) return
-  jogDirection.value = direction === '向上' ? 'up' : 'down'
-  try {
-    const res = await api<ManualCommandResponse>('/api/agent/manual_command', 'POST', {
-      action: direction,
-      value_mm: remoteStepMm.value,
-    })
-    if (res.after) {
-      currentZ.value = res.after.z
-      remoteCoords.value = { x: res.after.x, y: res.after.y, z: res.after.z }
-    }
-    if (res.blocked) {
-      message.warning(res.description || '遇到限位或阻挡')
-    }
-  } catch (err) {
-    message.error(`高度控制失败: ${errorMessage(err)}`)
-  } finally {
-    jogDirection.value = null
-  }
-}
-
-async function applyCurrentZAsHeight(target: 'cruise' | 'grasp'): Promise<void> {
-  if (currentZ.value === null) await loadHeights(false)
-  if (currentZ.value === null) {
-    message.warning('未读取到当前高度 Z')
-    return
-  }
-  const rounded = Number(currentZ.value.toFixed(1))
-  if (target === 'cruise') {
-    cruiseHeightZ.value = rounded
-  } else {
-    graspHeightZ.value = rounded
-  }
-  const saved = await saveHeights(false, target)
-  if (saved) {
-    message.success(
-      target === 'cruise'
-        ? `已保存巡航高度 ${rounded.toFixed(1)} mm`
-        : `已保存抓取深度 ${rounded.toFixed(1)} mm`
-    )
-  }
-}
-
-async function loadHeights(forceFormUpdate = false): Promise<void> {
-  try {
-    const res = await api<HeightsConfigResponse>('/api/settings/heights')
-    if (res.ok) {
-      if (forceFormUpdate) {
-        cruiseHeightZ.value = res.cruise_height_z
-        graspHeightZ.value = res.grasp_height_z ?? graspHeightZ.value
-        stepSizeMm.value = res.step_size_mm
-      }
-      if (res.current_z !== undefined) {
-        currentZ.value = res.current_z
-      }
-    }
-  } catch (err) {
-    console.warn('读取高度配置失败', err)
-  }
-}
-
-async function saveHeights(
-  showToast: unknown = true,
-  source: 'cruise' | 'grasp' | 'form' = 'form'
-): Promise<boolean> {
-  if (cruiseHeightZ.value === null || cruiseHeightZ.value === undefined) {
-    message.warning('请输入有效的巡航高度')
-    return false
-  }
-  if (graspHeightZ.value === null || graspHeightZ.value === undefined) {
-    message.warning('请输入有效的抓取深度')
-    return false
-  }
-  const notify = typeof showToast === 'boolean' ? showToast : true
-  savingTarget.value = source
-  try {
-    const res = await api<HeightsConfigResponse>('/api/settings/heights', 'POST', {
-      cruise_height_z: Number(cruiseHeightZ.value),
-      grasp_height_z: Number(graspHeightZ.value),
-      step_size_mm: Number(stepSizeMm.value),
-    })
-    if (res.ok && notify) {
-      message.success('高度配置已保存')
-    }
-    return Boolean(res.ok)
-  } catch (err) {
-    message.error(`保存失败: ${errorMessage(err)}`)
-    return false
-  } finally {
-    savingTarget.value = null
-  }
-}
-
-async function testDescendCruise(): Promise<void> {
-  descendingCruise.value = true
-  try {
-    const res = await api<{ ok: boolean; new_xyz: { x: number; y: number; z: number } }>(
-      '/api/agent/cruise_descend',
-      'POST',
-      { cruise_z: cruiseHeightZ.value }
-    )
-    if (res.ok) {
-      currentZ.value = res.new_xyz.z
-      remoteCoords.value = { x: res.new_xyz.x, y: res.new_xyz.y, z: res.new_xyz.z }
-      message.success(`已移至巡航高度 Z=${res.new_xyz.z.toFixed(1)} mm`)
-    }
-  } catch (err) {
-    message.error(`移动失败: ${errorMessage(err)}`)
-  } finally {
-    descendingCruise.value = false
-  }
 }
 
 // 串口配置
@@ -577,8 +241,6 @@ async function loadSerialSettings(): Promise<void> {
     const data = await api<SettingsResponse>('/api/settings')
     if (data.serial_port) serialPort.value = data.serial_port
     if (typeof data.serial_baud === 'number' && data.serial_baud > 0) serialBaud.value = data.serial_baud
-    if (data.camera_device) camDevice.value = data.camera_device
-    if (typeof data.camera_rotation === 'number') camRotation.value = data.camera_rotation
   } catch (err) {
     console.warn('读取串口配置失败', err)
   }
@@ -703,13 +365,10 @@ function resetConfig(): void {
 }
 
 onMounted(async () => {
-  await Promise.all([loadLlmConfig(), loadSerialSettings(), loadHeights(true), refreshPorts(), refreshStatus()])
+  await Promise.all([loadLlmConfig(), loadSerialSettings(), refreshPorts(), refreshStatus()])
   statusTimer = setInterval(async () => {
-    // 运动中不抢占串口锁，切页时仅拉取当前页所需状态
-    if (jogging.value || startingRemote.value || descendingCruise.value || connecting.value) return
-    if (activeSection.value === 'heights') {
-      await loadHeights(false)
-    } else if (activeSection.value === 'serial') {
+    if (connecting.value) return
+    if (activeSection.value === 'serial') {
       await refreshStatus()
     }
   }, 2500)
@@ -717,7 +376,6 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   if (statusTimer) clearInterval(statusTimer)
-  stopHeightRemote()
 })
 </script>
 
@@ -753,120 +411,6 @@ onBeforeUnmount(() => {
   gap: 0 16px;
 }
 
-.remote-workbench {
-  display: grid;
-  grid-template-columns: minmax(250px, 320px) minmax(0, 1fr);
-  gap: 16px;
-  margin-bottom: 16px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: #fafafa;
-}
-
-.remote-pad {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.step-selector {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.remote-coords {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  color: #475467;
-}
-
-.jog-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
-}
-
-.jog-btn {
-  height: 44px;
-  font-weight: 600;
-}
-
-.jog-readout {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 10px;
-  border-radius: 6px;
-  background: #f2f4f7;
-  font-size: 13px;
-  color: #344054;
-}
-
-.jog-readout strong {
-  font-size: 15px;
-  color: #1677ff;
-}
-
-.remote-save-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
-.remote-camera {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.remote-camera-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 6px;
-  font-size: 13px;
-  font-weight: 500;
-  color: #344054;
-}
-
-.remote-camera-frame {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 220px;
-  max-height: 280px;
-  overflow: hidden;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: #101828;
-}
-
-.remote-camera-frame img {
-  width: 100%;
-  height: 100%;
-  max-height: 280px;
-  object-fit: contain;
-  display: block;
-}
-
-.remote-camera-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  padding: 20px;
-  color: #d0d5dd;
-  font-size: 13px;
-}
-
 .settings-card {
   margin-bottom: 16px;
   border: 1px solid var(--border);
@@ -898,11 +442,9 @@ onBeforeUnmount(() => {
   .settings-layout { grid-template-columns: 1fr; }
   .settings-sidebar { position: static; }
   .serial-grid { grid-template-columns: 1fr; }
-  .remote-workbench { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 640px) {
   .form-grid { grid-template-columns: 1fr; }
-  .remote-save-row { grid-template-columns: 1fr; }
 }
 </style>

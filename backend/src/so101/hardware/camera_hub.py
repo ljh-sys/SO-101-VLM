@@ -84,10 +84,11 @@ class _StreamWorker:
             self._stop_event.clear()
             self._error = None
             cmd = self._build_cmd()
+            # stderr 不能接 PIPE 且不读，否则 GStreamer 告警写满管道会阻塞采集
             self._proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 bufsize=0,
             )
             self._thread = threading.Thread(target=self._reader_loop, daemon=True)
@@ -226,10 +227,11 @@ class CameraHub:
         self._lock = threading.Lock()
         self._workers: dict[str, _StreamWorker] = {}
 
-    def get_default_camera_params(self) -> tuple[str, int, int, int]:
-        device = settings_repo.get("camera_device") or "/dev/video0"
-        res = settings_repo.get("camera_resolution") or "640x480"
-        rot_raw = settings_repo.get("camera_rotation") or "0"
+    def get_default_camera_params(self, slot: int = 1) -> tuple[str, int, int, int]:
+        prefix = "camera" if slot == 1 else f"camera{slot}"
+        device = settings_repo.get(f"{prefix}_device") or ("/dev/video0" if slot == 1 else "")
+        res = settings_repo.get(f"{prefix}_resolution") or "640x480"
+        rot_raw = settings_repo.get(f"{prefix}_rotation") or "0"
         try:
             w_s, h_s = res.lower().split("x")
             width, height = int(w_s), int(h_s)
@@ -267,21 +269,23 @@ class CameraHub:
             worker = self._workers.get(dev)
             return worker.current_seq() if worker is not None else 0
 
+    def get_camera_params_for_device(self, device: str | None) -> tuple[str, int, int, int]:
+        primary = self.get_default_camera_params(1)
+        secondary = self.get_default_camera_params(2)
+        if device and secondary[0] and device == secondary[0]:
+            return secondary
+        if device and device != primary[0]:
+            return device, 640, 480, 0
+        return primary
+
     def capture_fresh_jpeg(
         self,
         device: str | None = None,
         after_seq: int = 0,
         timeout_s: float = 3.0,
     ) -> bytes:
-        default_dev, width, height, rotate = self.get_default_camera_params()
-        dev = device or default_dev
-        with self._lock:
-            existing = self._workers.get(dev)
-            if existing is not None:
-                worker = existing
-            else:
-                worker = _StreamWorker(dev, width, height, 30, rotate)
-                self._workers[dev] = worker
+        dev, width, height, rotate = self.get_camera_params_for_device(device)
+        worker = self.get_worker(dev, width, height, 30, rotate)
         return worker.capture_fresh(min_seq=after_seq, timeout_s=timeout_s)
 
     def shutdown(self) -> None:

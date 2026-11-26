@@ -3,9 +3,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Query, Response
 
-from so101.api.schemas.agent import AgentRunRequest, CruiseDescendRequest, ManualCommandRequest
+from so101.api.schemas.agent import AgentRunRequest, ManualCommandRequest
 from so101.domain.agent import AgentRunSpec
 from so101.services.agent_service import AgentService
 
@@ -22,11 +22,10 @@ def create_router(service: AgentService) -> APIRouter:
         return service.start(
             AgentRunSpec(
                 instruction=req.instruction,
-                max_steps=req.max_steps,
                 max_motion_s=req.max_motion_s,
                 dry_run=req.dry_run,
-                auto_cruise=req.auto_cruise,
                 camera_view=req.camera_view,
+                camera2_view=req.camera2_view,
             )
         )
 
@@ -35,8 +34,12 @@ def create_router(service: AgentService) -> APIRouter:
         return service.status()
 
     @router.get("/step_image/{session_id}/{step_idx}")
-    def get_step_image(session_id: str, step_idx: int) -> Response:
-        img = service.step_image(session_id, step_idx)
+    def get_step_image(
+        session_id: str,
+        step_idx: int,
+        camera: str = Query("primary", pattern="^(primary|secondary)$"),
+    ) -> Response:
+        img = service.step_image(session_id, step_idx, camera)
         return Response(content=img, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @router.get("/sessions")
@@ -57,14 +60,6 @@ def create_router(service: AgentService) -> APIRouter:
     @router.post("/reset")
     def safe_reset_arm() -> dict[str, Any]:
         return service.reset_arm()
-
-    @router.post("/park")
-    def park_arm_out_of_view() -> dict[str, Any]:
-        return service.park()
-
-    @router.post("/cruise_descend")
-    def descend_to_cruise(req: CruiseDescendRequest | None = None) -> dict[str, Any]:
-        return service.cruise_descend(req.cruise_z if req else None)
 
     @router.post("/manual_command")
     def execute_manual_command(req: ManualCommandRequest) -> dict[str, Any]:

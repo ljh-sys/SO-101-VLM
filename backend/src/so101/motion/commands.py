@@ -23,10 +23,10 @@ def parse_and_apply_command(
     action: str,
     value_mm: float,
     current_ticks: dict[int, int],
-    cruise_z: float = DEFAULT_CRUISE_Z,
-    grasp_z: float = DEFAULT_GRASP_Z,
 ) -> tuple[dict[int, int] | None, tuple[float, float, float], str]:
     """把方向指令转成目标刻度。"""
+    cruise_z = DEFAULT_CRUISE_Z
+    grasp_z = DEFAULT_GRASP_Z
     val = max(5.0, min(MAX_STEP_MM, float(value_mm) if value_mm else DEFAULT_STEP_MM))
     action_clean = action.strip().lower()
 

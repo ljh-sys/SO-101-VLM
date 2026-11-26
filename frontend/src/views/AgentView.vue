@@ -4,9 +4,6 @@
       <a-button size="small" :disabled="!connected || busy" :loading="resetting" @click="safeResetArm">
         安全归位
       </a-button>
-      <a-button size="small" :disabled="!connected || busy" :loading="parking" @click="parkArm">
-        让开视野
-      </a-button>
       <a-button size="small" danger type="primary" :disabled="!connected && !loopRunning" @click="emergencyStop">
         急停
       </a-button>
@@ -21,24 +18,12 @@
           <template #title>
             <div class="card-head">
               <span class="card-title">实时视觉</span>
-              <a-tag :color="cameraOnline ? 'green' : 'default'" class="compact-tag">
-                {{ cameraOnline ? `${camDevice} · ${camRotation}°` : '载入中' }}
-              </a-tag>
             </div>
           </template>
-          <template #extra>
-            <a-button size="small" type="text" @click="refreshCamera">刷新</a-button>
-          </template>
 
-          <div class="camera-stage">
-            <img
-              ref="cameraImg"
-              class="camera-stream"
-              :src="streamUrl"
-              alt="实时相机画面"
-              @load="cameraOnline = true"
-              @error="cameraOnline = false"
-            >
+          <div class="camera-pair">
+            <CameraPanel :index="1" title="主视角" compact />
+            <CameraPanel :index="2" title="第二视角" compact />
           </div>
         </a-card>
 
@@ -74,20 +59,6 @@
               <span class="coord-label">Pitch</span>
               <span class="coord-val">{{ posePitch }}<small>°</small></span>
             </div>
-          </div>
-
-          <div class="quick-bar">
-            <span class="cruise-meta">
-              巡航 {{ cruiseHeightZ.toFixed(1) }}mm · 抓取 {{ graspHeightZ.toFixed(1) }}mm
-            </span>
-            <a-button
-              size="small"
-              :disabled="!connected || busy"
-              :loading="descendingCruise"
-              @click="descendToCruise"
-            >
-              移至巡航
-            </a-button>
           </div>
 
           <!-- 可折叠：全向点动 + 增量上下遥控 + 快捷抓取/抬起 -->
@@ -145,7 +116,7 @@
                 {{ llmReady ? llmModel : '未配置 API Key' }}
               </a-tag>
               <a-tag v-if="loopRunning" color="processing" class="compact-tag">
-                第 {{ runStatus.step_count }}/{{ runStatus.max_steps }} 步
+                第 {{ runStatus.step_count }} 步
               </a-tag>
             </div>
           </template>
@@ -174,6 +145,7 @@
 
           <div class="control-footer">
             <div class="options-row">
+              <span class="opt-label">主视角</span>
               <a-select v-model:value="cameraView" size="small" style="width: 170px" :disabled="loopRunning">
                 <a-select-option value="front_facing">正前对拍 (桌面回望底座)</a-select-option>
                 <a-select-option value="top_down_base_bottom">高空俯视 (底座在下)</a-select-option>
@@ -181,11 +153,17 @@
                 <a-select-option value="side_left">左侧旁视</a-select-option>
                 <a-select-option value="side_right">右侧旁视</a-select-option>
               </a-select>
+              <span class="opt-label">第二视角</span>
+              <a-select v-model:value="camera2View" size="small" style="width: 170px" :disabled="loopRunning">
+                <a-select-option value="front_facing">正前对拍 (桌面回望底座)</a-select-option>
+                <a-select-option value="top_down_base_bottom">高空俯视 (底座在下)</a-select-option>
+                <a-select-option value="top_down_base_top">高空俯视 (底座在上)</a-select-option>
+                <a-select-option value="side_left">左侧旁视</a-select-option>
+                <a-select-option value="side_right">右侧旁视</a-select-option>
+              </a-select>
               <span class="opt-item">
-                步数 <a-input-number v-model:value="maxSteps" :min="3" :max="30" size="small" style="width: 58px" :disabled="loopRunning" />
               </span>
               <a-checkbox v-model:checked="dryRun" :disabled="loopRunning">仿真试跑</a-checkbox>
-              <a-checkbox v-model:checked="autoCruise" :disabled="loopRunning">先至巡航</a-checkbox>
             </div>
 
             <a-button
@@ -221,7 +199,7 @@
           <template #extra>
             <a-space :size="8">
               <span class="metrics-text">
-                {{ displayedStatus.step_count }}/{{ displayedStatus.max_steps }} 步
+                {{ displayedStatus.step_count }} 步
                 <template v-if="!historyView">
                   · 运动 {{ displayedStatus.motion_s }}s · 总耗时 {{ displayedStatus.elapsed_s }}s
                 </template>
@@ -297,14 +275,28 @@
                       </span>
                     </div>
                   </div>
-                  <img
-                    v-if="s.image_url"
-                    :src="s.image_url"
-                    class="step-thumb"
-                    alt="本步视觉帧"
-                    title="点击查看大图"
-                    @click="previewImageUrl = s.image_url"
-                  >
+                  <div class="step-thumbs">
+                    <figure v-if="s.image_url" class="step-thumb-wrap">
+                      <img
+                        :src="s.image_url"
+                        class="step-thumb"
+                        alt="主视角"
+                        title="主视角，点击查看大图"
+                        @click="previewImageUrl = s.image_url"
+                      >
+                      <figcaption>主视角</figcaption>
+                    </figure>
+                    <figure v-if="s.image2_url" class="step-thumb-wrap">
+                      <img
+                        :src="s.image2_url"
+                        class="step-thumb"
+                        alt="第二视角"
+                        title="第二视角，点击查看大图"
+                        @click="previewImageUrl = s.image2_url"
+                      >
+                      <figcaption>第二视角</figcaption>
+                    </figure>
+                  </div>
                 </div>
               </div>
             </a-timeline-item>
@@ -370,6 +362,7 @@ import {
 } from 'ant-design-vue'
 import { ThunderboltOutlined } from '@ant-design/icons-vue'
 import AppHeader from '../components/AppHeader.vue'
+import CameraPanel from '../components/CameraPanel.vue'
 import { api, errorMessage } from '../api'
 import type {
   AgentLoopStep,
@@ -387,10 +380,6 @@ import type {
 const { message } = AntApp.useApp()
 
 const connected = ref(false)
-const cameraOnline = ref(true)
-const camDevice = ref('/dev/video0')
-const camRotation = ref(0)
-const streamUrl = ref('/api/camera/stream?device=/dev/video0&rotate=0')
 
 const llmModel = ref('')
 const llmReady = ref(false)
@@ -405,17 +394,11 @@ const showManualJog = ref(false)
 const stepDistance = ref(10)
 const jogAction = ref<string | null>(null)
 const resetting = ref(false)
-const parking = ref(false)
-const descendingCruise = ref(false)
-
-const cruiseHeightZ = ref<number>(70.0)
-const graspHeightZ = ref<number>(12.0)
 
 const instruction = ref('观察桌面画面，对准并抓起目标小球，确认稳稳夹住后垂直抬起')
 const cameraView = ref('front_facing')
-const maxSteps = ref(15)
+const camera2View = ref('side_right')
 const dryRun = ref(false)
-const autoCruise = ref(true)
 
 const previewImageUrl = ref<string | null>(null)
 const previewOpen = computed({
@@ -432,7 +415,6 @@ const runStatus = ref<AgentRunStatusResponse>({
   instruction: '',
   dry_run: false,
   step_count: 0,
-  max_steps: 15,
   motion_s: 0,
   max_motion_s: 45,
   elapsed_s: 0,
@@ -459,9 +441,7 @@ const busy = computed(
   () =>
     loopRunning.value ||
     jogAction.value !== null ||
-    resetting.value ||
-    parking.value ||
-    descendingCruise.value
+    resetting.value
 )
 
 function statusColor(status: string): string {
@@ -500,15 +480,6 @@ function statusLabel(status: string): string {
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let unmounted = false
 
-function updateStreamUrl(): void {
-  const dev = encodeURIComponent(camDevice.value || '/dev/video0')
-  streamUrl.value = `/api/camera/stream?device=${dev}&rotate=${camRotation.value}&t=${Date.now()}`
-}
-
-function refreshCamera(): void {
-  updateStreamUrl()
-}
-
 function setInstruction(text: string): void {
   instruction.value = text
 }
@@ -532,9 +503,6 @@ async function loadMeta(): Promise<void> {
       api<SettingsResponse>('/api/settings'),
       api<LlmConfigResponse>('/api/llm/config'),
     ])
-    camDevice.value = cfg.camera_device || '/dev/video0'
-    camRotation.value = cfg.camera_rotation ?? 0
-    updateStreamUrl()
     llmModel.value = llm.model
     llmReady.value = llm.api_key_set
   } catch {
@@ -579,7 +547,6 @@ async function openHistorySession(sessionId: string): Promise<void> {
       instruction: s.instruction,
       dry_run: Boolean(s.dry_run),
       step_count: s.total_steps,
-      max_steps: s.total_steps || steps.length,
       motion_s: 0,
       max_motion_s: 45,
       elapsed_s: 0,
@@ -593,8 +560,8 @@ async function openHistorySession(sessionId: string): Promise<void> {
 }
 
 async function fetchState(): Promise<void> {
-  // 正在执行手控/归位/让位时不抢串口状态查询
-  if (jogAction.value || resetting.value || parking.value || descendingCruise.value) return
+  // 正在执行手控/归位时不抢串口状态查询
+  if (jogAction.value || resetting.value) return
   try {
     const wasRunning = loopRunning.value
     const statusData = await api<StatusResponse>('/api/status')
@@ -609,8 +576,6 @@ async function fetchState(): Promise<void> {
         posePitch.value = stateData.pose.pitch_deg
         gripperPct.value = stateData.pose.gripper_pct
       }
-      if (stateData.cruise_height_z !== undefined) cruiseHeightZ.value = stateData.cruise_height_z
-      if (stateData.grasp_height_z !== undefined) graspHeightZ.value = stateData.grasp_height_z
     }
 
     const loopData = await api<AgentRunStatusResponse>('/api/agent/run/status')
@@ -640,11 +605,10 @@ async function startClosedLoop(): Promise<void> {
   try {
     await api('/api/agent/run', 'POST', {
       instruction: instruction.value.trim(),
-      max_steps: maxSteps.value,
       max_motion_s: 45,
       dry_run: dryRun.value,
-      auto_cruise: autoCruise.value,
       camera_view: cameraView.value,
+      camera2_view: camera2View.value,
     })
     message.success(dryRun.value ? '已启动仿真闭环' : '已启动闭环抓取')
     await fetchState()
@@ -662,37 +626,6 @@ async function safeResetArm(): Promise<void> {
     message.error(`安全归位失败: ${errorMessage(err)}`)
   } finally {
     resetting.value = false
-    await fetchState()
-  }
-}
-
-async function parkArm(): Promise<void> {
-  parking.value = true
-  try {
-    const res = await api<{ ok: boolean; message?: string }>('/api/agent/park', 'POST')
-    message.success(res.message || '机械臂已让开视野')
-  } catch (err) {
-    message.error(`让位失败: ${errorMessage(err)}`)
-  } finally {
-    parking.value = false
-    await fetchState()
-  }
-}
-
-async function descendToCruise(): Promise<void> {
-  descendingCruise.value = true
-  try {
-    const res = await api<{ ok: boolean; new_xyz: { x: number; y: number; z: number } }>(
-      '/api/agent/cruise_descend',
-      'POST'
-    )
-    if (res.ok) {
-      message.success(`已移至巡航高度 (Z=${res.new_xyz.z.toFixed(1)} mm)`)
-    }
-  } catch (err) {
-    message.error(`移动失败: ${errorMessage(err)}`)
-  } finally {
-    descendingCruise.value = false
     await fetchState()
   }
 }
@@ -777,20 +710,14 @@ onBeforeUnmount(() => {
   margin-left: 4px;
 }
 
-.camera-stage {
-  background: #111;
-  border-radius: 6px;
-  overflow: hidden;
-  aspect-ratio: 4 / 3;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+.camera-pair {
+  display: grid;
+  gap: 10px;
 }
 
-.camera-stream {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
+.opt-label {
+  color: var(--text-tertiary);
+  font-size: 12px;
 }
 
 .coord-grid {
@@ -826,17 +753,6 @@ onBeforeUnmount(() => {
   color: var(--text-tertiary);
   font-weight: 400;
   margin-left: 1px;
-}
-
-.quick-bar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 6px 10px;
-  background: var(--surface-muted);
-  border-radius: 6px;
-  font-size: 12px;
-  color: var(--text-secondary);
 }
 
 .jog-drawer {
@@ -1046,6 +962,19 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
 }
 
+.step-thumbs {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.step-thumb-wrap {
+  margin: 0;
+  text-align: center;
+  font-size: 10px;
+  color: var(--text-tertiary);
+}
+
 .step-thumb {
   width: 112px;
   height: 84px;
@@ -1054,6 +983,7 @@ onBeforeUnmount(() => {
   border: 1px solid #cbd5e1;
   flex-shrink: 0;
   cursor: zoom-in;
+  display: block;
 }
 
 .session-list {

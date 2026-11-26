@@ -11,7 +11,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "description": (
                 "Move the fingertip center point to an absolute pose (x_mm, y_mm, z_mm) in the robot base frame. "
                 "+X is forward away from the arm base; +Y is the arm's own LEFT (-Y is arm's RIGHT); +Z is UP in base frame "
-                "(can be negative below chassis deck; follow calibrated cruise_z in prompt and visually judge target descent/lift depth). "
+                "(can be negative below chassis deck; follow the fixed safety height in prompt and visually judge target descent/lift depth). "
                 "5th axis wrist_roll is locked at 0 deg. Use pitch_deg=90 to point straight down. Returns achieved pose, unreachable, and blocked flags."
             ),
             "parameters": {

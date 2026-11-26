@@ -79,6 +79,9 @@ export interface SettingsResponse {
   camera_device: string
   camera_resolution: string
   camera_rotation: number
+  camera2_device: string
+  camera2_resolution: string
+  camera2_rotation: number
   ok?: boolean
 }
 
@@ -98,30 +101,6 @@ export interface LlmConfigResponse {
   enabled: boolean
   api_key_set: boolean
   stored: boolean
-}
-
-export interface HeightsConfigResponse {
-  ok: boolean
-  cruise_height_z: number
-  grasp_height_z?: number | null
-  step_size_mm: number
-  current_z?: number
-  current_xyz?: { x: number; y: number; z: number }
-}
-
-export interface HeightsSaveRequest {
-  cruise_height_z: number
-  grasp_height_z?: number
-  step_size_mm: number
-}
-
-export interface HeightCaptureResponse {
-  ok: boolean
-  captured_target: 'cruise' | 'grasp'
-  captured_z: number
-  cruise_height_z: number
-  grasp_height_z?: number | null
-  step_size_mm: number
 }
 
 export interface VerticalSample {
@@ -200,10 +179,6 @@ export interface AgentStateResponse {
   servos: Record<string, number>
   cartesian: { x: number; y: number; z: number }
   pose?: TcpPose
-  cruise_height_z?: number
-  grasp_height_z?: number
-  step_size_mm?: number
-  at_cruise_height?: boolean
   gripper_open: boolean
   holding?: boolean
 }
@@ -220,6 +195,7 @@ export interface AgentLoopStep {
   latency_ms: number
   move_s?: number
   image_url?: string
+  image2_url?: string
 }
 
 export interface AgentRunStatusResponse {
@@ -229,7 +205,6 @@ export interface AgentRunStatusResponse {
   instruction: string
   dry_run: boolean
   step_count: number
-  max_steps: number
   motion_s: number
   max_motion_s: number
   elapsed_s: number

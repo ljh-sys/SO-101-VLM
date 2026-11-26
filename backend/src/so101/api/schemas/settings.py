@@ -27,19 +27,10 @@ class LlmConfigRequest(BaseModel):
 
 
 class CameraSettingsRequest(BaseModel):
+    slot: int = Field(1, ge=1, le=2)
     device: str = Field("", max_length=64)
     resolution: str = Field("640x480", max_length=20)
     rotation: int = 0
-
-
-class HeightsSettingsRequest(BaseModel):
-    cruise_height_z: float = Field(..., ge=-160.0, le=350.0)
-    grasp_height_z: float | None = Field(None, ge=-160.0, le=350.0)
-    step_size_mm: float = Field(20.0, ge=5.0, le=60.0)
-
-
-class HeightCaptureRequest(BaseModel):
-    target: str = Field(..., pattern="^(cruise|grasp)$")
 
 
 class VerticalModeRequest(BaseModel):

@@ -12,8 +12,6 @@ from so101 import config, kinematics
 from so101.api.schemas import (
     ArmViewCalibrationRequest,
     CameraSettingsRequest,
-    HeightCaptureRequest,
-    HeightsSettingsRequest,
     LlmConfigRequest,
     SerialSettingsRequest,
     SpeedSettingsRequest,
@@ -31,29 +29,42 @@ router = APIRouter(tags=["settings"])
 ARM_VIEW_CALIBRATION_KEY = "arm_view_calibration"
 
 
+def _camera_key(slot: int, field: str) -> str:
+    return f"camera_{field}" if slot == 1 else f"camera{slot}_{field}"
+
+
+def _read_camera(slot: int) -> dict[str, Any]:
+    device = settings_repo.get(_camera_key(slot, "device")) or ""
+    resolution = settings_repo.get(_camera_key(slot, "resolution")) or "640x480"
+    rotation_raw = settings_repo.get(_camera_key(slot, "rotation")) or "0"
+    try:
+        rotation = int(rotation_raw)
+    except ValueError:
+        rotation = 0
+    if rotation not in (0, 90, 180, 270):
+        rotation = 0
+    return {"device": device, "resolution": resolution, "rotation": rotation}
+
+
 @router.get("/api/settings")
 def get_settings() -> dict[str, Any]:
     with runtime.lock:
         percent = runtime.state["speed_percent"]
         port = runtime.state["serial_port"]
         baud = runtime.state["serial_baud"]
-    camera_device = settings_repo.get("camera_device") or ""
-    camera_resolution = settings_repo.get("camera_resolution") or "640x480"
-    camera_rotation_raw = settings_repo.get("camera_rotation") or "0"
-    try:
-        camera_rotation = int(camera_rotation_raw)
-    except ValueError:
-        camera_rotation = 0
-    if camera_rotation not in (0, 90, 180, 270):
-        camera_rotation = 0
+    camera1 = _read_camera(1)
+    camera2 = _read_camera(2)
     return {
         "speed_percent": percent,
         "goal_speed": goal_speed_limit(percent),
         "serial_port": port,
         "serial_baud": baud,
-        "camera_device": camera_device,
-        "camera_resolution": camera_resolution,
-        "camera_rotation": camera_rotation,
+        "camera_device": camera1["device"],
+        "camera_resolution": camera1["resolution"],
+        "camera_rotation": camera1["rotation"],
+        "camera2_device": camera2["device"],
+        "camera2_resolution": camera2["resolution"],
+        "camera2_rotation": camera2["rotation"],
     }
 
 
@@ -66,16 +77,17 @@ def update_camera_settings(req: CameraSettingsRequest) -> dict[str, Any]:
     if req.rotation not in (0, 90, 180, 270):
         raise HTTPException(status_code=400, detail="旋转角度仅支持 0/90/180/270")
     try:
-        settings_repo.set("camera_device", req.device)
-        settings_repo.set("camera_resolution", req.resolution)
-        settings_repo.set("camera_rotation", str(req.rotation))
+        settings_repo.set(_camera_key(req.slot, "device"), req.device)
+        settings_repo.set(_camera_key(req.slot, "resolution"), req.resolution)
+        settings_repo.set(_camera_key(req.slot, "rotation"), str(req.rotation))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"保存相机配置失败: {exc}") from exc
     return {
         "ok": True,
-        "camera_device": req.device,
-        "camera_resolution": req.resolution,
-        "camera_rotation": req.rotation,
+        "slot": req.slot,
+        "device": req.device,
+        "resolution": req.resolution,
+        "rotation": req.rotation,
     }
 
 
@@ -137,68 +149,6 @@ def update_serial_settings(req: SerialSettingsRequest) -> dict[str, Any]:
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"保存串口配置失败: {exc}") from exc
     return {"ok": True, "serial_port": req.port, "serial_baud": req.baud}
-
-
-@router.get("/api/settings/heights")
-def get_height_settings() -> dict[str, Any]:
-    cruise_raw = settings_repo.get("cruise_height_z")
-    step_raw = settings_repo.get("step_size_mm")
-
-    cruise_z = float(cruise_raw) if cruise_raw is not None else 65.0
-    step_size = float(step_raw) if step_raw is not None else 20.0
-
-    ticks = runtime.get_servo_ticks()
-    current_xyz = kinematics.estimate_cartesian_position(ticks) if ticks else (0.0, 0.0, 0.0)
-
-    return {
-        "ok": True,
-        "cruise_height_z": cruise_z,
-        "step_size_mm": step_size,
-        "current_z": current_xyz[2],
-        "current_xyz": {"x": current_xyz[0], "y": current_xyz[1], "z": current_xyz[2]},
-    }
-
-
-@router.post("/api/settings/heights")
-def save_height_settings(req: HeightsSettingsRequest) -> dict[str, Any]:
-    settings_repo.set("cruise_height_z", str(req.cruise_height_z))
-    if req.grasp_height_z is not None:
-        settings_repo.set("grasp_height_z", str(req.grasp_height_z))
-    settings_repo.set("step_size_mm", str(req.step_size_mm))
-    res: dict[str, Any] = {
-        "ok": True,
-        "cruise_height_z": req.cruise_height_z,
-        "step_size_mm": req.step_size_mm,
-    }
-    if req.grasp_height_z is not None:
-        res["grasp_height_z"] = req.grasp_height_z
-    return res
-
-
-@router.post("/api/settings/heights/capture")
-def capture_height_setting(req: HeightCaptureRequest) -> dict[str, Any]:
-    ticks = runtime.get_servo_ticks()
-    if not ticks:
-        raise HTTPException(status_code=409, detail="未读取到舵机实时位置，无法捕获高度")
-
-    current_xyz = kinematics.estimate_cartesian_position(ticks)
-    curr_z = current_xyz[2]
-
-    if req.target == "cruise":
-        settings_repo.set("cruise_height_z", str(curr_z))
-    elif req.target == "grasp":
-        settings_repo.set("grasp_height_z", str(curr_z))
-
-    cruise_raw = settings_repo.get("cruise_height_z")
-    step_raw = settings_repo.get("step_size_mm")
-
-    return {
-        "ok": True,
-        "captured_target": req.target,
-        "captured_z": curr_z,
-        "cruise_height_z": float(cruise_raw) if cruise_raw is not None else 65.0,
-        "step_size_mm": float(step_raw) if step_raw is not None else 20.0,
-    }
 
 
 @router.get("/api/settings/vertical/samples")

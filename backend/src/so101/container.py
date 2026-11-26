@@ -46,5 +46,5 @@ def build_container() -> AppContainer:
             runtime.teach_mode,
             runtime.servos,
         ),
-        agent_service=AgentService(runtime.bus, runtime.ids, runtime.servos),
+        agent_service=AgentService(runtime.bus, runtime.ids, runtime.servos, teach_repo),
     )

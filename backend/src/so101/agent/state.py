@@ -12,7 +12,7 @@ class AgentRunState:
         self.lock = threading.RLock()
         self.running = False
         self.abort_event = threading.Event()
-        self.images: dict[str, dict[int, bytes]] = {}
+        self.images: dict[str, dict[int, dict[str, bytes]]] = {}
         self.data: dict[str, Any] = {
             "session_id": None,
             "running": False,
@@ -20,7 +20,6 @@ class AgentRunState:
             "instruction": "",
             "dry_run": False,
             "step_count": 0,
-            "max_steps": 15,
             "motion_s": 0.0,
             "max_motion_s": 45.0,
             "started_at": 0.0,
@@ -35,7 +34,6 @@ class AgentRunState:
         session_id: str,
         instruction: str,
         dry_run: bool,
-        max_steps: int,
         max_motion_s: float,
     ) -> None:
         self.abort_event.clear()
@@ -56,7 +54,6 @@ class AgentRunState:
                     "instruction": instruction,
                     "dry_run": dry_run,
                     "step_count": 0,
-                    "max_steps": max_steps,
                     "motion_s": 0.0,
                     "max_motion_s": max_motion_s,
                     "started_at": time.monotonic(),
@@ -67,10 +64,12 @@ class AgentRunState:
                 }
             )
 
-    def append_step(self, session_id: str, step_record: dict[str, Any], img_bytes: bytes | None = None) -> None:
+    def append_step(
+        self, session_id: str, step_record: dict[str, Any], images: dict[str, bytes] | None = None
+    ) -> None:
         idx = int(step_record["step"])
-        if img_bytes is not None:
-            self.images.setdefault(session_id, {})[idx] = img_bytes
+        if images:
+            self.images.setdefault(session_id, {})[idx] = dict(images)
         with self.lock:
             self.data["steps"].append(step_record)
             self.data["step_count"] = idx
@@ -92,8 +91,8 @@ class AgentRunState:
                 self.data["status"] = "aborted"
                 self.data["summary"] = "收到急停指令，已中断"
 
-    def image(self, session_id: str, step_idx: int) -> bytes | None:
-        return self.images.get(session_id, {}).get(step_idx)
+    def image(self, session_id: str, step_idx: int, camera: str = "primary") -> bytes | None:
+        return self.images.get(session_id, {}).get(step_idx, {}).get(camera)
 
 
 state = AgentRunState()
