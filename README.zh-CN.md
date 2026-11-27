@@ -1,31 +1,14 @@
-<div align="center">
+# SO-101 VLM 机械臂控制台
 
-# SO-101 Embodied AI Robotic Arm Console
+[English](./README.md) · [简体中文](./README.zh-CN.md)
 
-**SO-101 具身智能机械臂控制与多模态视觉闭环抓取系统**
+用自然语言给 SO-101 下达抓取任务，通过相机观察机械臂执行。你也可以在同一个网页控制台里手动示教、回放动作，或先在仿真中试跑。
 
-[![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![Vue 3](https://img.shields.io/badge/Frontend-Vue%203-4FC08D?style=flat-square&logo=vue.js&logoColor=white)](https://vuejs.org/)
-[![TypeScript](https://img.shields.io/badge/Language-TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Three.js](https://img.shields.io/badge/3D%20Sim-Three.js%20%2B%20URDF-000000?style=flat-square&logo=three.js&logoColor=white)](https://threejs.org/)
-[![GStreamer](https://img.shields.io/badge/Video-GStreamer-orange?style=flat-square)](https://gstreamer.freedesktop.org/)
-[![SQLite](https://img.shields.io/badge/Database-SQLite%20WAL-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://www.sqlite.org/)
+[![SO-101 的夹爪下探，夹住桌面上的网球并将它提起](./docs/media/so101-tennis-ball.webp)](./docs/media/so101-tennis-ball.mp4?raw=1)
 
-[English](./README.md) | **简体中文**
+**SO-101 真机抓取网球** · [完整视频（21 秒，MP4）](./docs/media/so101-tennis-ball.mp4?raw=1)
 
-[核心特性](#核心特性) | [硬件规格](#硬件规格与默认配置) | [快速开始](#快速开始) | [控制台模块](#控制台功能模块) | [项目结构](#项目结构) | [技术文档](#相关文档)
-
-</div>
-
----
-
-## 项目简介
-
-本项目是一套面向 **SO-101 六轴机械臂（5 自由度机械臂 + 1 夹爪）** 的全栈 Web 控制台与具身智能视觉闭环系统，基于 **FastAPI + pyserial + GStreamer + Vue 3 + TypeScript + Three.js** 构建。
-
-系统将 **低延迟总线舵机控制**、**手掰示教与动作回放**、**25Hz 3D URDF 数字孪生**、**无冲突相机共享推流** 与 **多模态大模型（VLM）自主视觉闭环抓取** 融为一体，所有配置、示教动作序列与智能体会话日志均持久化存储于本地 SQLite（WAL 模式）。
-
----
+[快速开始](#快速开始) · [硬件规格](#硬件规格与默认配置) · [控制台模块](#控制台功能模块) · [技术文档](#相关文档)
 
 ## 核心特性
 
@@ -64,18 +47,16 @@
 
 ## 快速开始
 
-### 1. 前端依赖安装与构建
+### 1. 安装依赖并构建前端
 
-项目内置本地 Node 工具链（`.toolchain/node-v24.22.3-linux-x64`），首次部署或修改前端代码后执行：
+在仓库根目录运行以下命令，需要 Python 3.12、Node.js 24 和 npm。Linux 上使用相机推流还需要 GStreamer（`gst-launch-1.0`）。
 
 ```bash
-export PATH="$(pwd)/.toolchain/node-v24.22.3-linux-x64/bin:$PATH"
-cd frontend
-npm install      # 仅首次安装依赖
-npm run build    # 运行 vue-tsc --noEmit 类型检查并打包至 frontend/dist
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -e ./backend
+npm --prefix frontend ci
+npm --prefix frontend run build
 ```
-
-> 仅执行 TypeScript 类型检查可运行：`npm run typecheck`
 
 ### 2. 生产模式启动 / 停止
 
@@ -113,7 +94,7 @@ npm run build    # 运行 vue-tsc --noEmit 类型检查并打包至 frontend/dis
 ## 项目结构
 
 ```text
-robot_ljh/
+SO-101-VLM/
 ├── backend/
 │   ├── database/
 │   │   └── teach.db          # 统一 SQLite 数据库（WAL 模式：动作序列、配置与智能体会话日志）

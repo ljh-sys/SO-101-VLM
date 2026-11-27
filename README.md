@@ -1,31 +1,14 @@
-<div align="center">
+# SO-101 VLM · Robotic Arm Console
 
-# SO-101 Embodied AI Robotic Arm Console
+[English](./README.md) · [简体中文](./README.zh-CN.md)
 
-**Web Control Console & Multimodal Visual Closed-Loop Grasping System for the SO-101 6-Axis Robotic Arm**
+Give the SO-101 a grasping task in natural language and follow the arm through its camera feed. The same web console lets you teach motions by hand, replay them on the arm, and try tasks in simulation.
 
-[![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![Vue 3](https://img.shields.io/badge/Frontend-Vue%203-4FC08D?style=flat-square&logo=vue.js&logoColor=white)](https://vuejs.org/)
-[![TypeScript](https://img.shields.io/badge/Language-TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Three.js](https://img.shields.io/badge/3D%20Sim-Three.js%20%2B%20URDF-000000?style=flat-square&logo=three.js&logoColor=white)](https://threejs.org/)
-[![GStreamer](https://img.shields.io/badge/Video-GStreamer-orange?style=flat-square)](https://gstreamer.freedesktop.org/)
-[![SQLite](https://img.shields.io/badge/Database-SQLite%20WAL-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://www.sqlite.org/)
+[![SO-101 lowering its gripper, grasping a tennis ball, and lifting it off the table](./docs/media/so101-tennis-ball.webp)](./docs/media/so101-tennis-ball.mp4?raw=1)
 
-**English** | [简体中文](./README.zh-CN.md)
+**Tennis ball grasp on the physical SO-101** · [Full video (21 s, MP4)](./docs/media/so101-tennis-ball.mp4?raw=1)
 
-[Features](#key-features) | [Tech Stack](#tech-stack) | [Hardware](#hardware--default-configuration) | [Quick Start](#quick-start) | [Web Console](#web-console-modules) | [Structure](#project-structure) | [Safety](#safety-guidelines)
-
-</div>
-
----
-
-## Overview
-
-This project is a full-stack web control console and embodied AI visual closed-loop grasping system for the **SO-101 6-axis robotic arm (5-DOF arm + 1 gripper)**, built with **FastAPI + pyserial + GStreamer + Vue 3 + TypeScript + Three.js**.
-
-It unifies **low-latency serial bus servo control**, **hand-guided teach & playback**, **25Hz 3D URDF digital twin visualization**, **conflict-free camera stream multiplexing**, and **autonomous Vision-Language Model (VLM) closed-loop grasping** into a single platform. All configurations, motion sequences, and agent session logs are persisted in a local SQLite database (WAL mode).
-
----
+[Quick start](#quick-start) · [Hardware](#hardware--default-configuration) · [Web console](#web-console-modules) · [Documentation](#documentation)
 
 ## Key Features
 
@@ -64,18 +47,16 @@ It unifies **low-latency serial bus servo control**, **hand-guided teach & playb
 
 ## Quick Start
 
-### 1. Frontend Dependencies & Build
+### 1. Install dependencies and build the frontend
 
-The repository includes a local Node toolchain (`.toolchain/node-v24.22.3-linux-x64`). Run the following on initial setup or after frontend changes:
+From the repository root, use Python 3.12 and Node.js 24 with npm. Camera streaming on Linux also requires GStreamer (`gst-launch-1.0`).
 
 ```bash
-export PATH="$(pwd)/.toolchain/node-v24.22.3-linux-x64/bin:$PATH"
-cd frontend
-npm install      # First-time dependency install
-npm run build    # Runs vue-tsc --noEmit typecheck and builds to frontend/dist
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -e ./backend
+npm --prefix frontend ci
+npm --prefix frontend run build
 ```
-
-> To run TypeScript type checking only: `npm run typecheck`
 
 ### 2. Production Mode (Start / Stop)
 
@@ -113,7 +94,7 @@ Open `http://localhost:5173` in your browser.
 ## Project Structure
 
 ```text
-robot_ljh/
+SO-101-VLM/
 ├── backend/
 │   ├── database/
 │   │   └── teach.db          # Unified SQLite database (WAL mode: sequences, settings, agent logs)
