@@ -1,162 +1,78 @@
-# SO-101 VLM · Robotic Arm Console
+<h1 align="center">SO-101 VLM</h1>
 
-[English](./README.md) · [简体中文](./README.zh-CN.md)
+<p align="center"><strong>A vision-language control console for the SO-101 robot arm</strong></p>
+<p align="center">
+  <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a><br>
+  <a href="#quick-start">Quick start</a> · <a href="#console-guide">Console guide</a> · <a href="#hardware">Hardware</a> · <a href="#documentation">Documentation</a>
+</p>
 
-Give the SO-101 a grasping task in natural language and follow the arm through its camera feed. The same web console lets you teach motions by hand, replay them on the arm, and try tasks in simulation.
+## A tennis ball grasp on the real arm
 
-[![SO-101 lowering its gripper, grasping a tennis ball, and lifting it off the table](./docs/media/so101-tennis-ball.webp)](./docs/media/so101-tennis-ball.mp4?raw=1)
+| Approach · 15.5 s | Close · 18.1 s | Lift · 21.0 s |
+|:---:|:---:|:---:|
+| ![The open gripper descends toward the tennis ball on the table](./docs/media/so101-approach.jpg) | ![The fingers close around opposite sides of the ball](./docs/media/so101-grasp.jpg) | ![The gripper holds the ball clear of the table](./docs/media/so101-lift.jpg) |
 
-**Tennis ball grasp on the physical SO-101** · [Full video (21 s, MP4)](./docs/media/so101-tennis-ball.mp4?raw=1)
+[Watch the full recording (21 s, MP4)](./docs/media/so101-tennis-ball.mp4?raw=1)
 
-[Quick start](#quick-start) · [Hardware](#hardware--default-configuration) · [Web console](#web-console-modules) · [Documentation](#documentation)
+<details>
+<summary>Play the grasp as a looping preview</summary>
 
-## Key Features
+![The SO-101 approaches, grips and lifts a tennis ball](./docs/media/so101-tennis-ball.webp)
 
-- **Low-Latency Serial Bus Control**: Communicates directly with Feetech STS3215 servos (`1 Mbps`) using `Sync Write` broadcasts and 8-byte block reads starting at `0x38`, backed by a high-frequency polling thread and WebSocket telemetry streaming.
-- **Hand-Guided Teach & Playback**: Supports full-axis torque release for manual kinesthetic teaching, pose recording, sequence saving/overwriting/reordering, and variable-speed playback.
-- **3D Digital Twin & Per-Axis Calibration**: Powered by Three.js and `urdf-loader` for 25Hz real-time 3D pose simulation, multi-angle camera presets, and 6-axis slider previews. Supports per-axis direction/zero-offset calibration for J1-J5 and gripper tick mapping (calibration affects 3D rendering only, without altering TCP forward kinematics or hardware commands).
-- **Conflict-Free CameraHub**: Uses `gst-launch-1.0` single-pipeline multiplexing so live MJPEG streaming and high-resolution frame snapshots never contend for the UVC device.
-- **Kinematics & Gravity Compensation**: Built-in SO-101 URDF forward kinematics (FK) and damped least-squares inverse kinematics (DLS-IK), featuring outer-loop gravity compensation and negative-Z desktop reaching (`Z in [-160, 260] mm`) for mobile-base mounts.
-- **Multimodal VLM Closed-Loop Agent**: Supports natural-language task execution, live camera + TCP monitoring, tool-calling closed-loop control, simulation dry-runs, and fixed safe homing.
+</details>
 
----
+## Quick start
 
-## Tech Stack
+The quickest way to try the console is the **MuJoCo ball-to-cup demo**. It runs locally with a simulated arm, ball and cup. You can run it before connecting hardware or configuring a vision-language model (VLM).
 
-| Layer | Technologies |
-|---|---|
-| **Backend** | Python 3.12 · FastAPI · Pydantic · SQLite (WAL) |
-| **Hardware & Video** | `pyserial` (Feetech STS3215) · GStreamer (`gst-launch-1.0`) |
-| **Frontend** | Vue 3 · TypeScript · Vite · Vue Router · Ant Design Vue |
-| **3D Visualization** | Three.js · `urdf-loader` |
-
----
-
-## Hardware & Default Configuration
-
-| Item | Specification / Default |
-|---|---|
-| **Robotic Arm** | SO-101 (desktop or mobile chassis mount), 6x Feetech STS3215 bus servos (ID `1-6`) |
-| **Serial Port** | `/dev/ttyACM0` or `/dev/ttyUSB*` (auto-detection and hot-reconnection supported) |
-| **Serial Protocol** | `1000000` baud, frame header `FF FF`, single 8-byte block read from `0x38` |
-| **Gripper Range** | `2850` ticks (100% open) to `1450` ticks (0% closed); object-held detection zone `[1535, 2730]` |
-| **Camera** | USB UVC camera (`/dev/video*`), captured and shared via GStreamer |
-| **Workspace Z-Range** | Cartesian `Z in [-160, 260] mm` (supports negative Z probing below chassis mount) |
-
----
-
-## Quick Start
-
-### 1. Install dependencies and build the frontend
-
-From the repository root, use Python 3.12 and Node.js 24 with npm. Camera streaming on Linux also requires GStreamer (`gst-launch-1.0`).
+**1. Install and build.** On Linux, use Python 3.12 and Node.js 24 with npm. The simulator uses EGL for offscreen rendering by default.
 
 ```bash
+git clone https://github.com/ljh-sys/SO-101-VLM.git
+cd SO-101-VLM
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -e ./backend
 npm --prefix frontend ci
 npm --prefix frontend run build
 ```
 
-### 2. Production Mode (Start / Stop)
+**2. Start the console.** Run this from the repository root. Use Ctrl+C in the same terminal to stop the server.
 
 ```bash
-./shell/start.sh   # Stops stale uvicorn processes, starts FastAPI (:8000) in background, writes PID to /tmp/robot_ljh.pid
-./shell/stop.sh    # Stops the background FastAPI service
+.venv/bin/python -m uvicorn so101.main:app --host 127.0.0.1 --port 8000
 ```
 
-- Backend log file: `/tmp/robot_ljh.log`
-- In production mode, FastAPI serves `frontend/dist` directly at `http://<HOST_IP>:8000`.
+**3. Try a grasp.** Open `http://127.0.0.1:8000/sim`, choose **运行抓球入杯** (run ball-to-cup), and watch the global and wrist views together. Select **随机球位重抓** to try a different starting position.
 
-### 3. Development Mode (HMR)
+<details>
+<summary>Background service and frontend development</summary>
 
-```bash
-./shell/start.sh           # Ensure backend is running on :8000
-./shell/start-frontend.sh  # Starts Vite dev server (:5173) with /api and /ws proxied to 127.0.0.1:8000
-```
+To run the built console in the background, use `./shell/start.sh`. Diagnostics go to `/tmp/robot_ljh.log` and the process ID is stored in `/tmp/robot_ljh.pid`. Use `./shell/stop.sh` to stop it.
 
-Open `http://localhost:5173` in your browser.
+For frontend changes, keep the backend running on port 8000 and run `npm --prefix frontend run dev` in a second terminal. Open `http://localhost:5173`. Vite forwards API and WebSocket requests to the backend.
 
----
+</details>
 
-## Web Console Modules
+## Console guide
 
-| Route | Page | Capabilities |
+| Task | Where | What to do |
 |---|---|---|
-| `/` | **Teach** | Real-time 6-axis pose read/write, full-axis torque release teaching, sequence save/overwrite/reorder, and speed-adjustable playback |
-| `/agent` | **Agent** | Live camera + TCP monitor, fixed safe homing, manual jog drawer, natural-language visual closed-loop control, and simulation dry-runs |
-| `/arm` | **Arm** | 25Hz real-time 3D pose simulation, multi-view presets, joint telemetry & gripper status, pose freeze with 6-axis slider preview, and per-axis 3D calibration |
-| `/camera` | **Camera** | UVC device discovery, resolution/rotation switching, low-latency MJPEG preview, and local snapshot export |
-| `/settings` | **Settings** | Serial port management, height calibration (safe home + vertical jog + live camera), and VLM model configuration |
+| Try the physics demo | Simulation · `/sim` | Follow the ball from above and from the wrist. Inspect the gripper opening and end-effector pose as the simulation runs. |
+| Give a task in natural language | Settings · `/settings` → Agent · `/agent` | Save the model, API endpoint and key. Enter a task, select **MuJoCo 仿真试跑** for a dry run, then follow the camera frames and tool calls. |
+| Teach and replay a motion | Teach · `/` | Release torque, guide the arm by hand, record a series of poses and replay them at an adjustable speed. |
+| Inspect the arm and camera | Arm · `/arm` and Camera · `/camera` | Compare the Three.js arm model with joint telemetry. Check the camera orientation and capture a reference frame. |
+| Calibrate a tabletop grasp | Hand–eye · `/calibration` → Grasp calibration · `/grasp-calib` | Pair image targets with measured tabletop coordinates, then tune the ball grasp height and offsets. |
 
----
+## Hardware
 
-## Project Structure
+The SO-101 has five positioning joints and one actuated gripper. The backend drives six Feetech STS3215 servos over a 1 Mbps serial bus. For live vision on Linux, connect a UVC camera and install GStreamer with `gst-launch-1.0`.
 
-```text
-SO-101-VLM/
-├── backend/
-│   ├── database/
-│   │   └── teach.db          # Unified SQLite database (WAL mode: sequences, settings, agent logs)
-│   ├── src/
-│   │   └── so101/
-│   │       ├── api/              # App factory, routers, request schemas, error mapping
-│   │       ├── services/         # Use cases: teach playback, agent lifecycle, preset motion
-│   │       ├── domain/           # Pure constants, value objects, calibration math
-│   │       ├── repositories/     # SQLite connection, migrations, and repositories
-│   │       ├── integrations/     # OpenAI-compatible chat completion client
-│   │       ├── hardware/         # Feetech serial driver, runtime polling, CameraHub
-│   │       ├── kinematics/       # Transforms, forward/inverse kinematics, gripper mapping
-│   │       ├── motion/           # Closed-loop trajectories, gripper control, presets, commands
-│   │       ├── agent/            # VLM prompts, tool schemas, dry-run arm, worker, done verifier
-│   │       ├── core/             # AppError hierarchy and cross-cutting guards
-│   │       ├── container.py      # Composition root wiring singletons and services
-│   │       ├── config.py         # Deployment paths, defaults, legacy settings.json migration
-│   │       ├── main.py           # ASGI entrypoint
-│   │       └── __main__.py       # python -m so101
-│   ├── tests/
-│   │   ├── unit/             # Pure kinematics, protocol, and verifier regression tests
-│   │   └── integration/      # API contract tests
-│   └── pyproject.toml        # Dependency declaration, ruff, mypy, and pytest configuration
-├── frontend/
-│   ├── public/robot/         # SO-101 URDF model and STL assets
-│   ├── src/
-│   │   ├── components/       # AppHeader.vue, RobotLogo.vue, RobotViewer.vue
-│   │   ├── composables/      # useLog.ts
-│   │   ├── views/            # TeachView.vue, AgentView.vue, ArmView.vue, CameraView.vue, SettingsView.vue
-│   │   ├── api.ts            # REST API client and error handling
-│   │   ├── armCalibration.ts # Per-axis 3D display calibration model and tick mapping
-│   │   ├── joints.ts         # Joint 1-6 labels and center tick definitions
-│   │   ├── router.ts         # Vue Router configuration
-│   │   ├── servoError.ts     # Hardware servo alarm bit decoder
-│   │   ├── styles.css        # Global CSS variables
-│   │   └── types.ts          # Shared TypeScript interfaces
-│   └── dist/                 # Production build output
-├── docs/
-│   ├── 系统架构与核心技术文档.md
-│   └── 产品设计与接口文档.md
-├── shell/
-│   ├── start.sh              # Start backend service
-│   ├── start-frontend.sh     # Start Vite dev server
-│   └── stop.sh               # Stop backend service
-├── .toolchain/               # Local Node v24.22.3 toolchain
-└── .venv/                    # Python 3.12 virtual environment
-```
-
----
-
-## Safety Guidelines
-
-1. **Anti-Snapback Protection**: Before re-enabling torque after teach mode, the system reads each servo's live position and writes it to the goal register to prevent sudden snapback to stale targets.
-2. **Teach-Bound Safe Homing**: Safe Home uses the initial pose saved on the Teach page (`home` action). If the end-effector `Z < 35 mm`, the arm first lifts vertically to a safe clearance (`>= 55 mm`) before moving, preventing sweeping collisions. Falls back to the built-in safe pose when the `home` action is missing.
-3. **Stall Protection & Emergency Stop**: Motion trajectories clamp lookahead to `LEAD_TICKS = 240` and halt with `blocked` status when load `>= 620` or displacement stalls. Click the red **Emergency Stop** button in the console at any time to freeze motion immediately.
-4. **Hardware Fault Recovery**: If a servo triggers overload or overheat protection (API returns `502`/`409`), clear the physical obstruction first, then use single-servo **Recover** or power-cycle the bus.
-
----
+For a first physical run, select the serial port in **Settings**, inspect the feed in **Camera**, and record a clear home pose in **Teach**. Start at low playback speed with the workspace clear. The console provides an emergency stop during motion.
 
 ## Documentation
 
-| Document | Description |
-|---|---|
-| [System Architecture & Core Tech (zh-CN)](./docs/系统架构与核心技术文档.md) | FK / DLS-IK kinematics, outer-loop gravity compensation, zero-latency serial reads, CameraHub, and VLM tool loop |
-| [Product Design & API Reference (zh-CN)](./docs/产品设计与接口文档.md) | Frontend module workflows, SQLite schema, and full REST / WebSocket API specification |
+The Vue 3 and TypeScript frontend talks to FastAPI over REST and WebSocket. Three.js displays joint poses, MuJoCo runs the physics scene, and SQLite stores taught motions, settings and agent sessions in `backend/database/teach.db`.
+
+- [System architecture (Chinese)](./docs/系统架构与核心技术文档.md) covers kinematics, servo control, camera streaming and the VLM tool loop.
+- [Product and API reference (Chinese)](./docs/产品设计与接口文档.md) describes the console workflows, data model and API endpoints.
+- [Project license](./LICENSE) is MulanPSL-2.0. The bundled MuJoCo arm model has its own [source and license notes](./backend/src/so101/assets/so101/README.md).
