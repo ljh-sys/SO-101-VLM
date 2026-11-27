@@ -1,4 +1,4 @@
-"""提供给模型的工具定义。"""
+"""提供给纯 VLM 的通用视觉抓取工具定义。"""
 from __future__ import annotations
 
 from typing import Any
@@ -7,58 +7,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "move_to",
-            "description": (
-                "Move the fingertip center point to an absolute pose (x_mm, y_mm, z_mm) in the robot base frame. "
-                "+X is forward away from the arm base; +Y is the arm's own LEFT (-Y is arm's RIGHT); +Z is UP in base frame "
-                "(can be negative below chassis deck; follow the fixed safety height in prompt and visually judge target descent/lift depth). "
-                "5th axis wrist_roll defaults to 0 deg and supports roll_deg (e.g. -90 for lateral jaw grasp). Use pitch_deg=90 to point straight down. Returns achieved pose, unreachable, and blocked flags."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "x_mm": {"type": "number", "description": "Forward distance from base in mm (90..325)."},
-                    "y_mm": {"type": "number", "description": "Lateral offset in mm (+Y is arm's LEFT, -Y is arm's RIGHT; -240..240)."},
-                    "z_mm": {"type": "number", "description": "Height Z in robot base frame in mm (-160..260). Can be negative when arm sits on a chassis above tabletop."},
-                    "pitch_deg": {"type": "number", "description": "Finger pitch below horizontal (90 = straight down, 45 = forward-down)."},
-                    "roll_deg": {"type": "number", "description": "Optional 5th axis wrist_roll angle in degrees (default 0; use -90 or 90 for lateral grasp)."},
-                    "why": {"type": "string", "description": "Brief reasoning for this move."},
-                },
-                "required": ["x_mm", "y_mm", "z_mm", "why"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "move_relative",
-            "description": (
-                "Move the fingertip straight along one Cartesian direction by distance_mm while preserving wrist pitch. "
-                "Ideal for visual servoing alignment and controlled descent/lift."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "direction": {
-                        "type": "string",
-                        "enum": ["forward", "backward", "left", "right", "up", "down"],
-                        "description": "forward(+X), backward(-X), left(+Y arm's left), right(-Y arm's right), up(+Z), down(-Z).",
-                    },
-                    "distance_mm": {"type": "number", "description": "Step distance in mm (5..120). Use larger steps when far, 10..20mm when fine-aligning."},
-                    "why": {"type": "string", "description": "Brief reasoning for this step."},
-                },
-                "required": ["direction", "distance_mm", "why"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "scan_tabletop",
             "description": (
-                "Move the arm to the calibrated high scan pose, capture a fresh wrist-camera frame, "
-                "and run hand-eye calibrated tabletop object detection to return exact robot base coordinates (x_mm, y_mm) "
-                "for the tennis ball and paper cup. Call this first whenever coordinates are missing or after a missed grasp."
+                "Move the arm to the calibrated high scan pose to get a clear full-tabletop view with the 0..1000 coordinate grid. "
+                "Always call this first (or after a missed grasp) before reading pixel coordinates (u, v) for hover_pixel / pick_pixel / place_pixel."
             ),
             "parameters": {
                 "type": "object",
@@ -72,18 +24,200 @@ AGENT_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "pick_xy",
+            "name": "hover_pixel",
             "description": (
-                "Execute a complete calibrated single-object pick-and-lift sequence at robot base coordinates (x_mm, y_mm): "
-                "open gripper -> hover above target (with calibrated parallax offset & hover pixel servoing) -> descend -> grasp -> lift. "
-                "Prefer this single tool whenever the user asks to pick/lift a ball without a cup destination."
+                "RECOMMENDED FIRST STEP FOR ACCURATE GRASPING OF ANY OBJECT: "
+                "Convert the object's center normalized coordinates (u, v) in [0..1000] from the calibrated scan-pose image into exact robot base (x, y). "
+                "The backend AUTOMATICALLY compensates for SO-101's single-moving-jaw asymmetric gripper using object_width_mm (shifting the fixed jaw back by W/2+4mm so the open jaws bracket the object dead-center!). "
+                "Just report the object's true geometric center (u, v) and its grasp width object_width_mm."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "pick_x_mm": {"type": "number", "description": "Target object X in robot base frame (mm)."},
-                    "pick_y_mm": {"type": "number", "description": "Target object Y in robot base frame (mm)."},
-                    "roll_deg": {"type": "number", "description": "Optional 5th axis wrist_roll deg (omit to use calibrated grasp_roll_deg)."},
+                    "u": {"type": "number", "description": "Horizontal coordinate in [0..1000] of the object's TRUE center from the scan-pose grid image."},
+                    "v": {"type": "number", "description": "Vertical coordinate in [0..1000] of the object's TRUE center from the scan-pose grid image."},
+                    "object_width_mm": {
+                        "type": "number",
+                        "description": "Estimated grasp width of the object between the two jaws in mm (e.g. pen/thin rod=10..14, AA battery/eraser=15..22, small block=28..38, tennis ball=63). Used for automatic SO-101 single-moving-jaw centering.",
+                    },
+                    "height_above_table_mm": {"type": "number", "description": "Hover clearance above tabletop in mm (default 95; use 110..130 for tall objects)."},
+                    "roll_deg": {"type": "number", "description": "5th axis wrist_roll angle in degrees (default -90; choose angle so jaws open perpendicular to an elongated object's long axis)."},
+                    "why": {"type": "string", "description": "Brief reasoning."},
+                },
+                "required": ["u", "v", "why"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "descend_and_pick",
+            "description": (
+                "Keep the current hover (x, y) exact, ensure gripper is open, descend straight down to grasp the object at its estimated height above the calibrated tabletop, "
+                "close the gripper with calibrated holding detection, and lift vertically. "
+                "Call this right after hover_pixel (and optional move_relative fine alignment) once the object sits cleanly centered between the jaws."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "object_height_mm": {
+                        "type": "number",
+                        "description": "Estimated total height of the target object in mm (e.g. flat battery/eraser/pen=12..18, small block=25..35, tennis ball=63). Controls safe grasp depth.",
+                    },
+                    "roll_deg": {
+                        "type": "number",
+                        "description": "Optional override for 5th axis wrist_roll deg (omit to keep current wrist roll).",
+                    },
+                    "why": {"type": "string", "description": "Brief reasoning."},
+                },
+                "required": ["object_height_mm", "why"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pick_pixel",
+            "description": (
+                "One-shot pick for any flat/clear object at normalized scan-pose center coordinates (u, v) in [0..1000] "
+                "(automatically compensates SO-101 single-moving-jaw asymmetry using object_width_mm). "
+                "For tall, rolling, or small/precise objects, prefer the 2-stage hover_pixel -> descend_and_pick workflow."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "u": {"type": "number", "description": "Horizontal coordinate in [0..1000] of object center from the scan-pose grid image."},
+                    "v": {"type": "number", "description": "Vertical coordinate in [0..1000] of object center from the scan-pose grid image."},
+                    "object_height_mm": {"type": "number", "description": "Estimated object height in mm (e.g. battery=15, block=30, ball=63)."},
+                    "object_width_mm": {"type": "number", "description": "Estimated grasp width between jaws in mm (e.g. pen=12, battery=18, block=30, ball=63)."},
+                    "roll_deg": {"type": "number", "description": "5th axis wrist_roll deg (default -90)."},
+                    "why": {"type": "string", "description": "Brief reasoning."},
+                },
+                "required": ["u", "v", "why"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "place_pixel",
+            "description": (
+                "Place/drop the currently held object onto a specific destination (table spot, cup, box, plate) given its normalized coordinates (u, v) in [0..1000] "
+                "remembered from the scan-pose image: lift safely -> transit above destination -> lower to place_height_mm above tabletop -> open gripper -> retreat up."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "u": {"type": "number", "description": "Destination horizontal coordinate in [0..1000] from the scan-pose grid image."},
+                    "v": {"type": "number", "description": "Destination vertical coordinate in [0..1000] from the scan-pose grid image."},
+                    "place_height_mm": {
+                        "type": "number",
+                        "description": "Release height above tabletop in mm (use 20..35 for flat tabletop placement; use container_height + 20 such as 110 for dropping into a cup/box).",
+                    },
+                    "why": {"type": "string", "description": "Brief reasoning."},
+                },
+                "required": ["u", "v", "why"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "place_here",
+            "description": (
+                "GENTLY place the currently held object straight down onto the tabletop directly below the gripper: "
+                "keeps gripper CLOSED while smoothly lowering vertically until the object rests on the tabletop (local_table_z + place_height_mm), "
+                "THEN opens the gripper gently, THEN lifts straight up clear of the object. "
+                "ALWAYS use this instead of open_gripper when asked to gently put down / place a held object onto the table!"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "place_height_mm": {
+                        "type": "number",
+                        "description": "Fingertip release height above calibrated tabletop in mm (use ~30..35 for a 63mm ball so its bottom touches the table; ~12..20 for flat/small objects like batteries or blocks).",
+                    },
+                    "why": {"type": "string", "description": "Brief reasoning."},
+                },
+                "required": ["why"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "go_home",
+            "description": (
+                "Safely lift if low and smoothly return the arm to its saved initial/home pose (示教初始位置). "
+                "Call this whenever the user asks to return to the initial/home position after placing or finishing an action."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "why": {"type": "string", "description": "Brief reason."},
+                },
+                "required": ["why"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "move_relative",
+            "description": (
+                "Move the fingertip straight along one Cartesian direction by distance_mm while preserving wrist pitch and roll. "
+                "Ideal for fine visual alignment while hovering directly above an object (typical step 8..25mm)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "direction": {
+                        "type": "string",
+                        "enum": ["forward", "backward", "left", "right", "up", "down"],
+                        "description": "forward(+X), backward(-X), left(+Y arm's left), right(-Y arm's right), up(+Z), down(-Z).",
+                    },
+                    "distance_mm": {"type": "number", "description": "Step distance in mm (5..120). Use 8..20mm when fine-aligning overhead."},
+                    "why": {"type": "string", "description": "Brief reasoning."},
+                },
+                "required": ["direction", "distance_mm", "why"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "move_to",
+            "description": (
+                "Move the fingertip center point to an absolute pose (x_mm, y_mm, z_mm) in the robot base frame. "
+                "+X is forward; +Y is arm's LEFT (-Y is RIGHT); +Z is UP."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x_mm": {"type": "number", "description": "Forward distance from base in mm (90..325)."},
+                    "y_mm": {"type": "number", "description": "Lateral offset in mm (-240..240)."},
+                    "z_mm": {"type": "number", "description": "Height Z in robot base frame in mm (-160..260)."},
+                    "pitch_deg": {"type": "number", "description": "Finger pitch below horizontal (90 = straight down)."},
+                    "roll_deg": {"type": "number", "description": "Optional 5th axis wrist_roll deg (default keeps current roll or 0)."},
+                    "why": {"type": "string", "description": "Brief reasoning."},
+                },
+                "required": ["x_mm", "y_mm", "z_mm", "why"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pick_xy",
+            "description": "Pick an object at explicit robot base center coordinates (pick_x_mm, pick_y_mm) in mm (auto single-jaw compensation).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pick_x_mm": {"type": "number", "description": "Target center X in robot base frame (mm)."},
+                    "pick_y_mm": {"type": "number", "description": "Target center Y in robot base frame (mm)."},
+                    "object_height_mm": {"type": "number", "description": "Estimated object height in mm (default 25)."},
+                    "object_width_mm": {"type": "number", "description": "Estimated grasp width in mm (default 25)."},
+                    "roll_deg": {"type": "number", "description": "5th axis wrist_roll deg (default -90)."},
                     "why": {"type": "string", "description": "Brief reasoning."},
                 },
                 "required": ["pick_x_mm", "pick_y_mm", "why"],
@@ -94,21 +228,18 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "pick_and_place_xy",
-            "description": (
-                "Execute a complete calibrated pick-and-place sequence in robot base coordinates (mm): "
-                "open gripper -> hover above pick -> descend -> grasp with holding check -> lift over cup -> "
-                "transit to place -> lower -> release -> retreat -> return to scan pose. "
-                "Prefer this single tool whenever calibrated target (x_mm, y_mm) coordinates are provided."
-            ),
+            "description": "Execute a full pick-and-place sequence using explicit robot base center coordinates (mm) with auto single-jaw compensation.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "pick_x_mm": {"type": "number", "description": "Target object X in robot base frame (mm)."},
-                    "pick_y_mm": {"type": "number", "description": "Target object Y in robot base frame (mm)."},
-                    "place_x_mm": {"type": "number", "description": "Destination cup/container X in robot base frame (mm)."},
-                    "place_y_mm": {"type": "number", "description": "Destination cup/container Y in robot base frame (mm)."},
-                    "place_z_mm": {"type": "number", "description": "Optional release Z height above base (mm); omit to default to surface_z + 115mm for 9.2cm cup."},
-                    "roll_deg": {"type": "number", "description": "Optional 5th axis wrist_roll deg (default -90 for lateral grasp)."},
+                    "pick_x_mm": {"type": "number", "description": "Target X in robot base frame (mm)."},
+                    "pick_y_mm": {"type": "number", "description": "Target Y in robot base frame (mm)."},
+                    "place_x_mm": {"type": "number", "description": "Destination X in robot base frame (mm)."},
+                    "place_y_mm": {"type": "number", "description": "Destination Y in robot base frame (mm)."},
+                    "object_height_mm": {"type": "number", "description": "Estimated picked object height in mm (default 25)."},
+                    "object_width_mm": {"type": "number", "description": "Estimated grasp width in mm (default 25)."},
+                    "place_height_mm": {"type": "number", "description": "Release height above tabletop in mm (default 35; ~110 for cups)."},
+                    "roll_deg": {"type": "number", "description": "5th axis wrist_roll deg (default -90)."},
                     "why": {"type": "string", "description": "Brief reasoning."},
                 },
                 "required": ["pick_x_mm", "pick_y_mm", "place_x_mm", "place_y_mm", "why"],
@@ -119,7 +250,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "open_gripper",
-            "description": "Open the gripper jaws fully (100% open). Always open before descending onto an object.",
+            "description": "Open the gripper jaws fully (100% open).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -134,8 +265,8 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "close_gripper",
             "description": (
-                "Close the gripper jaws to grasp an object and wait for physical contact/settle. "
-                "Returns holding=true if jaws clamped onto an object (stopped > 10% open), or holding=false if jaws closed on empty air!"
+                "Close the gripper jaws to grasp an object and check calibrated holding state. "
+                "Returns holding=true if an object is firmly clamped, or holding=false if empty."
             ),
             "parameters": {
                 "type": "object",
@@ -150,18 +281,16 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "move_joints",
-            "description": (
-                "Directly command individual joint angles (degrees) or gripper_pct (0..100). Omitted joints stay unchanged. "
-                "Useful when IK reaches edge limits or swinging shoulder_pan. Use move_to(roll_deg=-90) or pick_and_place_xy(roll_deg=-90) when lateral 5th-axis wrist roll is needed."
-            ),
+            "description": "Directly command individual joint angles (degrees) or gripper_pct (0..100). Omitted joints stay unchanged.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "shoulder_pan": {"type": "number", "description": "Base pan deg [-105..105] (- is arm left +Y, + is arm right -Y)."},
+                    "shoulder_pan": {"type": "number", "description": "Base pan deg [-105..105]."},
                     "shoulder_lift": {"type": "number", "description": "Shoulder pitch deg [-95..88]."},
                     "elbow_flex": {"type": "number", "description": "Elbow flex deg [-92..95]."},
                     "wrist_flex": {"type": "number", "description": "Wrist pitch deg [-98..102]."},
-                    "gripper_pct": {"type": "number", "description": "Optional jaw opening 0 (closed) .. 100 (open)."},
+                    "wrist_roll": {"type": "number", "description": "Wrist roll deg [-150..150]."},
+                    "gripper_pct": {"type": "number", "description": "Optional jaw opening 0..100."},
                     "why": {"type": "string", "description": "Brief reason."},
                 },
                 "required": ["why"],
@@ -172,9 +301,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "park_out_of_view",
-            "description": (
-                "Lift slightly if low and swing the arm aside out of the camera center view so you can inspect the tabletop clearly without arm occlusion."
-            ),
+            "description": "Swing the arm aside to clear the tabletop view.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -188,7 +315,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "done",
-            "description": "Finish the task once visually verified (e.g. object picked up cleanly or placed at target), or stop if impossible.",
+            "description": "Finish the task once visually verified (e.g. object picked up cleanly or placed at destination), or stop if impossible.",
             "parameters": {
                 "type": "object",
                 "properties": {

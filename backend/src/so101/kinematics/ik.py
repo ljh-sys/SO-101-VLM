@@ -13,7 +13,7 @@ from so101.domain.servo import (
     Z_FLOOR_MM,
     Z_MAX_MM,
 )
-from so101.kinematics.fk import fk_deg, joint_deg_to_tick, joint_tick_to_deg
+from so101.kinematics.fk import fk_deg, jaw_opening_dir_world, joint_deg_to_tick, joint_tick_to_deg
 from so101.kinematics.gripper import gripper_pct_to_tick
 
 
@@ -156,20 +156,81 @@ def solve_ik_flexible_pitch(
     roll_deg: float = 0.0,
     seed_ticks: dict[int, int] | None = None,
 ) -> tuple[dict[int, int] | None, float, str]:
-    """优先用给定俯仰角，必要时放宽。"""
-    candidates = [preferred_pitch_deg]
-    for fallback in (82.0, 72.0, 62.0, 50.0, 38.0, 28.0):
-        if fallback < preferred_pitch_deg - 4.0:
+    """优先用给定俯仰角；若靠近关节限位（wrist_flex 逼近 102° 导致堵转/超调）或误差 > 2.5mm，自动小步放宽俯仰角择优。"""
+    candidates = [float(preferred_pitch_deg)]
+    for fallback in (86.0, 82.0, 78.0, 74.0, 70.0, 62.0, 52.0, 42.0, 32.0):
+        if fallback < preferred_pitch_deg - 2.0:
             candidates.append(fallback)
-    last_msg = ""
+    best_score = float("inf")
+    best_sol: dict[int, int] | None = None
+    best_err = float("inf")
+    best_msg = ""
     for p in candidates:
         sol, err, msg = solve_ik(
             target_x_mm, target_y_mm, target_z_mm, pitch_deg=p, roll_deg=roll_deg, seed_ticks=seed_ticks
         )
         if sol is not None:
-            return sol, err, msg
-        last_msg = msg
-    return None, 999.0, last_msg
+            wf_abs = abs(joint_tick_to_deg(4, sol[4]))
+            # 位置精确且 4 号腕俯仰留足限位余量（远离 102° 硬限位），直接采用
+            if err <= 2.5 and wf_abs <= 96.5:
+                return sol, err, msg
+            limit_pen = max(0.0, wf_abs - 96.5) * 1.2
+            score = err + limit_pen + abs(preferred_pitch_deg - p) * 0.05
+            if score < best_score:
+                best_score = score
+                best_sol, best_err, best_msg = sol, err, msg
+        elif not best_msg:
+            best_msg = msg
+    if best_sol is not None:
+        return best_sol, best_err, best_msg
+    return None, 999.0, best_msg
+
+
+def compensate_single_jaw_xy(
+    target_x_mm: float,
+    target_y_mm: float,
+    target_z_mm: float,
+    *,
+    object_width_mm: float,
+    pitch_deg: float = 90.0,
+    roll_deg: float = -90.0,
+    seed_ticks: dict[int, int] | None = None,
+    clearance_mm: float = 4.0,
+) -> tuple[float, float, tuple[float, float]]:
+    """SO-101 单动爪非对称张合中心补偿：将物体中心 (target_x, target_y) 换算为定爪尖应到达的目标 (cmd_x, cmd_y)。
+
+    由于闭爪标定点位于定爪尖，而张爪时仅动爪沿 +e_x 方向摆开，定爪需向 -e_x 方向退让 (W/2 + clearance)，
+    使两爪张开后精准将物体包在正中，避免定爪直接压顶撞歪/碰滚物体。
+    """
+    w = max(0.0, min(90.0, float(object_width_mm)))
+    if w <= 1.0:
+        return round(float(target_x_mm), 1), round(float(target_y_mm), 1), (0.0, 0.0)
+
+    shift_dist = max(0.0, min(35.0, w * 0.5 + max(0.0, float(clearance_mm))))
+    ref_sol, _, _ = solve_ik_flexible_pitch(
+        target_x_mm, target_y_mm, target_z_mm,
+        preferred_pitch_deg=pitch_deg,
+        roll_deg=roll_deg,
+        seed_ticks=seed_ticks,
+    )
+    if ref_sol is not None:
+        ex, ey, _ = jaw_opening_dir_world(ref_sol)
+    else:
+        # 无法求参考逆解时用 J1 + J5 几何近似（向下俯仰时 +e_x 在水平面旋转角为 q1 + q5）
+        q1_rad = -math.atan2(target_y_mm, max(10.0, target_x_mm))
+        ang = -q1_rad + math.radians(roll_deg)
+        ex, ey = math.cos(ang), math.sin(ang)
+
+    hnorm = math.hypot(ex, ey)
+    if hnorm < 1e-6:
+        return round(float(target_x_mm), 1), round(float(target_y_mm), 1), (0.0, 0.0)
+
+    hx, hy = ex / hnorm, ey / hnorm
+    shift_x = round(-hx * shift_dist, 1)
+    shift_y = round(-hy * shift_dist, 1)
+    cmd_x = round(max(X_MIN_MM, min(X_MAX_MM, float(target_x_mm) + shift_x)), 1)
+    cmd_y = round(max(Y_MIN_MM, min(Y_MAX_MM, float(target_y_mm) + shift_y)), 1)
+    return cmd_x, cmd_y, (shift_x, shift_y)
 
 
 def solve_vertical_descent_ik(

@@ -9,13 +9,13 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from so101 import config
-from so101.api.routers import agent, calibration, camera, grasp_calib, servo, settings, sim, teach
+from so101.api.routers import agent, calibration, camera, servo, settings, sim, teach
 from so101.container import build_container
 from so101.core.errors import AppError
 from so101.hardware.mujoco_sim import mujoco_sim
 from so101.hardware.runtime import runtime
 
-SPA_ROUTES = ("/", "/teach", "/settings", "/camera", "/agent", "/arm", "/sim", "/calibration", "/grasp-calib")
+SPA_ROUTES = ("/", "/teach", "/settings", "/camera", "/agent", "/arm", "/sim", "/calibration")
 
 
 def _prewarm_background(cancel_event: Any) -> None:
@@ -96,7 +96,6 @@ def create_app() -> FastAPI:
     app.include_router(camera.router)
     app.include_router(sim.router)
     app.include_router(calibration.router)
-    app.include_router(grasp_calib.router)
     app.include_router(teach.create_router(container.teach_service))
     app.include_router(agent.create_router(container.agent_service))
 

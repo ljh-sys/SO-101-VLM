@@ -551,10 +551,10 @@ def record_end_effector_gripper(req: EndEffectorRecordGripperRequest) -> dict[st
             margin = max(45, min(int(gap * 0.45), 140))
             if open_t >= close_t:
                 calib["hold_min_tick"] = min(int(g_tick) - 15, close_t + margin)
-                calib["hold_max_tick"] = max(calib["hold_min_tick"] + 40, open_t - 100)
+                calib["hold_max_tick"] = max(calib["hold_min_tick"] + 40, open_t - max(220, int(abs(open_t - close_t) * 0.28)))
             else:
                 calib["hold_max_tick"] = max(int(g_tick) + 15, close_t - margin)
-                calib["hold_min_tick"] = min(calib["hold_max_tick"] - 40, open_t + 100)
+                calib["hold_min_tick"] = min(calib["hold_max_tick"] - 40, open_t + max(220, int(abs(open_t - close_t) * 0.28)))
 
         if req.kind in ("open", "close"):
             open_t = int(calib["open_tick"])
@@ -562,7 +562,8 @@ def record_end_effector_gripper(req: EndEffectorRecordGripperRequest) -> dict[st
             span = abs(open_t - close_t)
             if span >= 80:
                 margin_close = max(55, min(90, int(span * 0.06)))
-                margin_open = max(80, min(140, int(span * 0.09)))
+                # 张开端留出约 28% 余量，避免 6 号舵机张爪微欠程（如 2880 tick）落入持物区间造成误判
+                margin_open = max(220, int(span * 0.28))
                 if open_t >= close_t:
                     calib["hold_min_tick"] = min(open_t - 30, close_t + margin_close)
                     calib["hold_max_tick"] = max(calib["hold_min_tick"] + 30, open_t - margin_open)

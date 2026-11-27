@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 _PICK_PATTERN = re.compile(r"抓|拿|夹|拾取|pick|grab|grasp", re.IGNORECASE)
-_PLACE_PATTERN = re.compile(r"放|入杯|进杯|丢|置|place|drop|put|into", re.IGNORECASE)
+_PLACE_PATTERN = re.compile(r"放|入杯|进杯|丢|置|盘|盒|碗|place|drop|put|into", re.IGNORECASE)
 _LIFT_CLEARANCE_MM = 20.0
 
 
@@ -46,11 +46,13 @@ def verify_done(
         return DoneCheck(True, "模型主动声明任务失败", evidence)
     if aborted:
         return DoneCheck(False, "最近一次运动被急停中断，不能声明成功", evidence)
+    # 若已真实抓起并完成放置闭环，即使此前某次移动有轻微载荷告警也直接放行，避免模型死循环不结束
+    if placed_ok and ever_held and not last_holding:
+        return DoneCheck(True, "通过标定抓放闭环校验", evidence)
     if blocked:
         return DoneCheck(False, "最近一次运动受阻（blocked=true），请先抬高并重新定位", evidence)
-    # 若已通过标定 pick_and_place_xy 成功完成抓放闭环，直接放行
-    if placed_ok:
-        return DoneCheck(True, "通过标定抓放闭环校验", evidence)
+    if is_place_task and not placed_ok:
+        return DoneCheck(False, "任务要求放置到目标位置，但尚未完成放置动作（placed_ok=false）", evidence)
     if close_commanded and not last_holding:
         return DoneCheck(False, "闭爪后未检测到夹持物体（holding=false），请重新对准并闭爪", evidence)
     if _PICK_PATTERN.search(instruction) and not ever_held:

@@ -43,8 +43,10 @@ def execute_gripper(
     hist: list[int] = []
     last_pos = start_pos
     last_load = 0
+    aborted = False
     while time.monotonic() - t0 < timeout_s:
         if abort_fn is not None and abort_fn():
+            aborted = True
             break
         try:
             r = bus.read_status(6)
@@ -62,9 +64,9 @@ def execute_gripper(
             break
         time.sleep(0.05)
 
-    # 夹住物体时略微减小目标压紧量，避免堵转过热
+    # 夹住物体时略微减小目标压紧量，避免堵转过热（急停中断时不判定为持物）
     holding = False
-    if not open_gripper:
+    if not open_gripper and not aborted:
         holding = is_gripper_holding(last_pos)
         if holding:
             relief = gripper_relief_ticks()
@@ -79,6 +81,7 @@ def execute_gripper(
 
     return {
         "open": open_gripper,
+        "aborted": aborted,
         "gripper_tick": last_pos,
         "gripper_pct": gripper_tick_to_pct(last_pos),
         "holding": holding,

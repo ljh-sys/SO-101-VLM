@@ -4,9 +4,9 @@ from __future__ import annotations
 from typing import Callable
 
 from so101.domain.pose import MotionResult
-from so101.domain.servo import GRIPPER_OPEN
 from so101.hardware.servo_bus import ServoBus
 from so101.kinematics.fk import fk_ticks
+from so101.kinematics.gripper import gripper_open_tick
 from so101.kinematics.ik import solve_ik_flexible_pitch
 from so101.motion.trajectory import execute_safe_trajectory
 
@@ -34,13 +34,13 @@ def safe_move_to_preset(
     if pose["z_mm"] < 35.0:
         lift_z = min(95.0, max(55.0, pose["z_mm"] + 65.0))
         sol_up, _, _ = solve_ik_flexible_pitch(
-            pose["x_mm"], pose["y_mm"], lift_z, preferred_pitch_deg=85.0, roll_deg=0.0, seed_ticks=ticks
+            pose["x_mm"], pose["y_mm"], lift_z, preferred_pitch_deg=85.0, roll_deg=pose["roll_deg"], seed_ticks=ticks
         )
         if sol_up is not None:
             mr_lift = execute_safe_trajectory(
                 bus,
                 ticks,
-                {**sol_up, 6: ticks.get(6, GRIPPER_OPEN)},
+                {**sol_up, 6: ticks.get(6, gripper_open_tick())},
                 timeout_s=3.0,
                 keep_vertical=False,
                 abort_fn=abort_fn,

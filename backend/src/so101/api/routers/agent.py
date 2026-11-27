@@ -65,12 +65,4 @@ def create_router(service: AgentService) -> APIRouter:
     def execute_manual_command(req: ManualCommandRequest) -> dict[str, Any]:
         return service.manual_command(req.action, req.value_mm)
 
-    @router.post("/scan-detect")
-    def scan_detect(move_to_scan: bool = Query(True)) -> dict[str, Any]:
-        return service.scan_detect(move_to_scan=move_to_scan)
-
-    @router.post("/calibrated-pick-place")
-    def calibrated_pick_place(roll_deg: float = Query(-90.0)) -> dict[str, Any]:
-        return service.start_calibrated_pick_place(roll_deg=roll_deg)
-
     return router

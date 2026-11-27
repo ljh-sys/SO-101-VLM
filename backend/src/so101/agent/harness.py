@@ -8,11 +8,17 @@ from typing import Any
 from so101 import kinematics
 
 VALID_TOOLS = {
+    "scan_tabletop",
+    "hover_pixel",
+    "descend_and_pick",
+    "pick_pixel",
+    "place_pixel",
+    "place_here",
+    "go_home",
     "move_to",
     "move_relative",
     "pick_xy",
     "pick_and_place_xy",
-    "scan_tabletop",
     "open_gripper",
     "close_gripper",
     "move_joints",
@@ -133,6 +139,82 @@ def validate_tool_call(
         args["distance_mm"] = round(dist, 2)
         return ValidationResult(ok=True, sanitized_args=args, warnings=tuple(warnings))
 
+    if tool_name in ("hover_pixel", "pick_pixel", "place_pixel"):
+        for req in ("u", "v"):
+            if req not in args:
+                return ValidationResult(ok=False, error=f"{tool_name} 缺少必填参数 `{req}`")
+        u_val, err = _to_float(args["u"], "u")
+        if err:
+            return ValidationResult(ok=False, error=err)
+        v_val, err = _to_float(args["v"], "v")
+        if err:
+            return ValidationResult(ok=False, error=err)
+        assert u_val is not None and v_val is not None
+        if not (0.0 <= u_val <= 1000.0 and 0.0 <= v_val <= 1000.0):
+            return ValidationResult(
+                ok=False,
+                error=f"{tool_name} 像素坐标 ({u_val}, {v_val}) 必须在归一化范围 [0, 1000] 内",
+            )
+        args["u"] = round(u_val, 1)
+        args["v"] = round(v_val, 1)
+        if args.get("height_above_table_mm") is not None:
+            h_val, err = _to_float(args["height_above_table_mm"], "height_above_table_mm")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert h_val is not None
+            args["height_above_table_mm"] = round(max(45.0, min(170.0, h_val)), 1)
+        if args.get("object_height_mm") is not None:
+            oh_val, err = _to_float(args["object_height_mm"], "object_height_mm")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert oh_val is not None
+            args["object_height_mm"] = round(max(4.0, min(140.0, oh_val)), 1)
+        if args.get("object_width_mm") is not None:
+            ow_val, err = _to_float(args["object_width_mm"], "object_width_mm")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert ow_val is not None
+            args["object_width_mm"] = round(max(4.0, min(90.0, ow_val)), 1)
+        if args.get("place_height_mm") is not None:
+            ph_val, err = _to_float(args["place_height_mm"], "place_height_mm")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert ph_val is not None
+            args["place_height_mm"] = round(max(8.0, min(175.0, ph_val)), 1)
+        if args.get("roll_deg") is not None:
+            roll, err = _to_float(args["roll_deg"], "roll_deg")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert roll is not None
+            args["roll_deg"] = round(max(-120.0, min(120.0, roll)), 1)
+        return ValidationResult(ok=True, sanitized_args=args)
+
+    if tool_name == "place_here":
+        if args.get("place_height_mm") is None:
+            args["place_height_mm"] = 28.0
+        ph_val, err = _to_float(args["place_height_mm"], "place_height_mm")
+        if err:
+            return ValidationResult(ok=False, error=err)
+        assert ph_val is not None
+        args["place_height_mm"] = round(max(8.0, min(140.0, ph_val)), 1)
+        return ValidationResult(ok=True, sanitized_args=args)
+
+    if tool_name == "descend_and_pick":
+        if args.get("object_height_mm") is None:
+            args["object_height_mm"] = 25.0
+        oh_val, err = _to_float(args["object_height_mm"], "object_height_mm")
+        if err:
+            return ValidationResult(ok=False, error=err)
+        assert oh_val is not None
+        args["object_height_mm"] = round(max(4.0, min(140.0, oh_val)), 1)
+        if args.get("roll_deg") is not None:
+            roll, err = _to_float(args["roll_deg"], "roll_deg")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert roll is not None
+            args["roll_deg"] = round(max(-120.0, min(120.0, roll)), 1)
+        return ValidationResult(ok=True, sanitized_args=args)
+
     if tool_name == "pick_xy":
         for req in ("pick_x_mm", "pick_y_mm"):
             if req not in args:
@@ -152,6 +234,18 @@ def validate_tool_call(
             )
         args["pick_x_mm"] = round(px, 2)
         args["pick_y_mm"] = round(py, 2)
+        if args.get("object_height_mm") is not None:
+            oh_val, err = _to_float(args["object_height_mm"], "object_height_mm")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert oh_val is not None
+            args["object_height_mm"] = round(max(4.0, min(140.0, oh_val)), 1)
+        if args.get("object_width_mm") is not None:
+            ow_val, err = _to_float(args["object_width_mm"], "object_width_mm")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert ow_val is not None
+            args["object_width_mm"] = round(max(4.0, min(90.0, ow_val)), 1)
         if args.get("roll_deg") is not None:
             roll, err = _to_float(args["roll_deg"], "roll_deg")
             if err:
@@ -185,6 +279,24 @@ def validate_tool_call(
             )
         for k, v in vals.items():
             args[k] = round(v, 2)
+        if args.get("object_height_mm") is not None:
+            oh_val, err = _to_float(args["object_height_mm"], "object_height_mm")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert oh_val is not None
+            args["object_height_mm"] = round(max(4.0, min(140.0, oh_val)), 1)
+        if args.get("object_width_mm") is not None:
+            ow_val, err = _to_float(args["object_width_mm"], "object_width_mm")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert ow_val is not None
+            args["object_width_mm"] = round(max(4.0, min(90.0, ow_val)), 1)
+        if args.get("place_height_mm") is not None:
+            ph_val, err = _to_float(args["place_height_mm"], "place_height_mm")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert ph_val is not None
+            args["place_height_mm"] = round(max(8.0, min(175.0, ph_val)), 1)
         if args.get("place_z_mm") is not None:
             pz, err = _to_float(args["place_z_mm"], "place_z_mm")
             if err:

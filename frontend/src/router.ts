@@ -24,13 +24,9 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/calibration',
     component: () => import('./views/CalibrationView.vue'),
-    meta: { title: 'SO-101 手眼标定' },
+    meta: { title: 'SO-101 标定中心' },
   },
-  {
-    path: '/grasp-calib',
-    component: () => import('./views/GraspCalibView.vue'),
-    meta: { title: 'SO-101 抓球精校' },
-  },
+  { path: '/grasp-calib', redirect: '/calibration' },
   {
     path: '/settings',
     component: () => import('./views/SettingsView.vue'),

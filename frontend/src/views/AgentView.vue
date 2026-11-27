@@ -126,44 +126,21 @@
           <div class="calib-bar">
             <div class="calib-info">
               <span v-if="handeyeCalibrated" class="calib-status">
-                手眼标定 Z={{ handeyeSurfaceZ }}mm
+                手眼标定已生效 · 桌面 Z={{ handeyeSurfaceZ }}mm
               </span>
               <template v-else>
-                <span class="calib-status warn">未标定</span>
+                <span class="calib-status warn">未完成手眼标定</span>
                 <RouterLink to="/calibration" class="cfg-link">前往标定</RouterLink>
               </template>
-              <span v-if="scanResult" class="scan-summary">
-                网球: {{ scanResult.ball?.found ? `(${scanResult.ball.x_mm}, ${scanResult.ball.y_mm})mm` : '未检测到' }}
-                · 纸杯: {{ scanResult.cup?.found ? `(${scanResult.cup.x_mm}, ${scanResult.cup.y_mm})mm` : '未检测到' }}
-              </span>
             </div>
-            <a-space :size="6">
-              <a-button
-                size="small"
-                :disabled="!handeyeCalibrated || !connected || loopRunning"
-                :loading="scanningDetect"
-                @click="runScanDetect"
-              >
-                扫描识别
-              </a-button>
-              <a-button
-                size="small"
-                type="primary"
-                ghost
-                :disabled="!handeyeCalibrated || !connected || loopRunning"
-                :loading="startingCalibPick"
-                @click="startCalibratedPickPlace"
-              >
-                真机一键抓球入杯
-              </a-button>
-            </a-space>
+            <RouterLink to="/calibration" class="cfg-link">标定中心</RouterLink>
           </div>
 
           <a-textarea
             v-model:value="instruction"
             :rows="2"
             :disabled="loopRunning"
-            placeholder="输入抓取或操作指令，例如：抓起前方黄色小球并放入酒红色纸杯中"
+            placeholder="输入任意抓取或操作指令，例如：抓起桌上的蓝色电池抬起，或把橡皮放入纸杯中"
             class="instruction-box"
           />
 
@@ -402,17 +379,11 @@ const stepDistance = ref(10)
 const jogAction = ref<string | null>(null)
 const resetting = ref(false)
 
-const instruction = ref('观察桌面画面，对准并抓起目标小球，确认稳稳夹住后垂直抬起')
+const instruction = ref('观察桌面画面，抓起目标物体并稳稳抬起')
 const cameraView = ref('wrist_eye_in_hand')
 const dryRun = ref(false)
 const handeyeCalibrated = ref(false)
 const handeyeSurfaceZ = ref<number | null>(null)
-const scanningDetect = ref(false)
-const startingCalibPick = ref(false)
-const scanResult = ref<{
-  ball?: { found: boolean; x_mm?: number; y_mm?: number }
-  cup?: { found: boolean; x_mm?: number; y_mm?: number }
-} | null>(null)
 
 async function loadHandeyeStatus() {
   try {
@@ -421,40 +392,6 @@ async function loadHandeyeStatus() {
     handeyeSurfaceZ.value = res.calibration?.surface_z_mm ?? null
   } catch {
     handeyeCalibrated.value = false
-  }
-}
-
-async function runScanDetect() {
-  scanningDetect.value = true
-  try {
-    const res = await api<{
-      ball?: { found: boolean; x_mm?: number; y_mm?: number }
-      cup?: { found: boolean; x_mm?: number; y_mm?: number }
-    }>('/api/agent/scan-detect?move_to_scan=true', 'POST')
-    scanResult.value = res
-    if (res.ball?.found && res.cup?.found) {
-      message.success(`识别成功：网球 (${res.ball.x_mm}, ${res.ball.y_mm})mm，纸杯 (${res.cup.x_mm}, ${res.cup.y_mm})mm`)
-    } else {
-      message.warning('已扫描，请确认网球与酒红纸杯都在腕部相机视野内')
-    }
-  } catch (err) {
-    message.error(errorMessage(err))
-  } finally {
-    scanningDetect.value = false
-  }
-}
-
-async function startCalibratedPickPlace() {
-  startingCalibPick.value = true
-  try {
-    historyView.value = null
-    await api('/api/agent/calibrated-pick-place?roll_deg=-90', 'POST')
-    message.success('已启动真机标定闭环：抓网球入纸杯')
-    await fetchState()
-  } catch (err) {
-    message.error(errorMessage(err))
-  } finally {
-    startingCalibPick.value = false
   }
 }
 

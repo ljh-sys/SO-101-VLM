@@ -10,10 +10,6 @@ from fastapi import HTTPException
 from so101 import kinematics, motion
 from so101.agent.state import state
 from so101.agent.worker import run_closed_loop
-from so101.domain.vision import detect_tabletop_objects, load_handeye_calibration
-from so101.hardware.camera_hub import camera_hub
-from so101.motion.calibrated_pick import run_calibrated_pick_place_session
-from so101.repositories import settings_repo
 from so101.domain.agent import AgentRunSpec
 from so101.hardware.servo_bus import ServoBus
 from so101.integrations.llm import load_config
@@ -61,6 +57,14 @@ class AgentService:
             "holding": kinematics.is_gripper_holding(g_tick),
         }
 
+    def _home_ticks(self) -> dict[int, int]:
+        preset = dict(kinematics.SAFE_HOME_TICKS)
+        preset[6] = kinematics.gripper_open_tick()
+        home = self._teach_repo.get_action(HOME_ID)
+        if home and home.get("positions"):
+            preset.update({int(k): int(v) for k, v in home["positions"].items()})
+        return preset
+
     def start(self, spec: AgentRunSpec) -> dict[str, Any]:
         cfg = load_config()
         if not spec.dry_run:
@@ -82,6 +86,7 @@ class AgentService:
                 "get_bus": self._get_bus,
                 "get_ticks": self._current_ticks,
                 "append_step": state.append_step,
+                "get_home_ticks": self._home_ticks,
             },
             daemon=True,
         )
@@ -221,43 +226,3 @@ class AgentService:
             }
         finally:
             state.running = False
-
-    def scan_detect(self, move_to_scan: bool = True) -> dict[str, Any]:
-        calib = load_handeye_calibration()
-        if calib is None:
-            raise HTTPException(status_code=400, detail="尚未完成手眼标定，请先前往「标定」页面完成 4 点标定")
-        if move_to_scan:
-            raw_st = calib.get("scan_ticks")
-            if isinstance(raw_st, dict) and len(raw_st) >= 5:
-                bus = self._get_bus()
-                curr = self._current_ticks()
-                motion.safe_move_to_preset(bus, curr, {int(k): int(v) for k, v in raw_st.items()})
-        dev = settings_repo.get("camera_device") or "/dev/video6"
-        jpg = camera_hub.capture_fresh_jpeg(device=dev, after_seq=0, timeout_s=3.5)
-        det = detect_tabletop_objects(jpg, calib)
-        return {"ok": True, **det}
-
-    def start_calibrated_pick_place(self, roll_deg: float = -90.0) -> dict[str, Any]:
-        calib = load_handeye_calibration()
-        if calib is None:
-            raise HTTPException(status_code=400, detail="尚未完成手眼标定，请先前往「标定」页面完成 4 点标定")
-        self._get_bus()
-        self._current_ticks()
-        with state.lock:
-            if state.running:
-                raise HTTPException(status_code=409, detail="智能体正在运行闭环任务中，请先停止或等待完成")
-            session_id = uuid.uuid4().hex[:12]
-            state.begin(session_id, "手眼标定真机闭环：抓网球入纸杯", False, 60.0)
-        agent_repo.create_session(session_id, "手眼标定真机闭环：抓网球入纸杯", "handeye-calibrated", dry_run=False)
-        thread = threading.Thread(
-            target=run_calibrated_pick_place_session,
-            args=(session_id,),
-            kwargs={
-                "get_bus": self._get_bus,
-                "get_ticks": self._current_ticks,
-                "roll_deg": float(roll_deg),
-            },
-            daemon=True,
-        )
-        thread.start()
-        return {"ok": True, "session_id": session_id}

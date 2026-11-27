@@ -1,17 +1,13 @@
-"""基于手眼标定数据的安全确定性抓取放置状态机（真机 / 仿真通用）。"""
+"""通用手眼标定抓取与放置运动原语（物体无关，自动适配桌面平面坡度、物体高度与末端标定）。"""
 from __future__ import annotations
 
 import logging
-import time
+import math
 from typing import Any, Callable
 
 from so101 import kinematics, motion
-from so101.agent.state import state
-from so101.domain.grasp_calib import apply_ball_offset, load_grasp_calibration, resolve_grasp_params
-from so101.domain.vision import detect_tabletop_objects, load_handeye_calibration
-from so101.hardware.camera_hub import camera_hub
+from so101.domain.handeye import eval_table_z
 from so101.hardware.servo_bus import ServoBus
-from so101.repositories import agent_repo, settings_repo
 
 logger = logging.getLogger(__name__)
 
@@ -23,268 +19,200 @@ def _clamp_xy(x_mm: float, y_mm: float) -> tuple[float, float]:
     )
 
 
-def execute_pick_and_place_xy(
+def _compute_grasp_z(local_surface_z: float, object_height_mm: float) -> float:
+    """根据局部桌面高度与物体估算高度计算安全抓取深度（落于物体下半部/腰部且不猛撞桌面）。"""
+    h = max(4.0, min(140.0, float(object_height_mm)))
+    # 扁平物体（如 10~18mm 电池/橡皮）抓在桌面以上 5~8mm；较高物体抓在中下部 42% 高度，最高不超过 +45mm
+    offset = max(5.0, min(45.0, h * 0.42))
+    return max(kinematics.Z_FLOOR_MM, min(kinematics.Z_MAX_MM, round(local_surface_z + offset, 1)))
+
+
+def _move_cart_step(
+    bus: ServoBus,
+    ticks: dict[int, int],
+    *,
+    tx: float,
+    ty: float,
+    tz: float,
+    pitch_deg: float,
+    roll_deg: float,
+    keep_grip: bool,
+    abort: Callable[[], bool],
+    timeout_s: float = 5.0,
+) -> tuple[dict[int, int], float, bool, bool, float]:
+    """执行单段逆解安全移动，返回 (achieved_ticks, elapsed_s, aborted, blocked, ik_err_mm)。"""
+    if abort():
+        return ticks, 0.0, True, False, 0.0
+    sol, err_mm, msg = kinematics.solve_ik_flexible_pitch(
+        tx, ty, tz, preferred_pitch_deg=pitch_deg, roll_deg=roll_deg, seed_ticks=ticks
+    )
+    if sol is None:
+        raise RuntimeError(f"目标 ({tx:.1f}, {ty:.1f}, {tz:.1f})mm 逆解不可达: {msg}")
+    target = dict(ticks)
+    target.update(sol)
+    if not keep_grip:
+        target[6] = kinematics.gripper_open_tick()
+    mr = motion.execute_safe_trajectory(bus, ticks, target, timeout_s=timeout_s, keep_vertical=False, abort_fn=abort)
+    return dict(mr.achieved_ticks), mr.elapsed_s, mr.aborted, mr.blocked, round(err_mm, 1)
+
+
+def execute_hover_xy(
     bus: ServoBus,
     curr_ticks: dict[int, int],
     *,
-    pick_x_mm: float,
-    pick_y_mm: float,
-    place_x_mm: float,
-    place_y_mm: float,
+    target_x_mm: float,
+    target_y_mm: float,
     surface_z_mm: float = 0.0,
-    place_z_mm: float | None = None,
+    table_plane: list[float] | None = None,
+    hover_clearance_mm: float = 95.0,
+    object_width_mm: float = 25.0,
     roll_deg: float = -90.0,
-    scan_ticks: dict[int, int] | None = None,
+    open_gripper: bool = True,
     abort_fn: Callable[[], bool] | None = None,
-    on_phase: Callable[[str, dict[str, Any], dict[int, int], bool], None] | None = None,
 ) -> dict[str, Any]:
-    """执行确定性标定抓放流程：张爪 -> 悬停 -> 垂直下探 -> 夹持验证 -> 提球越杯沿 -> 落杯 -> 退回。"""
+    """安全抬升并垂直悬停于目标 (x, y) 正上方（自动按 SO-101 单动爪结构补偿定爪退让偏置）。"""
     abort = abort_fn or (lambda: False)
-    gcalib = load_grasp_calibration()
-    gparams = resolve_grasp_params(surface_z_mm=surface_z_mm, grasp_calib=gcalib, override_roll_deg=roll_deg)
-    comp_px, comp_py = apply_ball_offset(pick_x_mm, pick_y_mm, gcalib)
-    px, py = _clamp_xy(comp_px, comp_py)
-    dx, dy = _clamp_xy(place_x_mm, place_y_mm)
+    obj_x, obj_y = _clamp_xy(target_x_mm, target_y_mm)
+    local_z = eval_table_z(table_plane, obj_x, obj_y, surface_z_mm)
+    clearance = max(45.0, min(170.0, float(hover_clearance_mm)))
+    hover_z = min(kinematics.Z_MAX_MM, local_z + clearance)
 
-    hover_z = min(kinematics.Z_MAX_MM, float(gparams["hover_z_mm"]))
-    grasp_z = max(kinematics.Z_FLOOR_MM, float(gparams["grasp_z_mm"]))
-    roll_deg = float(gparams["roll_deg"])
-    drop_z = min(
-        kinematics.Z_MAX_MM,
-        float(place_z_mm) if place_z_mm is not None else (surface_z_mm + 115.0),
+    # SO-101 单动爪补偿：让“张开后的两爪开口中心”对准物体中心，定爪向反方向退让 W/2 + 4mm
+    tx, ty, jaw_shift = kinematics.compensate_single_jaw_xy(
+        obj_x,
+        obj_y,
+        hover_z,
+        object_width_mm=object_width_mm,
+        pitch_deg=90.0,
+        roll_deg=roll_deg,
+        seed_ticks=curr_ticks,
+        clearance_mm=4.0,
     )
-    clear_z = min(kinematics.Z_MAX_MM, max(surface_z_mm + 145.0, drop_z + 25.0))
 
     ticks = dict(curr_ticks)
+    curr_pose = kinematics.fk_ticks(ticks)
     total_s = 0.0
-    holding = False
+    blocked = False
 
-    def move_cart(tx: float, ty: float, tz: float, pitch: float, label: str, keep_grip: bool = True) -> bool:
-        nonlocal ticks, total_s
-        if abort():
-            return False
-        sol, err_mm, msg = kinematics.solve_ik_flexible_pitch(
-            tx, ty, tz, preferred_pitch_deg=pitch, roll_deg=roll_deg, seed_ticks=ticks
+    if open_gripper:
+        g_open = motion.execute_gripper(bus, open_gripper=True, abort_fn=abort)
+        total_s += float(g_open["elapsed_s"])
+        ticks = motion.read_arm_ticks(bus, ticks)
+        curr_pose = kinematics.fk_ticks(ticks)
+
+    # 若当前高度低于悬停净空且水平位移较大，先垂直抬升避免横扫桌面物体
+    xy_dist = math.hypot(tx - curr_pose["x_mm"], ty - curr_pose["y_mm"])
+    if xy_dist > 20.0 and curr_pose["z_mm"] < hover_z - 12.0:
+        ticks, dt, aborted, blk, _ = _move_cart_step(
+            bus, ticks,
+            tx=curr_pose["x_mm"], ty=curr_pose["y_mm"], tz=hover_z,
+            pitch_deg=90.0, roll_deg=roll_deg, keep_grip=not open_gripper, abort=abort, timeout_s=4.0,
         )
-        if sol is None:
-            raise RuntimeError(f"{label} 逆解不可达 ({tx:.1f}, {ty:.1f}, {tz:.1f})mm: {msg}")
-        target = dict(ticks)
-        target.update(sol)
-        if not keep_grip:
-            target[6] = kinematics.gripper_open_tick()
-        mr = motion.execute_safe_trajectory(bus, ticks, target, timeout_s=5.0, keep_vertical=False, abort_fn=abort)
-        ticks = dict(mr.achieved_ticks)
-        total_s += mr.elapsed_s
-        if on_phase:
-            on_phase(label, {"x_mm": round(tx, 1), "y_mm": round(ty, 1), "z_mm": round(tz, 1), "ik_err_mm": round(err_mm, 1)}, ticks, holding)
-        return not mr.aborted
+        total_s += dt
+        blocked = blocked or blk
+        if aborted:
+            return {"ok": False, "aborted": True, "achieved": kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
 
-    # 1. 张开夹爪
-    if abort():
-        return {"ok": False, "aborted": True, "elapsed_s": total_s}
-    g_open = motion.execute_gripper(bus, open_gripper=True, abort_fn=abort)
-    total_s += float(g_open["elapsed_s"])
-    ticks = motion.read_arm_ticks(bus, ticks)
-    if on_phase:
-        on_phase("1. 张开夹爪准备", g_open, ticks, False)
-
-    # 2. 移至网球正上方悬停
-    if not move_cart(px, py, hover_z, 90.0, "2. 移至目标上方悬停", keep_grip=False):
-        return {"ok": False, "aborted": True, "elapsed_s": round(total_s, 2)}
-
-    # 3. 垂直下降到抓取高度
-    if not move_cart(px, py, grasp_z, 90.0, "3. 垂直下降对准目标", keep_grip=False):
-        return {"ok": False, "aborted": True, "elapsed_s": round(total_s, 2)}
-
-    # 4. 闭合夹爪并验证夹持
-    g_close = motion.execute_gripper(bus, open_gripper=False, abort_fn=abort)
-    total_s += float(g_close["elapsed_s"])
-    ticks = motion.read_arm_ticks(bus, ticks)
-    holding = bool(g_close.get("holding", False))
-    if on_phase:
-        on_phase("4. 闭合夹爪抓取", g_close, ticks, holding)
-
-    if not holding:
-        # 未抓到：安全垂直抬起，避免盲目继续
-        move_cart(px, py, hover_z, 90.0, "未检测到夹持，安全抬起", keep_grip=False)
-        return {
-            "ok": False,
-            "holding": False,
-            "reason": f"闭合后未检测到夹持物体 (tick={g_close.get('gripper_tick')})，已安全抬起",
-            "achieved": kinematics.fk_ticks(ticks),
-            "elapsed_s": round(total_s, 2),
-        }
-
-    # 5. 垂直提球越过杯沿
-    if not move_cart(px, py, clear_z, 82.0, "5. 提球越过杯沿"):
-        return {"ok": False, "aborted": True, "elapsed_s": round(total_s, 2)}
-
-    # 6. 平移至杯口正上方
-    if not move_cart(dx, dy, clear_z, 82.0, "6. 平移至纸杯正上方"):
-        return {"ok": False, "aborted": True, "elapsed_s": round(total_s, 2)}
-
-    # 7. 垂直降到杯口释放高度
-    if not move_cart(dx, dy, drop_z, 90.0, "7. 降入杯口释放位"):
-        return {"ok": False, "aborted": True, "elapsed_s": round(total_s, 2)}
-
-    # 8. 松爪落入纸杯
-    g_rel = motion.execute_gripper(bus, open_gripper=True, abort_fn=abort)
-    total_s += float(g_rel["elapsed_s"])
-    ticks = motion.read_arm_ticks(bus, ticks)
-    holding = False
-    if on_phase:
-        on_phase("8. 松爪落入纸杯", g_rel, ticks, False)
-
-    # 9. 垂直抬起退回
-    if not move_cart(dx, dy, clear_z, 82.0, "9. 垂直抬起退回", keep_grip=False):
-        return {"ok": False, "aborted": True, "elapsed_s": round(total_s, 2)}
-
-    # 10. 平滑返回扫描位或安全归位
-    home_target = scan_ticks if scan_ticks else kinematics.SAFE_HOME_TICKS
-    _, mr_home = motion.safe_move_to_preset(bus, ticks, home_target, abort_fn=abort)
-    ticks = dict(mr_home.achieved_ticks)
-    total_s += mr_home.elapsed_s
-    if on_phase:
-        on_phase("10. 返回高位扫描位", mr_home.achieved_pose, ticks, False)
-
+    ticks, dt, aborted, blk, ik_err = _move_cart_step(
+        bus, ticks,
+        tx=tx, ty=ty, tz=hover_z,
+        pitch_deg=90.0, roll_deg=roll_deg, keep_grip=not open_gripper, abort=abort, timeout_s=5.0,
+    )
+    total_s += dt
+    blocked = blocked or blk
+    achieved = kinematics.fk_ticks(ticks)
     return {
-        "ok": True,
-        "holding": False,
-        "picked_xy": [round(px, 1), round(py, 1)],
-        "placed_xy": [round(dx, 1), round(dy, 1)],
-        "achieved": kinematics.fk_ticks(ticks),
+        "ok": not aborted,
+        "aborted": aborted,
+        "blocked": blocked,
+        "ik_error_mm": ik_err,
+        "object_center_xy_mm": [round(obj_x, 1), round(obj_y, 1)],
+        "target_xy_mm": [round(tx, 1), round(ty, 1)],
+        "jaw_shift_mm": [jaw_shift[0], jaw_shift[1]],
+        "object_width_mm": round(float(object_width_mm), 1),
+        "local_table_z_mm": round(local_z, 1),
+        "hover_z_mm": round(hover_z, 1),
+        "achieved": achieved,
+        "joints_deg": kinematics.joints_deg_from_ticks(ticks),
         "elapsed_s": round(total_s, 2),
     }
 
 
-def run_calibrated_pick_place_session(
-    session_id: str,
+def execute_descend_and_pick(
+    bus: ServoBus,
+    curr_ticks: dict[int, int],
     *,
-    get_bus: Callable[[], ServoBus],
-    get_ticks: Callable[[], dict[int, int]],
-    roll_deg: float = -90.0,
-) -> None:
-    """后台线程：执行完整的「回扫描位 -> 腕部视觉检测 -> 标定坐标抓球入杯 -> 复核」真机闭环。"""
-    final_status = "failed"
-    final_summary = "未完成抓取任务"
-    step_no = 0
-    primary_camera = settings_repo.get("camera_device") or "/dev/video6"
+    surface_z_mm: float = 0.0,
+    table_plane: list[float] | None = None,
+    object_height_mm: float = 25.0,
+    roll_deg: float | None = None,
+    lift_clearance_mm: float = 95.0,
+    abort_fn: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """保持当前悬停 (x, y) 不变：张爪 → 纯垂直下探到物体抓高 → 闭爪检测持物 → 垂直抬升。"""
+    abort = abort_fn or (lambda: False)
+    ticks = dict(curr_ticks)
+    curr_pose = kinematics.fk_ticks(ticks)
+    px, py = _clamp_xy(curr_pose["x_mm"], curr_pose["y_mm"])
+    use_roll = float(roll_deg) if roll_deg is not None else float(curr_pose["roll_deg"])
+    curr_pitch = float(curr_pose.get("pitch_deg", 90.0))
+    # 保持下探与悬停俯仰平滑衔接（常规区保持 90°；外沿悬停倾角较大时温和过渡，避免 J2/J3/J4 大幅甩动撞桌或顶限位）
+    descent_pitch = max(78.0, min(90.0, curr_pitch + 6.0))
+    lift_pitch = max(72.0, min(descent_pitch, curr_pitch))
+    local_z = eval_table_z(table_plane, px, py, surface_z_mm)
+    grasp_z = _compute_grasp_z(local_z, object_height_mm)
+    lift_z = min(kinematics.Z_MAX_MM, max(curr_pose["z_mm"], local_z + lift_clearance_mm, grasp_z + 75.0))
 
-    def log_step(tool: str, thought: str, args: dict[str, Any], result: dict[str, Any], ticks: dict[int, int], holding: bool, jpg: bytes | None = None) -> None:
-        nonlocal step_no
-        step_no += 1
-        pose = kinematics.fk_ticks(ticks)
-        step_obj = {
-            "step": step_no,
-            "tool": tool,
-            "args": args,
-            "thought": thought,
-            "result": result,
-            "xyz": {"x": pose["x_mm"], "y": pose["y_mm"], "z": pose["z_mm"]},
-            "holding": holding,
-            "blocked": False,
-            "latency_ms": 0,
-            "move_s": float(result.get("elapsed_s", 0.0)) if isinstance(result, dict) else 0.0,
-        }
-        imgs = {"primary": jpg} if jpg else None
-        state.append_step(session_id, step_obj, imgs)
-        agent_repo.append_step(
-            session_id,
-            step_no,
-            tool,
-            args,
-            thought,
-            result,
-            pose,
-            holding=holding,
-            blocked=False,
-            latency_ms=0,
-        )
+    total_s = 0.0
+    blocked = False
 
-    try:
-        calib = load_handeye_calibration()
-        if calib is None:
-            raise RuntimeError("尚未完成手眼标定，请先前往「标定」页面完成 4 点标定")
-        scan_ticks_raw = calib.get("scan_ticks")
-        scan_ticks = (
-            {int(k): int(v) for k, v in scan_ticks_raw.items()}
-            if isinstance(scan_ticks_raw, dict) and len(scan_ticks_raw) >= 5
-            else None
-        )
-        surface_z = float(calib.get("surface_z_mm") or 0.0)
-        bus = get_bus()
-        curr = get_ticks()
+    # 1. 确保全张开再下探
+    g_open = motion.execute_gripper(bus, open_gripper=True, abort_fn=abort)
+    total_s += float(g_open["elapsed_s"])
+    ticks = motion.read_arm_ticks(bus, ticks)
 
-        # 1. 回到标定扫描位
-        if scan_ticks is not None:
-            _, mr_scan = motion.safe_move_to_preset(bus, curr, scan_ticks, abort_fn=state.abort_event.is_set)
-            curr = dict(mr_scan.achieved_ticks)
-            if mr_scan.aborted:
-                final_status, final_summary = "aborted", "用户急停中断"
-                return
-            time.sleep(0.25)
+    # 2. 纯垂直下探到抓取深度
+    ticks, dt, aborted, blk, _ = _move_cart_step(
+        bus, ticks,
+        tx=px, ty=py, tz=grasp_z,
+        pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=False, abort=abort, timeout_s=4.5,
+    )
+    total_s += dt
+    blocked = blocked or blk
+    if aborted:
+        return {"ok": False, "aborted": True, "holding": False, "achieved": kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
 
-        # 2. 拍摄并检测网球与纸杯
-        jpg = camera_hub.capture_fresh_jpeg(device=primary_camera, after_seq=0, timeout_s=3.5)
-        det = detect_tabletop_objects(jpg, calib)
-        ball = det["ball"]
-        cup = det["cup"]
-        log_step(
-            "scan_detect",
-            f"在标定扫描位完成识别：网球={'已找到' if ball.get('found') else '未找到'}，纸杯={'已找到' if cup.get('found') else '未找到'}",
-            {"surface_z_mm": surface_z},
-            det,
-            curr,
-            False,
-            jpg,
-        )
+    # 3. 闭爪并基于末端标定阈值检测是否真实夹住物体
+    g_close = motion.execute_gripper(bus, open_gripper=False, abort_fn=abort)
+    total_s += float(g_close["elapsed_s"])
+    if g_close.get("aborted") or abort():
+        return {"ok": False, "aborted": True, "holding": False, "achieved": kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
+    holding = bool(g_close.get("holding", False))
+    ticks = motion.read_arm_ticks(bus, ticks)
 
-        if not ball.get("found") or ball.get("x_mm") is None:
-            final_status = "failed"
-            final_summary = "扫描位未检测到荧光黄网球，请确认网球位于标定区域内"
-            return
-        if not cup.get("found") or cup.get("x_mm") is None:
-            final_status = "failed"
-            final_summary = "扫描位未检测到酒红色纸杯，请确认纸杯位于标定区域内"
-            return
-
-        # 3. 执行确定性抓球入杯
-        def on_phase(label: str, info: dict[str, Any], tks: dict[int, int], hld: bool) -> None:
-            frame = None
-            try:
-                frame = camera_hub.capture_fresh_jpeg(device=primary_camera, after_seq=0, timeout_s=0.6)
-            except Exception:
-                pass
-            log_step("calibrated_pick_place", label, info, info, tks, hld, frame)
-
-        res = execute_pick_and_place_xy(
-            bus,
-            curr,
-            pick_x_mm=float(ball["x_mm"]),
-            pick_y_mm=float(ball["y_mm"]),
-            place_x_mm=float(cup["x_mm"]),
-            place_y_mm=float(cup["y_mm"]),
-            surface_z_mm=surface_z,
-            roll_deg=roll_deg,
-            scan_ticks=scan_ticks,
-            abort_fn=state.abort_event.is_set,
-            on_phase=on_phase,
-        )
-        if res.get("aborted"):
-            final_status, final_summary = "aborted", "用户触发急停中断"
-        elif res.get("ok"):
-            final_status = "success"
-            final_summary = f"真机闭环完成：已将网球 ({ball['x_mm']}, {ball['y_mm']})mm 抓取并放入纸杯 ({cup['x_mm']}, {cup['y_mm']})mm"
-        else:
-            final_status = "failed"
-            final_summary = str(res.get("reason") or "抓取失败")
-    except Exception as exc:
-        logger.exception("标定闭环抓取异常")
-        final_status = "error"
-        final_summary = str(exc)
-    finally:
-        state.finish(final_status, final_summary, error="" if final_status == "success" else final_summary)
-        agent_repo.finish_session(session_id, final_status, final_summary, step_no)
+    # 4. 垂直抬升（若未抓到也安全抬回悬停高度，防止低空拖碰）
+    ticks, dt, aborted, blk, _ = _move_cart_step(
+        bus, ticks,
+        tx=px, ty=py, tz=lift_z,
+        pitch_deg=lift_pitch, roll_deg=use_roll, keep_grip=holding, abort=abort, timeout_s=4.5,
+    )
+    total_s += dt
+    blocked = blocked or blk
+    achieved = kinematics.fk_ticks(ticks)
+    return {
+        "ok": holding and not aborted,
+        "aborted": aborted,
+        "blocked": blocked,
+        "holding": holding,
+        "gripper_tick": g_close.get("gripper_tick"),
+        "gripper_pct": g_close.get("gripper_pct"),
+        "grasp_z_mm": grasp_z,
+        "local_table_z_mm": round(local_z, 1),
+        "reason": "已稳稳夹起物体并垂直抬升" if holding else "闭爪后未检测到夹持物体（holding=false），已安全抬回悬停位",
+        "achieved": achieved,
+        "joints_deg": kinematics.joints_deg_from_ticks(ticks),
+        "elapsed_s": round(total_s, 2),
+    }
 
 
 def execute_pick_xy(
@@ -294,115 +222,285 @@ def execute_pick_xy(
     pick_x_mm: float,
     pick_y_mm: float,
     surface_z_mm: float = 0.0,
-    roll_deg: float | None = None,
-    camera_device: str | None = None,
+    table_plane: list[float] | None = None,
+    object_height_mm: float = 25.0,
+    object_width_mm: float = 25.0,
+    roll_deg: float = -90.0,
     abort_fn: Callable[[], bool] | None = None,
-    on_phase: Callable[[str, dict[str, Any], dict[int, int], bool], None] | None = None,
 ) -> dict[str, Any]:
-    """单目标标定抓取并垂直抬起（自动应用抓球精校参数与悬停像素靶心微调）。"""
+    """通用一步抓取：按单动爪偏置张爪悬停 → 垂直下探 → 夹持验证 → 垂直抬起。"""
+    hover_res = execute_hover_xy(
+        bus, curr_ticks,
+        target_x_mm=pick_x_mm,
+        target_y_mm=pick_y_mm,
+        surface_z_mm=surface_z_mm,
+        table_plane=table_plane,
+        hover_clearance_mm=max(90.0, float(object_height_mm) + 45.0),
+        object_width_mm=object_width_mm,
+        roll_deg=roll_deg,
+        open_gripper=True,
+        abort_fn=abort_fn,
+    )
+    total_s = float(hover_res.get("elapsed_s", 0.0))
+    if not hover_res.get("ok"):
+        return {**hover_res, "holding": False}
+
+    ticks = motion.read_arm_ticks(bus, curr_ticks)
+    pick_res = execute_descend_and_pick(
+        bus, ticks,
+        surface_z_mm=surface_z_mm,
+        table_plane=table_plane,
+        object_height_mm=object_height_mm,
+        roll_deg=roll_deg,
+        abort_fn=abort_fn,
+    )
+    pick_res["elapsed_s"] = round(total_s + float(pick_res.get("elapsed_s", 0.0)), 2)
+    pick_res["pick_xy_used_mm"] = hover_res.get("target_xy_mm")
+    pick_res["jaw_shift_mm"] = hover_res.get("jaw_shift_mm")
+    return pick_res
+
+
+def execute_place_here(
+    bus: ServoBus,
+    curr_ticks: dict[int, int],
+    *,
+    surface_z_mm: float = 0.0,
+    table_plane: list[float] | None = None,
+    place_height_mm: float = 28.0,
+    roll_deg: float | None = None,
+    abort_fn: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """就地轻放：保持当前水平位置 (x, y)，持物稳稳垂直下降到桌面附近 → 轻柔松爪 → 垂直抬升脱离。"""
     abort = abort_fn or (lambda: False)
-    gcalib = load_grasp_calibration()
-    gparams = resolve_grasp_params(surface_z_mm=surface_z_mm, grasp_calib=gcalib, override_roll_deg=roll_deg)
-    comp_px, comp_py = apply_ball_offset(pick_x_mm, pick_y_mm, gcalib)
-    px, py = _clamp_xy(comp_px, comp_py)
-
-    hover_z = min(kinematics.Z_MAX_MM, float(gparams["hover_z_mm"]))
-    grasp_z = max(kinematics.Z_FLOOR_MM, float(gparams["grasp_z_mm"]))
-    lift_z = min(kinematics.Z_MAX_MM, max(hover_z, grasp_z + 85.0))
-    use_roll = float(gparams["roll_deg"])
-    hover_uv = gparams.get("hover_target_uv")
-
     ticks = dict(curr_ticks)
+    curr_pose = kinematics.fk_ticks(ticks)
+    px, py = _clamp_xy(curr_pose["x_mm"], curr_pose["y_mm"])
+    use_roll = float(roll_deg) if roll_deg is not None else float(curr_pose["roll_deg"])
+
+    local_z = eval_table_z(table_plane, px, py, surface_z_mm)
+    rel_h = max(8.0, min(140.0, float(place_height_mm)))
+    drop_z = min(kinematics.Z_MAX_MM, local_z + rel_h)
+    retreat_z = min(kinematics.Z_MAX_MM, max(curr_pose["z_mm"], local_z + 100.0, drop_z + 65.0))
+
     total_s = 0.0
-    holding = False
+    blocked = False
 
-    def move_cart(tx: float, ty: float, tz: float, label: str, keep_grip: bool = True) -> bool:
-        nonlocal ticks, total_s
-        if abort():
-            return False
-        sol, err_mm, msg = kinematics.solve_ik_flexible_pitch(
-            tx, ty, tz, preferred_pitch_deg=90.0, roll_deg=use_roll, seed_ticks=ticks
+    # 1. 持物垂直慢降到贴近桌面高度（全程保持夹紧不提前张爪）
+    ticks, dt, aborted, blk, _ = _move_cart_step(
+        bus, ticks,
+        tx=px, ty=py, tz=drop_z,
+        pitch_deg=90.0, roll_deg=use_roll, keep_grip=True, abort=abort, timeout_s=5.0,
+    )
+    total_s += dt
+    blocked = blocked or blk
+    if aborted:
+        return {"ok": False, "aborted": True, "placed": False, "achieved": kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
+
+    # 2. 落稳后松开夹爪
+    g_rel = motion.execute_gripper(bus, open_gripper=True, abort_fn=abort)
+    total_s += float(g_rel["elapsed_s"])
+    ticks = motion.read_arm_ticks(bus, ticks)
+
+    # 3. 纯垂直抬起离开物体，避免碰倒或碰滚（已释放后的退回微阻不视为放置失败）
+    ticks, dt, aborted, _, _ = _move_cart_step(
+        bus, ticks,
+        tx=px, ty=py, tz=retreat_z,
+        pitch_deg=85.0, roll_deg=use_roll, keep_grip=False, abort=abort, timeout_s=4.5,
+    )
+    total_s += dt
+    achieved = kinematics.fk_ticks(ticks)
+    return {
+        "ok": not aborted,
+        "aborted": aborted,
+        "blocked": blocked,
+        "placed": not aborted,
+        "holding": False,
+        "placed_xy_mm": [round(px, 1), round(py, 1)],
+        "local_table_z_mm": round(local_z, 1),
+        "drop_z_mm": round(drop_z, 1),
+        "achieved": achieved,
+        "joints_deg": kinematics.joints_deg_from_ticks(ticks),
+        "elapsed_s": round(total_s, 2),
+    }
+
+
+def execute_place_xy(
+    bus: ServoBus,
+    curr_ticks: dict[int, int],
+    *,
+    place_x_mm: float,
+    place_y_mm: float,
+    surface_z_mm: float = 0.0,
+    table_plane: list[float] | None = None,
+    place_height_mm: float = 35.0,
+    held_width_mm: float | None = None,
+    roll_deg: float | None = None,
+    abort_fn: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """通用放置：自动按持物宽度补偿单动爪偏置，让被夹物体中心正对目的地释放。"""
+    abort = abort_fn or (lambda: False)
+    ticks = dict(curr_ticks)
+    curr_pose = kinematics.fk_ticks(ticks)
+    dst_x, dst_y = _clamp_xy(place_x_mm, place_y_mm)
+    use_roll = float(roll_deg) if roll_deg is not None else float(curr_pose["roll_deg"])
+
+    local_z = eval_table_z(table_plane, dst_x, dst_y, surface_z_mm)
+    rel_h = max(8.0, min(175.0, float(place_height_mm)))
+    drop_z = min(kinematics.Z_MAX_MM, local_z + rel_h)
+    clear_z = min(kinematics.Z_MAX_MM, max(curr_pose["z_mm"], local_z + 115.0, drop_z + 30.0))
+
+    # 若未显式传入持物宽度，直接由当前 6 号夹爪舵机实时张开刻度估算被夹物体宽度
+    eff_held_w = (
+        float(held_width_mm)
+        if held_width_mm is not None
+        else kinematics.estimate_jaw_opening_mm(ticks.get(6, kinematics.gripper_close_tick()))
+    )
+    dx, dy, place_shift = kinematics.compensate_single_jaw_xy(
+        dst_x,
+        dst_y,
+        drop_z,
+        object_width_mm=eff_held_w,
+        pitch_deg=90.0,
+        roll_deg=use_roll,
+        seed_ticks=ticks,
+        clearance_mm=0.0,
+    )
+
+    total_s = 0.0
+    blocked = False
+
+    # 1. 若当前偏低，先垂直抬起越过杯沿/障碍
+    if curr_pose["z_mm"] < clear_z - 10.0:
+        ticks, dt, aborted, blk, _ = _move_cart_step(
+            bus, ticks,
+            tx=curr_pose["x_mm"], ty=curr_pose["y_mm"], tz=clear_z,
+            pitch_deg=82.0, roll_deg=use_roll, keep_grip=True, abort=abort, timeout_s=4.5,
         )
-        if sol is None:
-            raise RuntimeError(f"{label} 逆解不可达 ({tx:.1f}, {ty:.1f}, {tz:.1f})mm: {msg}")
-        target = dict(ticks)
-        target.update(sol)
-        if not keep_grip:
-            target[6] = kinematics.gripper_open_tick()
-        mr = motion.execute_safe_trajectory(bus, ticks, target, timeout_s=5.0, keep_vertical=False, abort_fn=abort)
-        ticks = dict(mr.achieved_ticks)
-        total_s += mr.elapsed_s
-        if on_phase:
-            on_phase(label, {"x_mm": round(tx, 1), "y_mm": round(ty, 1), "z_mm": round(tz, 1), "ik_err_mm": round(err_mm, 1)}, ticks, holding)
-        return not mr.aborted
+        total_s += dt
+        blocked = blocked or blk
+        if aborted:
+            return {"ok": False, "aborted": True, "placed": False, "achieved": kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
 
-    # 1. 张爪
-    g_open = motion.execute_gripper(bus, open_gripper=True, abort_fn=abort)
-    total_s += float(g_open["elapsed_s"])
+    # 2. 高位平移至目的地正上方
+    ticks, dt, aborted, blk, _ = _move_cart_step(
+        bus, ticks,
+        tx=dx, ty=dy, tz=clear_z,
+        pitch_deg=82.0, roll_deg=use_roll, keep_grip=True, abort=abort, timeout_s=5.0,
+    )
+    total_s += dt
+    blocked = blocked or blk
+    if aborted:
+        return {"ok": False, "aborted": True, "placed": False, "achieved": kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
+
+    # 3. 垂直降到释放高度
+    ticks, dt, aborted, blk, _ = _move_cart_step(
+        bus, ticks,
+        tx=dx, ty=dy, tz=drop_z,
+        pitch_deg=90.0, roll_deg=use_roll, keep_grip=True, abort=abort, timeout_s=4.5,
+    )
+    total_s += dt
+    blocked = blocked or blk
+    if aborted:
+        return {"ok": False, "aborted": True, "placed": False, "achieved": kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
+
+    # 4. 松爪释放
+    g_rel = motion.execute_gripper(bus, open_gripper=True, abort_fn=abort)
+    total_s += float(g_rel["elapsed_s"])
     ticks = motion.read_arm_ticks(bus, ticks)
 
-    # 2. 飞至悬停位
-    if not move_cart(px, py, hover_z, "1. 移至网球上方悬停", keep_grip=False):
-        return {"ok": False, "aborted": True, "elapsed_s": round(total_s, 2)}
+    # 5. 垂直抬升退出，避免碰倒杯子/物体（已释放后的退回微阻不视为放置失败）
+    ticks, dt, aborted, _, _ = _move_cart_step(
+        bus, ticks,
+        tx=dx, ty=dy, tz=clear_z,
+        pitch_deg=82.0, roll_deg=use_roll, keep_grip=False, abort=abort, timeout_s=4.5,
+    )
+    total_s += dt
+    achieved = kinematics.fk_ticks(ticks)
+    return {
+        "ok": not aborted,
+        "aborted": aborted,
+        "blocked": blocked,
+        "placed": not aborted,
+        "holding": False,
+        "destination_xy_mm": [round(dst_x, 1), round(dst_y, 1)],
+        "placed_xy_mm": [round(dx, 1), round(dy, 1)],
+        "jaw_shift_mm": [place_shift[0], place_shift[1]],
+        "drop_z_mm": round(drop_z, 1),
+        "achieved": achieved,
+        "joints_deg": kinematics.joints_deg_from_ticks(ticks),
+        "elapsed_s": round(total_s, 2),
+    }
 
-    # 2.5 若已标定悬停像素靶心，进行最多 2 次轻柔视觉伺服微调（仅在偏差 12~120px 时微调，每步 <= 18mm）
-    servo_notes: list[str] = []
-    if hover_uv is not None and camera_device:
-        tu, tv = hover_uv
-        for it in range(2):
-            if abort():
-                return {"ok": False, "aborted": True, "elapsed_s": round(total_s, 2)}
-            try:
-                jpg = camera_hub.capture_fresh_jpeg(
-                    device=camera_device,
-                    after_seq=camera_hub.current_seq(camera_device),
-                    timeout_s=1.5,
-                )
-                det_h = detect_tabletop_objects(jpg, None)
-                b_h = det_h.get("ball") or {}
-                if not b_h.get("found"):
-                    break
-                du = float(b_h["u"]) - tu
-                dv = float(b_h["v"]) - tv
-                if abs(du) < 12.0 and abs(dv) < 12.0:
-                    servo_notes.append(f"iter{it+1}: 已对齐(du={du:.1f},dv={dv:.1f})")
-                    break
-                # 悬停高度 ~100mm 时约 0.25 mm/px，保守增益 0.22 且限幅 18mm
-                step_x = max(-18.0, min(18.0, -dv * 0.22))
-                step_y = max(-18.0, min(18.0, -du * 0.22))
-                px, py = _clamp_xy(px + step_x, py + step_y)
-                servo_notes.append(f"iter{it+1}: du={du:.1f},dv={dv:.1f}->dxy=({step_x:.1f},{step_y:.1f})")
-                if not move_cart(px, py, hover_z, f"1.{it+1} 悬停像素靶心微调", keep_grip=False):
-                    return {"ok": False, "aborted": True, "elapsed_s": round(total_s, 2)}
-            except Exception as exc:
-                logger.warning("悬停视觉伺服跳过: %s", exc)
-                break
 
-    # 3. 纯垂直下探到精校抓取高度
-    if not move_cart(px, py, grasp_z, "2. 垂直下探至抓取高度", keep_grip=False):
-        return {"ok": False, "aborted": True, "elapsed_s": round(total_s, 2)}
+def execute_pick_and_place_xy(
+    bus: ServoBus,
+    curr_ticks: dict[int, int],
+    *,
+    pick_x_mm: float,
+    pick_y_mm: float,
+    place_x_mm: float,
+    place_y_mm: float,
+    surface_z_mm: float = 0.0,
+    table_plane: list[float] | None = None,
+    object_height_mm: float = 25.0,
+    object_width_mm: float = 25.0,
+    place_height_mm: float = 35.0,
+    place_z_mm: float | None = None,
+    roll_deg: float = -90.0,
+    scan_ticks: dict[int, int] | None = None,
+    abort_fn: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """通用确定性抓放流程：单动爪居中抓起 → 持物验证 → 居中放置释放 → 退回扫描位。"""
+    abort = abort_fn or (lambda: False)
+    pick_res = execute_pick_xy(
+        bus, curr_ticks,
+        pick_x_mm=pick_x_mm,
+        pick_y_mm=pick_y_mm,
+        surface_z_mm=surface_z_mm,
+        table_plane=table_plane,
+        object_height_mm=object_height_mm,
+        object_width_mm=object_width_mm,
+        roll_deg=roll_deg,
+        abort_fn=abort,
+    )
+    total_s = float(pick_res.get("elapsed_s", 0.0))
+    if pick_res.get("aborted") or not pick_res.get("holding"):
+        return {**pick_res, "placed": False}
 
-    # 4. 闭合夹爪并检测持物
-    g_close = motion.execute_gripper(bus, open_gripper=False, abort_fn=abort)
-    total_s += float(g_close["elapsed_s"])
-    holding = bool(g_close.get("holding", False))
+    ticks = motion.read_arm_ticks(bus, curr_ticks)
+    local_place_z = eval_table_z(table_plane, place_x_mm, place_y_mm, surface_z_mm)
+    eff_place_h = (
+        float(place_z_mm) - local_place_z
+        if place_z_mm is not None
+        else float(place_height_mm)
+    )
+    place_res = execute_place_xy(
+        bus, ticks,
+        place_x_mm=place_x_mm,
+        place_y_mm=place_y_mm,
+        surface_z_mm=surface_z_mm,
+        table_plane=table_plane,
+        place_height_mm=eff_place_h,
+        held_width_mm=object_width_mm,
+        roll_deg=roll_deg,
+        abort_fn=abort,
+    )
+    total_s += float(place_res.get("elapsed_s", 0.0))
+    if place_res.get("aborted"):
+        return {**place_res, "elapsed_s": round(total_s, 2)}
+
     ticks = motion.read_arm_ticks(bus, ticks)
-    if on_phase:
-        on_phase("3. 闭合夹爪", g_close, ticks, holding)
-
-    # 5. 垂直抬升
-    if not move_cart(px, py, lift_z, "4. 垂直抬起确认", keep_grip=True):
-        return {"ok": False, "aborted": True, "holding": holding, "elapsed_s": round(total_s, 2)}
+    if scan_ticks:
+        _, mr_home = motion.safe_move_to_preset(bus, ticks, scan_ticks, abort_fn=abort)
+        ticks = dict(mr_home.achieved_ticks)
+        total_s += mr_home.elapsed_s
 
     return {
-        "ok": holding,
-        "holding": holding,
-        "reason": "已稳稳抓起网球并抬升" if holding else "闭爪后未检测到夹持物体（holding=false）",
-        "pick_xy_used_mm": [round(px, 1), round(py, 1)],
-        "grasp_z_mm": round(grasp_z, 1),
-        "roll_deg": round(use_roll, 1),
-        "grasp_calibrated": bool(gparams["calibrated"]),
-        "servo_notes": servo_notes,
+        "ok": True,
+        "holding": False,
+        "placed": True,
+        "picked_xy": pick_res.get("pick_xy_used_mm"),
+        "placed_xy": place_res.get("placed_xy_mm"),
         "achieved": kinematics.fk_ticks(ticks),
         "elapsed_s": round(total_s, 2),
     }

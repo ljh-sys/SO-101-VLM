@@ -79,8 +79,9 @@ def _sanitize_calib(raw_dict: dict[str, Any] | None) -> dict[str, Any]:
         close_tick = int(GRIPPER_CLOSE)
 
     lo_t, hi_t = (close_tick, open_tick) if close_tick <= open_tick else (open_tick, close_tick)
-    default_hmin = min(hi_t - 20, lo_t + 75)
-    default_hmax = max(lo_t + 20, hi_t - 100)
+    span_t = max(1, hi_t - lo_t)
+    default_hmin = min(hi_t - 20, lo_t + max(55, min(90, int(span_t * 0.06))))
+    default_hmax = max(lo_t + 20, hi_t - max(220, int(span_t * 0.28)))
     hold_min = _int_clamped("hold_min_tick", default_hmin, lo_t, hi_t)
     hold_max = _int_clamped("hold_max_tick", default_hmax, lo_t, hi_t)
     if hold_min > hold_max:

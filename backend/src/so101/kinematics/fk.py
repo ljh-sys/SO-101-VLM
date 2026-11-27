@@ -103,6 +103,26 @@ def fk_wrist_tf_ticks(ticks: dict[int, int]) -> list[list[float]]:
     return fk_wrist_tf_deg(q_deg)
 
 
+def jaw_opening_dir_world(ticks: dict[int, int]) -> tuple[float, float, float]:
+    """返回 SO-101 动爪相对定爪张开的单位方向向量 (dx, dy, dz)（基座世界系）。
+
+    SO-101 为单动爪结构，URDF 中 moving_jaw 相对闭爪基准点 (gripper_frame) 沿 gripper_link 的 +X 轴张开。
+    """
+    T = fk_wrist_tf_ticks(ticks)
+    vx, vy, vz = T[0][0], T[1][0], T[2][0]
+    norm = math.sqrt(vx * vx + vy * vy + vz * vz)
+    if norm < 1e-9:
+        return (1.0, 0.0, 0.0)
+    return (vx / norm, vy / norm, vz / norm)
+
+
+def estimate_jaw_opening_mm(gripper_tick: int | float) -> float:
+    """根据 6 号舵机刻度估算当前两爪尖之间的张开宽度（mm）。"""
+    pct = gripper_tick_to_pct(gripper_tick)
+    # 实测 URDF 几何在 0..60% 开度段近似线性（~1.45 mm/%），上限约 105mm
+    return round(max(0.0, min(105.0, pct * 1.45)), 1)
+
+
 def fk_deg(q_deg: list[float]) -> tuple[float, float, float, float, float]:
     """由关节角计算指尖位姿（应用末端 TCP 标定偏置）。"""
     T = matmul(fk_wrist_tf_deg(q_deg), get_tcp_tip_tf())
