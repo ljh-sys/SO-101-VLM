@@ -1,10 +1,6 @@
 <template>
   <AppHeader :connected="connected" :status-text="statusText">
     <template v-if="connected">
-      <a-button
-        :type="teachMode ? 'primary' : 'default'"
-        @click="toggleTeachMode"
-      >{{ teachMode ? '退出示教模式' : '进入示教模式' }}</a-button>
       <a-button danger ghost @click="disconnect">断开</a-button>
     </template>
     <template v-else>
@@ -19,7 +15,6 @@
       type="info"
       show-icon
       message="机械臂尚未连接"
-      description="请先到「设置 - 串口配置」选择端口并连接机械臂,然后返回本页进行示教。"
     />
 
     <div v-if="servoErrors.length" class="servo-error-bar">
@@ -37,8 +32,7 @@
       class="teaching-alert"
       type="success"
       show-icon
-      message="示教模式已开启"
-      description="所有舵机力矩已释放，可以直接用手扶着机械臂摆位；摆好姿态后点击「记录当前位姿」进行保存。"
+      message="示教模式已开启（力矩已释放）"
     />
 
     <div class="teach-layout">
@@ -229,6 +223,7 @@ import {
   EditOutlined,
 } from '@ant-design/icons-vue'
 import AppHeader from '../components/AppHeader.vue'
+import { useTeachMode } from '../composables/useTeachMode'
 import { api, errorMessage } from '../api'
 import { useLog } from '../composables/useLog'
 import { CENTER, JOINT_LABELS, JOINT_SHORT_LABELS } from '../joints'
@@ -259,7 +254,7 @@ const connected = ref(false)
 const port = ref('/dev/ttyUSB0')
 const baud = ref<number | null>(null)
 const autoConnectAttempted = ref(false)
-const teachMode = ref(false)
+const { teachMode, setTeachModeLocal } = useTeachMode()
 const servos = ref<Record<string, ServoState>>({})
 const actions = ref<ActionRecord[]>([])
 const speedPercent = ref(100)
@@ -415,7 +410,7 @@ async function refreshStatus(): Promise<void> {
     connected.value = status.connected
     port.value = status.port || port.value
     if (status.baud) baud.value = status.baud
-    teachMode.value = status.teach_mode
+    setTeachModeLocal(status.teach_mode, status.connected)
     if (status.connected && !socket) {
       openSocket()
     }
@@ -430,18 +425,6 @@ async function loadActions(): Promise<void> {
     actions.value = data.actions || []
   } catch (err) {
     log(`加载动作失败: ${errorMessage(err)}`)
-  }
-}
-
-async function toggleTeachMode(): Promise<void> {
-  const target = !teachMode.value
-  try {
-    const res = await api<{ ok: boolean; teach_mode: boolean }>('/api/teach_mode', 'POST', { enable: target })
-    teachMode.value = res.teach_mode
-    message.success(target ? '已进入示教模式，力矩已释放' : '已退出示教模式，力矩已恢复')
-    await refreshStatus()
-  } catch (err) {
-    message.error(`切换失败: ${errorMessage(err)}`)
   }
 }
 

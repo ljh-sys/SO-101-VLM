@@ -72,7 +72,7 @@ class ServoBus:
         self.baud = baud
         self._lock = threading.RLock()
         self._goal_speed = 0
-        self._serial = serial.Serial(port, baud, timeout=timeout)
+        self._serial = serial.Serial(port, baud, timeout=timeout, write_timeout=0.2)
         self._serial.reset_input_buffer()
         time.sleep(0.05)
 
@@ -96,7 +96,6 @@ class ServoBus:
             try:
                 self._serial.reset_input_buffer()
                 self._serial.write(build_frame(sid, instruction, params))
-                self._serial.flush()
                 deadline = time.monotonic() + float(self._serial.timeout or 0.05) + 0.015
                 buffer = b""
                 while time.monotonic() < deadline:
@@ -226,7 +225,6 @@ class ServoBus:
         with self._lock:
             try:
                 self._serial.write(frame)
-                self._serial.flush()
             except (serial.SerialException, termios.error, OSError) as exc:
                 raise ServoError(f"sync_write error: {exc}") from exc
 

@@ -37,7 +37,7 @@ def _camera_key(slot: int, field: str) -> str:
 
 def _read_camera(slot: int) -> dict[str, Any]:
     device = settings_repo.get(_camera_key(slot, "device")) or ""
-    resolution = settings_repo.get(_camera_key(slot, "resolution")) or "640x480"
+    resolution = settings_repo.get(_camera_key(slot, "resolution")) or "1280x720"
     rotation_raw = settings_repo.get(_camera_key(slot, "rotation")) or "0"
     try:
         rotation = int(rotation_raw)
@@ -111,8 +111,9 @@ def get_arm_view_calibration() -> dict[str, Any]:
 def update_arm_view_calibration(req: ArmViewCalibrationRequest) -> dict[str, Any]:
     try:
         settings_repo.set(ARM_VIEW_CALIBRATION_KEY, req.model_dump_json())
+        kinematics.refresh_arm_calib()
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"保存三维姿态标定失败: {exc}") from exc
+        raise HTTPException(status_code=500, detail=f"保存姿态标定失败: {exc}") from exc
     return {"ok": True, "calibration": req.model_dump()}
 
 

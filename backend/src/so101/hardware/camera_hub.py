@@ -1,49 +1,211 @@
 """相机共享：一路 GStreamer 同时供浏览器与智能体取帧。"""
 from __future__ import annotations
 
+import asyncio
+import ctypes
+import fcntl
 import logging
+import os
 import shutil
+import signal
+import struct
 import subprocess
 import threading
 import time
-from typing import Iterator
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterator
 
 from so101.repositories import settings_repo
 
 logger = logging.getLogger(__name__)
 
 CAMERA_GST = shutil.which("gst-launch-1.0")
+DEFAULT_WIDTH = 640
+DEFAULT_HEIGHT = 480
+DEFAULT_JPEG_QUALITY = 90
+
+_VIDIOC_ENUM_FMT = 0xC0405602
+_VIDIOC_ENUM_FRAMESIZES = 0xC02C564A
+_VIDIOC_ENUM_FRAMEINTERVALS = 0xC034564B
+_V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
+_PR_SET_PDEATHSIG = 1
 
 
-def _device_supports_mjpg(device: str) -> bool:
-    """检查 V4L2 相机是否支持硬件 MJPG 输出（大幅降低虚拟机 USB 带宽占用，消除 YUYV 丢包花屏）。"""
-    import fcntl, os, struct
+def _set_pdeathsig() -> None:
+    """确保父进程 (uvicorn) 意外被 SIGKILL 终止时，内核自动终止 gst-launch-1.0，防止孤儿进程永久占用相机。"""
+    try:
+        ctypes.CDLL("libc.so.6").prctl(_PR_SET_PDEATHSIG, signal.SIGTERM)
+    except Exception:
+        pass
 
-    VIDIOC_ENUM_FMT = 0xC0405602
-    V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
+
+def _cleanup_stale_gst(device: str, keep_pids: set[int]) -> None:
+    """清理本机遗留占用同一 V4L2 设备的孤儿 gst-launch-1.0 进程，避免 Device or resource busy 导致黑屏。"""
+    target_arg = f"device={device}"
+    killed: list[int] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid in keep_pids or pid == os.getpid():
+            continue
+        try:
+            raw = open(f"/proc/{pid}/cmdline", "rb").read()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        parts = [p.decode("utf-8", "replace") for p in raw.split(b"\x00") if p]
+        if any("gst-launch-1.0" in p for p in parts) and target_arg in parts:
+            # 仅清理真正的孤儿进程 (PPID=1)，避免误杀另一个正常运行中的服务子进程
+            try:
+                stat_txt = open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace").read()
+                after_comm = stat_txt.rsplit(")", 1)[1].split()
+                ppid = int(after_comm[1]) if len(after_comm) > 1 else -1
+            except (OSError, ValueError, IndexError):
+                ppid = -1
+            if ppid != 1:
+                continue
+            try:
+                os.kill(pid, signal.SIGTERM)
+                killed.append(pid)
+            except OSError:
+                pass
+    if not killed:
+        return
+    logger.warning("清理遗留占用 %s 的 gst-launch-1.0 进程: %s", device, killed)
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        alive = []
+        for pid in killed:
+            try:
+                os.kill(pid, 0)
+                alive.append(pid)
+            except OSError:
+                pass
+        if not alive:
+            return
+        time.sleep(0.05)
+    for pid in killed:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    time.sleep(0.1)
+
+
+def _probe_v4l2_modes(device: str) -> dict[str, dict[tuple[int, int], list[int]]]:
+    """枚举 V4L2 相机支持的所有像素格式、离散分辨率与整数帧率。"""
+    modes: dict[str, dict[tuple[int, int], list[int]]] = {}
     try:
         fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
     except OSError:
-        return False
+        return modes
     try:
         for idx in range(16):
             buf = bytearray(64)
-            struct.pack_into("<II", buf, 0, idx, V4L2_BUF_TYPE_VIDEO_CAPTURE)
+            struct.pack_into("<II", buf, 0, idx, _V4L2_BUF_TYPE_VIDEO_CAPTURE)
             try:
-                fcntl.ioctl(fd, VIDIOC_ENUM_FMT, buf, True)
+                fcntl.ioctl(fd, _VIDIOC_ENUM_FMT, buf, True)
             except OSError:
                 break
-            if buf[44:48].decode("ascii", "replace").strip() == "MJPG":
-                return True
+            pf = buf[44:48].decode("ascii", "replace").strip()
+            pfi = struct.unpack_from("<I", buf, 44)[0]
+            if not pf:
+                continue
+            sizes: dict[tuple[int, int], list[int]] = {}
+            for sidx in range(32):
+                sbuf = bytearray(44)
+                struct.pack_into("<II", sbuf, 0, sidx, pfi)
+                try:
+                    fcntl.ioctl(fd, _VIDIOC_ENUM_FRAMESIZES, sbuf, True)
+                except OSError:
+                    break
+                stype = struct.unpack_from("<I", sbuf, 8)[0]
+                if stype != 1:  # discrete only
+                    continue
+                w, h = struct.unpack_from("<II", sbuf, 12)
+                fps_list: list[int] = []
+                for fidx in range(16):
+                    fbuf = bytearray(52)
+                    struct.pack_into("<IIII", fbuf, 0, fidx, pfi, w, h)
+                    try:
+                        fcntl.ioctl(fd, _VIDIOC_ENUM_FRAMEINTERVALS, fbuf, True)
+                    except OSError:
+                        break
+                    ftype = struct.unpack_from("<I", fbuf, 16)[0]
+                    if ftype == 1:
+                        num, den = struct.unpack_from("<II", fbuf, 20)
+                        if num > 0:
+                            fps_val = max(1, int(round(den / num)))
+                            if fps_val not in fps_list:
+                                fps_list.append(fps_val)
+                fps_list.sort(reverse=True)
+                sizes[(w, h)] = fps_list
+            if sizes:
+                modes[pf] = sizes
     finally:
         os.close(fd)
-    return False
+    return modes
+
+
+def _select_capture_mode(
+    device: str,
+    req_w: int,
+    req_h: int,
+    req_fps: int,
+) -> tuple[bool, int, int, int]:
+    """根据设备真实 V4L2 能力选择最佳原生采集参数 (use_mjpg, cap_w, cap_h, cap_fps)。"""
+    modes = _probe_v4l2_modes(device)
+
+    def pick_from_sizes(sizes: dict[tuple[int, int], list[int]]) -> tuple[int, int, int]:
+        if (req_w, req_h) in sizes:
+            chosen = (req_w, req_h)
+        else:
+            # 优先找面积 >= 目标的最小分辨率，否则选设备支持的最高原生分辨率（绝不用小图放大）
+            larger = [wh for wh in sizes if wh[0] >= req_w and wh[1] >= req_h]
+            if larger:
+                chosen = min(larger, key=lambda wh: (wh[0] * wh[1], abs(wh[0] - req_w)))
+            else:
+                chosen = max(sizes, key=lambda wh: (wh[0] * wh[1], wh[0]))
+        fps_list = sizes[chosen]
+        if fps_list:
+            le = [f for f in fps_list if f <= req_fps]
+            cap_fps = max(le) if le else min(fps_list)
+        else:
+            cap_fps = req_fps
+        return chosen[0], chosen[1], cap_fps
+
+    if "MJPG" in modes:
+        w, h, fps = pick_from_sizes(modes["MJPG"])
+        return True, w, h, fps
+    for raw_fmt in ("YUYV", "UYVY", "NV12", "RGB3", "BGR3", "YU12"):
+        if raw_fmt in modes:
+            w, h, fps = pick_from_sizes(modes[raw_fmt])
+            return False, w, h, fps
+    if modes:
+        first_sizes = next(iter(modes.values()))
+        w, h, fps = pick_from_sizes(first_sizes)
+        return False, w, h, fps
+    return False, req_w, req_h, req_fps
 
 
 class _StreamWorker:
-    """单个 GStreamer 采集进程，向多个消费者分发 JPEG。"""
+    """单个 GStreamer 采集进程，向多个消费者分发高画质 JPEG，支持断流与卡死自动自愈重启。"""
 
-    def __init__(self, device: str, width: int, height: int, fps: int, rotate: int) -> None:
+    def __init__(
+        self,
+        device: str,
+        width: int,
+        height: int,
+        fps: int,
+        rotate: int,
+        *,
+        initial_seq: int = 0,
+    ) -> None:
         self.device = device
         self.width = width
         self.height = height
@@ -55,102 +217,234 @@ class _StreamWorker:
         self._proc: subprocess.Popen[bytes] | None = None
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._closed = False
 
         self._latest_jpeg: bytes | None = None
-        self._frame_seq = 0
+        self._frame_seq = initial_seq
+        self._started_ts = 0.0
         self._last_frame_ts = 0.0
         self._last_demand_ts = time.monotonic()
+        self._last_restart_ts = 0.0
+        self._restart_failures = 0
         self._stream_clients = 0
         self._error: str | None = None
 
     def matches(self, device: str, width: int, height: int, fps: int, rotate: int) -> bool:
         return (
-            self.device == device
+            not self._closed
+            and self.device == device
             and self.width == width
             and self.height == height
             and self.fps == fps
             and self.rotate == rotate
         )
 
+    def _is_stalled_locked(self, now: float, stall_s: float = 3.5) -> bool:
+        if self._proc is None or self._proc.poll() is not None:
+            return False
+        if self._last_frame_ts > 0.0 and self._last_frame_ts >= self._started_ts:
+            return (now - self._last_frame_ts) > stall_s
+        if self._started_ts > 0.0:
+            return (now - self._started_ts) > max(stall_s, 5.0)
+        return False
+
+    def _needs_restart_locked(self, now: float, stall_s: float = 3.5) -> bool:
+        if self._closed:
+            return False
+        if self._proc is None or self._proc.poll() is not None:
+            return True
+        if self._thread is None or not self._thread.is_alive():
+            return True
+        return self._is_stalled_locked(now, stall_s=stall_s)
+
+    def needs_restart(self, stall_s: float = 3.5) -> bool:
+        with self._lock:
+            return self._needs_restart_locked(time.monotonic(), stall_s=stall_s)
+
+    def is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def add_client(self) -> None:
+        with self._lock:
+            self._stream_clients += 1
+            self._last_demand_ts = time.monotonic()
+
+    def remove_client(self) -> None:
+        with self._lock:
+            self._stream_clients = max(0, self._stream_clients - 1)
+
+    def peek_state(
+        self,
+        last_sent_seq: int,
+        stall_s: float = 3.5,
+    ) -> tuple[int, bytes | None, bool, bool]:
+        """非阻塞读取最新帧状态: (frame_seq, jpeg_if_newer, closed, needs_restart)。"""
+        with self._lock:
+            now = time.monotonic()
+            self._last_demand_ts = now
+            if self._closed:
+                return self._frame_seq, None, True, False
+            needs = self._needs_restart_locked(now, stall_s=stall_s)
+            if self._latest_jpeg is not None and self._frame_seq > last_sent_seq:
+                return self._frame_seq, self._latest_jpeg, False, needs
+            return self._frame_seq, None, False, needs
+
+    def health_info(self) -> dict[str, Any]:
+        with self._lock:
+            now = time.monotonic()
+            running = self._proc is not None and self._proc.poll() is None and not self._closed
+            age_ms = round((now - self._last_frame_ts) * 1000.0, 1) if self._last_frame_ts > 0.0 else None
+            return {
+                "device": self.device,
+                "width": self.width,
+                "height": self.height,
+                "fps": self.fps,
+                "rotate": self.rotate,
+                "running": running,
+                "closed": self._closed,
+                "seq": self._frame_seq,
+                "age_ms": age_ms,
+                "clients": self._stream_clients,
+                "error": self._error,
+            }
+
     def _build_cmd(self) -> list[str]:
         if CAMERA_GST is None:
             raise RuntimeError("主机未安装 GStreamer (gst-launch-1.0)")
-        out_w, out_h = (self.height, self.width) if self.rotate in (90, 270) else (self.width, self.height)
         direction = {90: "1", 180: "2", 270: "3"}.get(self.rotate)
-        # 优先强制使用硬件 MJPG 压缩流（带宽仅为 YUYV 的 1/10），避免虚拟机 USB 透传丢包导致绿紫横条花屏
-        if _device_supports_mjpg(self.device):
-            mjpg_caps = f"image/jpeg,width={self.width},height={self.height},framerate={self.fps}/1"
+        use_mjpg, cap_w, cap_h, cap_fps = _select_capture_mode(
+            self.device, self.width, self.height, self.fps
+        )
+        logger.info(
+            "相机 %s 协商采集参数: mjpg=%s native=%dx%d@%dfps rotate=%d quality=%d",
+            self.device, use_mjpg, cap_w, cap_h, cap_fps, self.rotate, DEFAULT_JPEG_QUALITY,
+        )
+
+        if use_mjpg:
+            mjpg_caps = f"image/jpeg,width={cap_w},height={cap_h},framerate={cap_fps}/1"
             if direction is None:
                 return [
                     CAMERA_GST, "-q",
                     "v4l2src", f"device={self.device}",
                     "!", mjpg_caps,
                     "!", "jpegparse",
+                    "!", "queue", "max-size-buffers=1", "leaky=downstream",
                     "!", "multipartmux", "boundary=frame",
-                    "!", "fdsink", "fd=1",
+                    "!", "fdsink", "fd=1", "sync=false",
                 ]
             return [
                 CAMERA_GST, "-q",
                 "v4l2src", f"device={self.device}",
                 "!", mjpg_caps,
                 "!", "jpegparse",
+                "!", "queue", "max-size-buffers=1", "leaky=downstream",
                 "!", "jpegdec",
                 "!", "videoconvert",
                 "!", "videoflip", f"video-direction={direction}",
-                "!", "jpegenc", "quality=85",
+                "!", "jpegenc", f"quality={DEFAULT_JPEG_QUALITY}",
                 "!", "multipartmux", "boundary=frame",
-                "!", "fdsink", "fd=1",
+                "!", "fdsink", "fd=1", "sync=false",
             ]
-        # 不支持 MJPG 的设备回退 decodebin
-        cmd = [CAMERA_GST, "-q", "v4l2src", f"device={self.device}", "!", "decodebin", "!", "videoconvert"]
+
+        # 原生 YUYV / 未压缩相机（如 Intel RealSense D405）：直接锁死原生分辨率与最高帧率，加 leaky 队列防堆积延迟
+        raw_caps = f"video/x-raw,width={cap_w},height={cap_h},framerate={cap_fps}/1"
+        cmd = [
+            CAMERA_GST, "-q",
+            "v4l2src", f"device={self.device}",
+            "!", raw_caps,
+            "!", "queue", "max-size-buffers=1", "leaky=downstream",
+            "!", "videoconvert",
+        ]
         if direction is not None:
             cmd += ["!", "videoflip", f"video-direction={direction}"]
         cmd += [
-            "!",
-            "videoscale",
-            "!",
-            "videorate",
-            "!",
-            f"video/x-raw,width={out_w},height={out_h},framerate={self.fps}/1",
-            "!",
-            "jpegenc",
-            "quality=85",
-            "!",
-            "multipartmux",
-            "boundary=frame",
-            "!",
-            "fdsink",
-            "fd=1",
+            "!", "jpegenc", f"quality={DEFAULT_JPEG_QUALITY}",
+            "!", "multipartmux", "boundary=frame",
+            "!", "fdsink", "fd=1", "sync=false",
         ]
         return cmd
 
-    def ensure_started(self) -> None:
+    def _drain_stderr(self, proc: subprocess.Popen[bytes]) -> None:
+        if proc.stderr is None:
+            return
+        try:
+            for raw in proc.stderr:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                logger.warning("GStreamer(%s): %s", self.device, line)
+                with self._cond:
+                    if not self._error:
+                        self._error = line
+        except Exception:
+            pass
+
+    def ensure_started(self, keep_pids: set[int] | None = None, *, stall_s: float = 3.5) -> None:
         with self._lock:
-            self._last_demand_ts = time.monotonic()
-            if self._thread is not None and self._thread.is_alive() and self._proc is not None and self._proc.poll() is None:
+            if self._closed:
                 return
+            now = time.monotonic()
+            self._last_demand_ts = now
+            stalled = self._is_stalled_locked(now, stall_s=stall_s)
+            if (
+                not stalled
+                and self._thread is not None
+                and self._thread.is_alive()
+                and self._proc is not None
+                and self._proc.poll() is None
+            ):
+                return
+            # 连续重启失败时做轻量退避，避免设备短暂掉线时刷爆进程
+            if self._restart_failures > 0:
+                backoff = min(2.0, 0.25 * (2 ** min(self._restart_failures - 1, 3)))
+                if (now - self._last_restart_ts) < backoff:
+                    return
+            had_prev_proc = self._proc is not None
+            if stalled:
+                logger.warning("相机 %s 超过 %.1f 秒未出帧，自动重启采集管线", self.device, stall_s)
+            elif self._started_ts > 0.0:
+                logger.warning("相机 %s 采集进程已退出，自动拉起恢复", self.device)
             self._stop_locked()
             self._stop_event.clear()
             self._error = None
-            cmd = self._build_cmd()
-            # stderr 不能接 PIPE 且不读，否则 GStreamer 告警写满管道会阻塞采集
-            self._proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=0,
+            self._last_restart_ts = time.monotonic()
+            if had_prev_proc:
+                # 留出短暂释放时间，避免内核 V4L2 尚未释放节点导致 EBUSY
+                time.sleep(0.15)
+            _cleanup_stale_gst(self.device, keep_pids or set())
+            try:
+                cmd = self._build_cmd()
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                    preexec_fn=_set_pdeathsig,
+                )
+            except Exception as exc:
+                self._restart_failures += 1
+                self._error = str(exc)
+                logger.warning("启动相机 %s 采集管线失败: %s", self.device, exc)
+                raise
+            self._started_ts = time.monotonic()
+            threading.Thread(
+                target=self._drain_stderr, args=(self._proc,), daemon=True, name="gst-stderr"
+            ).start()
+            self._thread = threading.Thread(
+                target=self._reader_loop, args=(self._proc,), daemon=True, name="gst-reader"
             )
-            self._thread = threading.Thread(target=self._reader_loop, daemon=True)
             self._thread.start()
 
-    def _reader_loop(self) -> None:
-        proc = self._proc
+    def _reader_loop(self, proc: subprocess.Popen[bytes] | None = None) -> None:
+        if proc is None:
+            proc = self._proc
         if proc is None or proc.stdout is None:
             return
         buf = bytearray()
         try:
             while not self._stop_event.is_set():
-                chunk = proc.stdout.read(32768)
+                chunk = proc.stdout.read(65536)
                 if not chunk:
                     break
                 buf.extend(chunk)
@@ -168,21 +462,27 @@ class _StreamWorker:
                     jpg = bytes(buf[start : end + 2])
                     del buf[: end + 2]
                     with self._cond:
+                        if self._proc is not proc:
+                            return
                         self._latest_jpeg = jpg
                         self._frame_seq += 1
                         self._last_frame_ts = time.monotonic()
+                        self._restart_failures = 0
+                        self._error = None
                         self._cond.notify_all()
-                # 保持后台常驻采集，避免切换页面后冷启动闪烁（仅在切换参数或服务退出时停止）
         except Exception as exc:
             logger.warning("CameraHub reader stopped (%s): %s", self.device, exc)
             with self._cond:
-                self._error = str(exc)
+                if self._proc is proc:
+                    self._error = str(exc)
                 self._cond.notify_all()
         finally:
             self._terminate_proc(proc)
             with self._cond:
                 if self._proc is proc:
                     self._proc = None
+                    if not self._closed and not self._stop_event.is_set():
+                        self._restart_failures += 1
                 self._cond.notify_all()
 
     @staticmethod
@@ -209,6 +509,7 @@ class _StreamWorker:
 
     def stop(self) -> None:
         with self._cond:
+            self._closed = True
             self._stop_locked()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
@@ -226,7 +527,7 @@ class _StreamWorker:
             while True:
                 self._last_demand_ts = time.monotonic()
                 if self._latest_jpeg is not None and (
-                    (min_seq == 0 and self._frame_seq > 0 and time.monotonic() - self._last_frame_ts < 0.5)
+                    (min_seq == 0 and self._frame_seq > 0 and time.monotonic() - self._last_frame_ts < 0.8)
                     or self._frame_seq > target_seq
                 ):
                     return self._latest_jpeg
@@ -238,23 +539,35 @@ class _StreamWorker:
                 self._cond.wait(timeout=min(rem, 0.2))
 
     def iter_mjpeg(self) -> Iterator[bytes]:
-        """输出 MJPEG 流。"""
+        """输出低延迟 MJPEG 流；若底层 GStreamer 异常退出或卡死会自动原地重启，不向浏览器发假 EOF。"""
         self.ensure_started()
-        with self._lock:
-            self._stream_clients += 1
-        last_sent_seq = 0
+        self.add_client()
+        last_sent_seq = max(0, self.current_seq() - 1)
         try:
             while True:
+                need_restart = False
+                jpg: bytes | None = None
                 with self._cond:
                     self._last_demand_ts = time.monotonic()
-                    if self._frame_seq <= last_sent_seq:
-                        self._cond.wait(timeout=1.0)
-                    if self._proc is None and self._frame_seq <= last_sent_seq:
+                    if self._closed:
                         break
-                    if self._latest_jpeg is None or self._frame_seq <= last_sent_seq:
-                        continue
-                    jpg = self._latest_jpeg
-                    last_sent_seq = self._frame_seq
+                    if self._frame_seq <= last_sent_seq:
+                        self._cond.wait(timeout=0.5)
+                    if self._closed:
+                        break
+                    if self._latest_jpeg is not None and self._frame_seq > last_sent_seq:
+                        jpg = self._latest_jpeg
+                        last_sent_seq = self._frame_seq
+                    elif self._needs_restart_locked(time.monotonic(), stall_s=3.5):
+                        need_restart = True
+                if need_restart:
+                    try:
+                        self.ensure_started(stall_s=3.5)
+                    except Exception:
+                        time.sleep(0.5)
+                    continue
+                if jpg is None:
+                    continue
                 header = (
                     b"--frame\r\n"
                     b"Content-Type: image/jpeg\r\n"
@@ -262,8 +575,7 @@ class _StreamWorker:
                 )
                 yield header + jpg + b"\r\n"
         finally:
-            with self._lock:
-                self._stream_clients = max(0, self._stream_clients - 1)
+            self.remove_client()
 
 
 class CameraHub:
@@ -272,17 +584,18 @@ class CameraHub:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._workers: dict[str, _StreamWorker] = {}
+        self._shutdown = False
 
     def get_default_camera_params(self, slot: int = 1) -> tuple[str, int, int, int]:
         prefix = "camera" if slot == 1 else f"camera{slot}"
         device = settings_repo.get(f"{prefix}_device") or ("/dev/video0" if slot == 1 else "")
-        res = settings_repo.get(f"{prefix}_resolution") or "640x480"
+        res = settings_repo.get(f"{prefix}_resolution") or f"{DEFAULT_WIDTH}x{DEFAULT_HEIGHT}"
         rot_raw = settings_repo.get(f"{prefix}_rotation") or "0"
         try:
             w_s, h_s = res.lower().split("x")
             width, height = int(w_s), int(h_s)
         except Exception:
-            width, height = 640, 480
+            width, height = DEFAULT_WIDTH, DEFAULT_HEIGHT
         try:
             rotate = int(rot_raw)
         except ValueError:
@@ -294,20 +607,30 @@ class CameraHub:
     def get_worker(
         self,
         device: str,
-        width: int = 640,
-        height: int = 480,
+        width: int = DEFAULT_WIDTH,
+        height: int = DEFAULT_HEIGHT,
         fps: int = 30,
         rotate: int = 0,
     ) -> _StreamWorker:
         with self._lock:
+            self._shutdown = False
             existing = self._workers.get(device)
+            initial_seq = 0
             if existing is not None:
                 if existing.matches(device, width, height, fps, rotate):
                     return existing
+                initial_seq = existing.current_seq()
                 existing.stop()
-            worker = _StreamWorker(device, width, height, fps, rotate)
+            worker = _StreamWorker(device, width, height, fps, rotate, initial_seq=initial_seq)
             self._workers[device] = worker
             return worker
+
+    def get_active_worker(self, device: str) -> _StreamWorker | None:
+        with self._lock:
+            worker = self._workers.get(device)
+            if worker is not None and not worker.is_closed():
+                return worker
+            return None
 
     def current_seq(self, device: str | None = None) -> int:
         dev = device or self.get_default_camera_params()[0]
@@ -315,13 +638,21 @@ class CameraHub:
             worker = self._workers.get(dev)
             return worker.current_seq() if worker is not None else 0
 
+    def health(self, device: str | None = None) -> dict[str, Any]:
+        dev = device or self.get_default_camera_params()[0]
+        with self._lock:
+            worker = self._workers.get(dev)
+        if worker is None:
+            return {"device": dev, "running": False, "seq": 0, "age_ms": None, "clients": 0, "error": None}
+        return worker.health_info()
+
     def get_camera_params_for_device(self, device: str | None) -> tuple[str, int, int, int]:
         primary = self.get_default_camera_params(1)
         secondary = self.get_default_camera_params(2)
         if device and secondary[0] and device == secondary[0]:
             return secondary
         if device and device != primary[0]:
-            return device, 640, 480, 0
+            return device, DEFAULT_WIDTH, DEFAULT_HEIGHT, 0
         return primary
 
     def capture_fresh_jpeg(
@@ -334,8 +665,65 @@ class CameraHub:
         worker = self.get_worker(dev, width, height, 30, rotate)
         return worker.capture_fresh(min_seq=after_seq, timeout_s=timeout_s)
 
+    async def aiter_mjpeg(
+        self,
+        device: str,
+        width: int = DEFAULT_WIDTH,
+        height: int = DEFAULT_HEIGHT,
+        fps: int = 30,
+        rotate: int = 0,
+        is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+    ) -> AsyncIterator[bytes]:
+        """异步低延迟 MJPEG 流：不占用 FastAPI 线程池，支持管线自愈重启与热切 worker。"""
+        worker = self.get_worker(device, width, height, fps, rotate)
+        await asyncio.to_thread(worker.ensure_started)
+        worker.add_client()
+        last_sent_seq = max(0, worker.current_seq() - 1)
+        try:
+            while not self._shutdown:
+                if is_disconnected is not None and await is_disconnected():
+                    break
+                seq, jpg, closed, needs_restart = worker.peek_state(last_sent_seq, stall_s=3.5)
+                if closed:
+                    if self._shutdown:
+                        break
+                    # 若被新配置替换，平滑跟随同一设备的新 worker，不中断浏览器画面
+                    next_worker = self.get_active_worker(device)
+                    if next_worker is None:
+                        next_worker = self.get_worker(device, width, height, fps, rotate)
+                    worker.remove_client()
+                    worker = next_worker
+                    worker.add_client()
+                    try:
+                        await asyncio.to_thread(worker.ensure_started)
+                    except Exception:
+                        await asyncio.sleep(0.5)
+                    last_sent_seq = min(last_sent_seq, max(0, worker.current_seq() - 1))
+                    continue
+                if jpg is not None:
+                    last_sent_seq = seq
+                    header = (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
+                    )
+                    yield header + jpg + b"\r\n"
+                    # 短暂让出事件循环，避免单连接独占协程调度
+                    await asyncio.sleep(0.005)
+                    continue
+                if needs_restart:
+                    try:
+                        await asyncio.to_thread(worker.ensure_started, None, stall_s=3.5)
+                    except Exception:
+                        await asyncio.sleep(0.5)
+                        continue
+                await asyncio.sleep(0.015)
+        finally:
+            worker.remove_client()
+
     def shutdown(self) -> None:
         with self._lock:
+            self._shutdown = True
             workers = list(self._workers.values())
             self._workers.clear()
         for w in workers:

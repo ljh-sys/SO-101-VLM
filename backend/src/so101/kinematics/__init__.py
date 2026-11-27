@@ -30,7 +30,10 @@ from so101.kinematics.fk import (
     estimate_cartesian_position,
     fk_deg,
     fk_ticks,
+    joint_deg_to_tick,
+    joint_tick_to_deg,
     joints_deg_from_ticks,
+    refresh_arm_calib,
     tick_to_deg,
 )
 from so101.kinematics.gripper import gripper_tick_to_pct
@@ -78,8 +81,11 @@ __all__ = [
     "fk_deg",
     "fk_ticks",
     "gripper_tick_to_pct",
+    "joint_deg_to_tick",
+    "joint_tick_to_deg",
     "joints_deg_from_ticks",
     "pitch_target_deg",
+    "refresh_arm_calib",
     "refresh_vertical_calib",
     "solve_ik",
     "solve_ik_flexible_pitch",

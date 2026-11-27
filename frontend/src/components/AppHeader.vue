@@ -9,7 +9,7 @@
     </RouterLink>
 
     <nav class="app-tabs">
-      <RouterLink to="/" class="app-tab" :class="{ active: route.path === '/' }">示教</RouterLink>
+      <RouterLink to="/" class="app-tab" :class="{ active: route.path === '/' }">主页</RouterLink>
       <RouterLink
         to="/agent"
         class="app-tab"
@@ -20,12 +20,6 @@
         class="app-tab"
         :class="{ active: route.path === '/sim' }"
       >物理仿真</RouterLink>
-      <RouterLink
-        to="/arm"
-        class="app-tab"
-        :class="{ active: route.path === '/arm' }"
-      >机械臂</RouterLink>
-
       <RouterLink
         to="/camera"
         class="app-tab"
@@ -53,17 +47,30 @@
         :status="connected ? 'success' : 'default'"
         :text="statusText || (connected ? '已连接' : '未连接')"
       />
+      <a-button
+        :type="teachMode ? 'primary' : 'default'"
+        :disabled="!armConnected"
+        :loading="togglingTeachMode"
+        @click="onToggleTeachMode"
+      >
+        {{ teachMode ? '退出示教模式' : '进入示教模式' }}
+      </a-button>
       <slot />
     </div>
   </header>
 </template>
 
 <script setup lang="ts">
-import { Badge as ABadge } from 'ant-design-vue'
+import { onMounted } from 'vue'
+import { App as AntApp, Badge as ABadge, Button as AButton } from 'ant-design-vue'
 import { useRoute } from 'vue-router'
+import { errorMessage } from '../api'
+import { useTeachMode } from '../composables/useTeachMode'
 import RobotLogo from './RobotLogo.vue'
 
 const route = useRoute()
+const { message } = AntApp.useApp()
+const { teachMode, armConnected, togglingTeachMode, syncTeachModeState, toggleTeachMode } = useTeachMode()
 
 withDefaults(defineProps<{
   connected?: boolean
@@ -71,6 +78,19 @@ withDefaults(defineProps<{
 }>(), {
   connected: false,
   statusText: '',
+})
+
+async function onToggleTeachMode(): Promise<void> {
+  try {
+    const active = await toggleTeachMode()
+    message.success(active ? '已进入示教模式，力矩已释放' : '已退出示教模式，力矩已恢复')
+  } catch (err) {
+    message.error(`切换失败: ${errorMessage(err)}`)
+  }
+}
+
+onMounted(() => {
+  void syncTeachModeState()
 })
 </script>
 

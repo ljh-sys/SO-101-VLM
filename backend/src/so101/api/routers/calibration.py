@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from typing import Any
@@ -11,7 +12,14 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from so101 import kinematics, motion
-from so101.domain.handeye import compute_homography, evaluate_reprojection, pixel_to_robot_xy
+from so101.domain.handeye import (
+    compute_homography,
+    eval_table_z,
+    evaluate_reprojection,
+    fit_table_plane,
+    pixel_to_robot_xy,
+    shift_homography_xy,
+)
 from so101.hardware.camera_hub import CAMERA_GST, camera_hub
 from so101.hardware.runtime import runtime
 from so101.repositories import settings_repo
@@ -34,6 +42,10 @@ def _default_calib() -> dict[str, Any]:
         "image_width": 640,
         "image_height": 480,
         "surface_z_mm": None,
+        "table_plane": None,
+        "offset_dx_mm": 0.0,
+        "offset_dy_mm": 0.0,
+        "offset_dz_mm": 0.0,
         "points": {pid: {"u": None, "v": None, "x_mm": None, "y_mm": None, "z_mm": None} for pid in POINT_IDS},
         "homography": None,
         "mean_error_mm": None,
@@ -90,10 +102,15 @@ class PointRobotRequest(BaseModel):
 class VerifyGotoRequest(BaseModel):
     u: float = Field(..., ge=0.0, le=4096.0)
     v: float = Field(..., ge=0.0, le=4096.0)
-    hover_mm: float = Field(15.0, ge=5.0, le=120.0)
+    hover_mm: float = Field(15.0, ge=0.0, le=120.0)
 
 
 class PredictRequest(BaseModel):
+    u: float = Field(..., ge=0.0, le=4096.0)
+    v: float = Field(..., ge=0.0, le=4096.0)
+
+
+class RefineOffsetRequest(BaseModel):
     u: float = Field(..., ge=0.0, le=4096.0)
     v: float = Field(..., ge=0.0, le=4096.0)
 
@@ -244,26 +261,41 @@ def solve_calibration() -> dict[str, Any]:
             )
 
         try:
-            h = compute_homography(uvs, xys)
+            h4 = compute_homography(uvs, xys)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"单应性矩阵求解失败: {exc}") from exc
 
-        eval_res = evaluate_reprojection(h, uvs, xys)
-        surface_z = round(sum(zs) / len(zs), 2)
-
-        # 若已录入 P0 验收点，额外计算独立泛化误差
+        # 若已同时录入 P0 像素和机械臂坐标：先用 4 点矩阵评估独立检验误差，再做 5 点联合最小二乘优化以压低全局误差
         p0 = calib["points"]["P0"]
         check_err: float | None = None
+        all_uvs = list(uvs)
+        all_xys = list(xys)
+        all_xyzs = [[xy[0], xy[1], z] for xy, z in zip(xys, zs)]
+        h_final = h4
         if all(p0.get(k) is not None for k in ("u", "v", "x_mm", "y_mm")):
-            p0_eval = evaluate_reprojection(
-                h,
-                [[float(p0["u"]), float(p0["v"])]],
-                [[float(p0["x_mm"]), float(p0["y_mm"])]],
-            )
+            p0_uv = [float(p0["u"]), float(p0["v"])]
+            p0_xy = [float(p0["x_mm"]), float(p0["y_mm"])]
+            p0_eval = evaluate_reprojection(h4, [p0_uv], [p0_xy])
             check_err = p0_eval["mean_error_mm"]
+            all_uvs.append(p0_uv)
+            all_xys.append(p0_xy)
+            if p0.get("z_mm") is not None:
+                all_xyzs.append([p0_xy[0], p0_xy[1], float(p0["z_mm"])])
+            try:
+                h_final = compute_homography(all_uvs, all_xys)
+            except Exception:
+                h_final = h4
 
-        calib["homography"] = [[float(v) for v in row] for row in h.tolist()]
+        eval_res = evaluate_reprojection(h_final, all_uvs, all_xys)
+        table_plane = fit_table_plane(all_xyzs)
+        surface_z = round(sum(p[2] for p in all_xyzs) / len(all_xyzs), 2)
+
+        calib["homography"] = [[float(v) for v in row] for row in h_final.tolist()]
         calib["surface_z_mm"] = surface_z
+        calib["table_plane"] = table_plane
+        calib["offset_dx_mm"] = 0.0
+        calib["offset_dy_mm"] = 0.0
+        calib["offset_dz_mm"] = 0.0
         calib["mean_error_mm"] = eval_res["mean_error_mm"]
         calib["check_error_mm"] = check_err
         calib["calibrated"] = True
@@ -283,13 +315,14 @@ def predict_pixel_to_robot(req: PredictRequest) -> dict[str, Any]:
     if not calib.get("calibrated") or not calib.get("homography"):
         raise HTTPException(status_code=400, detail="尚未完成标定解算")
     x_mm, y_mm = pixel_to_robot_xy(calib["homography"], req.u, req.v)
+    z_mm = eval_table_z(calib.get("table_plane"), x_mm, y_mm, float(calib.get("surface_z_mm") or 0.0))
     return {
         "ok": True,
         "u": req.u,
         "v": req.v,
         "x_mm": round(x_mm, 1),
         "y_mm": round(y_mm, 1),
-        "surface_z_mm": calib.get("surface_z_mm"),
+        "surface_z_mm": round(z_mm, 2),
     }
 
 
@@ -300,31 +333,128 @@ def verify_goto_pixel(req: VerifyGotoRequest) -> dict[str, Any]:
     if not calib.get("calibrated") or not calib.get("homography"):
         raise HTTPException(status_code=400, detail="尚未完成标定解算")
     if runtime.teach_mode():
-        raise HTTPException(status_code=409, detail="请先关闭卸力示教模式再执行验收移动")
+        raise HTTPException(status_code=409, detail="请先退出示教模式再执行验收移动")
 
     x_mm, y_mm = pixel_to_robot_xy(calib["homography"], req.u, req.v)
-    surface_z = float(calib.get("surface_z_mm") or 0.0)
-    target_z = max(kinematics.Z_FLOOR_MM, min(kinematics.Z_MAX_MM, surface_z + req.hover_mm))
+    local_z = eval_table_z(calib.get("table_plane"), x_mm, y_mm, float(calib.get("surface_z_mm") or 0.0))
+    target_z = max(kinematics.Z_FLOOR_MM, min(kinematics.Z_MAX_MM, local_z + req.hover_mm))
 
     bus = runtime.bus()
     curr = runtime.get_servo_ticks()
     if not curr:
         raise HTTPException(status_code=409, detail="未读取到机械臂实时位置")
 
-    target_ticks, err_mm, msg = kinematics.solve_ik(
-        x_mm, y_mm, target_z, pitch_deg=90.0, roll_deg=0.0, seed_ticks=curr
+    # 保持当前第 5 轴刻度完全不动，并用姿态校准后的真实第 5 轴角度参与逆解，避免腕翻旋转与偏心偏移
+    curr_j5_tick = int(curr.get(5, kinematics.POSITION_CENTER))
+    curr_j6_tick = int(curr.get(6, kinematics.GRIPPER_CLOSE))
+    curr_roll_deg = kinematics.joint_tick_to_deg(5, curr_j5_tick)
+    curr_pose = kinematics.fk_ticks(curr)
+
+    # 先验证最终目标可达，避免中途抬升后才报错
+    final_ticks, err_mm, msg = kinematics.solve_ik_flexible_pitch(
+        x_mm, y_mm, target_z, preferred_pitch_deg=90.0, roll_deg=curr_roll_deg, seed_ticks=curr
+    )
+    if final_ticks is None:
+        raise HTTPException(status_code=400, detail=f"目标 ({x_mm:.1f}, {y_mm:.1f}, {target_z:.1f})mm 逆解不可达: {msg}")
+
+    # 三段安全飞行：1) 先垂直抬起避开桌面/标定纸 -> 2) 高位平移至目标正上方 -> 3) 垂直下降到验收高度
+    transit_z = min(
+        kinematics.Z_MAX_MM,
+        max(local_z + 55.0, target_z + 40.0, curr_pose["z_mm"] + 35.0),
+    )
+    # 限制过高导致远端不可达时自动降一档
+    transit_z = min(transit_z, max(target_z + 45.0, local_z + 65.0))
+
+    step_ticks = dict(curr)
+    total_elapsed = 0.0
+    xy_dist = math.hypot(x_mm - curr_pose["x_mm"], y_mm - curr_pose["y_mm"])
+
+    # 第 1 段：若当前高度低于安全过障高度，先原地垂直抬起
+    if curr_pose["z_mm"] < transit_z - 8.0:
+        sol_lift, _, _ = kinematics.solve_ik_flexible_pitch(
+            curr_pose["x_mm"], curr_pose["y_mm"], transit_z,
+            preferred_pitch_deg=90.0, roll_deg=curr_roll_deg, seed_ticks=step_ticks,
+        )
+        if sol_lift is not None:
+            sol_lift[5] = curr_j5_tick
+            sol_lift[6] = curr_j6_tick
+            mr_lift = motion.execute_safe_trajectory(bus, step_ticks, sol_lift, timeout_s=3.5, keep_vertical=False)
+            total_elapsed += mr_lift.elapsed_s
+            step_ticks = dict(mr_lift.achieved_ticks)
+
+    # 第 2 段：若水平位移 > 8mm，先在高位平移到目标正上方
+    if xy_dist > 8.0:
+        sol_above, _, _ = kinematics.solve_ik_flexible_pitch(
+            x_mm, y_mm, transit_z,
+            preferred_pitch_deg=90.0, roll_deg=curr_roll_deg, seed_ticks=step_ticks,
+        )
+        if sol_above is not None:
+            sol_above[5] = curr_j5_tick
+            sol_above[6] = curr_j6_tick
+            mr_above = motion.execute_safe_trajectory(bus, step_ticks, sol_above, timeout_s=4.5, keep_vertical=False)
+            total_elapsed += mr_above.elapsed_s
+            step_ticks = dict(mr_above.achieved_ticks)
+
+    # 第 3 段：垂直下降至最终验收位置
+    target_ticks, err_mm, msg = kinematics.solve_ik_flexible_pitch(
+        x_mm, y_mm, target_z, preferred_pitch_deg=90.0, roll_deg=curr_roll_deg, seed_ticks=step_ticks
     )
     if target_ticks is None:
-        raise HTTPException(status_code=400, detail=f"目标 ({x_mm:.1f}, {y_mm:.1f}, {target_z:.1f})mm 逆解不可达: {msg}")
-    target_ticks[6] = curr.get(6, kinematics.GRIPPER_CLOSE)
+        target_ticks = final_ticks
+    target_ticks[5] = curr_j5_tick
+    target_ticks[6] = curr_j6_tick
 
-    mr = motion.execute_safe_trajectory(bus, curr, target_ticks, timeout_s=5.0, keep_vertical=False)
+    mr = motion.execute_safe_trajectory(bus, step_ticks, target_ticks, timeout_s=4.5, keep_vertical=False)
+    total_elapsed += mr.elapsed_s
     return {
         "ok": True,
         "predicted": {"x_mm": round(x_mm, 1), "y_mm": round(y_mm, 1), "z_mm": round(target_z, 1)},
         "ik_err_mm": round(err_mm, 2),
         "achieved": mr.achieved_pose,
-        "elapsed_s": mr.elapsed_s,
+        "elapsed_s": round(total_elapsed, 2),
+    }
+
+
+@router.post("/refine-offset")
+def refine_calibration_offset(req: RefineOffsetRequest) -> dict[str, Any]:
+    """闭环残差清零：对比当前实测爪尖坐标与图像预测坐标，将 (dx, dy, dz) 系统偏置吸收进标定矩阵。"""
+    ticks = runtime.get_servo_ticks()
+    if len(ticks) < 5:
+        raise HTTPException(status_code=409, detail="未读取到舵机实时位置，请确认串口已连接")
+    pose = kinematics.fk_ticks(ticks)
+    with _lock:
+        calib = _load_calib()
+        if not calib.get("calibrated") or not calib.get("homography"):
+            raise HTTPException(status_code=400, detail="请先完成基础标定解算")
+        pred_x, pred_y = pixel_to_robot_xy(calib["homography"], req.u, req.v)
+        pred_z = eval_table_z(calib.get("table_plane"), pred_x, pred_y, float(calib.get("surface_z_mm") or 0.0))
+
+        dx = round(float(pose["x_mm"]) - pred_x, 2)
+        dy = round(float(pose["y_mm"]) - pred_y, 2)
+        dz = round(float(pose["z_mm"]) - pred_z, 2)
+        if abs(dx) > 40.0 or abs(dy) > 40.0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"残差偏置过大 ({dx:+.1f}, {dy:+.1f})mm，请确认当前爪尖确实对准所选靶点，或重新标定",
+            )
+
+        h_new = shift_homography_xy(calib["homography"], dx, dy)
+        calib["homography"] = [[float(v) for v in row] for row in h_new.tolist()]
+        if calib.get("table_plane") and len(calib["table_plane"]) == 3:
+            plane = [float(v) for v in calib["table_plane"]]
+            plane[2] = round(plane[2] + dz, 3)
+            calib["table_plane"] = plane
+        if calib.get("surface_z_mm") is not None:
+            calib["surface_z_mm"] = round(float(calib["surface_z_mm"]) + dz, 2)
+        calib["offset_dx_mm"] = round(float(calib.get("offset_dx_mm") or 0.0) + dx, 2)
+        calib["offset_dy_mm"] = round(float(calib.get("offset_dy_mm") or 0.0) + dy, 2)
+        calib["offset_dz_mm"] = round(float(calib.get("offset_dz_mm") or 0.0) + dz, 2)
+        _save_calib(calib)
+
+    return {
+        "ok": True,
+        "delta": {"dx_mm": dx, "dy_mm": dy, "dz_mm": dz},
+        "calibration": calib,
     }
 
 

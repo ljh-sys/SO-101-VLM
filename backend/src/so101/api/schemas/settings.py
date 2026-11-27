@@ -41,7 +41,7 @@ class LlmProfileRequest(BaseModel):
 class CameraSettingsRequest(BaseModel):
     slot: int = Field(1, ge=1, le=2)
     device: str = Field("", max_length=64)
-    resolution: str = Field("640x480", max_length=20)
+    resolution: str = Field("1280x720", max_length=20)
     rotation: int = 0
 
 

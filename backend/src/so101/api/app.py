@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -18,20 +18,29 @@ from so101.hardware.runtime import runtime
 SPA_ROUTES = ("/", "/teach", "/settings", "/camera", "/agent", "/arm", "/sim", "/calibration", "/grasp-calib")
 
 
-def _prewarm_background() -> None:
+def _prewarm_background(cancel_event: Any) -> None:
     """后台预热 MuJoCo 物理仿真与主相机，确保首次打开页面即秒出画面。"""
     import logging
     from pathlib import Path
     from so101.hardware.camera_hub import CAMERA_GST, camera_hub
     from so101.repositories import settings_repo
 
+    # 稍等端口绑定完成；若端口被占用导致 uvicorn 立即进入 shutdown，则直接取消预热
+    if cancel_event.wait(0.6):
+        return
+
     log = logging.getLogger(__name__)
-    if mujoco_sim.available:
+    if not cancel_event.is_set():
+        try:
+            runtime.startup_autoconnect()
+        except Exception as exc:
+            log.warning("串口自动连接失败: %s", exc)
+    if mujoco_sim.available and not cancel_event.is_set():
         try:
             mujoco_sim.ensure_started()
         except Exception as exc:
             log.warning("MuJoCo 预热失败: %s", exc)
-    if CAMERA_GST is not None:
+    if CAMERA_GST is not None and not cancel_event.is_set():
         try:
             dev = settings_repo.get("camera_device") or ""
             if dev.startswith("/dev/video") and Path(dev).exists():
@@ -48,13 +57,14 @@ def _prewarm_background() -> None:
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """管理串口自动连接、仿真/相机后台常驻预热与关闭清理。"""
+    """管理串口自动连接、仿真/相机后台常驻预热与关闭清理（不阻塞 8000 端口监听）。"""
     import threading
-    runtime.startup_autoconnect()
-    threading.Thread(target=_prewarm_background, daemon=True, name="prewarm").start()
+    cancel_prewarm = threading.Event()
+    threading.Thread(target=_prewarm_background, args=(cancel_prewarm,), daemon=True, name="prewarm").start()
     try:
         yield
     finally:
+        cancel_prewarm.set()
         await camera.shutdown_camera()
         mujoco_sim.shutdown()
         runtime.shutdown()

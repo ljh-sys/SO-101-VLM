@@ -18,8 +18,6 @@
           <template #title>
             <div class="card-head">
               <span class="card-title">实时视觉</span>
-              <a-tag v-if="dryRun" color="purple" class="compact-tag">MuJoCo 单腕部相机</a-tag>
-              <a-tag v-else color="green" class="compact-tag">单腕部主视角</a-tag>
             </div>
           </template>
           <template #extra>
@@ -38,9 +36,6 @@
           <template #title>
             <div class="card-head">
               <span class="card-title">末端状态 (TCP)</span>
-              <a-tag v-if="holding" color="success" class="compact-tag">已夹持 Holding</a-tag>
-              <a-tag v-else-if="gripperOpen" color="blue" class="compact-tag">张开 {{ gripperPct }}%</a-tag>
-              <a-tag v-else color="orange" class="compact-tag">未持物 {{ gripperPct }}%</a-tag>
             </div>
           </template>
           <template #extra>
@@ -119,39 +114,24 @@
           <template #title>
             <div class="card-head">
               <span class="card-title">视觉闭环控制</span>
-              <a-tag :color="llmReady ? 'blue' : 'warning'" class="compact-tag">
-                {{ llmReady ? llmModel : '未配置 API Key' }}
-              </a-tag>
               <a-tag v-if="loopRunning" color="processing" class="compact-tag">
                 第 {{ runStatus.step_count }} 步
               </a-tag>
             </div>
           </template>
           <template #extra>
-            <div class="preset-chips">
-              <a-tag class="chip" color="blue" @click="setInstruction('观察桌面画面，对准并抓起目标小球，确认稳稳夹住后垂直抬起')">
-                抓球抬起
-              </a-tag>
-              <a-tag class="chip" color="cyan" @click="setInstruction('把桌上的目标物体抓起来放到机械臂左侧桌面上')">
-                抓放左侧
-              </a-tag>
-              <a-tag class="chip" color="green" @click="setInstruction('先在高位定位桌面网球和酒红色纸杯，再第5轴旋转90度抓起6.3cm网球放入9.2cm纸杯中')">
-                抓网球入纸杯
-              </a-tag>
-              <a-tag class="chip" @click="setInstruction('只调整机械臂到目标物体正上方悬停，不要闭爪')">
-                悬停对准
-              </a-tag>
-              <RouterLink to="/settings?tab=llm" class="cfg-link">模型设置</RouterLink>
-            </div>
+            <RouterLink to="/settings?tab=llm" class="cfg-link">模型设置</RouterLink>
           </template>
 
           <div class="calib-bar">
             <div class="calib-info">
-              <a-tag v-if="handeyeCalibrated" color="success" class="compact-tag">
-                手眼标定已生效 · Z={{ handeyeSurfaceZ }}mm
-              </a-tag>
-              <a-tag v-else color="warning" class="compact-tag">未手眼标定</a-tag>
-              <RouterLink v-if="!handeyeCalibrated" to="/calibration" class="cfg-link">前往标定</RouterLink>
+              <span v-if="handeyeCalibrated" class="calib-status">
+                手眼标定 Z={{ handeyeSurfaceZ }}mm
+              </span>
+              <template v-else>
+                <span class="calib-status warn">未标定</span>
+                <RouterLink to="/calibration" class="cfg-link">前往标定</RouterLink>
+              </template>
               <span v-if="scanResult" class="scan-summary">
                 网球: {{ scanResult.ball?.found ? `(${scanResult.ball.x_mm}, ${scanResult.ball.y_mm})mm` : '未检测到' }}
                 · 纸杯: {{ scanResult.cup?.found ? `(${scanResult.cup.x_mm}, ${scanResult.cup.y_mm})mm` : '未检测到' }}
@@ -557,10 +537,6 @@ function statusLabel(status: string): string {
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let unmounted = false
-
-function setInstruction(text: string): void {
-  instruction.value = text
-}
 
 function formatArgs(args: Record<string, unknown> | undefined): string {
   if (!args || Object.keys(args).length === 0) return ''

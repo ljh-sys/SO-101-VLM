@@ -1,7 +1,9 @@
-"""正运动学与刻度/角度换算。"""
+"""正运动学与刻度/角度换算（自动融合姿态校准参数）。"""
 from __future__ import annotations
 
+import json
 import math
+import threading
 
 from so101.domain.servo import (
     DEG_PER_TICK,
@@ -13,6 +15,58 @@ from so101.domain.servo import (
 )
 from so101.kinematics.gripper import gripper_tick_to_pct
 from so101.kinematics.transforms import STATIC_TFS, TIP_TF, matmul, rot_z
+from so101.repositories import settings_repo
+
+_ARM_CALIB_KEY = "arm_view_calibration"
+_calib_lock = threading.Lock()
+_joint_calib_cache: dict[int, tuple[int, float]] | None = None
+
+
+def _default_joint_calib() -> dict[int, tuple[int, float]]:
+    return {sid: (1, 0.0) for sid in range(1, 6)}
+
+
+def _load_joint_calib() -> dict[int, tuple[int, float]]:
+    calib = _default_joint_calib()
+    try:
+        raw = settings_repo.get(_ARM_CALIB_KEY)
+    except Exception:
+        return calib
+    if not raw:
+        return calib
+    try:
+        parsed = json.loads(raw)
+        joints = parsed.get("joints") if isinstance(parsed, dict) else None
+        if isinstance(joints, dict):
+            for sid in range(1, 6):
+                entry = joints.get(str(sid))
+                if not isinstance(entry, dict):
+                    continue
+                sign = -1 if entry.get("sign") == -1 else 1
+                offset = float(entry.get("offset_deg", 0.0))
+                if math.isfinite(offset):
+                    calib[sid] = (sign, max(-180.0, min(180.0, offset)))
+    except Exception:
+        pass
+    return calib
+
+
+def get_arm_joint_calib() -> dict[int, tuple[int, float]]:
+    """获取缓存的 1..5 轴姿态校准 (sign, offset_deg)。"""
+    global _joint_calib_cache
+    with _calib_lock:
+        if _joint_calib_cache is None:
+            _joint_calib_cache = _load_joint_calib()
+        return dict(_joint_calib_cache)
+
+
+def refresh_arm_calib() -> dict[int, tuple[int, float]]:
+    """保存姿态校准后立即刷新内存缓存。"""
+    global _joint_calib_cache
+    fresh = _load_joint_calib()
+    with _calib_lock:
+        _joint_calib_cache = fresh
+    return dict(fresh)
 
 
 def tick_to_deg(tick: int | float) -> float:
@@ -21,6 +75,19 @@ def tick_to_deg(tick: int | float) -> float:
 
 def deg_to_tick(deg: float) -> int:
     return max(POSITION_MIN, min(POSITION_MAX, int(round(POSITION_CENTER + deg * TICKS_PER_DEG))))
+
+
+def joint_tick_to_deg(sid: int, tick: int | float) -> float:
+    """将指定关节的实际舵机刻度按姿态校准参数转换为 URDF 关节角（度）。"""
+    sign, offset_deg = get_arm_joint_calib().get(sid, (1, 0.0))
+    return sign * (float(tick) - POSITION_CENTER) * DEG_PER_TICK + offset_deg
+
+
+def joint_deg_to_tick(sid: int, deg: float) -> int:
+    """将指定关节的 URDF 关节角（度）按姿态校准参数反算为舵机刻度。"""
+    sign, offset_deg = get_arm_joint_calib().get(sid, (1, 0.0))
+    raw_deg = (float(deg) - offset_deg) * sign
+    return max(POSITION_MIN, min(POSITION_MAX, int(round(POSITION_CENTER + raw_deg * TICKS_PER_DEG))))
 
 
 def fk_deg(q_deg: list[float]) -> tuple[float, float, float, float, float]:
@@ -39,8 +106,8 @@ def fk_deg(q_deg: list[float]) -> tuple[float, float, float, float, float]:
 
 
 def fk_ticks(ticks: dict[int, int]) -> dict[str, float]:
-    """由舵机刻度计算指尖位姿。"""
-    q_deg = [tick_to_deg(ticks.get(sid, POSITION_CENTER)) for sid in range(1, 6)]
+    """由舵机刻度计算指尖位姿（应用姿态校准）。"""
+    q_deg = [joint_tick_to_deg(sid, ticks.get(sid, POSITION_CENTER)) for sid in range(1, 6)]
     x_mm, y_mm, z_mm, pitch_deg, roll_deg = fk_deg(q_deg)
     g_tick = ticks.get(6, GRIPPER_OPEN)
     return {
@@ -55,13 +122,13 @@ def fk_ticks(ticks: dict[int, int]) -> dict[str, float]:
 
 
 def joints_deg_from_ticks(ticks: dict[int, int]) -> dict[str, float]:
-    """返回关节角与夹爪开度。"""
+    """返回校准后的关节角与夹爪开度。"""
     return {
-        "shoulder_pan": round(tick_to_deg(ticks.get(1, POSITION_CENTER)), 1),
-        "shoulder_lift": round(tick_to_deg(ticks.get(2, POSITION_CENTER)), 1),
-        "elbow_flex": round(tick_to_deg(ticks.get(3, POSITION_CENTER)), 1),
-        "wrist_flex": round(tick_to_deg(ticks.get(4, POSITION_CENTER)), 1),
-        "wrist_roll": round(tick_to_deg(ticks.get(5, POSITION_CENTER)), 1),
+        "shoulder_pan": round(joint_tick_to_deg(1, ticks.get(1, POSITION_CENTER)), 1),
+        "shoulder_lift": round(joint_tick_to_deg(2, ticks.get(2, POSITION_CENTER)), 1),
+        "elbow_flex": round(joint_tick_to_deg(3, ticks.get(3, POSITION_CENTER)), 1),
+        "wrist_flex": round(joint_tick_to_deg(4, ticks.get(4, POSITION_CENTER)), 1),
+        "wrist_roll": round(joint_tick_to_deg(5, ticks.get(5, POSITION_CENTER)), 1),
         "gripper_pct": gripper_tick_to_pct(ticks.get(6, GRIPPER_OPEN)),
     }
 

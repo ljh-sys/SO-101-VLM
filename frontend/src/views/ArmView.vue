@@ -4,208 +4,153 @@
     :status-text="headerStatus"
   />
 
-  <main class="page arm-page">
-    <div class="arm-layout">
-      <section class="viewer-col">
-        <a-card :bordered="false" size="small" class="panel-card viewer-card">
-          <template #title>
-            <div class="card-head">
-              <span class="card-title">机械臂姿态仿真</span>
-              <a-tag v-if="freeze" color="purple" class="compact-tag">预览模式</a-tag>
-              <a-tag v-else-if="socketState !== 'open'" color="orange" class="compact-tag">数据流重连中</a-tag>
-              <a-tag v-else-if="!connected" color="orange" class="compact-tag">串口未连接</a-tag>
-              <a-tag v-else color="green" class="compact-tag">实时 25Hz</a-tag>
-            </div>
-          </template>
-          <template #extra>
-            <span class="source-label">/ws · {{ socketState === 'open' ? 'WebSocket' : '等待连接' }}</span>
-          </template>
+  <main class="arm-fullscreen">
+    <!-- 全屏 3D 机械臂舞台 -->
+    <div class="arm-viewport-bg">
+      <RobotViewer
+        ref="viewerRef"
+        :ticks="displayTicks"
+        :calibration="calibration"
+        :show-grid="showGrid"
+        :show-axes="showAxes"
+      />
+    </div>
 
-          <div class="viewer-stage">
-            <RobotViewer
-              ref="viewerRef"
-              :ticks="displayTicks"
-              :calibration="calibration"
-              :show-grid="showGrid"
-              :show-axes="showAxes"
-            />
+    <!-- 左侧悬浮 HUD：末端位姿 + （可选）姿态预览滑杆 -->
+    <aside class="hud-left">
+      <section class="hud-panel">
+        <header class="hud-head">
+          <span class="hud-title">末端位姿 (TCP)</span>
+        </header>
+
+        <div class="pose-grid">
+          <div class="pose-box">
+            <span class="pose-label">X 前方</span>
+            <span class="pose-val">{{ formatMm(tcp?.x_mm) }}<small>mm</small></span>
           </div>
-
-          <div class="viewer-toolbar">
-            <a-radio-group v-model:value="viewMode" size="small">
-              <a-radio-button value="iso">等轴测</a-radio-button>
-              <a-radio-button value="front">正面</a-radio-button>
-              <a-radio-button value="side">侧面</a-radio-button>
-              <a-radio-button value="top">俯视</a-radio-button>
-            </a-radio-group>
-
-            <div class="toolbar-right">
-              <a-checkbox v-model:checked="showGrid">网格</a-checkbox>
-              <a-checkbox v-model:checked="showAxes">坐标轴</a-checkbox>
-              <a-button size="small" @click="resetView">复位视角</a-button>
-              <a-button size="small" @click="fitView">贴合姿态</a-button>
-              <a-button size="small" type="dashed" @click="openCalibration">姿态校准</a-button>
-              <span class="toolbar-sep" />
-              <span class="freeze-label">姿态预览</span>
-              <a-switch v-model:checked="freeze" size="small" />
-            </div>
+          <div class="pose-box">
+            <span class="pose-label">Y +左/-右</span>
+            <span class="pose-val">{{ formatMm(tcp?.y_mm) }}<small>mm</small></span>
           </div>
-        </a-card>
-
-        <a-card
-          v-if="freeze"
-          :bordered="false"
-          size="small"
-          class="panel-card preview-card"
-        >
-          <template #title>
-            <div class="card-head">
-              <span class="card-title">关节姿态预览</span>
-              <a-tag color="purple" class="compact-tag">仅驱动 3D 模型</a-tag>
-            </div>
-          </template>
-          <template #extra>
-            <a-button size="small" type="link" @click="freeze = false">恢复实时</a-button>
-          </template>
-
-          <div class="preview-note">
-            拖动滑杆只改变三维预览姿态，不会向真实机械臂下发任何指令。
+          <div class="pose-box">
+            <span class="pose-label">Z 高度</span>
+            <span class="pose-val">{{ formatMm(tcp?.z_mm) }}<small>mm</small></span>
           </div>
-
-          <div class="preview-list">
-            <div v-for="row in previewRows" :key="row.sid" class="preview-row">
-              <div class="preview-head">
-                <span class="joint-name"><span class="joint-id">{{ row.sid }}</span>{{ row.label }}</span>
-                <span class="preview-value">
-                  {{ row.tick }} tick · {{ row.deg.toFixed(1) }}°
-                  <template v-if="row.sid === 6"> · 开度 {{ gripperPreviewPct(row.tick) }}%</template>
-                </span>
-              </div>
-              <a-slider
-                :value="row.tick"
-                :min="0"
-                :max="4095"
-                :step="1"
-                :tip-formatter="formatTickTip"
-                @change="(v) => setPreview(row.sid, v)"
-              />
-            </div>
+          <div class="pose-box">
+            <span class="pose-label">Pitch</span>
+            <span class="pose-val">{{ formatDeg(tcp?.pitch_deg) }}<small>°</small></span>
           </div>
-        </a-card>
+          <div class="pose-box">
+            <span class="pose-label">Roll</span>
+            <span class="pose-val">{{ formatDeg(tcp?.roll_deg) }}<small>°</small></span>
+          </div>
+          <div class="pose-box">
+            <span class="pose-label">夹爪刻度</span>
+            <span class="pose-val">{{ tcp ? tcp.gripper_tick : '—' }}<small>tick</small></span>
+          </div>
+        </div>
       </section>
 
-      <aside class="info-col">
-        <a-card :bordered="false" size="small" class="panel-card">
-          <template #title>
-            <div class="card-head">
-              <span class="card-title">末端位姿 (TCP)</span>
-              <a-tag :color="holding ? 'success' : 'default'" class="compact-tag">
-                {{ holding ? '已夹持' : '未夹持' }}
-              </a-tag>
-              <a-tag color="blue" class="compact-tag">夹爪 {{ gripperPctText }}</a-tag>
-            </div>
-          </template>
+      <section v-if="freeze" class="hud-panel preview-panel">
+        <header class="hud-head">
+          <span class="hud-title">关节姿态预览</span>
+          <a-button size="small" type="link" class="hud-link" @click="freeze = false">恢复实时</a-button>
+        </header>
 
-          <div class="pose-grid">
-            <div class="pose-box">
-              <span class="pose-label">X 前方</span>
-              <span class="pose-val">{{ formatMm(tcp?.x_mm) }}<small>mm</small></span>
+        <div class="preview-list">
+          <div v-for="row in previewRows" :key="row.sid" class="preview-row">
+            <div class="preview-head">
+              <span class="joint-name"><span class="joint-id">{{ row.sid }}</span>{{ row.label }}</span>
+              <span class="preview-value">
+                {{ row.tick }} · {{ row.deg.toFixed(1) }}°
+                <template v-if="row.sid === 6"> · {{ gripperPreviewPct(row.tick) }}%</template>
+              </span>
             </div>
-            <div class="pose-box">
-              <span class="pose-label">Y +左/-右</span>
-              <span class="pose-val">{{ formatMm(tcp?.y_mm) }}<small>mm</small></span>
-            </div>
-            <div class="pose-box">
-              <span class="pose-label">Z 高度</span>
-              <span class="pose-val">{{ formatMm(tcp?.z_mm) }}<small>mm</small></span>
-            </div>
-            <div class="pose-box">
-              <span class="pose-label">Pitch</span>
-              <span class="pose-val">{{ formatDeg(tcp?.pitch_deg) }}<small>°</small></span>
-            </div>
-            <div class="pose-box">
-              <span class="pose-label">Roll</span>
-              <span class="pose-val">{{ formatDeg(tcp?.roll_deg) }}<small>°</small></span>
-            </div>
-            <div class="pose-box">
-              <span class="pose-label">夹爪刻度</span>
-              <span class="pose-val">{{ tcp ? tcp.gripper_tick : '—' }}<small>tick</small></span>
-            </div>
+            <a-slider
+              :value="row.tick"
+              :min="0"
+              :max="4095"
+              :step="1"
+              :tip-formatter="formatTickTip"
+              @change="(v) => setPreview(row.sid, v)"
+            />
           </div>
+        </div>
+      </section>
+    </aside>
 
-          <div class="pose-foot">
-            <span>{{ freeze ? '实时遥测（左侧 3D 为预览姿态）' : '位姿为后端 URDF 正解，随 WebSocket 实时刷新' }}</span>
-            <a-tag :color="connected ? 'green' : 'default'" class="compact-tag">
-              {{ connected ? '串口已连接' : '串口未连接' }}
-            </a-tag>
-          </div>
-        </a-card>
+    <!-- 右侧悬浮 HUD：6 轴实时关节遥测 -->
+    <aside class="hud-right">
+      <section class="hud-panel">
+        <header class="hud-head">
+          <span class="hud-title">关节遥测</span>
+        </header>
 
-        <a-card :bordered="false" size="small" class="panel-card">
-          <template #title>
-            <div class="card-head">
-              <span class="card-title">关节遥测</span>
-              <a-tag color="default" class="compact-tag">{{ onlineJointCount }}/6 在线</a-tag>
-              <a-tooltip title="舵机原始刻度角度，未应用三维姿态标定">
-                <a-tag class="compact-tag">原始角度</a-tag>
+        <div v-if="!jointRows.length" class="empty-hint">未读取到舵机遥测</div>
+
+        <div class="joint-list">
+          <div v-for="row in jointRows" :key="row.sid" class="joint-row">
+            <div class="joint-main">
+              <span class="joint-name"><span class="joint-id">{{ row.sid }}</span>{{ row.label }}</span>
+              <span class="joint-reading">
+                <span class="tick-val">{{ row.tick ?? '—' }}</span>
+                <span class="deg-val">{{ row.deg === null ? '—' : `${row.deg.toFixed(1)}°` }}</span>
+              </span>
+            </div>
+            <div class="joint-bar">
+              <span class="joint-bar-fill" :style="{ width: `${row.pct}%` }" />
+            </div>
+            <div class="joint-meta">
+              <span>{{ row.temp === null ? '—' : `${row.temp}℃` }}</span>
+              <span>{{ row.voltage === null ? '—' : `${row.voltage.toFixed(1)}V` }}</span>
+              <a-tooltip v-if="row.error" :title="describeServoError(row.error)">
+                <a-tag color="error" class="compact-tag">故障</a-tag>
               </a-tooltip>
             </div>
-          </template>
-
-          <div v-if="!jointRows.length" class="empty-hint">未读取到舵机遥测</div>
-
-          <div class="joint-list">
-            <div v-for="row in jointRows" :key="row.sid" class="joint-row">
-              <div class="joint-main">
-                <span class="joint-name"><span class="joint-id">{{ row.sid }}</span>{{ row.label }}</span>
-                <span class="joint-reading">
-                  <span class="tick-val">{{ row.tick ?? '—' }}</span>
-                  <span class="deg-val">{{ row.deg === null ? '—' : `${row.deg.toFixed(1)}°` }}</span>
-                </span>
-              </div>
-              <div class="joint-bar">
-                <span class="joint-bar-fill" :style="{ width: `${row.pct}%` }" />
-              </div>
-              <div class="joint-meta">
-                <span>{{ row.temp === null ? '温度 —' : `温度 ${row.temp}℃` }}</span>
-                <span>{{ row.voltage === null ? '电压 —' : `电压 ${row.voltage.toFixed(1)}V` }}</span>
-                <a-tooltip v-if="row.error" :title="describeServoError(row.error)">
-                  <a-tag color="error" class="compact-tag">故障</a-tag>
-                </a-tooltip>
-              </div>
-            </div>
           </div>
-        </a-card>
-      </aside>
+        </div>
+      </section>
+    </aside>
+
+    <!-- 底部居中悬浮控制条 -->
+    <div class="hud-dock">
+      <a-radio-group v-model:value="viewMode" size="small" button-style="solid" class="dock-views">
+        <a-radio-button value="iso">等轴测</a-radio-button>
+        <a-radio-button value="front">正面</a-radio-button>
+        <a-radio-button value="side">侧面</a-radio-button>
+        <a-radio-button value="top">俯视</a-radio-button>
+      </a-radio-group>
+
+      <span class="dock-sep" />
+
+      <a-checkbox v-model:checked="showGrid" class="dock-check">网格</a-checkbox>
+      <a-checkbox v-model:checked="showAxes" class="dock-check">坐标轴</a-checkbox>
+
+      <span class="dock-sep" />
+
+      <a-button size="small" class="dock-btn" @click="resetView">复位视角</a-button>
+      <a-button size="small" class="dock-btn" @click="fitView">贴合姿态</a-button>
+
+      <span class="dock-sep" />
+
+      <span class="freeze-label">预览</span>
+      <a-switch v-model:checked="freeze" size="small" />
+
+      <a-button size="small" type="primary" class="dock-primary" @click="openCalibration">
+        姿态校准
+      </a-button>
     </div>
   </main>
 
   <a-drawer
     v-model:open="calibOpen"
-    title="三维姿态校准"
+    title="姿态校准"
     placement="right"
-    :width="480"
+    :width="440"
+    :mask="false"
     :content-wrapper-style="{ maxWidth: '100vw' }"
     destroy-on-close
   >
-    <div class="calib-note">
-      仅修正三维显示的刻度映射，不会改变控制指令、TCP 正解或真实机械臂运动。
-    </div>
-    <div class="calib-tip">
-      先把真实机械臂摆到有代表性的姿态并刷新实拍，对照左侧 3D 逐轴调整方向与零位；
-      夹爪需分别闭合和张开，再设置两端对应的 URDF 角度。保存后所有客户端共用。
-      若腕翻整体相差约 90°，可直接使用第 5 轴的 <strong>-90° / +90°</strong> 快捷按钮。
-    </div>
-
-    <div class="calib-camera">
-      <img v-if="calibCameraUrl" :src="calibCameraUrl" alt="实拍参考">
-      <div v-else class="calib-camera-empty">暂无实拍</div>
-      <div class="calib-camera-bar">
-        <span>实拍参考</span>
-        <a-button size="small" @click="refreshCalibCamera">刷新画面</a-button>
-      </div>
-    </div>
-
     <div class="calib-rows">
       <div v-for="row in calibRows" :key="row.sid" class="calib-row">
         <div class="calib-row-head">
@@ -320,7 +265,6 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   App as AntApp,
   Button as AButton,
-  Card as ACard,
   Checkbox as ACheckbox,
   Drawer as ADrawer,
   InputNumber as AInputNumber,
@@ -383,7 +327,6 @@ const calibration = ref<ArmViewCalibration>(defaultArmViewCalibration())
 const calibOpen = ref(false)
 const calibLoading = ref(false)
 const calibSaving = ref(false)
-const calibCameraUrl = ref('')
 const calibRows = JOINT_IDS.filter((sid) => sid <= 5).map((sid) => ({
   sid,
   label: JOINT_LABELS[sid] || `ID ${sid}`,
@@ -544,13 +487,8 @@ function currentCalibratedDeg(sid: number): string {
   return `${calibratedDegFromTick(sid, tick, calibration.value).toFixed(1)}°`
 }
 
-function refreshCalibCamera(): void {
-  calibCameraUrl.value = `/api/camera/snapshot?t=${Date.now()}`
-}
-
 function openCalibration(): void {
   calibOpen.value = true
-  refreshCalibCamera()
 }
 
 async function loadCalibration(silent = false): Promise<void> {
@@ -669,90 +607,123 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.arm-page {
-  max-width: 1480px;
+.arm-fullscreen {
+  position: relative;
+  width: 100%;
+  height: calc(100vh - 56px);
+  overflow: hidden;
+  background: #0b101b;
 }
 
-.arm-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 400px;
-  gap: 16px;
-  align-items: start;
+.arm-viewport-bg {
+  position: absolute;
+  inset: 0;
 }
 
-.viewer-col,
-.info-col {
-  min-width: 0;
+.arm-viewport-bg :deep(.robot-viewer) {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border-radius: 0;
 }
 
-.panel-card {
-  margin-bottom: 14px;
+.hud-left,
+.hud-right {
+  position: absolute;
+  top: 14px;
+  bottom: 72px;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  pointer-events: none;
 }
 
-.card-head {
+.hud-left {
+  left: 14px;
+  width: 266px;
+}
+
+.hud-right {
+  right: 14px;
+  width: 274px;
+}
+
+.hud-panel {
+  pointer-events: auto;
+  background: rgba(15, 23, 42, 0.72);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 12px;
+  padding: 12px;
+  color: #e2e8f0;
+  box-shadow: 0 10px 28px rgba(2, 6, 23, 0.42);
+}
+
+.preview-panel {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.hud-head {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
+  margin-bottom: 10px;
 }
 
-.card-title {
+.hud-title {
+  font-size: 13px;
   font-weight: 600;
-  font-size: 14px;
+  color: #f8fafc;
+  letter-spacing: 0.01em;
+}
+
+.hud-link {
+  padding: 0;
+  height: auto;
+  font-size: 12px;
 }
 
 .compact-tag {
   margin-inline-end: 0;
 }
 
-.source-label {
-  font-size: 12px;
-  color: var(--text-tertiary);
+.pose-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 7px;
+}
+
+.pose-box {
+  background: rgba(30, 41, 59, 0.62);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  border-radius: 8px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.pose-label {
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.pose-val {
+  font-size: 15px;
+  font-weight: 600;
+  color: #f8fafc;
   font-variant-numeric: tabular-nums;
 }
 
-.viewer-stage {
-  height: clamp(420px, calc(100vh - 280px), 780px);
-  border-radius: 6px;
-  overflow: hidden;
-}
-
-.viewer-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px;
-  padding-top: 10px;
-}
-
-.toolbar-right {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.toolbar-sep {
-  width: 1px;
-  height: 16px;
-  background: var(--border);
-}
-
-.freeze-label {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.preview-note {
-  margin-bottom: 8px;
-  padding: 6px 10px;
-  border-radius: 6px;
-  background: #f5f0ff;
-  border: 1px solid #e9ddff;
-  font-size: 12px;
-  color: #6b21a8;
+.pose-val small {
+  margin-left: 2px;
+  font-size: 10px;
+  font-weight: 400;
+  color: #94a3b8;
 }
 
 .preview-list {
@@ -762,97 +733,51 @@ onBeforeUnmount(() => {
 }
 
 .preview-row {
-  padding: 2px 0;
+  padding: 1px 0;
 }
 
 .preview-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  font-size: 12px;
+  gap: 8px;
+  font-size: 11px;
 }
 
 .preview-value {
-  color: var(--text-secondary);
+  color: #cbd5e1;
   font-variant-numeric: tabular-nums;
 }
 
 .preview-row :deep(.ant-slider) {
-  margin: 6px 4px 10px;
-}
-
-.pose-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
-}
-
-.pose-box {
-  background: var(--surface-muted);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 8px 6px;
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.pose-label {
-  font-size: 11px;
-  color: var(--text-tertiary);
-}
-
-.pose-val {
-  font-size: 16px;
-  font-weight: 600;
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
-}
-
-.pose-val small {
-  margin-left: 2px;
-  font-size: 10px;
-  font-weight: 400;
-  color: var(--text-tertiary);
-}
-
-.pose-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 10px;
-  font-size: 11px;
-  color: var(--text-tertiary);
+  margin: 4px 4px 8px;
 }
 
 .empty-hint {
-  padding: 16px;
+  padding: 12px;
   text-align: center;
-  color: var(--text-tertiary);
+  color: #94a3b8;
   font-size: 12px;
 }
 
 .joint-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
 }
 
 .joint-row {
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--surface-muted);
+  padding: 7px 9px;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  border-radius: 8px;
+  background: rgba(30, 41, 59, 0.56);
 }
 
 .joint-main {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   font-size: 12px;
 }
 
@@ -860,18 +785,18 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  color: var(--text);
+  color: #e2e8f0;
 }
 
 .joint-id {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 17px;
+  height: 17px;
   border-radius: 4px;
-  background: #e8f0fe;
-  color: var(--primary);
+  background: rgba(59, 130, 246, 0.25);
+  color: #93c5fd;
   font-size: 11px;
   font-weight: 700;
 }
@@ -879,26 +804,27 @@ onBeforeUnmount(() => {
 .joint-reading {
   display: inline-flex;
   align-items: baseline;
-  gap: 8px;
+  gap: 6px;
   font-variant-numeric: tabular-nums;
 }
 
 .tick-val {
   font-weight: 600;
-  color: var(--text);
+  color: #f8fafc;
 }
 
 .deg-val {
-  color: var(--text-secondary);
-  min-width: 48px;
+  color: #94a3b8;
+  min-width: 44px;
   text-align: right;
+  font-size: 11px;
 }
 
 .joint-bar {
   height: 3px;
-  margin: 6px 0 4px;
+  margin: 5px 0 4px;
   border-radius: 2px;
-  background: #e4e8ef;
+  background: rgba(148, 163, 184, 0.2);
   overflow: hidden;
 }
 
@@ -906,7 +832,7 @@ onBeforeUnmount(() => {
   display: block;
   height: 100%;
   border-radius: 2px;
-  background: linear-gradient(90deg, #69b1ff, #1677ff);
+  background: linear-gradient(90deg, #38bdf8, #3b82f6);
   transition: width 0.08s linear;
 }
 
@@ -914,27 +840,89 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 11px;
-  color: var(--text-tertiary);
+  font-size: 10px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
 }
 
-.calib-note {
-  padding: 8px 10px;
-  margin-bottom: 8px;
-  border-radius: 6px;
-  background: #f5f0ff;
-  border: 1px solid #e9ddff;
+/* 底部居中悬浮控制条（乐白风格） */
+.hud-dock {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 14px;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.8);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  box-shadow: 0 12px 32px rgba(2, 6, 23, 0.5);
+  white-space: nowrap;
+  max-width: calc(100vw - 28px);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.hud-dock::-webkit-scrollbar {
+  display: none;
+}
+
+.dock-sep {
+  width: 1px;
+  height: 16px;
+  background: rgba(148, 163, 184, 0.25);
+  flex-shrink: 0;
+}
+
+.dock-check {
+  color: #e2e8f0;
   font-size: 12px;
-  color: #6b21a8;
+  margin-inline-start: 0 !important;
 }
 
-.calib-tip {
-  margin-bottom: 12px;
+.dock-check :deep(.ant-checkbox + span) {
+  padding-inline-start: 5px;
+  padding-inline-end: 0;
+}
+
+.dock-btn {
+  background: rgba(30, 41, 59, 0.85);
+  border-color: rgba(148, 163, 184, 0.28);
+  color: #e2e8f0;
+}
+
+.dock-btn:hover {
+  background: rgba(51, 65, 85, 0.9);
+  border-color: #60a5fa;
+  color: #ffffff;
+}
+
+.dock-views :deep(.ant-radio-button-wrapper) {
+  background: rgba(30, 41, 59, 0.8);
+  border-color: rgba(148, 163, 184, 0.25);
+  color: #cbd5e1;
+}
+
+.dock-views :deep(.ant-radio-button-wrapper-checked) {
+  background: #1677ff;
+  border-color: #1677ff;
+  color: #ffffff;
+}
+
+.freeze-label {
   font-size: 12px;
-  line-height: 1.6;
-  color: var(--text-tertiary);
+  color: #cbd5e1;
 }
 
+.dock-primary {
+  font-weight: 600;
+}
+
+/* 校准抽屉内部保持清爽浅色 */
 .calib-camera {
   margin-bottom: 12px;
 }
@@ -978,6 +966,15 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--surface-muted);
+}
+
+.calib-row .joint-name {
+  color: var(--text);
+}
+
+.calib-row .joint-id {
+  background: #e8f0fe;
+  color: var(--primary);
 }
 
 .calib-row-head {
@@ -1061,25 +1058,19 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--border);
 }
 
-@media (max-width: 1100px) {
-  .arm-layout {
-    grid-template-columns: 1fr;
+@media (max-width: 960px) {
+  .hud-left {
+    width: 220px;
   }
-  .viewer-stage {
-    height: 420px;
+  .hud-right {
+    width: 230px;
   }
 }
 
-@media (max-width: 640px) {
-  .viewer-stage {
-    height: 320px;
-  }
-  .viewer-toolbar {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-  .pose-grid {
-    grid-template-columns: repeat(2, 1fr);
+@media (max-width: 720px) {
+  .hud-left,
+  .hud-right {
+    display: none;
   }
 }
 </style>

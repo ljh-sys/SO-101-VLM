@@ -8,7 +8,7 @@ import struct
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 
 from so101 import config
@@ -111,7 +111,8 @@ def camera_devices() -> dict[str, Any]:
 
 
 @router.get("/api/camera/stream")
-def camera_stream(
+async def camera_stream(
+    request: Request,
     device: str = Query("/dev/video0"),
     width: int = Query(640, ge=160, le=1920),
     height: int = Query(480, ge=120, le=1080),
@@ -123,12 +124,28 @@ def camera_stream(
     if rotate not in (0, 90, 180, 270):
         raise HTTPException(status_code=400, detail="rotate 仅支持 0/90/180/270")
     _check_camera_device(device)
-    worker = camera_hub.get_worker(device, width, height, fps, rotate)
     return StreamingResponse(
-        worker.iter_mjpeg(),
+        camera_hub.aiter_mjpeg(
+            device,
+            width,
+            height,
+            fps,
+            rotate,
+            is_disconnected=request.is_disconnected,
+        ),
         media_type="multipart/x-mixed-replace; boundary=frame",
-        headers={"Cache-Control": "no-store"},
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
+
+
+@router.get("/api/camera/health")
+def camera_health(device: str | None = Query(None)) -> dict[str, Any]:
+    """查看相机采集管线运行状态。"""
+    return camera_hub.health(device)
 
 
 @router.get("/api/camera/snapshot")

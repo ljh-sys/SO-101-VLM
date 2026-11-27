@@ -429,6 +429,7 @@ class MujocoSimEngine:
         self._lock = threading.RLock()
         self._frame_cond = threading.Condition(self._lock)
         self._stop_event = threading.Event()
+        self._ready_event = threading.Event()
         self._thread: threading.Thread | None = None
 
         self._model: Any = None
@@ -470,19 +471,22 @@ class MujocoSimEngine:
             raise RuntimeError("MuJoCo 或 SO-101 模型未就绪")
         with self._lock:
             self._last_demand_ts = time.monotonic()
-            if self._thread is not None and self._thread.is_alive():
-                return
-            self._stop_event.clear()
-            self._init_error = None
-            ready = threading.Event()
-            self._thread = threading.Thread(
-                target=self._run_loop, args=(ready,), daemon=True, name="mujoco-sim"
-            )
-            self._thread.start()
-        ready.wait(timeout=10.0)
+            if self._thread is None or not self._thread.is_alive():
+                self._stop_event.clear()
+                self._init_error = None
+                self._ready_event = threading.Event()
+                self._thread = threading.Thread(
+                    target=self._run_loop, args=(self._ready_event,), daemon=True, name="mujoco-sim"
+                )
+                self._thread.start()
+            ready = self._ready_event
+        if not ready.wait(timeout=15.0):
+            raise RuntimeError("MuJoCo 仿真初始化超时")
         with self._lock:
             if self._init_error:
                 raise RuntimeError(self._init_error)
+            if self._model is None or self._data is None or len(self._qpos_adrs) < 6:
+                raise RuntimeError("MuJoCo 仿真尚未就绪")
 
     def shutdown(self) -> None:
         self._stop_event.set()
@@ -490,6 +494,7 @@ class MujocoSimEngine:
         if t is not None and t.is_alive():
             t.join(timeout=3.0)
         self._thread = None
+        self._ready_event.clear()
 
     def _home_q(self) -> list[float]:
         return [0.0, -0.65, 0.85, 0.75, math.radians(self._wrist_roll_deg), GRIP_OPEN_RAD]
@@ -624,7 +629,7 @@ class MujocoSimEngine:
         ready.set()
 
         step_dt = float(self._model.opt.timestep)
-        render_interval = 1.0 / 18.0
+        render_interval = 1.0 / 30.0
         last_render = 0.0
         try:
             while not self._stop_event.is_set():

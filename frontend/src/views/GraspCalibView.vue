@@ -1,9 +1,5 @@
 <template>
-  <AppHeader :connected="connected" :status-text="headerStatus">
-    <a-button size="small" :type="teachMode ? 'primary' : 'default'" @click="toggleTeachMode">
-      {{ teachMode ? '关闭卸力示教' : '开启卸力示教' }}
-    </a-button>
-  </AppHeader>
+  <AppHeader :connected="connected" :status-text="headerStatus" />
 
   <main class="page grasp-calib-page">
     <div class="calib-grid">
@@ -84,10 +80,6 @@
             </text>
           </svg>
         </div>
-
-        <div class="canvas-hint">
-          <span>提示：系统会自动识别荧光黄网球中心；若光照导致偏差，直接<strong>点击图片中网球正中心</strong>即可微调靶点。</span>
-        </div>
       </section>
 
       <!-- 右侧：3 步引导表单与验收 -->
@@ -95,12 +87,8 @@
         <!-- 步骤 1 -->
         <div class="panel step-card">
           <div class="step-title">
-            <span>1. 记录手动套稳网球姿态</span>
-            <a-tag :color="graspPose ? 'green' : 'default'">{{ graspPose ? '已记录' : '待记录' }}</a-tag>
+            <span>1. 记录抓球姿态</span>
           </div>
-          <p class="step-desc">
-            放好网球 → 点右上角「开启卸力示教」→ 用手把夹爪<strong>正中套住网球并夹稳</strong>（球不要动）→ 点击记录。
-          </p>
           <div class="live-readout" v-if="livePose">
             当前实时：X={{ livePose.x_mm }} · Y={{ livePose.y_mm }} · Z={{ livePose.z_mm }} mm · Roll={{ livePose.roll_deg }}°
           </div>
@@ -144,13 +132,7 @@
         <div class="panel step-card">
           <div class="step-title">
             <span>2. 悬停靶心图（图 A）</span>
-            <a-tag :color="hoverTargetUv ? 'blue' : 'default'">
-              {{ hoverTargetUv ? `(${Math.round(hoverTargetUv[0])}, ${Math.round(hoverTargetUv[1])})` : '待采集' }}
-            </a-tag>
           </div>
-          <p class="step-desc">
-            保持网球原地不动，垂直抬升至悬停高度拍图 A，锁定腕部相机「一降即中」的精准像素靶心。
-          </p>
           <div class="btn-row">
             <a-button type="primary" :disabled="!graspPose" :loading="liftingHover" @click="liftAndCaptureHover">
               自动抬升至悬停位并拍图 A
@@ -163,13 +145,7 @@
         <div class="panel step-card">
           <div class="step-title">
             <span>3. 扫描位原图与视差补偿（图 B）</span>
-            <a-tag :color="scanBallUv ? 'blue' : 'default'">
-              {{ scanBallUv ? `(${Math.round(scanBallUv[0])}, ${Math.round(scanBallUv[1])})` : '待采集' }}
-            </a-tag>
           </div>
-          <p class="step-desc">
-            网球仍在原地不动，回到标定扫描位拍图 B，自动计算 63mm 网球球心高度带来的透视补偿 `(dx, dy)`。
-          </p>
           <div class="btn-row">
             <a-button type="primary" :loading="capturingScan" @click="scanAndCapture(true)">
               回到扫描位并拍图 B
@@ -182,7 +158,6 @@
         <div class="panel step-card summary-card">
           <div class="step-title">
             <span>4. 精校结果与真机验证</span>
-            <a-tag :color="savedCalib ? 'green' : 'orange'">{{ savedCalib ? '已生效' : '未保存' }}</a-tag>
           </div>
 
           <div class="metrics-grid">
@@ -230,9 +205,9 @@ import {
   RadioGroup as ARadioGroup,
   Select as ASelect,
   SelectOption as ASelectOption,
-  Tag as ATag,
 } from 'ant-design-vue'
 import AppHeader from '../components/AppHeader.vue'
+import { useTeachMode } from '../composables/useTeachMode'
 import { api, errorMessage } from '../api'
 
 interface PoseInfo {
@@ -256,7 +231,7 @@ const { message } = AntApp.useApp()
 
 const connected = ref(false)
 const handeyeCalibrated = ref(false)
-const teachMode = ref(false)
+const { teachMode, setTeachMode } = useTeachMode()
 const livePose = ref<PoseInfo | null>(null)
 const savedCalib = ref<Record<string, any> | null>(null)
 
@@ -339,17 +314,6 @@ async function refreshState(): Promise<void> {
   }
 }
 
-async function toggleTeachMode(): Promise<void> {
-  try {
-    const next = !teachMode.value
-    await api('/api/teach_mode', 'POST', { enabled: next })
-    teachMode.value = next
-    message.info(next ? '已开启卸力示教，请用手将夹爪套稳网球' : '已恢复舵机上力')
-  } catch (err) {
-    message.error(`切换卸力失败: ${errorMessage(err)}`)
-  }
-}
-
 async function recordGraspPose(): Promise<void> {
   recordingGrasp.value = true
   try {
@@ -389,8 +353,7 @@ async function liftAndCaptureHover(): Promise<void> {
   liftingHover.value = true
   try {
     if (teachMode.value) {
-      await api('/api/teach_mode', 'POST', { enabled: false })
-      teachMode.value = false
+      await setTeachMode(false)
     }
     const res = await api<any>('/api/grasp-calib/lift-hover', 'POST', {
       grasp_x_mm: graspPose.value.x_mm,
@@ -424,8 +387,7 @@ async function scanAndCapture(moveToScan: boolean): Promise<void> {
   capturingScan.value = true
   try {
     if (moveToScan && teachMode.value) {
-      await api('/api/teach_mode', 'POST', { enabled: false })
-      teachMode.value = false
+      await setTeachMode(false)
     }
     const res = await api<any>('/api/grasp-calib/scan-capture', 'POST', { move_to_scan: moveToScan })
     applyImageEntry('scan', res)

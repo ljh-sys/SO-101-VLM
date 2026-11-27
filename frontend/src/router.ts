@@ -2,7 +2,9 @@ import { createRouter, createWebHistory } from 'vue-router'
 import type { RouteRecordRaw } from 'vue-router'
 
 const routes: RouteRecordRaw[] = [
-  { path: '/', component: () => import('./views/TeachView.vue'), meta: { title: 'SO-101 LLM驱动机械臂数据采集系统' } },
+  { path: '/', component: () => import('./views/HomeView.vue'), meta: { title: 'SO-101 主页' } },
+  { path: '/teach', redirect: '/' },
+  { path: '/arm', redirect: '/' },
   {
     path: '/agent',
     component: () => import('./views/AgentView.vue'),
@@ -12,11 +14,6 @@ const routes: RouteRecordRaw[] = [
     path: '/sim',
     component: () => import('./views/SimView.vue'),
     meta: { title: 'SO-101 MuJoCo 物理仿真' },
-  },
-  {
-    path: '/arm',
-    component: () => import('./views/ArmView.vue'),
-    meta: { title: 'SO-101 机械臂姿态仿真' },
   },
 
   {

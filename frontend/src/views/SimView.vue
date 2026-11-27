@@ -2,47 +2,37 @@
   <AppHeader
     :connected="sim.available"
     :status-text="sim.available ? 'MuJoCo 物理引擎就绪' : '仿真未就绪'"
-  >
-    <a-space :size="8">
-      <a-button size="small" type="primary" :loading="busyAction === 'start'" @click="startDemo(false)">
-        运行抓球入杯
-      </a-button>
-      <a-button size="small" :loading="busyAction === 'random'" @click="startDemo(true)">
-        随机球位
-      </a-button>
-      <a-button size="small" :loading="busyAction === 'reset'" @click="resetScene">
-        重置
-      </a-button>
-    </a-space>
-  </AppHeader>
+  />
 
   <main class="page sim-page">
     <div class="sim-layout">
-      <!-- 左侧：实时物理相机视图（单腕部摄像头 + 全局观察视角） -->
+      <!-- 左侧：MuJoCo 双视角物理渲染舞台与场景遥测 -->
       <section class="stage-col">
-        <a-card :bordered="false" size="small" class="panel-card stage-card">
-          <template #title>
-            <div class="stage-head">
-              <span class="card-title">MuJoCo 物理仿真实时视图</span>
-              <a-tag :color="sim.ball_in_cup ? 'success' : 'processing'" class="status-pill">
-                {{ sim.ball_in_cup ? '网球已入杯 ✓' : sim.phase }}
-              </a-tag>
-              <span class="sim-clock">t = {{ sim.sim_time.toFixed(2) }}s</span>
+        <div class="surface-card stage-card">
+          <header class="stage-toolbar">
+            <div class="stage-title-group">
+              <span class="stage-title">物理仿真视口</span>
+              <span class="phase-badge" :class="phaseBadgeClass">
+                <span class="phase-dot" />
+                {{ sim.ball_in_cup ? '网球已入杯' : sim.phase }}
+              </span>
+              <span class="sim-clock">{{ sim.sim_time.toFixed(2) }}s</span>
             </div>
-          </template>
-          <template #extra>
-            <a-radio-group v-model:value="viewMode" size="small">
+
+            <a-radio-group v-model:value="viewMode" size="small" button-style="solid" class="view-switcher">
               <a-radio-button value="both">双视角</a-radio-button>
-              <a-radio-button value="wrist">单腕部相机</a-radio-button>
+              <a-radio-button value="wrist">腕部相机</a-radio-button>
               <a-radio-button value="overview">全局视角</a-radio-button>
             </a-radio-group>
-          </template>
+          </header>
 
           <div class="viewport-grid" :class="`mode-${viewMode}`">
-            <div v-if="viewMode === 'both' || viewMode === 'overview'" class="viewport-box">
-              <div class="viewport-label">
-                <span>全局物理视角 (Observer)</span>
-                <a-tag color="default" class="mini-tag">6.3cm 网球 · 9.2cm 单层纸杯</a-tag>
+            <div v-if="viewMode === 'both' || viewMode === 'overview'" class="viewport-frame">
+              <div class="viewport-hud">
+                <span class="hud-pill">
+                  <span class="hud-dot" />
+                  全局视角
+                </span>
               </div>
               <img
                 class="viewport-img"
@@ -51,10 +41,12 @@
               >
             </div>
 
-            <div v-if="viewMode === 'both' || viewMode === 'wrist'" class="viewport-box">
-              <div class="viewport-label">
-                <span>单腕部摄像头 (Eye-in-Hand)</span>
-                <a-tag color="green" class="mini-tag">Sim-to-Real 主视觉</a-tag>
+            <div v-if="viewMode === 'both' || viewMode === 'wrist'" class="viewport-frame">
+              <div class="viewport-hud">
+                <span class="hud-pill">
+                  <span class="hud-dot wrist" />
+                  腕部视角
+                </span>
               </div>
               <img
                 class="viewport-img"
@@ -64,113 +56,146 @@
             </div>
           </div>
 
-          <div class="scene-meta">
-            <div class="meta-chip">
-              <span class="meta-k">网球 XYZ</span>
-              <span class="meta-v">
-                ({{ sim.ball_xyz[0].toFixed(3) }}, {{ sim.ball_xyz[1].toFixed(3) }}, {{ sim.ball_xyz[2].toFixed(3) }}) m
+          <div class="telemetry-strip">
+            <div class="metric-tile">
+              <span class="metric-label">网球位置 (m)</span>
+              <span class="metric-value mono">
+                {{ sim.ball_xyz[0].toFixed(3) }}, {{ sim.ball_xyz[1].toFixed(3) }}, {{ sim.ball_xyz[2].toFixed(3) }}
               </span>
             </div>
-            <div class="meta-chip">
-              <span class="meta-k">纸杯 XYZ</span>
-              <span class="meta-v">
-                ({{ sim.cup_xyz[0].toFixed(3) }}, {{ sim.cup_xyz[1].toFixed(3) }}, {{ sim.cup_xyz[2].toFixed(3) }}) m
+            <div class="metric-tile">
+              <span class="metric-label">纸杯位置 (m)</span>
+              <span class="metric-value mono">
+                {{ sim.cup_xyz[0].toFixed(3) }}, {{ sim.cup_xyz[1].toFixed(3) }}, {{ sim.cup_xyz[2].toFixed(3) }}
               </span>
             </div>
-            <div class="meta-chip">
-              <span class="meta-k">距杯心误差</span>
-              <span class="meta-v" :class="{ good: sim.ball_in_cup }">{{ sim.xy_error_mm }} mm</span>
+            <div class="metric-tile" :class="{ highlight: sim.ball_in_cup }">
+              <span class="metric-label">距杯心偏差</span>
+              <span class="metric-value mono">{{ sim.xy_error_mm }} <small>mm</small></span>
             </div>
-            <div class="meta-chip">
-              <span class="meta-k">第 5 轴角度</span>
-              <span class="meta-v">{{ sim.wrist_roll_deg }}°</span>
+            <div class="metric-tile">
+              <span class="metric-label">第 5 轴朝向</span>
+              <span class="metric-value mono">{{ sim.wrist_roll_deg }}<small>°</small></span>
             </div>
           </div>
-        </a-card>
+        </div>
       </section>
 
-      <!-- 右侧：任务控制 + Sim-to-Real 遥测 + 6 轴手动微调 -->
+      <!-- 右侧：任务控制 + 末端位姿 + 6 轴微调 -->
       <aside class="control-col">
-        <a-card :bordered="false" size="small" class="panel-card">
-          <template #title>
-            <span class="card-title">抓取任务控制</span>
-          </template>
-          <template #extra>
+        <div class="surface-card">
+          <header class="card-header">
+            <span class="card-title">任务控制</span>
             <RouterLink to="/agent" class="jump-link">前往智能体闭环 →</RouterLink>
-          </template>
+          </header>
 
-          <div class="action-grid">
-            <a-button type="primary" block :loading="busyAction === 'start'" @click="startDemo(false)">
-              运行抓球入杯
-            </a-button>
-            <a-button block :loading="busyAction === 'random'" @click="startDemo(true)">
-              随机球位重抓
-            </a-button>
-            <a-button block :loading="busyAction === 'reset'" @click="resetScene">
-              重置场景
-            </a-button>
-            <a-button block danger :disabled="!sim.running_demo" :loading="busyAction === 'stop'" @click="stopDemo">
-              停止演示
-            </a-button>
-          </div>
-
-          <div class="setting-row">
-            <span class="setting-label">自动循环演示</span>
-            <a-switch v-model:checked="loopDemo" size="small" />
-          </div>
-
-          <div class="setting-row">
-            <span class="setting-label">第 5 轴 (wrist_roll)</span>
-            <a-radio-group v-model:value="wristRollDeg" size="small" @change="onWristRollChange">
-              <a-radio-button :value="-90">-90°</a-radio-button>
-              <a-radio-button :value="0">0°</a-radio-button>
-              <a-radio-button :value="90">+90°</a-radio-button>
-            </a-radio-group>
-          </div>
-        </a-card>
-
-        <a-card :bordered="false" size="small" class="panel-card">
-          <template #title>
-            <div class="stage-head">
-              <span class="card-title">末端状态 (与真机同刻度)</span>
-              <a-tag v-if="sim.holding" color="success" class="mini-tag">已夹持 Holding</a-tag>
-              <a-tag v-else color="blue" class="mini-tag">开度 {{ sim.pose.gripper_pct }}%</a-tag>
+          <div class="control-body">
+            <div class="primary-actions">
+              <a-button
+                v-if="!sim.running_demo"
+                type="primary"
+                size="middle"
+                block
+                class="hero-btn"
+                :loading="busyAction === 'start'"
+                @click="startDemo(false)"
+              >
+                运行抓球入杯
+              </a-button>
+              <a-button
+                v-else
+                danger
+                size="middle"
+                block
+                class="hero-btn"
+                :loading="busyAction === 'stop'"
+                @click="stopDemo"
+              >
+                停止当前演示
+              </a-button>
             </div>
-          </template>
+
+            <div class="secondary-actions">
+              <a-button block :loading="busyAction === 'random'" @click="startDemo(true)">
+                随机球位重抓
+              </a-button>
+              <a-button block :loading="busyAction === 'reset'" @click="resetScene">
+                重置场景
+              </a-button>
+            </div>
+
+            <div class="setting-list">
+              <div class="setting-row">
+                <span class="setting-label">自动循环演示</span>
+                <a-switch v-model:checked="loopDemo" size="small" />
+              </div>
+
+              <div class="setting-row">
+                <span class="setting-label">第 5 轴 (wrist_roll)</span>
+                <a-radio-group v-model:value="wristRollDeg" size="small" @change="onWristRollChange">
+                  <a-radio-button :value="-90">-90°</a-radio-button>
+                  <a-radio-button :value="0">0°</a-radio-button>
+                  <a-radio-button :value="90">+90°</a-radio-button>
+                </a-radio-group>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="surface-card">
+          <header class="card-header">
+            <span class="card-title">末端状态 (TCP)</span>
+            <span class="grip-pill" :class="{ holding: sim.holding }">
+              {{ sim.holding ? '已夹持' : `开度 ${sim.pose.gripper_pct}%` }}
+            </span>
+          </header>
 
           <div class="coord-grid">
-            <div class="coord-box">
+            <div class="coord-tile">
               <span class="coord-label">X 前方</span>
-              <span class="coord-val">{{ sim.pose.x_mm }}<small>mm</small></span>
+              <span class="coord-val mono">{{ sim.pose.x_mm }}<small>mm</small></span>
             </div>
-            <div class="coord-box">
+            <div class="coord-tile">
               <span class="coord-label">Y +左/-右</span>
-              <span class="coord-val">{{ sim.pose.y_mm }}<small>mm</small></span>
+              <span class="coord-val mono">{{ sim.pose.y_mm }}<small>mm</small></span>
             </div>
-            <div class="coord-box">
+            <div class="coord-tile">
               <span class="coord-label">Z 高度</span>
-              <span class="coord-val">{{ sim.pose.z_mm }}<small>mm</small></span>
+              <span class="coord-val mono">{{ sim.pose.z_mm }}<small>mm</small></span>
             </div>
-            <div class="coord-box">
-              <span class="coord-label">Pitch</span>
-              <span class="coord-val">{{ sim.pose.pitch_deg }}<small>°</small></span>
+            <div class="coord-tile">
+              <span class="coord-label">Pitch 俯仰</span>
+              <span class="coord-val mono">{{ sim.pose.pitch_deg }}<small>°</small></span>
             </div>
           </div>
-        </a-card>
 
-        <a-card :bordered="false" size="small" class="panel-card">
-          <template #title>
-            <span class="card-title">6 轴手动微调 (Ticks)</span>
-          </template>
-          <template #extra>
-            <span class="hint-text">拖动即切换手动</span>
-          </template>
+          <div class="gripper-bar-wrap">
+            <div class="gripper-bar-track">
+              <div
+                class="gripper-bar-fill"
+                :class="{ holding: sim.holding }"
+                :style="{ width: `${Math.max(4, Math.min(100, sim.pose.gripper_pct))}%` }"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div class="surface-card">
+          <header class="card-header">
+            <span class="card-title">6 轴手动微调</span>
+          </header>
 
           <div class="joint-list">
             <div v-for="j in JOINT_CONTROLS" :key="j.id" class="joint-row">
               <div class="joint-meta">
-                <span class="joint-name">J{{ j.id }} {{ j.label }}</span>
-                <span class="joint-tick">{{ manualTicks[j.id] }}</span>
+                <span class="joint-name">
+                  <span class="joint-badge">J{{ j.id }}</span>
+                  {{ j.label }}
+                </span>
+                <span class="joint-readout mono">
+                  {{ manualTicks[j.id] }}
+                  <small>{{ tickToDegText(manualTicks[j.id]) }}</small>
+                </span>
               </div>
               <a-slider
                 :value="manualTicks[j.id]"
@@ -181,24 +206,21 @@
               />
             </div>
           </div>
-        </a-card>
+        </div>
       </aside>
     </div>
   </main>
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import {
   App as AntApp,
   Button as AButton,
-  Card as ACard,
   RadioButton as ARadioButton,
   RadioGroup as ARadioGroup,
   Slider as ASlider,
-  Space as ASpace,
   Switch as ASwitch,
-  Tag as ATag,
 } from 'ant-design-vue'
 import AppHeader from '../components/AppHeader.vue'
 import { api, errorMessage } from '../api'
@@ -249,6 +271,17 @@ const manualTicks = reactive<Record<number, number>>({
   5: 1024,
   6: 2850,
 })
+
+const phaseBadgeClass = computed(() => {
+  if (sim.ball_in_cup) return 'is-success'
+  if (sim.running_demo) return 'is-running'
+  return 'is-idle'
+})
+
+function tickToDegText(tick: number): string {
+  const deg = ((tick - 2048) / 4096) * 360
+  return `${deg >= 0 ? '+' : ''}${deg.toFixed(0)}°`
+}
 
 function applyStatus(data: SimStatusResponse) {
   Object.assign(sim, data)
@@ -351,8 +384,8 @@ onBeforeUnmount(() => {
 <style scoped>
 .sim-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 360px;
-  gap: 16px;
+  grid-template-columns: minmax(0, 1fr) 356px;
+  gap: 18px;
   align-items: start;
 }
 
@@ -363,34 +396,98 @@ onBeforeUnmount(() => {
   gap: 14px;
 }
 
-.stage-head {
+.surface-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 16px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+}
+
+.stage-card {
+  padding: 16px 18px 18px;
+}
+
+.stage-toolbar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.stage-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
-.card-title {
-  font-size: 14px;
-  font-weight: 600;
+.stage-title {
+  font-size: 15px;
+  font-weight: 700;
   color: var(--text);
+  letter-spacing: -0.01em;
 }
 
-.status-pill,
-.mini-tag {
-  margin: 0;
-  font-size: 11px;
+.phase-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.phase-badge .phase-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #94a3b8;
+}
+
+.phase-badge.is-running {
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.phase-badge.is-running .phase-dot {
+  background: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
+  animation: pulseDot 1.6s ease-in-out infinite;
+}
+
+.phase-badge.is-success {
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.phase-badge.is-success .phase-dot {
+  background: #10b981;
+}
+
+@keyframes pulseDot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.55; transform: scale(0.85); }
 }
 
 .sim-clock {
   font-size: 12px;
+  font-weight: 500;
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--surface-muted);
 }
 
 .viewport-grid {
   display: grid;
-  gap: 12px;
+  gap: 14px;
 }
 
 .viewport-grid.mode-both {
@@ -402,78 +499,176 @@ onBeforeUnmount(() => {
   grid-template-columns: 1fr;
 }
 
-.viewport-box {
-  background: #0f172a;
-  border-radius: 8px;
+.viewport-frame {
+  position: relative;
+  border-radius: 12px;
   overflow: hidden;
-  border: 1px solid #1e293b;
+  background: #0b1120;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
-.viewport-label {
+.viewport-hud {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 10px;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 6px 10px;
-  background: #1e293b;
-  color: #e2e8f0;
-  font-size: 12px;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.hud-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.68);
+  backdrop-filter: blur(8px);
+  color: #f8fafc;
+  font-size: 11px;
   font-weight: 500;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.hud-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #38bdf8;
+}
+
+.hud-dot.wrist {
+  background: #a78bfa;
+}
+
+.hud-spec {
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.52);
+  backdrop-filter: blur(6px);
+  color: #cbd5e1;
+  font-size: 11px;
 }
 
 .viewport-img {
   width: 100%;
   aspect-ratio: 4 / 3;
-  object-fit: contain;
+  object-fit: cover;
   display: block;
-  background: #0b1220;
+  background: #0b1120;
 }
 
-.scene-meta {
+.telemetry-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  margin-top: 12px;
+  gap: 10px;
+  margin-top: 14px;
 }
 
-.meta-chip {
-  padding: 8px 10px;
-  border-radius: 8px;
+.metric-tile {
+  padding: 10px 12px;
+  border-radius: 10px;
   background: var(--surface-muted);
   border: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
+  transition: border-color 0.2s, background-color 0.2s;
 }
 
-.meta-k {
+.metric-tile.highlight {
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+}
+
+.metric-label {
   font-size: 11px;
   color: var(--text-tertiary);
 }
 
-.meta-v {
-  font-size: 12px;
+.metric-value {
+  font-size: 13px;
   font-weight: 600;
   color: var(--text);
+}
+
+.metric-tile.highlight .metric-value {
+  color: #047857;
+}
+
+.metric-value small {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.mono {
   font-variant-numeric: tabular-nums;
 }
 
-.meta-v.good {
-  color: #16a34a;
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
 }
 
-.action-grid {
+.card-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.jump-link {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--primary);
+  text-decoration: none;
+}
+
+.jump-link:hover {
+  text-decoration: underline;
+}
+
+.control-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hero-btn {
+  height: 38px;
+  font-weight: 600;
+  border-radius: 9px;
+}
+
+.secondary-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
-  margin-bottom: 12px;
+}
+
+.secondary-actions :deep(.ant-btn) {
+  border-radius: 8px;
+}
+
+.setting-list {
+  margin-top: 2px;
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
 }
 
 .setting-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 0;
-  border-top: 1px solid var(--border);
+  padding: 7px 0;
 }
 
 .setting-label {
@@ -481,10 +676,18 @@ onBeforeUnmount(() => {
   color: var(--text-secondary);
 }
 
-.jump-link {
-  font-size: 12px;
-  color: var(--primary);
-  text-decoration: none;
+.grip-pill {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.grip-pill.holding {
+  background: #ecfdf5;
+  color: #047857;
 }
 
 .coord-grid {
@@ -493,13 +696,14 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
-.coord-box {
+.coord-tile {
   background: var(--surface-muted);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 8px 10px;
+  border-radius: 10px;
+  padding: 9px 11px;
   display: flex;
   flex-direction: column;
+  gap: 2px;
 }
 
 .coord-label {
@@ -508,10 +712,10 @@ onBeforeUnmount(() => {
 }
 
 .coord-val {
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 700;
   color: var(--text);
-  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
 }
 
 .coord-val small {
@@ -519,6 +723,28 @@ onBeforeUnmount(() => {
   font-weight: 500;
   color: var(--text-secondary);
   margin-left: 2px;
+}
+
+.gripper-bar-wrap {
+  margin-top: 10px;
+}
+
+.gripper-bar-track {
+  height: 5px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  overflow: hidden;
+}
+
+.gripper-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #3b82f6, #60a5fa);
+  transition: width 0.2s ease;
+}
+
+.gripper-bar-fill.holding {
+  background: linear-gradient(90deg, #10b981, #34d399);
 }
 
 .hint-text {
@@ -529,7 +755,7 @@ onBeforeUnmount(() => {
 .joint-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
 .joint-row {
@@ -540,28 +766,52 @@ onBeforeUnmount(() => {
 .joint-meta {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   font-size: 12px;
 }
 
 .joint-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   color: var(--text-secondary);
 }
 
-.joint-tick {
+.joint-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: #eef2ff;
+  color: #3730a3;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.joint-readout {
   font-weight: 600;
   color: var(--text);
-  font-variant-numeric: tabular-nums;
+}
+
+.joint-readout small {
+  margin-left: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-tertiary);
 }
 
 .joint-row :deep(.ant-slider) {
-  margin: 4px 2px 6px;
+  margin: 4px 2px 7px;
 }
 
-@media (max-width: 1080px) {
+@media (max-width: 1100px) {
   .sim-layout {
     grid-template-columns: 1fr;
   }
-  .scene-meta {
+  .telemetry-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

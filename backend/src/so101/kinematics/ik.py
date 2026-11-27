@@ -15,7 +15,7 @@ from so101.domain.servo import (
     Z_FLOOR_MM,
     Z_MAX_MM,
 )
-from so101.kinematics.fk import deg_to_tick, fk_deg, tick_to_deg
+from so101.kinematics.fk import fk_deg, joint_deg_to_tick, joint_tick_to_deg
 
 
 def clamp_joint_targets(
@@ -29,7 +29,7 @@ def clamp_joint_targets(
         if 1 <= sid <= 5:
             lo, hi = JOINT_LIMITS_DEG[sid - 1]
             clamped_deg = max(lo, min(hi, float(deg)))
-            target[sid] = deg_to_tick(clamped_deg)
+            target[sid] = joint_deg_to_tick(sid, clamped_deg)
     if gripper_pct is not None:
         pct = max(0.0, min(100.0, float(gripper_pct)))
         target[6] = int(round(GRIPPER_CLOSE + (GRIPPER_OPEN - GRIPPER_CLOSE) * (pct / 100.0)))
@@ -64,7 +64,7 @@ def solve_ik(
     q1_init = -math.degrees(math.atan2(target_y_mm, target_x_mm)) if r_target > 10.0 else 0.0
     seeds: list[list[float]] = []
     if seed_ticks is not None:
-        seeds.append([tick_to_deg(seed_ticks.get(sid, POSITION_CENTER)) for sid in range(1, 5)])
+        seeds.append([joint_tick_to_deg(sid, seed_ticks.get(sid, POSITION_CENTER)) for sid in range(1, 5)])
     # 肘部朝上的典型初值，覆盖近中远
     seeds.extend([
         [q1_init, 0.0, 20.0, t_pitch - 20.0],
@@ -145,8 +145,8 @@ def solve_ik(
         err_val = best_pos_err if best_q is not None else 999.0
         return None, err_val, f"姿态不可达 (逆解误差 {err_val:.1f}mm)"
 
-    ticks_out = {sid: deg_to_tick(best_q[sid - 1]) for sid in range(1, 5)}
-    ticks_out[5] = deg_to_tick(q5_clamped)
+    ticks_out = {sid: joint_deg_to_tick(sid, best_q[sid - 1]) for sid in range(1, 5)}
+    ticks_out[5] = joint_deg_to_tick(5, q5_clamped)
     return ticks_out, round(best_pos_err, 2), "ok"
 
 

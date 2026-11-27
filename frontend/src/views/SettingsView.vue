@@ -17,9 +17,6 @@
           <a-card :bordered="false" class="settings-card">
             <template #title>
               <span class="card-title">机械臂串口</span>
-              <a-tag :color="connected ? 'green' : 'default'">
-                {{ connected ? `已连接 ${servoIds.length} 个舵机` : '未连接' }}
-              </a-tag>
             </template>
 
             <a-form layout="vertical">
@@ -50,7 +47,6 @@
           <a-card :bordered="false" class="settings-card">
             <template #title>
               <span class="card-title">大模型接入</span>
-              <a-tag color="blue">共 {{ profiles.length }} 个</a-tag>
             </template>
             <template #extra>
               <a-button type="primary" size="small" @click="openCreateModal">+ 添加模型</a-button>
@@ -59,7 +55,7 @@
             <div v-if="loadingProfiles && !profiles.length" class="empty-state">加载中...</div>
 
             <div v-else-if="!profiles.length" class="empty-state">
-              <p>暂未配置大模型，点击右上角「+ 添加模型」添加一个或多个模型并随时切换。</p>
+              <p>暂未配置大模型</p>
               <a-button type="primary" @click="openCreateModal">+ 添加模型</a-button>
             </div>
 
@@ -143,11 +139,7 @@
           </a-form-item>
         </div>
 
-        <a-form-item
-          label="Base URL"
-          required
-          :extra="`实际调用接口：POST ${resolveEndpoint(formState.baseUrl, formState.model)}`"
-        >
+        <a-form-item label="Base URL" required>
           <a-input v-model:value="formState.baseUrl" :placeholder="BASE_URL_HINT" />
         </a-form-item>
 

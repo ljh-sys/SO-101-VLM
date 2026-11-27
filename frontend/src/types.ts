@@ -320,6 +320,10 @@ export interface CalibrationStateResponse {
     image_width: number
     image_height: number
     surface_z_mm: number | null
+    table_plane?: number[] | null
+    offset_dx_mm?: number
+    offset_dy_mm?: number
+    offset_dz_mm?: number
     points: Record<'P1' | 'P2' | 'P3' | 'P4' | 'P0', CalibrationPointData>
     homography: number[][] | null
     mean_error_mm: number | null
