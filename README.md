@@ -1,16 +1,29 @@
 <h1 align="center">SO-101 VLM</h1>
 
-<p align="center"><strong>A vision-language control console for the SO-101 robot arm</strong></p>
+<p align="center"><strong>Vision-language control for the SO-101 robot arm</strong></p>
 <p align="center">
   <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a><br>
-  <a href="#task-demos">Task demos</a> · <a href="#quick-start">Quick start</a> · <a href="#console-guide">Console guide</a> · <a href="#hardware">Hardware</a> · <a href="#documentation">Documentation</a>
+  <a href="#task-demos">Task demos</a> · <a href="#quick-start">Quick start</a> · <a href="#console-guide">Console guide</a> · <a href="#documentation">Technical documentation</a>
 </p>
+
+Give the arm a task in natural language, then follow what the model sees, which tool it selects, and how the arm moves. The same browser console supports hands-on motion teaching and a MuJoCo workspace for trying a grasp in simulation.
+
+<p align="center">
+  <a href="./docs/media/so101-console-home.png"><img src="./docs/media/so101-console-home.png" width="960" alt="SO-101 home screen with joint telemetry and tool pose on the left, a 3D arm in the center, and a recorded motion sequence on the right"></a>
+</p>
+
+The home view pairs live joint readings with a 3D model of the arm. Record a pose in the sequence panel, then replay it at a chosen speed.
 
 ## Task demos
 
-| Task | Preview | Recording |
-|---|:---:|---|
-| Pick up a tennis ball with the SO-101 | <img src="./docs/media/so101-tennis-ball.webp" width="200" alt="The physical arm grasps and lifts a tennis ball"> | [Watch video (21 s)](./docs/media/so101-tennis-ball.mp4?raw=1) |
+### Tennis ball pickup
+
+Two recordings of the physical SO-101 grasping a tennis ball and lifting it clear of the table. Select a preview to open the full recording. The DeepSeek Flash clip also shows the agent’s execution log.
+
+| Astra | DeepSeek Flash |
+|:---:|:---:|
+| <a href="./docs/media/so101-tennis-ball.mp4?raw=1"><img src="./docs/media/so101-tennis-ball.webp" width="360" alt="Astra run on the SO-101. The gripper closes on the tennis ball and lifts it."></a> | <a href="./docs/media/tennis-ball-deepseek-flash.mp4?raw=1"><img src="./docs/media/tennis-ball-deepseek-flash.webp" width="360" alt="DeepSeek Flash run on the SO-101. The arm approaches the ball, grips it, and lifts it off the table."></a> |
+| [Full recording · 0:21](./docs/media/so101-tennis-ball.mp4?raw=1) | [Full recording · 0:23](./docs/media/tennis-ball-deepseek-flash.mp4?raw=1) |
 
 ## Quick start
 
@@ -50,15 +63,15 @@ For frontend changes, keep the backend running on port 8000 and run `npm --prefi
 |---|---|---|
 | Try the physics demo | Simulation · `/sim` | Follow the ball from above and from the wrist. Inspect the gripper opening and end-effector pose as the simulation runs. |
 | Give a task in natural language | Settings · `/settings` → Agent · `/agent` | Save the model, API endpoint and key. Enter a task, select **MuJoCo 仿真试跑** for a dry run, then follow the camera frames and tool calls. |
-| Teach and replay a motion | Teach · `/` | Release torque, guide the arm by hand, record a series of poses and replay them at an adjustable speed. |
-| Inspect the arm and camera | Arm · `/arm` and Camera · `/camera` | Compare the Three.js arm model with joint telemetry. Check the camera orientation and capture a reference frame. |
+| Teach and replay a motion | Home · `/` | Release torque, guide the arm by hand, record a series of poses and replay them at an adjustable speed. |
+| Inspect the arm and camera | Home · `/` and Camera · `/camera` | Compare the Three.js arm model with joint telemetry. Check the camera orientation and capture a reference frame. |
 | Calibrate a tabletop grasp | Hand–eye · `/calibration` → Grasp calibration · `/grasp-calib` | Pair image targets with measured tabletop coordinates, then tune the ball grasp height and offsets. |
 
 ## Hardware
 
 The SO-101 has five positioning joints and one actuated gripper. The backend drives six Feetech STS3215 servos over a 1 Mbps serial bus. For live vision on Linux, connect a UVC camera and install GStreamer with `gst-launch-1.0`.
 
-For a first physical run, select the serial port in **Settings**, inspect the feed in **Camera**, and record a clear home pose in **Teach**. Start at low playback speed with the workspace clear. The console provides an emergency stop during motion.
+For a first physical run, select the serial port in **Settings**, inspect the feed in **Camera**, and record a home pose with sufficient clearance on the **Home** page. Start at low playback speed with the workspace clear. The console provides an emergency stop during motion.
 
 ## Documentation
 
