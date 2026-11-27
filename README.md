@@ -69,8 +69,8 @@ It unifies **low-latency serial bus servo control**, **hand-guided teach & playb
 The repository includes a local Node toolchain (`.toolchain/node-v24.22.3-linux-x64`). Run the following on initial setup or after frontend changes:
 
 ```bash
-export PATH="/home/ljh/robot_ljh/.toolchain/node-v24.22.3-linux-x64/bin:$PATH"
-cd /home/ljh/robot_ljh/frontend
+export PATH="$(pwd)/.toolchain/node-v24.22.3-linux-x64/bin:$PATH"
+cd frontend
 npm install      # First-time dependency install
 npm run build    # Runs vue-tsc --noEmit typecheck and builds to frontend/dist
 ```
@@ -80,7 +80,6 @@ npm run build    # Runs vue-tsc --noEmit typecheck and builds to frontend/dist
 ### 2. Production Mode (Start / Stop)
 
 ```bash
-cd /home/ljh/robot_ljh
 ./shell/start.sh   # Stops stale uvicorn processes, starts FastAPI (:8000) in background, writes PID to /tmp/robot_ljh.pid
 ./shell/stop.sh    # Stops the background FastAPI service
 ```

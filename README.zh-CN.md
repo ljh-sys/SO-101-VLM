@@ -69,8 +69,8 @@
 项目内置本地 Node 工具链（`.toolchain/node-v24.22.3-linux-x64`），首次部署或修改前端代码后执行：
 
 ```bash
-export PATH="/home/ljh/robot_ljh/.toolchain/node-v24.22.3-linux-x64/bin:$PATH"
-cd /home/ljh/robot_ljh/frontend
+export PATH="$(pwd)/.toolchain/node-v24.22.3-linux-x64/bin:$PATH"
+cd frontend
 npm install      # 仅首次安装依赖
 npm run build    # 运行 vue-tsc --noEmit 类型检查并打包至 frontend/dist
 ```
@@ -80,7 +80,6 @@ npm run build    # 运行 vue-tsc --noEmit 类型检查并打包至 frontend/dis
 ### 2. 生产模式启动 / 停止
 
 ```bash
-cd /home/ljh/robot_ljh
 ./shell/start.sh   # 清理旧 uvicorn 进程并在后台启动 FastAPI (:8000)，PID 写入 /tmp/robot_ljh.pid
 ./shell/stop.sh    # 停止后台 FastAPI 服务
 ```
