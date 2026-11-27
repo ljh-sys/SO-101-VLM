@@ -13,10 +13,12 @@ from so101.api.schemas import (
     ArmViewCalibrationRequest,
     CameraSettingsRequest,
     LlmConfigRequest,
+    LlmProfileRequest,
     SerialSettingsRequest,
     SpeedSettingsRequest,
     VerticalModeRequest,
 )
+from so101.domain import llm_profiles
 from so101.domain.calibration import fit_vertical_model
 from so101.hardware.runtime import runtime
 from so101.hardware.servo_bus import goal_speed_limit
@@ -293,3 +295,58 @@ def reset_llm_config() -> dict[str, Any]:
     for key in config.LLM_SETTING_KEYS.values():
         settings_repo.delete(key)
     return config.read_llm_config()
+
+
+@router.get("/api/llm/profiles")
+def list_llm_profiles() -> dict[str, Any]:
+    return llm_profiles.list_profiles()
+
+
+@router.post("/api/llm/profiles")
+def create_llm_profile(req: LlmProfileRequest) -> dict[str, Any]:
+    return llm_profiles.create_profile(
+        name=req.name,
+        provider=req.provider,
+        model=req.model,
+        base_url=req.base_url,
+        api_key=req.api_key,
+        temperature=req.temperature,
+        max_tokens=req.max_tokens,
+        system_prompt=req.system_prompt,
+        activate=req.activate,
+    )
+
+
+@router.put("/api/llm/profiles/{profile_id}")
+def update_llm_profile(profile_id: str, req: LlmProfileRequest) -> dict[str, Any]:
+    res = llm_profiles.update_profile(
+        profile_id,
+        name=req.name,
+        provider=req.provider,
+        model=req.model,
+        base_url=req.base_url,
+        api_key=req.api_key,
+        temperature=req.temperature,
+        max_tokens=req.max_tokens,
+        system_prompt=req.system_prompt,
+        activate=req.activate,
+    )
+    if res is None:
+        raise HTTPException(status_code=404, detail="未找到对应的大模型配置")
+    return res
+
+
+@router.post("/api/llm/profiles/{profile_id}/activate")
+def activate_llm_profile(profile_id: str) -> dict[str, Any]:
+    res = llm_profiles.activate_profile(profile_id)
+    if res is None:
+        raise HTTPException(status_code=404, detail="未找到对应的大模型配置")
+    return res
+
+
+@router.delete("/api/llm/profiles/{profile_id}")
+def delete_llm_profile(profile_id: str) -> dict[str, Any]:
+    res = llm_profiles.delete_profile(profile_id)
+    if res is None:
+        raise HTTPException(status_code=404, detail="未找到对应的大模型配置")
+    return res

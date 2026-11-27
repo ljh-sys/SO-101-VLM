@@ -12,6 +12,7 @@ from so101.api.schemas.settings import (
     GripperViewCalibration,
     JointViewCalibration,
     LlmConfigRequest,
+    LlmProfileRequest,
     SerialSettingsRequest,
     SpeedSettingsRequest,
     VerticalModeRequest,

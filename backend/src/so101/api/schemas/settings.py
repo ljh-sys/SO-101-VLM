@@ -26,6 +26,18 @@ class LlmConfigRequest(BaseModel):
     enabled: bool = True
 
 
+class LlmProfileRequest(BaseModel):
+    name: str = Field("", max_length=120)
+    provider: str = Field(..., min_length=1, max_length=40)
+    model: str = Field(..., min_length=1, max_length=160)
+    base_url: str = Field(..., max_length=300)
+    api_key: str = Field("", max_length=500)
+    temperature: float = Field(0.7, ge=0, le=2)
+    max_tokens: int = Field(4096, ge=1, le=131072)
+    system_prompt: str = Field("", max_length=4000)
+    activate: bool = True
+
+
 class CameraSettingsRequest(BaseModel):
     slot: int = Field(1, ge=1, le=2)
     device: str = Field("", max_length=64)

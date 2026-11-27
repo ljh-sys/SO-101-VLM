@@ -103,6 +103,28 @@ export interface LlmConfigResponse {
   stored: boolean
 }
 
+export interface LlmProfile {
+  id: string
+  name: string
+  provider: string
+  model: string
+  base_url: string
+  temperature: number
+  max_tokens: number
+  system_prompt: string
+  enabled: boolean
+  api_key_set: boolean
+  api_key_masked: string
+  is_active: boolean
+}
+
+export interface LlmProfilesResponse {
+  ok: boolean
+  active_id: string
+  profiles: LlmProfile[]
+  profile?: LlmProfile
+}
+
 export interface VerticalSample {
   id: number
   t2: number

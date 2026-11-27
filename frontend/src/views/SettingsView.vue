@@ -50,48 +50,120 @@
           <a-card :bordered="false" class="settings-card">
             <template #title>
               <span class="card-title">大模型接入</span>
+              <a-tag color="blue">共 {{ profiles.length }} 个</a-tag>
+            </template>
+            <template #extra>
+              <a-button type="primary" size="small" @click="openCreateModal">+ 添加模型</a-button>
             </template>
 
-            <a-form layout="vertical" :model="llmConfig">
-              <div class="form-grid">
-                <a-form-item label="模型厂商">
-                  <a-select
-                    v-model:value="llmConfig.provider"
-                    :options="providerOptions"
-                    @change="onProviderChange"
-                  />
-                </a-form-item>
+            <div v-if="loadingProfiles && !profiles.length" class="empty-state">加载中...</div>
 
-                <a-form-item label="模型名称">
-                  <a-auto-complete
-                    v-model:value="llmConfig.model"
-                    :options="modelOptions"
-                    placeholder="选择或输入模型名"
-                  />
-                </a-form-item>
+            <div v-else-if="!profiles.length" class="empty-state">
+              <p>暂未配置大模型，点击右上角「+ 添加模型」添加一个或多个模型并随时切换。</p>
+              <a-button type="primary" @click="openCreateModal">+ 添加模型</a-button>
+            </div>
 
-                <a-form-item label="Base URL" :extra="`实际调用接口：POST ${resolvedEndpoint}`">
-                  <a-input v-model:value="llmConfig.baseUrl" :placeholder="BASE_URL_HINT" />
-                </a-form-item>
+            <div v-else class="llm-list">
+              <div
+                v-for="item in profiles"
+                :key="item.id"
+                class="llm-row"
+                :class="{ active: item.is_active }"
+              >
+                <div class="llm-row-main">
+                  <div class="llm-row-title">
+                    <strong class="llm-name">{{ item.name }}</strong>
+                    <a-tag v-if="item.is_active" color="green">当前使用</a-tag>
+                    <a-tag>{{ providerLabel(item.provider) }}</a-tag>
+                    <a-tag :color="item.api_key_set ? 'cyan' : 'orange'">
+                      {{ item.api_key_set ? `Key: ${item.api_key_masked}` : '未填 Key' }}
+                    </a-tag>
+                  </div>
+                  <div class="llm-row-meta">
+                    <span>模型：<code>{{ item.model }}</code></span>
+                    <span class="meta-sep">·</span>
+                    <span>接口：<code>POST {{ resolveEndpoint(item.base_url, item.model) }}</code></span>
+                  </div>
+                </div>
 
-                <a-form-item label="API Key">
-                  <a-input-password
-                    v-model:value="llmConfig.apiKey"
-                    :placeholder="apiKeySet ? '已保存，留空不修改' : 'sk-...'"
-                    autocomplete="off"
-                  />
-                </a-form-item>
+                <div class="llm-row-actions">
+                  <a-button
+                    v-if="!item.is_active"
+                    size="small"
+                    type="primary"
+                    ghost
+                    :loading="activatingId === item.id"
+                    @click="activateProfile(item.id)"
+                  >
+                    设为当前
+                  </a-button>
+                  <a-button v-else size="small" disabled>已启用</a-button>
+                  <a-button size="small" @click="openEditModal(item)">编辑</a-button>
+                  <a-button size="small" danger ghost @click="confirmDeleteProfile(item)">删除</a-button>
+                </div>
               </div>
-            </a-form>
-
-            <div class="actions">
-              <a-button type="primary" @click="saveConfig">保存配置</a-button>
-              <a-button @click="resetConfig">恢复默认</a-button>
             </div>
           </a-card>
         </template>
       </section>
     </div>
+
+    <a-modal
+      v-model:open="modalOpen"
+      :title="editingId ? '编辑大模型配置' : '添加大模型'"
+      :confirm-loading="savingProfile"
+      ok-text="保存"
+      cancel-text="取消"
+      width="600px"
+      @ok="submitProfile"
+    >
+      <a-form layout="vertical" :model="formState" style="margin-top: 12px">
+        <a-form-item label="配置名称（可选）">
+          <a-input
+            v-model:value="formState.name"
+            placeholder="留空自动按「厂商 · 模型名」命名，如 OpenAI · gpt-6.2-astra"
+          />
+        </a-form-item>
+
+        <div class="form-grid">
+          <a-form-item label="模型厂商" required>
+            <a-select
+              v-model:value="formState.provider"
+              :options="providerOptions"
+              @change="onProviderChange"
+            />
+          </a-form-item>
+
+          <a-form-item label="模型名称" required>
+            <a-auto-complete
+              v-model:value="formState.model"
+              :options="modelOptions"
+              placeholder="选择或输入模型名"
+            />
+          </a-form-item>
+        </div>
+
+        <a-form-item
+          label="Base URL"
+          required
+          :extra="`实际调用接口：POST ${resolveEndpoint(formState.baseUrl, formState.model)}`"
+        >
+          <a-input v-model:value="formState.baseUrl" :placeholder="BASE_URL_HINT" />
+        </a-form-item>
+
+        <a-form-item label="API Key">
+          <a-input-password
+            v-model:value="formState.apiKey"
+            :placeholder="editingKeyMasked ? `已保存 (${editingKeyMasked})，留空不修改` : 'sk-...'"
+            autocomplete="off"
+          />
+        </a-form-item>
+
+        <a-form-item style="margin-bottom: 0">
+          <a-checkbox v-model:checked="formState.activate">保存后立即设为当前使用模型</a-checkbox>
+        </a-form-item>
+      </a-form>
+    </a-modal>
   </main>
 </template>
 
@@ -104,20 +176,22 @@ import {
   AutoComplete as AAutoComplete,
   Button as AButton,
   Card as ACard,
+  Checkbox as ACheckbox,
   Form as AForm,
   FormItem as AFormItem,
   Input as AInput,
   InputPassword as AInputPassword,
   Menu as AMenu,
+  Modal as AModal,
   Select as ASelect,
-  Space as ASpace,
   Tag as ATag,
 } from 'ant-design-vue'
 import AppHeader from '../components/AppHeader.vue'
 import { api, errorMessage } from '../api'
 import type {
   ConnectResponse,
-  LlmConfigResponse,
+  LlmProfile,
+  LlmProfilesResponse,
   PortsResponse,
   SerialSettingsResponse,
   SettingsResponse,
@@ -131,14 +205,7 @@ interface ProviderPreset {
   models: string[]
 }
 
-interface LlmConfig {
-  provider: string
-  model: string
-  baseUrl: string
-  apiKey: string
-}
-
-const BASE_URL_HINT = 'https://api.example.com/v1'
+const BASE_URL_HINT = 'https://api.openai.com/v1'
 const BAUD_OPTIONS = [
   { label: '1000000', value: 1_000_000 },
   { label: '500000', value: 500_000 },
@@ -174,13 +241,6 @@ const PROVIDERS: ProviderPreset[] = [
   { key: 'custom', label: '自定义', baseUrl: '', models: [] },
 ]
 
-const DEFAULT_CONFIG: LlmConfig = {
-  provider: 'anthropic',
-  model: 'claude-sonnet-5-5',
-  baseUrl: 'https://api.anthropic.com',
-  apiKey: '',
-}
-
 const { message, modal } = AntApp.useApp()
 const route = useRoute()
 const router = useRouter()
@@ -205,7 +265,6 @@ const loadingPorts = ref(false)
 const connecting = ref(false)
 const connected = ref(false)
 const activePort = ref<string | null>(null)
-const activeBaud = ref<number | null>(null)
 const servoIds = ref<number[]>([])
 
 let statusTimer: ReturnType<typeof setInterval> | null = null
@@ -251,7 +310,6 @@ async function refreshStatus(): Promise<void> {
     const status = await api<StatusResponse>('/api/status')
     connected.value = status.connected
     activePort.value = status.port
-    activeBaud.value = status.baud
     servoIds.value = status.ids || []
   } catch (err) {
     console.warn('读取串口状态失败', err)
@@ -293,15 +351,37 @@ async function disconnectSerial(): Promise<void> {
   }
 }
 
-// 大模型配置
-const llmConfig = reactive<LlmConfig>({ ...DEFAULT_CONFIG })
-const apiKeySet = ref(false)
+// 多大模型列表管理
+const profiles = ref<LlmProfile[]>([])
+const loadingProfiles = ref(false)
+const activatingId = ref<string | null>(null)
+const modalOpen = ref(false)
+const savingProfile = ref(false)
+const editingId = ref<string | null>(null)
+const editingKeyMasked = ref('')
+
+const formState = reactive({
+  name: '',
+  provider: 'openai',
+  model: 'gpt-6.2-astra',
+  baseUrl: 'https://api.openai.com/v1',
+  apiKey: '',
+  activate: true,
+})
+
 const providerOptions = PROVIDERS.map((item) => ({ label: item.label, value: item.key }))
-const provider = computed(() => PROVIDERS.find((item) => item.key === llmConfig.provider) || PROVIDERS[PROVIDERS.length - 1])
-const modelOptions = computed(() => provider.value.models.map((model) => ({ value: model })))
-const resolvedEndpoint = computed(() => {
-  const rawBase = (llmConfig.baseUrl || 'https://api.openai.com/v1').trim().replace(/\/+$/, '')
-  const model = (llmConfig.model || '').trim().toLowerCase()
+const currentProvider = computed(
+  () => PROVIDERS.find((item) => item.key === formState.provider) || PROVIDERS[PROVIDERS.length - 1],
+)
+const modelOptions = computed(() => currentProvider.value.models.map((model) => ({ value: model })))
+
+function providerLabel(key: string): string {
+  return PROVIDERS.find((p) => p.key === key)?.label || key
+}
+
+function resolveEndpoint(rawBaseUrl: string, modelName: string): string {
+  const rawBase = (rawBaseUrl || 'https://api.openai.com/v1').trim().replace(/\/+$/, '')
+  const model = (modelName || '').trim().toLowerCase()
   const useResponses =
     rawBase.toLowerCase().endsWith('/responses') ||
     (!rawBase.toLowerCase().endsWith('/chat/completions') && (model.startsWith('gpt-6') || model.includes('astra')))
@@ -314,74 +394,125 @@ const resolvedEndpoint = computed(() => {
   }
   if (rawBase.toLowerCase().endsWith('/chat/completions')) return rawBase
   return rawBase.endsWith('/v1') ? `${rawBase}/chat/completions` : `${rawBase}/v1/chat/completions`
-})
-
-function applyLlmConfig(data: LlmConfigResponse): void {
-  Object.assign(llmConfig, {
-    provider: data.provider,
-    model: data.model,
-    baseUrl: data.base_url,
-    apiKey: '',
-  })
-  apiKeySet.value = data.api_key_set
 }
 
-async function loadLlmConfig(): Promise<void> {
+async function loadProfiles(): Promise<void> {
+  loadingProfiles.value = true
   try {
-    const data = await api<LlmConfigResponse>('/api/llm/config')
-    applyLlmConfig(data)
+    const res = await api<LlmProfilesResponse>('/api/llm/profiles')
+    profiles.value = res.profiles || []
   } catch (err) {
-    console.warn('读取大模型配置失败', err)
+    console.warn('读取大模型列表失败', err)
+  } finally {
+    loadingProfiles.value = false
   }
+}
+
+function openCreateModal(): void {
+  editingId.value = null
+  editingKeyMasked.value = ''
+  Object.assign(formState, {
+    name: '',
+    provider: 'openai',
+    model: 'gpt-6.2-astra',
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: '',
+    activate: true,
+  })
+  modalOpen.value = true
+}
+
+function openEditModal(item: LlmProfile): void {
+  editingId.value = item.id
+  editingKeyMasked.value = item.api_key_set ? item.api_key_masked : ''
+  Object.assign(formState, {
+    name: item.name,
+    provider: item.provider,
+    model: item.model,
+    baseUrl: item.base_url,
+    apiKey: '',
+    activate: item.is_active,
+  })
+  modalOpen.value = true
 }
 
 function onProviderChange(value: unknown): void {
   const key = typeof value === 'string' ? value : String(value ?? '')
   const preset = PROVIDERS.find((item) => item.key === key)
   if (!preset) return
-  llmConfig.baseUrl = preset.baseUrl
-  llmConfig.model = preset.models[0] || ''
+  formState.baseUrl = preset.baseUrl
+  formState.model = preset.models[0] || ''
 }
 
-async function saveConfig(): Promise<void> {
+async function submitProfile(): Promise<void> {
+  if (!formState.model.trim()) {
+    message.warning('请输入模型名称')
+    return
+  }
+  if (!formState.baseUrl.trim()) {
+    message.warning('请输入 Base URL')
+    return
+  }
+  savingProfile.value = true
   try {
-    const data = await api<LlmConfigResponse>('/api/llm/config', 'POST', {
-      provider: llmConfig.provider,
-      model: llmConfig.model,
-      base_url: llmConfig.baseUrl,
-      api_key: llmConfig.apiKey,
+    const payload = {
+      name: formState.name.trim(),
+      provider: formState.provider,
+      model: formState.model.trim(),
+      base_url: formState.baseUrl.trim(),
+      api_key: formState.apiKey.trim(),
       temperature: 0.7,
       max_tokens: 4096,
       system_prompt: '',
-      enabled: true,
-    })
-    applyLlmConfig(data)
-    message.success('配置已保存')
+      activate: formState.activate,
+    }
+    const res = editingId.value
+      ? await api<LlmProfilesResponse>(`/api/llm/profiles/${editingId.value}`, 'PUT', payload)
+      : await api<LlmProfilesResponse>('/api/llm/profiles', 'POST', payload)
+    profiles.value = res.profiles || []
+    modalOpen.value = false
+    message.success(editingId.value ? '大模型配置已更新' : '已添加大模型配置')
   } catch (err) {
     message.error(`保存失败: ${errorMessage(err)}`)
+  } finally {
+    savingProfile.value = false
   }
 }
 
-function resetConfig(): void {
+async function activateProfile(id: string): Promise<void> {
+  activatingId.value = id
+  try {
+    const res = await api<LlmProfilesResponse>(`/api/llm/profiles/${id}/activate`, 'POST', {})
+    profiles.value = res.profiles || []
+    message.success('已切换当前使用的大模型')
+  } catch (err) {
+    message.error(`切换失败: ${errorMessage(err)}`)
+  } finally {
+    activatingId.value = null
+  }
+}
+
+function confirmDeleteProfile(item: LlmProfile): void {
   modal.confirm({
-    title: '恢复默认配置',
-    content: '将清除已保存的大模型配置，确定继续?',
-    okText: '恢复',
+    title: '删除大模型配置',
+    content: `确定删除「${item.name}」吗？`,
+    okText: '删除',
+    okType: 'danger',
     cancelText: '取消',
     async onOk() {
       try {
-        const data = await api<LlmConfigResponse>('/api/llm/config', 'DELETE')
-        applyLlmConfig(data)
-        message.info('已恢复默认配置')
+        const res = await api<LlmProfilesResponse>(`/api/llm/profiles/${item.id}`, 'DELETE')
+        profiles.value = res.profiles || []
+        message.info('已删除大模型配置')
       } catch (err) {
-        message.error(`恢复失败: ${errorMessage(err)}`)
+        message.error(`删除失败: ${errorMessage(err)}`)
       }
     },
   })
 }
 
 onMounted(async () => {
-  await Promise.all([loadLlmConfig(), loadSerialSettings(), refreshPorts(), refreshStatus()])
+  await Promise.all([loadProfiles(), loadSerialSettings(), refreshPorts(), refreshStatus()])
   statusTimer = setInterval(async () => {
     if (connecting.value) return
     if (activeSection.value === 'serial') {
@@ -441,6 +572,79 @@ onBeforeUnmount(() => {
 
 .card-title { font-weight: 600; }
 
+.empty-state {
+  text-align: center;
+  padding: 32px 16px;
+  color: var(--text-secondary, #64748b);
+}
+
+.llm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.llm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--border, #e5e7eb);
+  border-radius: 10px;
+  background: #fafafa;
+  transition: border-color 0.2s, background-color 0.2s;
+}
+
+.llm-row.active {
+  border-color: #91caff;
+  background: #f0f7ff;
+}
+
+.llm-row-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.llm-row-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.llm-name {
+  font-size: 15px;
+  color: #1f2329;
+}
+
+.llm-row-meta {
+  font-size: 12.5px;
+  color: var(--text-secondary, #64748b);
+  word-break: break-all;
+}
+
+.llm-row-meta code {
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  color: #334155;
+  background: rgba(15, 23, 42, 0.05);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.meta-sep {
+  margin: 0 8px;
+}
+
+.llm-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .form-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -458,6 +662,7 @@ onBeforeUnmount(() => {
   .settings-layout { grid-template-columns: 1fr; }
   .settings-sidebar { position: static; }
   .serial-grid { grid-template-columns: 1fr; }
+  .llm-row { flex-direction: column; align-items: flex-start; }
 }
 
 @media (max-width: 640px) {
