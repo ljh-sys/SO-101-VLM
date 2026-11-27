@@ -4,9 +4,14 @@ from __future__ import annotations
 import time
 from typing import Any, Callable
 
-from so101.domain.servo import GRIPPER_CLOSE, GRIPPER_HOLD_MAX, GRIPPER_HOLD_MIN, GRIPPER_OPEN
 from so101.hardware.servo_bus import ServoBus, ServoError
-from so101.kinematics.gripper import gripper_tick_to_pct
+from so101.kinematics.gripper import (
+    gripper_close_tick,
+    gripper_open_tick,
+    gripper_relief_ticks,
+    gripper_tick_to_pct,
+    is_gripper_holding,
+)
 
 
 def execute_gripper(
@@ -15,14 +20,16 @@ def execute_gripper(
     timeout_s: float = 2.0,
     abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """开合夹爪并判断是否夹住物体。"""
-    target_tick = GRIPPER_OPEN if open_gripper else GRIPPER_CLOSE
+    """开合夹爪并判断是否夹住物体（使用标定后的夹爪行程与持物区间）。"""
+    open_tick = gripper_open_tick()
+    close_tick = gripper_close_tick()
+    target_tick = open_tick if open_gripper else close_tick
     try:
         bus.set_torque(6, True, ignore_status=True)
     except ServoError:
         pass
 
-    start_pos = GRIPPER_CLOSE if open_gripper else GRIPPER_OPEN
+    start_pos = close_tick if open_gripper else open_tick
     try:
         r0 = bus.read_status(6)
         if r0.position is not None:
@@ -55,12 +62,16 @@ def execute_gripper(
             break
         time.sleep(0.05)
 
-    # 夹住物体时松一点目标，避免堵转过热
+    # 夹住物体时略微减小目标压紧量，避免堵转过热
     holding = False
     if not open_gripper:
-        holding = GRIPPER_HOLD_MIN <= last_pos <= GRIPPER_HOLD_MAX
+        holding = is_gripper_holding(last_pos)
         if holding:
-            relief_goal = max(GRIPPER_CLOSE, last_pos - 40)
+            relief = gripper_relief_ticks()
+            if open_tick >= close_tick:
+                relief_goal = max(close_tick, last_pos - relief)
+            else:
+                relief_goal = min(close_tick, last_pos + relief)
             try:
                 bus.set_goal(6, relief_goal, ignore_status=True)
             except ServoError:

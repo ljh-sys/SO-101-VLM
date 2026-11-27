@@ -467,3 +467,232 @@ def reset_calibration() -> dict[str, Any]:
         calib = _default_calib()
         _save_calib(calib)
     return {"ok": True, "calibration": calib}
+
+
+# ==================== 末端（夹爪 + TCP 偏置）标定 ====================
+
+
+class EndEffectorRecordGripperRequest(BaseModel):
+    kind: str = Field(..., pattern="^(open|close|hold_sample)$")
+
+
+class EndEffectorSaveRequest(BaseModel):
+    open_tick: int | None = Field(None, ge=0, le=4095)
+    close_tick: int | None = Field(None, ge=0, le=4095)
+    hold_min_tick: int | None = Field(None, ge=0, le=4095)
+    hold_max_tick: int | None = Field(None, ge=0, le=4095)
+    relief_ticks: int | None = Field(None, ge=0, le=120)
+    tip_x_mm: float | None = Field(None, ge=-80.0, le=80.0)
+    tip_y_mm: float | None = Field(None, ge=-80.0, le=80.0)
+    tip_z_mm: float | None = Field(None, ge=-200.0, le=-20.0)
+
+
+class EndEffectorTestGripperRequest(BaseModel):
+    open: bool
+
+
+class EndEffectorTcpRecordRequest(BaseModel):
+    slot: str = Field(..., pattern="^(T1|T2|T3|T4)$")
+
+
+def _live_ee_robot_info() -> dict[str, Any]:
+    servos = runtime.servos()
+    ticks = runtime.get_servo_ticks()
+    connected = bool(ticks)
+    pose = kinematics.fk_ticks(ticks) if connected else None
+    g_info = servos.get("6", {}) if isinstance(servos, dict) else {}
+    g_tick = ticks.get(6)
+    return {
+        "connected": connected,
+        "teach_mode": runtime.teach_mode(),
+        "ticks": {str(k): v for k, v in ticks.items()},
+        "pose": pose,
+        "gripper_tick": g_tick,
+        "gripper_pct": kinematics.gripper_tick_to_pct(g_tick) if g_tick is not None else None,
+        "gripper_load": g_info.get("load") or 0,
+        "gripper_holding": kinematics.is_gripper_holding(g_tick) if g_tick is not None else False,
+    }
+
+
+@router.get("/end-effector/state")
+def get_end_effector_state() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "calibration": kinematics.get_end_effector_calib(),
+        "defaults": kinematics.default_end_effector_calib(),
+        "robot": _live_ee_robot_info(),
+    }
+
+
+@router.post("/end-effector/record-gripper")
+def record_end_effector_gripper(req: EndEffectorRecordGripperRequest) -> dict[str, Any]:
+    ticks = runtime.get_servo_ticks()
+    g_tick = ticks.get(6)
+    if g_tick is None:
+        raise HTTPException(status_code=409, detail="未读取到 6 号夹爪舵机位置，请先连接串口")
+
+    with _lock:
+        calib = kinematics.get_end_effector_calib()
+        if req.kind == "open":
+            calib["open_tick"] = int(g_tick)
+        elif req.kind == "close":
+            calib["close_tick"] = int(g_tick)
+        elif req.kind == "hold_sample":
+            # 用当前实际夹住物体的刻度，将持物下限放在「空闭位」与「实测夹持位」中间偏空闭一侧
+            close_t = int(calib["close_tick"])
+            open_t = int(calib["open_tick"])
+            lo_t, hi_t = (close_t, open_t) if close_t <= open_t else (open_t, close_t)
+            if not (lo_t + 20 <= int(g_tick) <= hi_t - 20):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"当前夹爪刻度 {g_tick} 过接近空闭({close_t})或全开({open_t})，请先夹住目标物体再录",
+                )
+            gap = abs(int(g_tick) - close_t)
+            margin = max(45, min(int(gap * 0.45), 140))
+            if open_t >= close_t:
+                calib["hold_min_tick"] = min(int(g_tick) - 15, close_t + margin)
+                calib["hold_max_tick"] = max(calib["hold_min_tick"] + 40, open_t - 100)
+            else:
+                calib["hold_max_tick"] = max(int(g_tick) + 15, close_t - margin)
+                calib["hold_min_tick"] = min(calib["hold_max_tick"] - 40, open_t + 100)
+
+        if req.kind in ("open", "close"):
+            open_t = int(calib["open_tick"])
+            close_t = int(calib["close_tick"])
+            span = abs(open_t - close_t)
+            if span >= 80:
+                margin_close = max(55, min(90, int(span * 0.06)))
+                margin_open = max(80, min(140, int(span * 0.09)))
+                if open_t >= close_t:
+                    calib["hold_min_tick"] = min(open_t - 30, close_t + margin_close)
+                    calib["hold_max_tick"] = max(calib["hold_min_tick"] + 30, open_t - margin_open)
+                else:
+                    calib["hold_max_tick"] = max(open_t + 30, close_t - margin_close)
+                    calib["hold_min_tick"] = min(calib["hold_max_tick"] - 30, open_t + margin_open)
+        calib["gripper_calibrated"] = True
+        calib["calibrated"] = True
+        saved = kinematics.save_end_effector_calib(calib)
+
+    return {"ok": True, "recorded_tick": int(g_tick), "calibration": saved, "robot": _live_ee_robot_info()}
+
+
+@router.post("/end-effector/save")
+def save_end_effector_params(req: EndEffectorSaveRequest) -> dict[str, Any]:
+    with _lock:
+        calib = kinematics.get_end_effector_calib()
+        gripper_touched = False
+        tcp_touched = False
+        for k in ("open_tick", "close_tick", "hold_min_tick", "hold_max_tick", "relief_ticks"):
+            val = getattr(req, k)
+            if val is not None:
+                calib[k] = val
+                gripper_touched = True
+        for k in ("tip_x_mm", "tip_y_mm", "tip_z_mm"):
+            val = getattr(req, k)
+            if val is not None:
+                calib[k] = val
+                tcp_touched = True
+        if abs(int(calib["open_tick"]) - int(calib["close_tick"])) < 50:
+            raise HTTPException(status_code=400, detail="张开刻度与空闭刻度差值不能小于 50")
+        if gripper_touched:
+            calib["gripper_calibrated"] = True
+        if tcp_touched:
+            calib["tcp_calibrated"] = True
+        if gripper_touched or tcp_touched:
+            calib["calibrated"] = True
+        saved = kinematics.save_end_effector_calib(calib)
+    return {"ok": True, "calibration": saved, "robot": _live_ee_robot_info()}
+
+
+@router.post("/end-effector/test-gripper")
+def test_end_effector_gripper(req: EndEffectorTestGripperRequest) -> dict[str, Any]:
+    if runtime.teach_mode():
+        raise HTTPException(status_code=409, detail="请先退出示教模式再测试夹爪动作")
+    bus = runtime.bus()
+    res = motion.execute_gripper(bus, open_gripper=req.open)
+    return {"ok": True, "result": res, "robot": _live_ee_robot_info()}
+
+
+@router.post("/end-effector/tcp/record")
+def record_end_effector_tcp_sample(req: EndEffectorTcpRecordRequest) -> dict[str, Any]:
+    ticks = runtime.get_servo_ticks()
+    if len(ticks) < 5:
+        raise HTTPException(status_code=409, detail="未读取到完整 1~5 轴位置，请确认串口已连接")
+    pose = kinematics.fk_ticks(ticks)
+    with _lock:
+        calib = kinematics.get_end_effector_calib()
+        calib["tcp_samples"][req.slot] = {
+            "ticks": {str(sid): int(ticks[sid]) for sid in range(1, 6)},
+            "pitch_deg": pose["pitch_deg"],
+            "roll_deg": pose["roll_deg"],
+            "x_mm": pose["x_mm"],
+            "y_mm": pose["y_mm"],
+            "z_mm": pose["z_mm"],
+        }
+        saved = kinematics.save_end_effector_calib(calib)
+    return {"ok": True, "slot": req.slot, "calibration": saved}
+
+
+@router.post("/end-effector/tcp/solve")
+def solve_end_effector_tcp() -> dict[str, Any]:
+    with _lock:
+        calib = kinematics.get_end_effector_calib()
+        samples = calib.get("tcp_samples") or {}
+        wrist_tfs: list[list[list[float]]] = []
+        for slot in kinematics.TCP_SLOTS:
+            item = samples.get(slot)
+            if isinstance(item, dict) and isinstance(item.get("ticks"), dict):
+                tmap = {int(k): int(v) for k, v in item["ticks"].items()}
+                wrist_tfs.append(kinematics.fk_wrist_tf_ticks(tmap))
+        if len(wrist_tfs) < 3:
+            raise HTTPException(status_code=400, detail="至少需要录入 3 组不同姿态点（推荐 4 组）才能反算 TCP")
+
+        prior = (
+            float(calib["tip_x_mm"]),
+            float(calib["tip_y_mm"]),
+            float(calib["tip_z_mm"]),
+        )
+        try:
+            tip_mm, pivot_mm, mean_err = kinematics.solve_tcp_pivot(wrist_tfs, prior_tip_mm=prior)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"TCP 反算失败: {exc}") from exc
+
+        if not (-80.0 <= tip_mm[0] <= 80.0 and -80.0 <= tip_mm[1] <= 80.0 and -200.0 <= tip_mm[2] <= -20.0):
+            raise HTTPException(
+                status_code=400,
+                detail=f"解算结果超出合理物理范围 ({tip_mm[0]}, {tip_mm[1]}, {tip_mm[2]})mm，请检查各姿态是否都对准同一固定点",
+            )
+
+        calib["tip_x_mm"] = tip_mm[0]
+        calib["tip_y_mm"] = tip_mm[1]
+        calib["tip_z_mm"] = tip_mm[2]
+        calib["tcp_fit_error_mm"] = mean_err
+        calib["tcp_calibrated"] = True
+        calib["calibrated"] = True
+        saved = kinematics.save_end_effector_calib(calib)
+
+    return {
+        "ok": True,
+        "tip_mm": {"x": tip_mm[0], "y": tip_mm[1], "z": tip_mm[2]},
+        "pivot_world_mm": {"x": pivot_mm[0], "y": pivot_mm[1], "z": pivot_mm[2]},
+        "mean_error_mm": mean_err,
+        "calibration": saved,
+        "robot": _live_ee_robot_info(),
+    }
+
+
+@router.post("/end-effector/tcp/clear-samples")
+def clear_end_effector_tcp_samples() -> dict[str, Any]:
+    with _lock:
+        calib = kinematics.get_end_effector_calib()
+        calib["tcp_samples"] = {slot: None for slot in kinematics.TCP_SLOTS}
+        calib["tcp_fit_error_mm"] = None
+        saved = kinematics.save_end_effector_calib(calib)
+    return {"ok": True, "calibration": saved}
+
+
+@router.post("/end-effector/reset")
+def reset_end_effector() -> dict[str, Any]:
+    with _lock:
+        saved = kinematics.reset_end_effector_calib()
+    return {"ok": True, "calibration": saved, "robot": _live_ee_robot_info()}

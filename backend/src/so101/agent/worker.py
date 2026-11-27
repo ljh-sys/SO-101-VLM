@@ -432,7 +432,7 @@ def run_closed_loop(
                             curr_pose["x_mm"], curr_pose["y_mm"], safe_clear_z, pitch, roll, step_ticks
                         )
                         if sol_up is not None:
-                            up_target = {**step_ticks, **sol_up, 6: kinematics.GRIPPER_OPEN}
+                            up_target = {**step_ticks, **sol_up, 6: kinematics.gripper_open_tick()}
                             mr_up = run_ticks(step_ticks, up_target)
                             total_elapsed += mr_up.elapsed_s
                             step_ticks = mr_up.achieved_ticks
@@ -445,7 +445,7 @@ def run_closed_loop(
                         # 先在安全高度平移，再垂直下探
                         sol_xy, _, msg_xy = kinematics.solve_ik_flexible_pitch(tx, ty, safe_clear_z, pitch, roll, step_ticks)
                         if sol_xy is not None:
-                            mr_xy = run_ticks(step_ticks, {**step_ticks, **sol_xy, 6: kinematics.GRIPPER_OPEN})
+                            mr_xy = run_ticks(step_ticks, {**step_ticks, **sol_xy, 6: kinematics.gripper_open_tick()})
                             total_elapsed += mr_xy.elapsed_s
                             step_ticks = mr_xy.achieved_ticks
                     sol, ik_err, msg = kinematics.solve_ik_flexible_pitch(
@@ -459,7 +459,7 @@ def run_closed_loop(
                             "achieved": cur_after,
                         }, round(total_elapsed, 2), False, False, False
                     target_xyz_meta = {"x_mm": round(tx, 1), "y_mm": round(ty, 1), "z_mm": round(tz, 1)}
-                    target_ticks = {**step_ticks, **sol, 6: kinematics.GRIPPER_OPEN}
+                    target_ticks = {**step_ticks, **sol, 6: kinematics.gripper_open_tick()}
                     mr = run_ticks(step_ticks, target_ticks)
                     total_elapsed += mr.elapsed_s
                 else:
@@ -478,13 +478,13 @@ def run_closed_loop(
                     target_ticks.update(sol)
                     # 接近抓取高度时自动张爪，避免顶飞球体
                     if not close_commanded and tz <= grasp_z + 25.0:
-                        target_ticks[6] = kinematics.GRIPPER_OPEN
+                        target_ticks[6] = kinematics.gripper_open_tick()
                     mr = run_ticks(curr_ticks, target_ticks)
                     total_elapsed = mr.elapsed_s
 
             holding_now = (
                 close_commanded
-                and kinematics.GRIPPER_HOLD_MIN <= mr.achieved_ticks.get(6, kinematics.GRIPPER_OPEN) <= kinematics.GRIPPER_HOLD_MAX
+                and kinematics.is_gripper_holding(mr.achieved_ticks.get(6, kinematics.gripper_open_tick()))
             )
             last_holding = holding_now
             ever_held = ever_held or holding_now
@@ -598,7 +598,7 @@ def run_closed_loop(
             curr_joints = kinematics.joints_deg_from_ticks(curr_ticks)
             holding_est = (
                 close_commanded
-                and kinematics.GRIPPER_HOLD_MIN <= curr_ticks.get(6, kinematics.GRIPPER_OPEN) <= kinematics.GRIPPER_HOLD_MAX
+                and kinematics.is_gripper_holding(curr_ticks.get(6, kinematics.gripper_open_tick()))
             )
             alert_line = f"- {last_motion_alert}\n" if last_motion_alert else ""
             with state.lock:

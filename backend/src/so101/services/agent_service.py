@@ -50,7 +50,7 @@ class AgentService:
     def get_state(self) -> dict[str, Any]:
         ticks = self._current_ticks()
         pose = kinematics.fk_ticks(ticks)
-        g_tick = ticks.get(6, kinematics.GRIPPER_OPEN)
+        g_tick = ticks.get(6, kinematics.gripper_open_tick())
         g_pct = kinematics.gripper_tick_to_pct(g_tick)
         return {
             "running": state.data["running"],
@@ -58,7 +58,7 @@ class AgentService:
             "cartesian": {"x": pose["x_mm"], "y": pose["y_mm"], "z": pose["z_mm"]},
             "pose": pose,
             "gripper_open": g_pct >= 60.0,
-            "holding": kinematics.GRIPPER_HOLD_MIN <= g_tick <= kinematics.GRIPPER_HOLD_MAX,
+            "holding": kinematics.is_gripper_holding(g_tick),
         }
 
     def start(self, spec: AgentRunSpec) -> dict[str, Any]:

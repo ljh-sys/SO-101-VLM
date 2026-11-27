@@ -1,325 +1,590 @@
 <template>
   <AppHeader
-    :connected="robot.connected"
-    :status-text="calib.calibrated ? '已完成手眼标定' : (robot.connected ? '串口已连接' : '未连接')"
+    :connected="headerConnected"
+    :status-text="headerStatusText"
   >
-    <a-button size="small" danger :loading="busy === 'reset'" @click="resetAll">
+    <a-button
+      v-if="activeTab === 'handeye'"
+      size="small"
+      danger
+      :loading="busy === 'reset'"
+      @click="resetAll"
+    >
       清空标定
+    </a-button>
+    <a-button
+      v-else
+      size="small"
+      danger
+      @click="resetEndEffector"
+    >
+      恢复末端默认
     </a-button>
   </AppHeader>
 
-  <main class="page calib-page">
-    <a-card :bordered="false" size="small" class="step-card">
-      <a-steps :current="currentStep" size="small">
-        <a-step title="1. 扫描位与拍图" />
-        <a-step title="2. 采点 (P1~P4 + P0)" />
-        <a-step title="3. 解算矩阵" />
-        <a-step title="4. 飞往验收 & 消除残差" />
-      </a-steps>
-    </a-card>
-
-    <div class="calib-layout">
-      <!-- 左侧：实时腕部画面 / 标定交互画布 -->
-      <section class="canvas-col">
-        <a-card :bordered="false" size="small" class="panel-card">
-          <template #title>
-            <div class="head-row">
-              <span class="card-title">{{ showLive ? '实时画面' : '标定画布' }}</span>
-              <span v-if="!showLive && pickingPoint" class="pick-banner">
-                点击图中 <strong>{{ pickingPoint }}</strong> 十字中心
-                <a
-                  v-if="calib.calibrated"
-                  class="cancel-pick"
-                  @click.prevent="pickingPoint = null"
-                >完成选点</a>
-              </span>
-              <span v-else-if="!showLive && calib.calibrated" class="live-tcp">
-                点击图中任意处预测并验收
-              </span>
-            </div>
-          </template>
-          <template #extra>
-            <a-space :size="8">
-              <a-radio-group
-                :value="showLive ? 'live' : 'snapshot'"
-                size="small"
-                @change="(e: any) => { if (e.target.value === 'live' || hasSnapshot) showLive = e.target.value === 'live' }"
-              >
-                <a-radio-button value="live">实时</a-radio-button>
-                <a-radio-button value="snapshot" :disabled="!hasSnapshot">标定图</a-radio-button>
-              </a-radio-group>
-              <a-button size="small" type="primary" :loading="busy === 'capture'" @click="captureSnapshot">
-                拍摄标定图
-              </a-button>
-            </a-space>
-          </template>
-
-          <div v-if="showLive" class="stage-wrap">
-            <img
-              v-if="liveStreamUrl"
-              :src="liveStreamUrl"
-              alt="腕部相机实时画面"
-              class="stage-img"
-            >
-            <div v-else class="stage-empty">
-              未配置腕部相机，请先前往 <RouterLink to="/camera">相机</RouterLink> 页面选择设备
-            </div>
-          </div>
-
-          <div v-else class="stage-wrap interactive" @click="onCanvasClick">
-            <img
-              ref="snapshotImgEl"
-              :src="snapshotUrl"
-              alt="手眼标定图"
-              class="stage-img"
-              draggable="false"
-            >
-            <svg
-              class="overlay-svg"
-              :viewBox="`0 0 ${calib.image_width || 640} ${calib.image_height || 480}`"
-              preserveAspectRatio="xMidYMid meet"
-            >
-              <!-- P1..P4 连线多边形 -->
-              <polygon
-                v-if="quadPolygonPoints"
-                :points="quadPolygonPoints"
-                fill="rgba(22, 119, 255, 0.08)"
-                stroke="#1677ff"
-                stroke-width="1.5"
-                stroke-dasharray="5 4"
-              />
-              <!-- 已标定的 5 个靶点 -->
-              <g v-for="pid in POINT_IDS" :key="pid">
-                <template v-if="calib.points[pid]?.u != null && calib.points[pid]?.v != null">
-                  <circle
-                    :cx="calib.points[pid].u!"
-                    :cy="calib.points[pid].v!"
-                    :r="pid === pickingPoint ? 10 : 7"
-                    fill="none"
-                    :stroke="pointColor(pid)"
-                    stroke-width="2"
-                  />
-                  <line
-                    :x1="calib.points[pid].u! - 12"
-                    :y1="calib.points[pid].v!"
-                    :x2="calib.points[pid].u! + 12"
-                    :y2="calib.points[pid].v!"
-                    :stroke="pointColor(pid)"
-                    stroke-width="1.5"
-                  />
-                  <line
-                    :x1="calib.points[pid].u!"
-                    :y1="calib.points[pid].v! - 12"
-                    :x2="calib.points[pid].u!"
-                    :y2="calib.points[pid].v! + 12"
-                    :stroke="pointColor(pid)"
-                    stroke-width="1.5"
-                  />
-                  <text
-                    :x="calib.points[pid].u! + 10"
-                    :y="calib.points[pid].v! - 8"
-                    :fill="pointColor(pid)"
-                    font-size="14"
-                    font-weight="700"
-                    stroke="#ffffff"
-                    stroke-width="3"
-                    paint-order="stroke"
-                  >{{ pid }}</text>
-                </template>
-              </g>
-              <!-- 验收模式点击预测点 -->
-              <g v-if="verifyPin">
-                <circle :cx="verifyPin.u" :cy="verifyPin.v" r="9" fill="none" stroke="#9333ea" stroke-width="2.2" />
-                <circle :cx="verifyPin.u" :cy="verifyPin.v" r="2.5" fill="#9333ea" />
-                <text
-                  :x="verifyPin.u + 12"
-                  :y="verifyPin.v - 8"
-                  fill="#9333ea"
-                  font-size="13"
-                  font-weight="700"
-                  stroke="#ffffff"
-                  stroke-width="3"
-                  paint-order="stroke"
-                >({{ verifyPin.x_mm }}, {{ verifyPin.y_mm }}) mm</text>
-              </g>
-            </svg>
-          </div>
-
-          <!-- 验收与残差消除条 -->
-          <div v-if="verifyPin && !showLive" class="verify-bar">
-            <span class="verify-coord">
-              预测坐标 <strong>({{ verifyPin.x_mm }}, {{ verifyPin.y_mm }}) mm</strong>
-            </span>
-            <a-space :size="8" wrap>
-              <a-select v-model:value="hoverMm" size="small" style="width: 120px">
-                <a-select-option :value="0">贴桌 +0mm</a-select-option>
-                <a-select-option :value="5">悬停 +5mm</a-select-option>
-                <a-select-option :value="10">悬停 +10mm</a-select-option>
-                <a-select-option :value="15">悬停 +15mm</a-select-option>
-              </a-select>
-              <a-button
-                size="small"
-                type="primary"
-                :disabled="!robot.connected || robot.teach_mode"
-                :loading="busy === 'verify'"
-                @click="verifyGoto(verifyPin.u, verifyPin.v)"
-              >
-                飞往验收
-              </a-button>
-              <a-button
-                size="small"
-                :disabled="!robot.connected"
-                :loading="busy === 'refine'"
-                @click="refineOffset(verifyPin.u, verifyPin.v)"
-              >
-                消除当前残差
-              </a-button>
-            </a-space>
-          </div>
-        </a-card>
-      </section>
-
-      <!-- 右侧：清晰 3 步流程面板 -->
-      <aside class="control-col">
-        <!-- 1. 扫描位与拍图 -->
-        <a-card :bordered="false" size="small" class="panel-card">
-          <template #title>
-            <span class="card-title">1. 扫描位与拍图</span>
-          </template>
-          <div class="btn-row">
-            <a-button
-              size="small"
-              type="primary"
-              ghost
-              :disabled="!robot.connected"
-              :loading="busy === 'save_scan'"
-              @click="saveScanPose"
-            >
-              保存扫描位
-            </a-button>
-            <a-button
-              size="small"
-              :disabled="!robot.connected || !calib.scan_ticks || robot.teach_mode"
-              :loading="busy === 'goto_scan'"
-              @click="gotoScanPose"
-            >
-              回到扫描位
-            </a-button>
-            <a-button
-              size="small"
-              type="primary"
-              :loading="busy === 'capture'"
-              @click="captureSnapshot"
-            >
-              拍摄标定图
-            </a-button>
-          </div>
-        </a-card>
-
-        <!-- 2. 5 点采集表 -->
-        <a-card :bordered="false" size="small" class="panel-card">
-          <template #title>
-            <div class="head-row">
-              <span class="card-title">2. 采集靶点 (P1~P4 + P0)</span>
-              <span v-if="robot.pose" class="live-tcp">
-                ({{ robot.pose.x_mm }}, {{ robot.pose.y_mm }}, {{ robot.pose.z_mm }}) mm
-              </span>
-            </div>
-          </template>
-
-          <div class="point-list">
-            <div v-for="pid in POINT_IDS" :key="pid" class="point-row">
-              <div class="pt-id">
-                <span class="pt-dot" :style="{ background: pointColor(pid) }" />
-                <strong>{{ pid }}</strong>
-                <span class="pt-hint">{{ POINT_HINTS[pid] }}</span>
-              </div>
-              <div class="pt-vals">
-                <span class="pt-val" :class="{ ok: calib.points[pid]?.u != null }">
-                  图: {{ calib.points[pid]?.u != null ? `${Math.round(calib.points[pid].u!)},${Math.round(calib.points[pid].v!)}` : '待点图' }}
-                </span>
-                <span class="pt-val" :class="{ ok: calib.points[pid]?.x_mm != null }">
-                  臂: {{ calib.points[pid]?.x_mm != null ? `${calib.points[pid].x_mm},${calib.points[pid].y_mm}` : '待录爪尖' }}
-                </span>
-              </div>
-              <a-space :size="4">
-                <a-button
-                  size="small"
-                  :type="pickingPoint === pid && !showLive ? 'primary' : 'default'"
-                  :disabled="!hasSnapshot"
-                  @click="startPickPoint(pid)"
-                >
-                  点图
-                </a-button>
-                <a-button
-                  size="small"
-                  :disabled="!robot.connected"
-                  :loading="busy === `robot_${pid}`"
-                  @click="recordRobotPoint(pid)"
-                >
-                  录爪尖
-                </a-button>
-              </a-space>
-            </div>
-          </div>
-        </a-card>
-
-        <!-- 3. 解算、验收与残差清零 -->
-        <a-card :bordered="false" size="small" class="panel-card">
-          <template #title>
-            <span class="card-title">3. 解算与验收</span>
-          </template>
-
-          <div class="btn-row">
-            <a-button
-              type="primary"
-              :disabled="!canSolve"
-              :loading="busy === 'solve'"
-              @click="solveCalibration"
-            >
-              解算并保存
-            </a-button>
-            <a-button
-              :disabled="!calib.calibrated || !robot.connected || robot.teach_mode"
-              :loading="busy === 'verify'"
-              @click="verifyP0"
-            >
-              飞往 P0 验收
-            </a-button>
-          </div>
-
-          <div v-if="calib.calibrated" class="result-grid">
-            <div class="res-box">
-              <span class="res-k">桌面高度 Z</span>
-              <span class="res-v">{{ calib.surface_z_mm }} mm</span>
-            </div>
-            <div class="res-box">
-              <span class="res-k">拟合误差</span>
-              <span class="res-v">{{ calib.mean_error_mm }} mm</span>
-            </div>
-            <div class="res-box">
-              <span class="res-k">P0 检验误差</span>
-              <span class="res-v" :class="{ good: (calib.check_error_mm ?? 99) < 3.5 }">
-                {{ calib.check_error_mm != null ? `${calib.check_error_mm} mm` : '未录 P0' }}
-              </span>
-            </div>
-          </div>
-
-          <div v-if="hasOffsetCorrection" class="offset-summary">
-            已补偿残差：ΔX={{ calib.offset_dx_mm }} · ΔY={{ calib.offset_dy_mm }} · ΔZ={{ calib.offset_dz_mm }} mm
-          </div>
-        </a-card>
+  <main class="page calib-shell">
+    <div class="calib-shell-layout">
+      <aside class="calib-sidebar">
+        <a-menu
+          mode="inline"
+          :selected-keys="[activeTab]"
+          :items="SIDEBAR_ITEMS"
+          @click="onSidebarClick"
+        />
       </aside>
+
+      <div class="calib-shell-content">
+        <!-- 手眼标定：4 步分步向导 -->
+        <div v-if="activeTab === 'handeye'" class="calib-page">
+          <a-card :bordered="false" size="small" class="step-card">
+            <a-steps
+              :current="handeyeStep"
+              size="small"
+              class="clickable-steps"
+              @change="onHandeyeStepChange"
+            >
+              <a-step title="1. 扫描位与拍图" :status="handeyeStepStatus(0)" />
+              <a-step title="2. 图中选靶点" :status="handeyeStepStatus(1)" />
+              <a-step title="3. 录爪尖坐标" :status="handeyeStepStatus(2)" />
+              <a-step title="4. 飞往验收" :status="handeyeStepStatus(3)" />
+            </a-steps>
+          </a-card>
+
+          <!-- 第 1 步：扫描位与拍图 -->
+          <div v-if="handeyeStep === 0" class="calib-layout">
+            <section class="canvas-col">
+              <a-card :bordered="false" size="small" class="panel-card">
+                <template #title>
+                  <span class="card-title">{{ showLive ? '腕部实时画面' : '已拍摄标定图' }}</span>
+                </template>
+                <template #extra>
+                  <a-radio-group
+                    :value="showLive ? 'live' : 'snapshot'"
+                    size="small"
+                    @change="(e: any) => { if (e.target.value === 'live' || hasSnapshot) showLive = e.target.value === 'live' }"
+                  >
+                    <a-radio-button value="live">实时</a-radio-button>
+                    <a-radio-button value="snapshot" :disabled="!hasSnapshot">标定图</a-radio-button>
+                  </a-radio-group>
+                </template>
+
+                <div v-if="showLive" class="stage-wrap">
+                  <img
+                    v-if="liveStreamUrl"
+                    :src="liveStreamUrl"
+                    alt="腕部相机实时画面"
+                    class="stage-img"
+                  >
+                  <div v-else class="stage-empty">
+                    未配置腕部相机，请先前往 <RouterLink to="/camera">相机</RouterLink> 页面选择设备
+                  </div>
+                </div>
+                <div v-else class="stage-wrap">
+                  <img :src="snapshotUrl" alt="手眼标定图" class="stage-img" draggable="false">
+                </div>
+              </a-card>
+            </section>
+
+            <aside class="control-col">
+              <a-card :bordered="false" size="small" class="panel-card">
+                <template #title>
+                  <span class="card-title">第 1 步 · 确定扫描位并拍图</span>
+                </template>
+
+                <div class="step-actions-vertical">
+                  <div class="action-item">
+                    <div class="action-meta">
+                      <strong>扫描位</strong>
+                      <span class="live-tcp">{{ calib.scan_ticks ? '已保存' : '未保存' }}</span>
+                    </div>
+                    <a-space :size="8">
+                      <a-button
+                        size="small"
+                        type="primary"
+                        ghost
+                        :disabled="!robot.connected"
+                        :loading="busy === 'save_scan'"
+                        @click="saveScanPose"
+                      >
+                        保存扫描位
+                      </a-button>
+                      <a-button
+                        size="small"
+                        :disabled="!robot.connected || !calib.scan_ticks || robot.teach_mode"
+                        :loading="busy === 'goto_scan'"
+                        @click="gotoScanPose"
+                      >
+                        回到扫描位
+                      </a-button>
+                    </a-space>
+                  </div>
+
+                  <div class="action-item">
+                    <div class="action-meta">
+                      <strong>标定图</strong>
+                      <span class="live-tcp">{{ hasSnapshot ? `${calib.image_width}×${calib.image_height}` : '未拍摄' }}</span>
+                    </div>
+                    <a-button
+                      size="small"
+                      type="primary"
+                      :loading="busy === 'capture'"
+                      @click="captureSnapshot"
+                    >
+                      拍摄标定图
+                    </a-button>
+                  </div>
+                </div>
+
+                <div class="wizard-footer end">
+                  <a-button
+                    type="primary"
+                    :disabled="!hasSnapshot"
+                    @click="goHandeyeStep(1)"
+                  >
+                    下一步：图中选靶点
+                  </a-button>
+                </div>
+              </a-card>
+            </aside>
+          </div>
+
+          <!-- 第 2 步：图中选靶点（仅操作像素点） -->
+          <div v-else-if="handeyeStep === 1" class="calib-layout">
+            <section class="canvas-col">
+              <a-card :bordered="false" size="small" class="panel-card">
+                <template #title>
+                  <div class="head-row">
+                    <span class="card-title">标定画布</span>
+                    <span v-if="pickingPoint" class="pick-banner">
+                      点击图中 <strong>{{ pickingPoint }}</strong> 十字中心
+                    </span>
+                  </div>
+                </template>
+
+                <div class="stage-wrap interactive" @click="onCanvasClick">
+                  <img
+                    ref="snapshotImgEl"
+                    :src="snapshotUrl"
+                    alt="手眼标定图"
+                    class="stage-img"
+                    draggable="false"
+                  >
+                  <svg
+                    class="overlay-svg"
+                    :viewBox="`0 0 ${calib.image_width || 640} ${calib.image_height || 480}`"
+                    preserveAspectRatio="xMidYMid meet"
+                  >
+                    <polygon
+                      v-if="quadPolygonPoints"
+                      :points="quadPolygonPoints"
+                      fill="rgba(22, 119, 255, 0.08)"
+                      stroke="#1677ff"
+                      stroke-width="1.5"
+                      stroke-dasharray="5 4"
+                    />
+                    <g v-for="pid in POINT_IDS" :key="pid">
+                      <template v-if="calib.points[pid]?.u != null && calib.points[pid]?.v != null">
+                        <circle
+                          :cx="calib.points[pid].u!"
+                          :cy="calib.points[pid].v!"
+                          :r="pid === pickingPoint ? 10 : 7"
+                          fill="none"
+                          :stroke="pointColor(pid)"
+                          stroke-width="2"
+                        />
+                        <line
+                          :x1="calib.points[pid].u! - 12"
+                          :y1="calib.points[pid].v!"
+                          :x2="calib.points[pid].u! + 12"
+                          :y2="calib.points[pid].v!"
+                          :stroke="pointColor(pid)"
+                          stroke-width="1.5"
+                        />
+                        <line
+                          :x1="calib.points[pid].u!"
+                          :y1="calib.points[pid].v! - 12"
+                          :x2="calib.points[pid].u!"
+                          :y2="calib.points[pid].v! + 12"
+                          :stroke="pointColor(pid)"
+                          stroke-width="1.5"
+                        />
+                        <text
+                          :x="calib.points[pid].u! + 10"
+                          :y="calib.points[pid].v! - 8"
+                          :fill="pointColor(pid)"
+                          font-size="14"
+                          font-weight="700"
+                          stroke="#ffffff"
+                          stroke-width="3"
+                          paint-order="stroke"
+                        >{{ pid }}</text>
+                      </template>
+                    </g>
+                  </svg>
+                </div>
+              </a-card>
+            </section>
+
+            <aside class="control-col">
+              <a-card :bordered="false" size="small" class="panel-card">
+                <template #title>
+                  <span class="card-title">第 2 步 · 图中点选靶点像素</span>
+                </template>
+
+                <div class="point-list">
+                  <div v-for="pid in POINT_IDS" :key="pid" class="point-row">
+                    <div class="pt-id">
+                      <span class="pt-dot" :style="{ background: pointColor(pid) }" />
+                      <strong>{{ pid }}</strong>
+                      <span class="pt-hint">{{ POINT_HINTS[pid] }}</span>
+                    </div>
+                    <div class="pt-vals">
+                      <span class="pt-val" :class="{ ok: calib.points[pid]?.u != null }">
+                        {{ calib.points[pid]?.u != null ? `${Math.round(calib.points[pid].u!)}, ${Math.round(calib.points[pid].v!)} px` : '待点图' }}
+                      </span>
+                    </div>
+                    <a-button
+                      size="small"
+                      :type="pickingPoint === pid ? 'primary' : 'default'"
+                      @click="pickingPoint = pid"
+                    >
+                      点图
+                    </a-button>
+                  </div>
+                </div>
+
+                <div class="wizard-footer">
+                  <a-button @click="goHandeyeStep(0)">上一步</a-button>
+                  <a-button
+                    type="primary"
+                    :disabled="!allFourPixelsReady"
+                    @click="goHandeyeStep(2)"
+                  >
+                    下一步：录爪尖坐标
+                  </a-button>
+                </div>
+              </a-card>
+            </aside>
+          </div>
+
+          <!-- 第 3 步：录机械臂爪尖坐标并解算 -->
+          <div v-else-if="handeyeStep === 2" class="calib-layout">
+            <section class="canvas-col">
+              <a-card :bordered="false" size="small" class="panel-card">
+                <template #title>
+                  <span class="card-title">靶点位置参考图</span>
+                </template>
+
+                <div class="stage-wrap">
+                  <img
+                    v-if="hasSnapshot"
+                    :src="snapshotUrl"
+                    alt="手眼标定图"
+                    class="stage-img"
+                    draggable="false"
+                  >
+                  <img
+                    v-else-if="liveStreamUrl"
+                    :src="liveStreamUrl"
+                    alt="腕部相机实时画面"
+                    class="stage-img"
+                  >
+                  <svg
+                    v-if="hasSnapshot"
+                    class="overlay-svg"
+                    :viewBox="`0 0 ${calib.image_width || 640} ${calib.image_height || 480}`"
+                    preserveAspectRatio="xMidYMid meet"
+                  >
+                    <polygon
+                      v-if="quadPolygonPoints"
+                      :points="quadPolygonPoints"
+                      fill="rgba(22, 119, 255, 0.08)"
+                      stroke="#1677ff"
+                      stroke-width="1.5"
+                      stroke-dasharray="5 4"
+                    />
+                    <g v-for="pid in POINT_IDS" :key="pid">
+                      <template v-if="calib.points[pid]?.u != null && calib.points[pid]?.v != null">
+                        <circle
+                          :cx="calib.points[pid].u!"
+                          :cy="calib.points[pid].v!"
+                          r="8"
+                          fill="none"
+                          :stroke="calib.points[pid]?.x_mm != null ? '#16a34a' : '#1677ff'"
+                          stroke-width="2"
+                        />
+                        <text
+                          :x="calib.points[pid].u! + 10"
+                          :y="calib.points[pid].v! - 8"
+                          :fill="calib.points[pid]?.x_mm != null ? '#16a34a' : '#1677ff'"
+                          font-size="14"
+                          font-weight="700"
+                          stroke="#ffffff"
+                          stroke-width="3"
+                          paint-order="stroke"
+                        >{{ pid }}</text>
+                      </template>
+                    </g>
+                  </svg>
+                </div>
+              </a-card>
+            </section>
+
+            <aside class="control-col">
+              <a-card :bordered="false" size="small" class="panel-card">
+                <template #title>
+                  <div class="head-row">
+                    <span class="card-title">第 3 步 · 录入爪尖坐标</span>
+                    <span v-if="robot.pose" class="live-tcp">
+                      ({{ robot.pose.x_mm }}, {{ robot.pose.y_mm }}, {{ robot.pose.z_mm }}) mm
+                    </span>
+                  </div>
+                </template>
+
+                <div class="point-list">
+                  <div v-for="pid in POINT_IDS" :key="pid" class="point-row">
+                    <div class="pt-id">
+                      <span
+                        class="pt-dot"
+                        :style="{ background: calib.points[pid]?.x_mm != null ? '#16a34a' : '#94a3b8' }"
+                      />
+                      <strong>{{ pid }}</strong>
+                      <span class="pt-hint">{{ POINT_HINTS[pid] }}</span>
+                    </div>
+                    <div class="pt-vals">
+                      <span class="pt-val" :class="{ ok: calib.points[pid]?.x_mm != null }">
+                        {{
+                          calib.points[pid]?.x_mm != null
+                            ? `${calib.points[pid].x_mm}, ${calib.points[pid].y_mm}, ${calib.points[pid].z_mm} mm`
+                            : '待录爪尖'
+                        }}
+                      </span>
+                    </div>
+                    <a-button
+                      size="small"
+                      type="primary"
+                      ghost
+                      :disabled="!robot.connected"
+                      :loading="busy === `robot_${pid}`"
+                      @click="recordRobotPoint(pid)"
+                    >
+                      录爪尖
+                    </a-button>
+                  </div>
+                </div>
+
+                <div class="wizard-footer">
+                  <a-button @click="goHandeyeStep(1)">上一步</a-button>
+                  <a-button
+                    type="primary"
+                    :disabled="!canSolve"
+                    :loading="busy === 'solve'"
+                    @click="solveAndAdvance"
+                  >
+                    解算并进入验收
+                  </a-button>
+                </div>
+              </a-card>
+            </aside>
+          </div>
+
+          <!-- 第 4 步：飞往验收与残差清零 -->
+          <div v-else class="calib-layout">
+            <section class="canvas-col">
+              <a-card :bordered="false" size="small" class="panel-card">
+                <template #title>
+                  <div class="head-row">
+                    <span class="card-title">验收画布</span>
+                    <span class="live-tcp">点击图中任意处预测并飞往验收</span>
+                  </div>
+                </template>
+                <template #extra>
+                  <a-radio-group
+                    :value="showLive ? 'live' : 'snapshot'"
+                    size="small"
+                    @change="(e: any) => { if (e.target.value === 'live' || hasSnapshot) showLive = e.target.value === 'live' }"
+                  >
+                    <a-radio-button value="snapshot" :disabled="!hasSnapshot">验收图</a-radio-button>
+                    <a-radio-button value="live">实时</a-radio-button>
+                  </a-radio-group>
+                </template>
+
+                <div v-if="showLive || !hasSnapshot" class="stage-wrap">
+                  <img
+                    v-if="liveStreamUrl"
+                    :src="liveStreamUrl"
+                    alt="腕部相机实时画面"
+                    class="stage-img"
+                  >
+                  <div v-else class="stage-empty">未配置腕部相机</div>
+                </div>
+                <div v-else class="stage-wrap interactive" @click="onCanvasClick">
+                  <img
+                    ref="snapshotImgEl"
+                    :src="snapshotUrl"
+                    alt="手眼标定图"
+                    class="stage-img"
+                    draggable="false"
+                  >
+                  <svg
+                    class="overlay-svg"
+                    :viewBox="`0 0 ${calib.image_width || 640} ${calib.image_height || 480}`"
+                    preserveAspectRatio="xMidYMid meet"
+                  >
+                    <polygon
+                      v-if="quadPolygonPoints"
+                      :points="quadPolygonPoints"
+                      fill="rgba(22, 119, 255, 0.06)"
+                      stroke="#1677ff"
+                      stroke-width="1.5"
+                      stroke-dasharray="5 4"
+                    />
+                    <g v-for="pid in POINT_IDS" :key="pid">
+                      <template v-if="calib.points[pid]?.u != null && calib.points[pid]?.v != null">
+                        <circle
+                          :cx="calib.points[pid].u!"
+                          :cy="calib.points[pid].v!"
+                          r="6"
+                          fill="none"
+                          :stroke="pid === 'P0' ? '#16a34a' : '#1677ff'"
+                          stroke-width="1.8"
+                        />
+                        <text
+                          :x="calib.points[pid].u! + 9"
+                          :y="calib.points[pid].v! - 7"
+                          :fill="pid === 'P0' ? '#16a34a' : '#1677ff'"
+                          font-size="13"
+                          font-weight="700"
+                          stroke="#ffffff"
+                          stroke-width="3"
+                          paint-order="stroke"
+                        >{{ pid }}</text>
+                      </template>
+                    </g>
+                    <g v-if="verifyPin">
+                      <circle :cx="verifyPin.u" :cy="verifyPin.v" r="9" fill="none" stroke="#9333ea" stroke-width="2.2" />
+                      <circle :cx="verifyPin.u" :cy="verifyPin.v" r="2.5" fill="#9333ea" />
+                      <text
+                        :x="verifyPin.u + 12"
+                        :y="verifyPin.v - 8"
+                        fill="#9333ea"
+                        font-size="13"
+                        font-weight="700"
+                        stroke="#ffffff"
+                        stroke-width="3"
+                        paint-order="stroke"
+                      >({{ verifyPin.x_mm }}, {{ verifyPin.y_mm }}) mm</text>
+                    </g>
+                  </svg>
+                </div>
+
+                <div v-if="verifyPin && !showLive && hasSnapshot" class="verify-bar">
+                  <span class="verify-coord">
+                    预测坐标 <strong>({{ verifyPin.x_mm }}, {{ verifyPin.y_mm }}) mm</strong>
+                  </span>
+                  <a-space :size="8" wrap>
+                    <a-select v-model:value="hoverMm" size="small" style="width: 118px">
+                      <a-select-option :value="0">贴桌 +0mm</a-select-option>
+                      <a-select-option :value="5">悬停 +5mm</a-select-option>
+                      <a-select-option :value="10">悬停 +10mm</a-select-option>
+                      <a-select-option :value="15">悬停 +15mm</a-select-option>
+                    </a-select>
+                    <a-button
+                      size="small"
+                      type="primary"
+                      :disabled="!robot.connected || robot.teach_mode"
+                      :loading="busy === 'verify'"
+                      @click="verifyGoto(verifyPin.u, verifyPin.v)"
+                    >
+                      飞往验收
+                    </a-button>
+                    <a-button
+                      size="small"
+                      :disabled="!robot.connected"
+                      :loading="busy === 'refine'"
+                      @click="refineOffset(verifyPin.u, verifyPin.v)"
+                    >
+                      消除当前残差
+                    </a-button>
+                  </a-space>
+                </div>
+              </a-card>
+            </section>
+
+            <aside class="control-col">
+              <a-card :bordered="false" size="small" class="panel-card">
+                <template #title>
+                  <span class="card-title">第 4 步 · 精度验收与残差清零</span>
+                </template>
+
+                <div class="result-grid">
+                  <div class="res-box">
+                    <span class="res-k">桌面高度 Z</span>
+                    <span class="res-v">{{ calib.surface_z_mm ?? '--' }} mm</span>
+                  </div>
+                  <div class="res-box">
+                    <span class="res-k">拟合误差</span>
+                    <span class="res-v">{{ calib.mean_error_mm ?? '--' }} mm</span>
+                  </div>
+                  <div class="res-box">
+                    <span class="res-k">P0 检验误差</span>
+                    <span class="res-v" :class="{ good: (calib.check_error_mm ?? 99) < 3.5 }">
+                      {{ calib.check_error_mm != null ? `${calib.check_error_mm} mm` : '未录 P0' }}
+                    </span>
+                  </div>
+                </div>
+
+                <div v-if="hasOffsetCorrection" class="offset-summary">
+                  已补偿残差：ΔX={{ calib.offset_dx_mm }} · ΔY={{ calib.offset_dy_mm }} · ΔZ={{ calib.offset_dz_mm }} mm
+                </div>
+
+                <div class="btn-row verify-actions">
+                  <a-button
+                    type="primary"
+                    :disabled="!calib.calibrated || !robot.connected || robot.teach_mode"
+                    :loading="busy === 'verify'"
+                    @click="verifyP0"
+                  >
+                    飞往 P0 验收
+                  </a-button>
+                  <a-button
+                    :disabled="!robot.connected || !calib.scan_ticks || robot.teach_mode"
+                    :loading="busy === 'goto_scan'"
+                    @click="gotoScanPose"
+                  >
+                    回到扫描位
+                  </a-button>
+                </div>
+
+                <div class="wizard-footer">
+                  <a-button @click="goHandeyeStep(2)">上一步：修改采点</a-button>
+                  <a-button @click="goHandeyeStep(0)">重新拍图</a-button>
+                </div>
+              </a-card>
+            </aside>
+          </div>
+        </div>
+
+        <!-- 末端标定：3 步分步向导 -->
+        <EndEffectorCalibPanel
+          v-else
+          ref="eePanelRef"
+          @status-change="onEndEffectorStatusChange"
+          @go-handeye="switchToHandeye"
+        />
+      </div>
     </div>
   </main>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import {
   App as AntApp,
   Button as AButton,
   Card as ACard,
+  Menu as AMenu,
   RadioButton as ARadioButton,
   RadioGroup as ARadioGroup,
   Select as ASelect,
@@ -329,11 +594,18 @@ import {
   Steps as ASteps,
 } from 'ant-design-vue'
 import AppHeader from '../components/AppHeader.vue'
+import EndEffectorCalibPanel from '../components/EndEffectorCalibPanel.vue'
 import { useTeachMode } from '../composables/useTeachMode'
 import { api, errorMessage } from '../api'
 import type { CalibrationStateResponse, SettingsResponse } from '../types'
 
+type CalibTab = 'handeye' | 'end-effector'
 type PointId = 'P1' | 'P2' | 'P3' | 'P4' | 'P0'
+
+const SIDEBAR_ITEMS = [
+  { key: 'handeye', label: '手眼标定' },
+  { key: 'end-effector', label: '末端标定' },
+]
 const POINT_IDS: PointId[] = ['P1', 'P2', 'P3', 'P4', 'P0']
 const POINT_HINTS: Record<PointId, string> = {
   P1: '近左',
@@ -343,9 +615,16 @@ const POINT_HINTS: Record<PointId, string> = {
   P0: '验收',
 }
 
+const route = useRoute()
+const router = useRouter()
 const { message } = AntApp.useApp()
 const { setTeachModeLocal } = useTeachMode()
 
+const activeTab = ref<CalibTab>(route.query.tab === 'end-effector' ? 'end-effector' : 'handeye')
+const eePanelRef = ref<InstanceType<typeof EndEffectorCalibPanel> | null>(null)
+const eeStatus = reactive({ connected: false, calibrated: false })
+
+const handeyeStep = ref(0)
 const showLive = ref(true)
 const pickingPoint = ref<PointId | null>('P1')
 const hasSnapshot = ref(false)
@@ -390,6 +669,19 @@ const robot = reactive<CalibrationStateResponse['robot']>({
   pose: null,
 })
 
+const headerConnected = computed(() =>
+  activeTab.value === 'handeye' ? robot.connected : eeStatus.connected,
+)
+
+const headerStatusText = computed(() => {
+  if (activeTab.value === 'end-effector') {
+    if (eeStatus.calibrated) return '已完成末端标定'
+    return eeStatus.connected ? '串口已连接' : '未连接'
+  }
+  if (calib.calibrated) return '已完成手眼标定'
+  return robot.connected ? '串口已连接' : '未连接'
+})
+
 const liveStreamUrl = computed(() => {
   if (!cameraDevice.value) return ''
   const [w, h] = cameraResolution.value.split('x').map(Number)
@@ -398,12 +690,21 @@ const liveStreamUrl = computed(() => {
 
 const snapshotUrl = computed(() => `/api/calibration/snapshot?t=${snapshotTs.value}`)
 
-const canSolve = computed(() =>
+const allFourPixelsReady = computed(() =>
   (['P1', 'P2', 'P3', 'P4'] as const).every((pid) => {
     const pt = calib.points[pid]
-    return pt && pt.u != null && pt.v != null && pt.x_mm != null && pt.y_mm != null && pt.z_mm != null
+    return pt && pt.u != null && pt.v != null
   }),
 )
+
+const allFourRobotsReady = computed(() =>
+  (['P1', 'P2', 'P3', 'P4'] as const).every((pid) => {
+    const pt = calib.points[pid]
+    return pt && pt.x_mm != null && pt.y_mm != null && pt.z_mm != null
+  }),
+)
+
+const canSolve = computed(() => allFourPixelsReady.value && allFourRobotsReady.value)
 
 const hasOffsetCorrection = computed(() =>
   Boolean(
@@ -412,13 +713,6 @@ const hasOffsetCorrection = computed(() =>
   ),
 )
 
-const currentStep = computed(() => {
-  if (calib.calibrated) return 3
-  if (canSolve.value) return 2
-  if (hasSnapshot.value) return 1
-  return 0
-})
-
 const quadPolygonPoints = computed(() => {
   const order: PointId[] = ['P1', 'P2', 'P4', 'P3']
   const pts = order.map((pid) => calib.points[pid])
@@ -426,18 +720,72 @@ const quadPolygonPoints = computed(() => {
   return pts.map((p) => `${p!.u},${p!.v}`).join(' ')
 })
 
-function pointColor(pid: PointId): string {
-  if (pid === pickingPoint.value && !showLive.value) return '#ef4444'
-  return pid === 'P0' ? '#16a34a' : '#1677ff'
+function handeyeStepStatus(idx: number): 'finish' | 'process' | 'wait' {
+  if (idx === handeyeStep.value) return 'process'
+  if (idx === 0 && (hasSnapshot.value || calib.calibrated)) return 'finish'
+  if (idx === 1 && allFourPixelsReady.value) return 'finish'
+  if (idx === 2 && canSolve.value) return 'finish'
+  if (idx === 3 && calib.calibrated) return 'finish'
+  return 'wait'
 }
 
-function startPickPoint(pid: PointId): void {
-  if (!hasSnapshot.value) {
+function goHandeyeStep(step: number): void {
+  const target = Math.max(0, Math.min(3, step))
+  if (target === 1 && !hasSnapshot.value) {
     message.warning('请先拍摄标定图')
     return
   }
-  showLive.value = false
-  pickingPoint.value = pid
+  if (target === 3 && !calib.calibrated) {
+    message.warning('请先完成标定解算')
+    return
+  }
+  handeyeStep.value = target
+  if (target === 0) {
+    showLive.value = true
+  } else if (target === 1) {
+    showLive.value = false
+    const firstMissing = POINT_IDS.find((pid) => calib.points[pid]?.u == null)
+    pickingPoint.value = firstMissing ?? 'P1'
+  } else if (target === 3) {
+    showLive.value = !hasSnapshot.value
+    pickingPoint.value = null
+  }
+}
+
+function onHandeyeStepChange(step: number): void {
+  goHandeyeStep(step)
+}
+
+function onSidebarClick(info: { key: string | number }): void {
+  const key = info.key === 'end-effector' ? 'end-effector' : 'handeye'
+  activeTab.value = key
+  void router.replace({ path: '/calibration', query: key === 'handeye' ? {} : { tab: key } })
+}
+
+function switchToHandeye(): void {
+  activeTab.value = 'handeye'
+  void router.replace({ path: '/calibration' })
+}
+
+function onEndEffectorStatusChange(payload: { connected: boolean; calibrated: boolean }): void {
+  eeStatus.connected = payload.connected
+  eeStatus.calibrated = payload.calibrated
+}
+
+function resetEndEffector(): void {
+  void eePanelRef.value?.resetAll()
+}
+
+watch(
+  () => route.query.tab,
+  (tab) => {
+    activeTab.value = tab === 'end-effector' ? 'end-effector' : 'handeye'
+  },
+)
+
+function pointColor(pid: PointId): string {
+  if (handeyeStep.value === 1 && pid === pickingPoint.value) return '#ef4444'
+  return pid === 'P0' ? '#16a34a' : '#1677ff'
 }
 
 async function fetchState(): Promise<void> {
@@ -497,10 +845,9 @@ async function captureSnapshot(): Promise<void> {
     snapshotTs.value = res.snapshot_ts
     hasSnapshot.value = true
     showLive.value = false
-    const firstMissing = POINT_IDS.find((pid) => calib.points[pid]?.u == null)
-    pickingPoint.value = firstMissing ?? (calib.calibrated ? null : 'P1')
     await fetchState()
     message.success(`标定图拍摄成功 (${res.width}×${res.height})`)
+    goHandeyeStep(1)
   } catch (err) {
     message.error(errorMessage(err))
   } finally {
@@ -523,7 +870,7 @@ async function onCanvasClick(ev: MouseEvent): Promise<void> {
   const v = (ev.clientY - rect.top - offsetY) / scale
   if (u < 0 || u > natW || v < 0 || v > natH) return
 
-  if (pickingPoint.value) {
+  if (handeyeStep.value === 1 && pickingPoint.value) {
     const pid = pickingPoint.value
     try {
       const res = await api<{ calibration: CalibrationStateResponse['calibration'] }>('/api/calibration/point/pixel', 'POST', {
@@ -533,11 +880,7 @@ async function onCanvasClick(ev: MouseEvent): Promise<void> {
       })
       Object.assign(calib, res.calibration)
       const nextMissing = POINT_IDS.find((id) => id !== pid && calib.points[id]?.u == null)
-      if (nextMissing) {
-        pickingPoint.value = nextMissing
-      } else {
-        pickingPoint.value = calib.calibrated ? null : 'P0'
-      }
+      pickingPoint.value = nextMissing ?? 'P0'
       message.success(`已记录 ${pid} 像素 (${Math.round(u)}, ${Math.round(v)})`)
     } catch (err) {
       message.error(errorMessage(err))
@@ -545,7 +888,7 @@ async function onCanvasClick(ev: MouseEvent): Promise<void> {
     return
   }
 
-  if (calib.calibrated) {
+  if (handeyeStep.value === 3 && calib.calibrated) {
     try {
       const pred = await api<{ x_mm: number; y_mm: number }>('/api/calibration/predict', 'POST', { u, v })
       verifyPin.value = { u, v, x_mm: pred.x_mm, y_mm: pred.y_mm }
@@ -570,17 +913,13 @@ async function recordRobotPoint(pid: PointId): Promise<void> {
   }
 }
 
-async function solveCalibration(): Promise<void> {
+async function solveAndAdvance(): Promise<void> {
   busy.value = 'solve'
   try {
     const res = await api<{ calibration: CalibrationStateResponse['calibration'] }>('/api/calibration/solve', 'POST')
     Object.assign(calib, res.calibration)
-    pickingPoint.value = calib.points.P0?.u == null ? 'P0' : null
-    message.success(
-      calib.points.P0?.u != null
-        ? '已联合 P1~P4 + P0 解算完成，可点击「飞往 P0 验收」或点击画布任意处验收'
-        : '标定解算完成！如需飞往 P0 验收，请先在图中点击 P0 十字中心',
-    )
+    message.success('手眼标定解算完成，可开始飞往验收')
+    goHandeyeStep(3)
   } catch (err) {
     message.error(errorMessage(err))
   } finally {
@@ -609,16 +948,15 @@ async function verifyP0(): Promise<void> {
   const p0 = calib.points.P0
   if (!p0 || p0.u == null || p0.v == null) {
     if (!hasSnapshot.value) {
-      message.warning('请先拍摄标定图并点选 P0 十字中心')
+      message.warning('请先回到第 1 步拍摄标定图并点选 P0')
       return
     }
-    showLive.value = false
+    goHandeyeStep(1)
     pickingPoint.value = 'P0'
-    message.info('P0 尚未点图，请先在左侧标定图中点击 P0 十字中心')
+    message.info('P0 尚未点图，请先在图中点击 P0 十字中心')
     return
   }
   showLive.value = false
-  pickingPoint.value = null
   await verifyGoto(p0.u, p0.v)
 }
 
@@ -651,6 +989,7 @@ async function resetAll(): Promise<void> {
     showLive.value = true
     verifyPin.value = null
     pickingPoint.value = 'P1'
+    handeyeStep.value = 0
     message.success('已清空标定数据')
   } catch (err) {
     message.error(errorMessage(err))
@@ -661,12 +1000,26 @@ async function resetAll(): Promise<void> {
 
 onMounted(async () => {
   await Promise.all([loadCameraSettings(), fetchState()])
-  if (hasSnapshot.value) {
+  if (calib.calibrated) {
+    handeyeStep.value = 3
+    showLive.value = !hasSnapshot.value
+  } else if (allFourPixelsReady.value) {
+    handeyeStep.value = 2
+    showLive.value = false
+  } else if (hasSnapshot.value) {
+    handeyeStep.value = 1
     showLive.value = false
     const firstMissing = POINT_IDS.find((pid) => calib.points[pid]?.u == null)
-    pickingPoint.value = firstMissing ?? (calib.calibrated ? null : 'P1')
+    pickingPoint.value = firstMissing ?? 'P1'
+  } else {
+    handeyeStep.value = 0
+    showLive.value = true
   }
-  pollTimer = window.setInterval(fetchState, 600)
+  pollTimer = window.setInterval(() => {
+    if (activeTab.value === 'handeye') {
+      void fetchState()
+    }
+  }, 600)
 })
 
 onBeforeUnmount(() => {
@@ -675,6 +1028,35 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.calib-shell {
+  max-width: 1400px;
+}
+
+.calib-shell-layout {
+  display: grid;
+  grid-template-columns: 176px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.calib-sidebar {
+  position: sticky;
+  top: 72px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.calib-sidebar :deep(.ant-menu) {
+  border-inline-end: none;
+  background: transparent;
+}
+
+.calib-shell-content {
+  min-width: 0;
+}
+
 .calib-page {
   display: flex;
   flex-direction: column;
@@ -685,9 +1067,13 @@ onBeforeUnmount(() => {
   padding: 12px 16px;
 }
 
+.clickable-steps :deep(.ant-steps-item) {
+  cursor: pointer;
+}
+
 .calib-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 410px;
+  grid-template-columns: minmax(0, 1fr) 400px;
   gap: 16px;
   align-items: start;
 }
@@ -723,12 +1109,6 @@ onBeforeUnmount(() => {
   background: #fef2f2;
   padding: 2px 8px;
   border-radius: 6px;
-}
-
-.cancel-pick {
-  margin-left: 8px;
-  color: var(--primary);
-  font-weight: 500;
 }
 
 .stage-wrap {
@@ -768,6 +1148,29 @@ onBeforeUnmount(() => {
   font-size: 13px;
 }
 
+.step-actions-vertical {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.action-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.action-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+
 .verify-bar {
   margin-top: 10px;
   padding: 8px 12px;
@@ -793,10 +1196,14 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
+.verify-actions {
+  margin-top: 14px;
+}
+
 .point-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .point-row {
@@ -804,7 +1211,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 10px;
+  padding: 9px 10px;
   border: 1px solid var(--border);
   border-radius: 8px;
 }
@@ -813,7 +1220,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-width: 70px;
+  min-width: 72px;
 }
 
 .pt-dot {
@@ -832,7 +1239,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 2px;
   flex: 1;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
 }
@@ -846,11 +1253,10 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
-  margin-top: 12px;
 }
 
 .res-box {
-  padding: 8px;
+  padding: 10px 8px;
   border-radius: 8px;
   background: var(--surface-muted);
   border: 1px solid var(--border);
@@ -875,13 +1281,34 @@ onBeforeUnmount(() => {
 }
 
 .offset-summary {
-  margin-top: 8px;
-  font-size: 11px;
+  margin-top: 10px;
+  font-size: 12px;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
 
+.wizard-footer {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wizard-footer.end {
+  justify-content: flex-end;
+}
+
 @media (max-width: 1080px) {
+  .calib-shell-layout {
+    grid-template-columns: 1fr;
+  }
+  .calib-sidebar {
+    position: static;
+  }
   .calib-layout {
     grid-template-columns: 1fr;
   }

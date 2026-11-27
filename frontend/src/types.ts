@@ -339,3 +339,45 @@ export interface CalibrationStateResponse {
     pose: TcpPose | null
   }
 }
+
+export interface EndEffectorTcpSample {
+  ticks: Record<string, number>
+  pitch_deg: number
+  roll_deg: number
+  x_mm: number
+  y_mm: number
+  z_mm: number
+}
+
+export interface EndEffectorCalibrationData {
+  calibrated: boolean
+  gripper_calibrated: boolean
+  tcp_calibrated: boolean
+  open_tick: number
+  close_tick: number
+  hold_min_tick: number
+  hold_max_tick: number
+  relief_ticks: number
+  tip_x_mm: number
+  tip_y_mm: number
+  tip_z_mm: number
+  tcp_samples: Record<'T1' | 'T2' | 'T3' | 'T4', EndEffectorTcpSample | null>
+  tcp_fit_error_mm: number | null
+  updated_at: string | null
+}
+
+export interface EndEffectorStateResponse {
+  ok: boolean
+  calibration: EndEffectorCalibrationData
+  defaults: EndEffectorCalibrationData
+  robot: {
+    connected: boolean
+    teach_mode: boolean
+    ticks: Record<string, number>
+    pose: TcpPose | null
+    gripper_tick: number | null
+    gripper_pct: number | null
+    gripper_load: number
+    gripper_holding: boolean
+  }
+}

@@ -7,14 +7,13 @@ import threading
 
 from so101.domain.servo import (
     DEG_PER_TICK,
-    GRIPPER_OPEN,
     POSITION_CENTER,
     POSITION_MAX,
     POSITION_MIN,
     TICKS_PER_DEG,
 )
-from so101.kinematics.gripper import gripper_tick_to_pct
-from so101.kinematics.transforms import STATIC_TFS, TIP_TF, matmul, rot_z
+from so101.kinematics.gripper import get_tcp_tip_tf, gripper_open_tick, gripper_tick_to_pct
+from so101.kinematics.transforms import STATIC_TFS, matmul, rot_z
 from so101.repositories import settings_repo
 
 _ARM_CALIB_KEY = "arm_view_calibration"
@@ -90,12 +89,23 @@ def joint_deg_to_tick(sid: int, deg: float) -> int:
     return max(POSITION_MIN, min(POSITION_MAX, int(round(POSITION_CENTER + raw_deg * TICKS_PER_DEG))))
 
 
-def fk_deg(q_deg: list[float]) -> tuple[float, float, float, float, float]:
-    """由关节角计算指尖位姿。"""
+def fk_wrist_tf_deg(q_deg: list[float]) -> list[list[float]]:
+    """计算 J1..J5 腕部末端（应用 TCP 指尖偏置之前）的 4x4 齐次变换矩阵。"""
     T = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
     for stf, q in zip(STATIC_TFS, q_deg):
         T = matmul(T, matmul(stf, rot_z(math.radians(q))))
-    T = matmul(T, TIP_TF)
+    return T
+
+
+def fk_wrist_tf_ticks(ticks: dict[int, int]) -> list[list[float]]:
+    """由舵机刻度计算 J5 腕部 4x4 齐次变换矩阵（含姿态校准，不含指尖偏置）。"""
+    q_deg = [joint_tick_to_deg(sid, ticks.get(sid, POSITION_CENTER)) for sid in range(1, 6)]
+    return fk_wrist_tf_deg(q_deg)
+
+
+def fk_deg(q_deg: list[float]) -> tuple[float, float, float, float, float]:
+    """由关节角计算指尖位姿（应用末端 TCP 标定偏置）。"""
+    T = matmul(fk_wrist_tf_deg(q_deg), get_tcp_tip_tf())
 
     x_mm = T[0][3] * 1000.0
     y_mm = T[1][3] * 1000.0
@@ -106,10 +116,10 @@ def fk_deg(q_deg: list[float]) -> tuple[float, float, float, float, float]:
 
 
 def fk_ticks(ticks: dict[int, int]) -> dict[str, float]:
-    """由舵机刻度计算指尖位姿（应用姿态校准）。"""
+    """由舵机刻度计算指尖位姿（应用姿态校准与末端标定）。"""
     q_deg = [joint_tick_to_deg(sid, ticks.get(sid, POSITION_CENTER)) for sid in range(1, 6)]
     x_mm, y_mm, z_mm, pitch_deg, roll_deg = fk_deg(q_deg)
-    g_tick = ticks.get(6, GRIPPER_OPEN)
+    g_tick = ticks.get(6, gripper_open_tick())
     return {
         "x_mm": round(x_mm, 1),
         "y_mm": round(y_mm, 1),
@@ -129,7 +139,7 @@ def joints_deg_from_ticks(ticks: dict[int, int]) -> dict[str, float]:
         "elbow_flex": round(joint_tick_to_deg(3, ticks.get(3, POSITION_CENTER)), 1),
         "wrist_flex": round(joint_tick_to_deg(4, ticks.get(4, POSITION_CENTER)), 1),
         "wrist_roll": round(joint_tick_to_deg(5, ticks.get(5, POSITION_CENTER)), 1),
-        "gripper_pct": gripper_tick_to_pct(ticks.get(6, GRIPPER_OPEN)),
+        "gripper_pct": gripper_tick_to_pct(ticks.get(6, gripper_open_tick())),
     }
 
 

@@ -71,7 +71,7 @@ def execute_pick_and_place_xy(
         target = dict(ticks)
         target.update(sol)
         if not keep_grip:
-            target[6] = kinematics.GRIPPER_OPEN
+            target[6] = kinematics.gripper_open_tick()
         mr = motion.execute_safe_trajectory(bus, ticks, target, timeout_s=5.0, keep_vertical=False, abort_fn=abort)
         ticks = dict(mr.achieved_ticks)
         total_s += mr.elapsed_s
@@ -328,7 +328,7 @@ def execute_pick_xy(
         target = dict(ticks)
         target.update(sol)
         if not keep_grip:
-            target[6] = kinematics.GRIPPER_OPEN
+            target[6] = kinematics.gripper_open_tick()
         mr = motion.execute_safe_trajectory(bus, ticks, target, timeout_s=5.0, keep_vertical=False, abort_fn=abort)
         ticks = dict(mr.achieved_ticks)
         total_s += mr.elapsed_s

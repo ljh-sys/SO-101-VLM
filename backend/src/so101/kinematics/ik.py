@@ -4,8 +4,6 @@ from __future__ import annotations
 import math
 
 from so101.domain.servo import (
-    GRIPPER_CLOSE,
-    GRIPPER_OPEN,
     JOINT_LIMITS_DEG,
     POSITION_CENTER,
     X_MAX_MM,
@@ -16,6 +14,7 @@ from so101.domain.servo import (
     Z_MAX_MM,
 )
 from so101.kinematics.fk import fk_deg, joint_deg_to_tick, joint_tick_to_deg
+from so101.kinematics.gripper import gripper_pct_to_tick
 
 
 def clamp_joint_targets(
@@ -31,8 +30,7 @@ def clamp_joint_targets(
             clamped_deg = max(lo, min(hi, float(deg)))
             target[sid] = joint_deg_to_tick(sid, clamped_deg)
     if gripper_pct is not None:
-        pct = max(0.0, min(100.0, float(gripper_pct)))
-        target[6] = int(round(GRIPPER_CLOSE + (GRIPPER_OPEN - GRIPPER_CLOSE) * (pct / 100.0)))
+        target[6] = gripper_pct_to_tick(gripper_pct)
     return target
 
 

@@ -1,9 +1,314 @@
-"""夹爪刻度与开度映射。"""
+"""末端（夹爪行程 + TCP 指尖偏置）标定持久化、缓存与映射。"""
 from __future__ import annotations
 
-from so101.domain.servo import GRIPPER_CLOSE, GRIPPER_OPEN
+import json
+import math
+import threading
+import time
+from typing import Any
+
+import numpy as np
+
+from so101.domain.servo import (
+    GRIPPER_CLOSE,
+    GRIPPER_HOLD_MAX,
+    GRIPPER_HOLD_MIN,
+    GRIPPER_OPEN,
+    POSITION_MAX,
+    POSITION_MIN,
+)
+from so101.kinematics.transforms import _FIXED_TIP_RPY, _FIXED_TIP_XYZ, transform
+from so101.repositories import settings_repo
+
+END_EFFECTOR_CALIB_KEY = "end_effector_calibration_json"
+TCP_SLOTS = ("T1", "T2", "T3", "T4")
+
+DEFAULT_TIP_X_MM = round(_FIXED_TIP_XYZ[0] * 1000.0, 2)
+DEFAULT_TIP_Y_MM = round(_FIXED_TIP_XYZ[1] * 1000.0, 2)
+DEFAULT_TIP_Z_MM = round(_FIXED_TIP_XYZ[2] * 1000.0, 2)
+
+_lock = threading.Lock()
+_cache: dict[str, Any] | None = None
+_tip_tf_cache: list[list[float]] | None = None
+
+
+def default_end_effector_calib() -> dict[str, Any]:
+    return {
+        "calibrated": False,
+        "gripper_calibrated": False,
+        "tcp_calibrated": False,
+        "open_tick": int(GRIPPER_OPEN),
+        "close_tick": int(GRIPPER_CLOSE),
+        "hold_min_tick": int(GRIPPER_HOLD_MIN),
+        "hold_max_tick": int(GRIPPER_HOLD_MAX),
+        "relief_ticks": 40,
+        "tip_x_mm": DEFAULT_TIP_X_MM,
+        "tip_y_mm": DEFAULT_TIP_Y_MM,
+        "tip_z_mm": DEFAULT_TIP_Z_MM,
+        "tcp_samples": {slot: None for slot in TCP_SLOTS},
+        "tcp_fit_error_mm": None,
+        "updated_at": None,
+    }
+
+
+def _sanitize_calib(raw_dict: dict[str, Any] | None) -> dict[str, Any]:
+    data = default_end_effector_calib()
+    if not isinstance(raw_dict, dict):
+        return data
+
+    def _int_clamped(key: str, default: int, lo: int = POSITION_MIN, hi: int = POSITION_MAX) -> int:
+        try:
+            val = int(round(float(raw_dict.get(key, default))))
+            return max(lo, min(hi, val))
+        except Exception:
+            return default
+
+    def _float_clamped(key: str, default: float, lo: float, hi: float) -> float:
+        try:
+            val = float(raw_dict.get(key, default))
+            if not math.isfinite(val):
+                return default
+            return round(max(lo, min(hi, val)), 2)
+        except Exception:
+            return default
+
+    open_tick = _int_clamped("open_tick", int(GRIPPER_OPEN))
+    close_tick = _int_clamped("close_tick", int(GRIPPER_CLOSE))
+    if abs(open_tick - close_tick) < 50:
+        open_tick = int(GRIPPER_OPEN)
+        close_tick = int(GRIPPER_CLOSE)
+
+    lo_t, hi_t = (close_tick, open_tick) if close_tick <= open_tick else (open_tick, close_tick)
+    default_hmin = min(hi_t - 20, lo_t + 75)
+    default_hmax = max(lo_t + 20, hi_t - 100)
+    hold_min = _int_clamped("hold_min_tick", default_hmin, lo_t, hi_t)
+    hold_max = _int_clamped("hold_max_tick", default_hmax, lo_t, hi_t)
+    if hold_min > hold_max:
+        hold_min, hold_max = hold_max, hold_min
+
+    data["open_tick"] = open_tick
+    data["close_tick"] = close_tick
+    data["hold_min_tick"] = hold_min
+    data["hold_max_tick"] = hold_max
+    data["relief_ticks"] = _int_clamped("relief_ticks", 40, 0, 120)
+    data["tip_x_mm"] = _float_clamped("tip_x_mm", DEFAULT_TIP_X_MM, -80.0, 80.0)
+    data["tip_y_mm"] = _float_clamped("tip_y_mm", DEFAULT_TIP_Y_MM, -80.0, 80.0)
+    data["tip_z_mm"] = _float_clamped("tip_z_mm", DEFAULT_TIP_Z_MM, -200.0, -20.0)
+    data["gripper_calibrated"] = bool(raw_dict.get("gripper_calibrated", False))
+    data["tcp_calibrated"] = bool(raw_dict.get("tcp_calibrated", False))
+    data["calibrated"] = bool(
+        raw_dict.get("calibrated", data["gripper_calibrated"] or data["tcp_calibrated"])
+    )
+
+    samples_in = raw_dict.get("tcp_samples")
+    samples_out: dict[str, Any] = {slot: None for slot in TCP_SLOTS}
+    if isinstance(samples_in, dict):
+        for slot in TCP_SLOTS:
+            if isinstance(samples_in.get(slot), dict):
+                samples_out[slot] = samples_in[slot]
+    data["tcp_samples"] = samples_out
+
+    err_val = raw_dict.get("tcp_fit_error_mm")
+    if isinstance(err_val, (int, float)) and math.isfinite(err_val):
+        data["tcp_fit_error_mm"] = round(float(err_val), 2)
+    else:
+        data["tcp_fit_error_mm"] = None
+
+    upd = raw_dict.get("updated_at")
+    data["updated_at"] = str(upd) if upd else None
+    return data
+
+
+def _load_from_repo() -> dict[str, Any]:
+    try:
+        raw = settings_repo.get(END_EFFECTOR_CALIB_KEY)
+    except Exception:
+        return default_end_effector_calib()
+    if not raw:
+        return default_end_effector_calib()
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return default_end_effector_calib()
+    return _sanitize_calib(parsed)
+
+
+def _build_tip_tf(calib: dict[str, Any]) -> list[list[float]]:
+    xyz_m = (
+        float(calib["tip_x_mm"]) / 1000.0,
+        float(calib["tip_y_mm"]) / 1000.0,
+        float(calib["tip_z_mm"]) / 1000.0,
+    )
+    return transform(xyz_m, _FIXED_TIP_RPY)
+
+
+def get_end_effector_calib() -> dict[str, Any]:
+    global _cache, _tip_tf_cache
+    with _lock:
+        if _cache is None:
+            _cache = _load_from_repo()
+            _tip_tf_cache = _build_tip_tf(_cache)
+        return json.loads(json.dumps(_cache))
+
+
+def refresh_end_effector_calib() -> dict[str, Any]:
+    global _cache, _tip_tf_cache
+    fresh = _load_from_repo()
+    tf = _build_tip_tf(fresh)
+    with _lock:
+        _cache = fresh
+        _tip_tf_cache = tf
+    return json.loads(json.dumps(fresh))
+
+
+def save_end_effector_calib(data: dict[str, Any]) -> dict[str, Any]:
+    global _cache, _tip_tf_cache
+    clean = _sanitize_calib(data)
+    clean["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    settings_repo.set(END_EFFECTOR_CALIB_KEY, json.dumps(clean, ensure_ascii=False))
+    tf = _build_tip_tf(clean)
+    with _lock:
+        _cache = clean
+        _tip_tf_cache = tf
+    return json.loads(json.dumps(clean))
+
+
+def reset_end_effector_calib() -> dict[str, Any]:
+    global _cache, _tip_tf_cache
+    clean = default_end_effector_calib()
+    settings_repo.delete(END_EFFECTOR_CALIB_KEY)
+    tf = _build_tip_tf(clean)
+    with _lock:
+        _cache = clean
+        _tip_tf_cache = tf
+    return json.loads(json.dumps(clean))
+
+
+def get_tcp_tip_tf() -> list[list[float]]:
+    """返回当前生效的末端指尖 4x4 静态变换（带线程安全缓存）。"""
+    global _cache, _tip_tf_cache
+    with _lock:
+        if _tip_tf_cache is None:
+            _cache = _load_from_repo()
+            _tip_tf_cache = _build_tip_tf(_cache)
+        return _tip_tf_cache
+
+
+def gripper_open_tick() -> int:
+    with _lock:
+        global _cache, _tip_tf_cache
+        if _cache is None:
+            _cache = _load_from_repo()
+            _tip_tf_cache = _build_tip_tf(_cache)
+        return int(_cache["open_tick"])
+
+
+def gripper_close_tick() -> int:
+    with _lock:
+        global _cache, _tip_tf_cache
+        if _cache is None:
+            _cache = _load_from_repo()
+            _tip_tf_cache = _build_tip_tf(_cache)
+        return int(_cache["close_tick"])
+
+
+def gripper_hold_range() -> tuple[int, int]:
+    with _lock:
+        global _cache, _tip_tf_cache
+        if _cache is None:
+            _cache = _load_from_repo()
+            _tip_tf_cache = _build_tip_tf(_cache)
+        return int(_cache["hold_min_tick"]), int(_cache["hold_max_tick"])
+
+
+def gripper_relief_ticks() -> int:
+    with _lock:
+        global _cache, _tip_tf_cache
+        if _cache is None:
+            _cache = _load_from_repo()
+            _tip_tf_cache = _build_tip_tf(_cache)
+        return int(_cache["relief_ticks"])
+
+
+def is_gripper_holding(tick: int | float) -> bool:
+    """判断给定夹爪刻度是否处于有效持物区间。"""
+    hmin, hmax = gripper_hold_range()
+    t = float(tick)
+    return float(hmin) <= t <= float(hmax)
 
 
 def gripper_tick_to_pct(tick: int | float) -> float:
-    pct = (float(tick) - GRIPPER_CLOSE) / float(GRIPPER_OPEN - GRIPPER_CLOSE) * 100.0
+    close_t = float(gripper_close_tick())
+    open_t = float(gripper_open_tick())
+    span = open_t - close_t
+    if abs(span) < 1e-6:
+        return 0.0
+    pct = (float(tick) - close_t) / span * 100.0
     return round(max(0.0, min(100.0, pct)), 1)
+
+
+def gripper_pct_to_tick(pct: float) -> int:
+    p = max(0.0, min(100.0, float(pct)))
+    close_t = gripper_close_tick()
+    open_t = gripper_open_tick()
+    val = int(round(close_t + (open_t - close_t) * (p / 100.0)))
+    return max(POSITION_MIN, min(POSITION_MAX, val))
+
+
+def solve_tcp_pivot(
+    wrist_tfs: list[list[list[float]]],
+    prior_tip_mm: tuple[float, float, float] = (DEFAULT_TIP_X_MM, DEFAULT_TIP_Y_MM, DEFAULT_TIP_Z_MM),
+) -> tuple[tuple[float, float, float], tuple[float, float, float], float]:
+    """多姿态定点（Pivot）反算末端 TCP 偏置: R_i * t_tip - P_world = -p_i。
+
+    返回 (tip_xyz_mm, pivot_world_mm, mean_residual_mm)。
+    带微弱先验正则，避免用户仅旋转单轴（如只转 J5）时轴向长度自由度病态发散。
+    """
+    if len(wrist_tfs) < 3:
+        raise ValueError("至少需要录入 3 组不同姿态才能解算 TCP 偏置")
+
+    rows: list[list[float]] = []
+    rhs: list[float] = []
+    rot_list: list[np.ndarray] = []
+    pos_list: list[np.ndarray] = []
+
+    for T in wrist_tfs:
+        mat = np.asarray(T, dtype=np.float64)
+        R = mat[:3, :3]
+        p_mm = mat[:3, 3] * 1000.0
+        rot_list.append(R)
+        pos_list.append(p_mm)
+        for r in range(3):
+            row = [R[r, 0], R[r, 1], R[r, 2], -1.0 if r == 0 else 0.0, -1.0 if r == 1 else 0.0, -1.0 if r == 2 else 0.0]
+            rows.append(row)
+            rhs.append(-float(p_mm[r]))
+
+    A = np.asarray(rows, dtype=np.float64)
+    b = np.asarray(rhs, dtype=np.float64)
+
+    # 先验微弱正则 (weight = 0.08)，保持弱可观方向稳定且几乎不影响强可观方向
+    w_prior = 0.08
+    prior_rows = np.array([
+        [w_prior, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, w_prior, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, w_prior, 0.0, 0.0, 0.0],
+    ], dtype=np.float64)
+    prior_rhs = np.array([
+        w_prior * prior_tip_mm[0],
+        w_prior * prior_tip_mm[1],
+        w_prior * prior_tip_mm[2],
+    ], dtype=np.float64)
+
+    A_aug = np.vstack([A, prior_rows])
+    b_aug = np.concatenate([b, prior_rhs])
+    sol, _, _, _ = np.linalg.lstsq(A_aug, b_aug, rcond=None)
+    tip_mm = sol[:3]
+    pivot_mm = sol[3:6]
+
+    errs = [float(np.linalg.norm(R @ tip_mm + p_mm - pivot_mm)) for R, p_mm in zip(rot_list, pos_list)]
+    mean_err = round(sum(errs) / len(errs), 2)
+    return (
+        (round(float(tip_mm[0]), 2), round(float(tip_mm[1]), 2), round(float(tip_mm[2]), 2)),
+        (round(float(pivot_mm[0]), 1), round(float(pivot_mm[1]), 1), round(float(pivot_mm[2]), 1)),
+        mean_err,
+    )

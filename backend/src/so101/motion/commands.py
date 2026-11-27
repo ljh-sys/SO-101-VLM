@@ -5,8 +5,6 @@ from so101.domain.servo import (
     DEFAULT_CRUISE_Z,
     DEFAULT_GRASP_Z,
     DEFAULT_STEP_MM,
-    GRIPPER_CLOSE,
-    GRIPPER_OPEN,
     MAX_STEP_MM,
     POSITION_CENTER,
     Y_MAX_MM,
@@ -15,6 +13,7 @@ from so101.domain.servo import (
     Z_MAX_MM,
 )
 from so101.kinematics.fk import estimate_cartesian_position, fk_ticks
+from so101.kinematics.gripper import gripper_close_tick, gripper_open_tick
 from so101.kinematics.ik import solve_ik_flexible_pitch, solve_vertical_descent_ik
 from so101.kinematics.vertical import pitch_target_deg
 
@@ -70,7 +69,7 @@ def parse_and_apply_command(
         desc = f"向右直线移动 {val:.0f} mm"
 
     elif action_clean in ("下探", "下潜", "dive"):
-        target[6] = GRIPPER_OPEN
+        target[6] = gripper_open_tick()
         sol, err, msg = solve_ik_flexible_pitch(tx, ty, grasp_z, pitch_v, roll_curr, target)
         if sol is None:
             return None, (tx, ty, tz), f"无法下探至 Z={grasp_z:.0f}mm: {msg}"
@@ -97,7 +96,7 @@ def parse_and_apply_command(
         desc = f"垂直上升 {step_z:.0f} mm (Z={new_z:.1f} mm)"
 
     elif action_clean in ("闭爪", "抓爪", "抓取", "close", "grip"):
-        target[6] = GRIPPER_CLOSE
+        target[6] = gripper_close_tick()
         desc = "闭合夹爪抓紧物品"
 
     elif action_clean in ("抬起", "拿起", "lift"):
@@ -107,11 +106,11 @@ def parse_and_apply_command(
         if sol is None:
             return None, (tx, ty, tz), f"无法抬起至 Z={new_z:.0f}mm: {msg}"
         target.update(sol)
-        target[6] = GRIPPER_CLOSE
+        target[6] = gripper_close_tick()
         desc = f"垂直抬起至 Z={new_z:.0f} mm"
 
     elif action_clean in ("张爪", "松爪", "open", "release"):
-        target[6] = GRIPPER_OPEN
+        target[6] = gripper_open_tick()
         desc = "张开末端夹爪"
 
     elif action_clean in ("完成", "结束", "done", "complete"):

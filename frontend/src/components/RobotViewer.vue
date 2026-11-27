@@ -28,11 +28,13 @@ const props = withDefaults(defineProps<{
   calibration?: ArmViewCalibration
   showGrid?: boolean
   showAxes?: boolean
+  targetMarker?: [number, number, number] | null
 }>(), {
   ticks: () => ({}),
   calibration: undefined,
   showGrid: true,
   showAxes: true,
+  targetMarker: null,
 })
 
 // 模板引用
@@ -62,6 +64,7 @@ let scene: THREE.Scene | null = null
 let camera: THREE.PerspectiveCamera | null = null
 let robot: URDFRobot | null = null
 let robotGroup: THREE.Group | null = null
+let markerGroup: THREE.Group | null = null
 let grid: THREE.GridHelper | null = null
 let axes: THREE.AxesHelper | null = null
 let rafId = 0
@@ -124,6 +127,16 @@ function maybeAutoFit(): void {
 }
 
 defineExpose({ setView, resetView, fitView })
+
+function syncTargetMarker(): void {
+  if (!markerGroup) return
+  if (!props.targetMarker) {
+    markerGroup.visible = false
+    return
+  }
+  markerGroup.visible = true
+  markerGroup.position.set(props.targetMarker[0], props.targetMarker[1], props.targetMarker[2])
+}
 
 // 材质工厂
 function materialFor(filename: string): THREE.MeshStandardMaterial {
@@ -221,6 +234,33 @@ function initScene() {
       const wrapper = new THREE.Group()
       wrapper.rotation.x = -Math.PI / 2
       wrapper.add(robot as unknown as THREE.Object3D)
+
+      // 可选定点靶标（与 URDF 同处 ROS 坐标系，便于展示多姿态定点标定）
+      const mGroup = new THREE.Group()
+      const dotMesh = new THREE.Mesh(
+        new THREE.SphereGeometry(0.0075, 20, 20),
+        new THREE.MeshStandardMaterial({
+          color: 0xef4444,
+          emissive: 0xdc2626,
+          emissiveIntensity: 0.7,
+          roughness: 0.3,
+        }),
+      )
+      const ringMesh = new THREE.Mesh(
+        new THREE.RingGeometry(0.013, 0.018, 32),
+        new THREE.MeshBasicMaterial({
+          color: 0xf87171,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: 0.85,
+        }),
+      )
+      mGroup.add(dotMesh)
+      mGroup.add(ringMesh)
+      wrapper.add(mGroup)
+      markerGroup = mGroup
+      syncTargetMarker()
+
       scene!.add(wrapper)
       robotGroup = wrapper
       robot.setJointValues(buildJointValues(props.ticks))
@@ -358,6 +398,10 @@ watch(() => props.showGrid, (visible) => {
 watch(() => props.showAxes, (visible) => {
   if (axes) axes.visible = visible
 })
+
+watch(() => props.targetMarker, () => {
+  syncTargetMarker()
+}, { deep: true })
 </script>
 
 <style scoped>
