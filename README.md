@@ -8,22 +8,24 @@
 
 Give the arm a task in natural language, then follow what the model sees, which tool it selects, and how the arm moves. The same browser console supports hands-on motion teaching and a MuJoCo workspace for trying a grasp in simulation.
 
+## Task demos
+
+### Tennis ball pickup
+
+Two recordings of the physical SO-101 grasping a tennis ball and lifting it clear of the table. Select a preview to open the full recording. The `deepseek-flash` recording also shows the agent’s execution log.
+
+| API model ID | Hardware preview | Full recording |
+|---|:---:|---|
+| `gpt-6.2-astra` | <a href="./docs/media/so101-tennis-ball.mp4?raw=1"><img src="./docs/media/so101-tennis-ball.webp" width="300" alt="SO-101 grasping and lifting the tennis ball with gpt-6.2-astra"></a> | [Watch · 0:21](./docs/media/so101-tennis-ball.mp4?raw=1) |
+| `deepseek-flash` | <a href="./docs/media/tennis-ball-deepseek-flash.mp4?raw=1"><img src="./docs/media/tennis-ball-deepseek-flash.webp" width="300" alt="SO-101 grasping and lifting the tennis ball with deepseek-flash"></a> | [Watch · 0:23](./docs/media/tennis-ball-deepseek-flash.mp4?raw=1) |
+
+## Console home
+
 <p align="center">
   <a href="./docs/media/so101-console-home.png"><img src="./docs/media/so101-console-home.png" width="960" alt="SO-101 home screen with joint telemetry and tool pose on the left, a 3D arm in the center, and a recorded motion sequence on the right"></a>
 </p>
 
 The home view pairs live joint readings with a 3D model of the arm. Record a pose in the sequence panel, then replay it at a chosen speed.
-
-## Task demos
-
-### Tennis ball pickup
-
-Two recordings of the physical SO-101 grasping a tennis ball and lifting it clear of the table. Select a preview to open the full recording. The DeepSeek Flash clip also shows the agent’s execution log.
-
-| Astra | DeepSeek Flash |
-|:---:|:---:|
-| <a href="./docs/media/so101-tennis-ball.mp4?raw=1"><img src="./docs/media/so101-tennis-ball.webp" width="360" alt="Astra run on the SO-101. The gripper closes on the tennis ball and lifts it."></a> | <a href="./docs/media/tennis-ball-deepseek-flash.mp4?raw=1"><img src="./docs/media/tennis-ball-deepseek-flash.webp" width="360" alt="DeepSeek Flash run on the SO-101. The arm approaches the ball, grips it, and lifts it off the table."></a> |
-| [Full recording · 0:21](./docs/media/so101-tennis-ball.mp4?raw=1) | [Full recording · 0:23](./docs/media/tennis-ball-deepseek-flash.mp4?raw=1) |
 
 ## Quick start
 

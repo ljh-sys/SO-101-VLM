@@ -8,22 +8,24 @@
 
 用自然语言给机械臂下达任务，在网页里查看模型看到的画面、选择的工具和机械臂的执行过程。同一个控制台也支持手动示教、动作回放，以及在 MuJoCo 中试跑抓取。
 
+## 任务演示
+
+### 桌面网球抓取
+
+两段实拍记录了 SO-101 在不同模型控制下夹住网球、将球提离桌面的过程。点击动图可查看完整录像。`deepseek-flash` 的录像还拍到了智能体的执行记录，可以对照工具调用和随后的真机动作。
+
+| API 模型 ID | 真机预览 | 完整录像 |
+|---|:---:|---|
+| `gpt-6.2-astra` | <a href="./docs/media/so101-tennis-ball.mp4?raw=1"><img src="./docs/media/so101-tennis-ball.webp" width="300" alt="gpt-6.2-astra 控制 SO-101 夹住网球并将球提离桌面"></a> | [观看 · 21 秒](./docs/media/so101-tennis-ball.mp4?raw=1) |
+| `deepseek-flash` | <a href="./docs/media/tennis-ball-deepseek-flash.mp4?raw=1"><img src="./docs/media/tennis-ball-deepseek-flash.webp" width="300" alt="deepseek-flash 控制 SO-101 夹住网球并将球提离桌面"></a> | [观看 · 23 秒](./docs/media/tennis-ball-deepseek-flash.mp4?raw=1) |
+
+## 控制台主页
+
 <p align="center">
   <a href="./docs/media/so101-console-home.png"><img src="./docs/media/so101-console-home.png" width="960" alt="SO-101 控制台主页，左侧是末端位姿和关节读数，中间是三维机械臂，右侧是已记录的示教动作序列"></a>
 </p>
 
 主页把关节读数和三维机械臂放在同一视图里，方便对照实机姿态。右侧可记录当前位姿，再按设定速度回放整段动作。
-
-## 任务演示
-
-### 桌面网球抓取
-
-两段实拍记录了 SO-101 在不同模型控制下夹住网球、将球提离桌面的过程。点击动图可查看完整录像。DeepSeek Flash 的录像还拍到了智能体的执行记录，可以对照工具调用和随后的真机动作。
-
-| Astra | DeepSeek Flash |
-|:---:|:---:|
-| <a href="./docs/media/so101-tennis-ball.mp4?raw=1"><img src="./docs/media/so101-tennis-ball.webp" width="360" alt="Astra 真机演示，夹爪合拢并将网球提离桌面"></a> | <a href="./docs/media/tennis-ball-deepseek-flash.mp4?raw=1"><img src="./docs/media/tennis-ball-deepseek-flash.webp" width="360" alt="DeepSeek Flash 真机演示，机械臂靠近网球、合爪并提起"></a> |
-| [完整录像 · 21 秒](./docs/media/so101-tennis-ball.mp4?raw=1) | [完整录像 · 23 秒](./docs/media/tennis-ball-deepseek-flash.mp4?raw=1) |
 
 ## 快速开始
 
