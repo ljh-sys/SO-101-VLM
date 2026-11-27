@@ -3,23 +3,14 @@
 <p align="center"><strong>用视觉语言模型控制 SO-101 机械臂的网页控制台</strong></p>
 <p align="center">
   <a href="./README.md">English</a> · <strong>简体中文</strong><br>
-  <a href="#快速开始">快速开始</a> · <a href="#控制台指南">控制台指南</a> · <a href="#真机接入">真机接入</a> · <a href="#技术文档">技术文档</a>
+  <a href="#任务演示">任务演示</a> · <a href="#快速开始">快速开始</a> · <a href="#控制台指南">控制台指南</a> · <a href="#真机接入">真机接入</a> · <a href="#技术文档">技术文档</a>
 </p>
 
-## 真机抓取网球
+## 任务演示
 
-| 夹爪下探 · 15.5 秒 | 夹住球体 · 18.1 秒 | 提离桌面 · 21.0 秒 |
-|:---:|:---:|:---:|
-| ![张开的夹爪正在靠近桌上的网球](./docs/media/so101-approach.jpg) | ![两侧夹指合拢并夹住网球](./docs/media/so101-grasp.jpg) | ![网球随夹爪升起，已经离开桌面](./docs/media/so101-lift.jpg) |
-
-[观看完整实拍（21 秒，MP4）](./docs/media/so101-tennis-ball.mp4?raw=1)
-
-<details>
-<summary>展开查看抓取过程动图</summary>
-
-![SO-101 下探、夹住网球并把球提离桌面](./docs/media/so101-tennis-ball.webp)
-
-</details>
+| 任务 | 动图预览 | 完整视频 |
+|---|:---:|---|
+| 真机抓起桌面上的网球 | <img src="./docs/media/so101-tennis-ball.webp" width="200" alt="SO-101 夹住网球并将它提离桌面"> | [观看视频（21 秒）](./docs/media/so101-tennis-ball.mp4?raw=1) |
 
 ## 快速开始
 

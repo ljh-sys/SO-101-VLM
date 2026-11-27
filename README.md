@@ -3,23 +3,14 @@
 <p align="center"><strong>A vision-language control console for the SO-101 robot arm</strong></p>
 <p align="center">
   <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a><br>
-  <a href="#quick-start">Quick start</a> · <a href="#console-guide">Console guide</a> · <a href="#hardware">Hardware</a> · <a href="#documentation">Documentation</a>
+  <a href="#task-demos">Task demos</a> · <a href="#quick-start">Quick start</a> · <a href="#console-guide">Console guide</a> · <a href="#hardware">Hardware</a> · <a href="#documentation">Documentation</a>
 </p>
 
-## A tennis ball grasp on the real arm
+## Task demos
 
-| Approach · 15.5 s | Close · 18.1 s | Lift · 21.0 s |
-|:---:|:---:|:---:|
-| ![The open gripper descends toward the tennis ball on the table](./docs/media/so101-approach.jpg) | ![The fingers close around opposite sides of the ball](./docs/media/so101-grasp.jpg) | ![The gripper holds the ball clear of the table](./docs/media/so101-lift.jpg) |
-
-[Watch the full recording (21 s, MP4)](./docs/media/so101-tennis-ball.mp4?raw=1)
-
-<details>
-<summary>Play the grasp as a looping preview</summary>
-
-![The SO-101 approaches, grips and lifts a tennis ball](./docs/media/so101-tennis-ball.webp)
-
-</details>
+| Task | Preview | Recording |
+|---|:---:|---|
+| Pick up a tennis ball with the SO-101 | <img src="./docs/media/so101-tennis-ball.webp" width="200" alt="The physical arm grasps and lifts a tennis ball"> | [Watch video (21 s)](./docs/media/so101-tennis-ball.mp4?raw=1) |
 
 ## Quick start
 
