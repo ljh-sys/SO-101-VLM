@@ -1,83 +1,72 @@
 <template>
-  <AppHeader :connected="connected" :status-text="headerStatus">
-    <a-button v-if="connected" size="small" danger ghost @click="disconnect">断开</a-button>
-    <a-button v-else size="small" @click="goSettings">串口设置</a-button>
-  </AppHeader>
+  <AppHeader :connected="connected" :status-text="headerStatus" />
 
-  <main class="home-fullscreen">
-    <!-- 全屏 3D 机械臂舞台 -->
-    <div class="arm-viewport-bg">
-      <RobotViewer
-        ref="viewerRef"
-        :ticks="displayTicks"
-        :calibration="calibration"
-        :show-grid="showGrid"
-        :show-axes="showAxes"
-      />
-    </div>
-
-    <!-- 顶部居中轻量状态提示（仅异常/未连接/示教开启时出现） -->
-    <div v-if="servoErrors.length || !connected || teachMode" class="hud-top-banners">
-      <div v-if="servoErrors.length" class="top-pill danger">
-        <span>舵机异常：{{ servoErrors.join('；') }}</span>
-        <a-button size="small" danger type="primary" :disabled="!connected" @click="recoverFaulted">
-          恢复故障
-        </a-button>
-      </div>
-      <div v-else-if="!connected" class="top-pill info">
-        <span>机械臂尚未连接</span>
-        <a-button size="small" type="primary" @click="goSettings">去配置串口</a-button>
-      </div>
-      <div v-else-if="teachMode" class="top-pill success">
-        <span>示教模式已开启 · 力矩已释放，摆好姿态后点击右侧「记录位姿」</span>
-      </div>
-    </div>
-
-    <!-- 左侧悬浮 HUD：末端位姿 + 关节遥测 / 姿态预览 -->
-    <aside class="hud-left">
-      <section class="hud-panel">
-        <header class="hud-head">
-          <span class="hud-title">末端位姿 (TCP)</span>
+  <main class="home-workbench">
+    <!-- 左侧固定检查器：末端坐标 + 关节遥测 / 姿态预览 -->
+    <aside class="inspector-col left">
+      <section class="inspector-section">
+        <header class="sec-head">
+          <span class="sec-title">末端坐标</span>
+          <a-tooltip :title="showManualJog ? '收起手动点动' : '展开手动点动'">
+            <a-button
+              size="small"
+              type="text"
+              shape="circle"
+              class="flat-icon-btn"
+              :class="{ active: showManualJog }"
+              @click="showManualJog = !showManualJog"
+            >
+              <template #icon><ControlOutlined /></template>
+            </a-button>
+          </a-tooltip>
         </header>
 
         <div class="pose-grid">
-          <div class="pose-box">
-            <span class="pose-label">X 前方</span>
+          <div class="pose-cell">
+            <span class="pose-label">X</span>
             <span class="pose-val">{{ formatMm(tcp?.x_mm) }}<small>mm</small></span>
           </div>
-          <div class="pose-box">
-            <span class="pose-label">Y +左/-右</span>
+          <div class="pose-cell">
+            <span class="pose-label">Y</span>
             <span class="pose-val">{{ formatMm(tcp?.y_mm) }}<small>mm</small></span>
           </div>
-          <div class="pose-box">
-            <span class="pose-label">Z 高度</span>
+          <div class="pose-cell">
+            <span class="pose-label">Z</span>
             <span class="pose-val">{{ formatMm(tcp?.z_mm) }}<small>mm</small></span>
           </div>
-          <div class="pose-box">
+          <div class="pose-cell">
             <span class="pose-label">Pitch</span>
             <span class="pose-val">{{ formatDeg(tcp?.pitch_deg) }}<small>°</small></span>
           </div>
-          <div class="pose-box">
+          <div class="pose-cell">
             <span class="pose-label">Roll</span>
             <span class="pose-val">{{ formatDeg(tcp?.roll_deg) }}<small>°</small></span>
           </div>
-          <div class="pose-box">
-            <span class="pose-label">夹爪刻度</span>
-            <span class="pose-val">{{ tcp ? tcp.gripper_tick : '—' }}<small>tick</small></span>
+          <div class="pose-cell">
+            <span class="pose-label">夹爪</span>
+            <span class="pose-val">{{ tcp ? tcp.gripper_tick : '—' }}<small>t</small></span>
           </div>
         </div>
+
+        <ManualJogDrawer
+          v-if="showManualJog"
+          :disabled="!connected || teachMode || playStatus.running"
+          :busy="jogAction !== null"
+          :active-action="jogAction"
+          :execute-action="homeManualMove"
+        />
       </section>
 
-      <section v-if="freeze" class="hud-panel panel-scroll">
-        <header class="hud-head">
-          <span class="hud-title">关节姿态预览</span>
-          <a-button size="small" type="link" class="hud-link" @click="freeze = false">恢复实时</a-button>
+      <section v-if="freeze" class="inspector-section scroll-area">
+        <header class="sec-head">
+          <span class="sec-title">姿态预览</span>
+          <a-button size="small" type="link" class="sec-link" @click="freeze = false">恢复实时</a-button>
         </header>
 
         <div class="preview-list">
           <div v-for="row in previewRows" :key="row.sid" class="preview-row">
             <div class="preview-head">
-              <span class="joint-name"><span class="joint-id">{{ row.sid }}</span>{{ row.label }}</span>
+              <span class="joint-name"><span class="joint-id">J{{ row.sid }}</span>{{ row.label }}</span>
               <span class="preview-value">
                 {{ row.tick }} · {{ row.deg.toFixed(1) }}°
                 <template v-if="row.sid === 6"> · {{ gripperPreviewPct(row.tick) }}%</template>
@@ -95,9 +84,9 @@
         </div>
       </section>
 
-      <section v-else class="hud-panel panel-scroll">
-        <header class="hud-head">
-          <span class="hud-title">关节遥测</span>
+      <section v-else class="inspector-section scroll-area">
+        <header class="sec-head">
+          <span class="sec-title">关节遥测</span>
         </header>
 
         <div v-if="!jointRows.length" class="empty-hint">未读取到舵机遥测</div>
@@ -105,9 +94,9 @@
         <div class="joint-list">
           <div v-for="row in jointRows" :key="row.sid" class="joint-row">
             <div class="joint-main">
-              <span class="joint-name"><span class="joint-id">{{ row.sid }}</span>{{ row.label }}</span>
+              <span class="joint-name"><span class="joint-id">J{{ row.sid }}</span>{{ row.label }}</span>
               <span class="joint-reading">
-                <span class="tick-val">{{ row.tick ?? '—' }}</span>
+                <span class="tick-val">{{ row.tick === null ? '—' : row.tick }}</span>
                 <span class="deg-val">{{ row.deg === null ? '—' : `${row.deg.toFixed(1)}°` }}</span>
               </span>
             </div>
@@ -115,8 +104,8 @@
               <span class="joint-bar-fill" :style="{ width: `${row.pct}%` }" />
             </div>
             <div class="joint-meta">
-              <span>{{ row.temp === null ? '—' : `${row.temp}℃` }}</span>
-              <span>{{ row.voltage === null ? '—' : `${row.voltage.toFixed(1)}V` }}</span>
+              <span>{{ row.temp === null ? '—' : `${row.temp} °C` }}</span>
+              <span>{{ row.voltage === null ? '—' : `${row.voltage.toFixed(1)} V` }}</span>
               <a-tooltip v-if="row.error" :title="describeServoError(row.error)">
                 <a-tag color="error" class="compact-tag">故障</a-tag>
               </a-tooltip>
@@ -126,23 +115,97 @@
       </section>
     </aside>
 
-    <!-- 右侧悬浮 HUD：示教动作序列与播放控制 -->
-    <aside class="hud-right">
-      <section class="hud-panel teach-panel">
-        <header class="hud-head">
-          <span class="hud-title">示教动作序列</span>
-          <a-button
-            size="small"
-            type="primary"
-            :disabled="!canRecord"
-            @click="openRecord"
-          >
-            + 记录位姿
+    <!-- 中央浅色 3D 工程视口 -->
+    <section class="viewport-col">
+      <div class="arm-viewport-bg">
+        <RobotViewer
+          ref="viewerRef"
+          :ticks="displayTicks"
+          :calibration="calibration"
+          :show-grid="showGrid"
+          :show-axes="showAxes"
+        />
+      </div>
+
+      <!-- 顶部轻量状态条（仅异常 / 未连接 / 示教开启时出现） -->
+      <div v-if="servoErrors.length || !connected || teachMode" class="hud-top-banners">
+        <div v-if="servoErrors.length" class="top-pill danger">
+          <span>舵机异常：{{ servoErrors.join('；') }}</span>
+          <a-button size="small" danger type="primary" :disabled="!connected" @click="recoverFaulted">
+            恢复
           </a-button>
+        </div>
+        <div v-else-if="!connected" class="top-pill info">
+          <span>机械臂未连接</span>
+          <a-button size="small" type="link" @click="goSettings">串口设置</a-button>
+        </div>
+        <div v-else-if="teachMode" class="top-pill success">
+          <span>示教模式已开启 · 可手掰机械臂后点右侧「+」记录</span>
+        </div>
+      </div>
+
+      <!-- 底部轻量悬浮工具条 -->
+      <div class="hud-dock">
+        <a-radio-group v-model:value="viewMode" size="small" class="dock-views">
+          <a-radio-button value="iso">等轴</a-radio-button>
+          <a-radio-button value="front">正</a-radio-button>
+          <a-radio-button value="side">侧</a-radio-button>
+          <a-radio-button value="top">顶</a-radio-button>
+        </a-radio-group>
+
+        <span class="dock-sep" />
+
+        <a-checkbox v-model:checked="showGrid" class="dock-check">网格</a-checkbox>
+        <a-checkbox v-model:checked="showAxes" class="dock-check">轴</a-checkbox>
+
+        <span class="dock-sep" />
+
+        <a-tooltip title="复位视角">
+          <a-button size="small" type="text" shape="circle" class="flat-icon-btn" @click="resetView">
+            <template #icon><ReloadOutlined /></template>
+          </a-button>
+        </a-tooltip>
+        <a-tooltip title="贴合居中">
+          <a-button size="small" type="text" shape="circle" class="flat-icon-btn" @click="fitView">
+            <template #icon><ExpandOutlined /></template>
+          </a-button>
+        </a-tooltip>
+
+        <span class="dock-sep" />
+
+        <a-tooltip title="姿态拖拽预览">
+          <span class="freeze-label">预览</span>
+        </a-tooltip>
+        <a-switch v-model:checked="freeze" size="small" />
+
+        <a-tooltip title="三维姿态校准">
+          <a-button size="small" type="text" shape="circle" class="flat-icon-btn" @click="openCalibration">
+            <template #icon><SlidersOutlined /></template>
+          </a-button>
+        </a-tooltip>
+      </div>
+    </section>
+
+    <!-- 右侧固定检查器：示教动作序列与播放 -->
+    <aside class="inspector-col right">
+      <section class="inspector-section teach-panel">
+        <header class="sec-head">
+          <span class="sec-title">示教序列</span>
+          <a-tooltip title="记录当前位姿">
+            <a-button
+              size="small"
+              shape="circle"
+              class="obsidian-btn"
+              :disabled="!canRecord"
+              @click="openRecord"
+            >
+              <template #icon><PlusOutlined /></template>
+            </a-button>
+          </a-tooltip>
         </header>
 
         <div class="action-scroll">
-          <div v-if="!actions.length" class="empty-hint">暂无动作，点击右上角「+ 记录位姿」保存当前姿态</div>
+          <div v-if="!actions.length" class="empty-hint">暂无动作，点击右上角「+」保存当前位姿</div>
 
           <div v-else class="action-list">
             <div
@@ -150,17 +213,19 @@
               :key="action.id"
               class="action-item"
               :class="{ active: activeActionId === action.id }"
+              @click="toggleActionDetail(action.id)"
             >
               <div class="action-head">
-                <span class="action-index">{{ index + 1 }}</span>
+                <span class="action-index">{{ String(index + 1).padStart(2, '0') }}</span>
                 <span class="action-name" :title="action.name">{{ action.name }}</span>
-                <span v-if="action.locked" class="lock-pill">初始位</span>
-                <div class="action-buttons">
+                <span v-if="action.locked" class="lock-pill">初始</span>
+                <div class="action-buttons" @click.stop>
                   <a-tooltip title="执行动作" placement="top">
                     <a-button
-                      type="primary"
+                      type="text"
                       shape="circle"
                       size="small"
+                      class="flat-icon-btn play"
                       :disabled="teachMode || !connected || servoErrors.length > 0"
                       @click="goto(action)"
                     >
@@ -170,9 +235,10 @@
 
                   <a-tooltip title="用当前位姿覆盖" placement="top">
                     <a-button
+                      type="text"
                       shape="circle"
                       size="small"
-                      class="dark-icon-btn"
+                      class="flat-icon-btn"
                       :disabled="!connected"
                       @click="capture(action)"
                     >
@@ -182,21 +248,22 @@
 
                   <a-tooltip title="重命名" placement="top">
                     <a-button
+                      type="text"
                       shape="circle"
                       size="small"
-                      class="dark-icon-btn"
+                      class="flat-icon-btn"
                       @click="openRename(action)"
                     >
                       <template #icon><EditOutlined /></template>
                     </a-button>
                   </a-tooltip>
 
-                  <a-tooltip v-if="!action.locked" title="删除动作" placement="top">
+                  <a-tooltip v-if="!action.locked" title="删除" placement="top">
                     <a-button
+                      type="text"
                       shape="circle"
                       size="small"
-                      danger
-                      class="dark-icon-btn"
+                      class="flat-icon-btn danger"
                       @click="remove(action)"
                     >
                       <template #icon><DeleteOutlined /></template>
@@ -205,9 +272,9 @@
                 </div>
               </div>
 
-              <div class="position-chips">
+              <div v-if="expandedActionId === action.id" class="position-chips">
                 <span v-for="sid in sortedPositionKeys(action.positions)" :key="sid" class="pos-chip">
-                  {{ JOINT_SHORT_LABELS[Number(sid)] || sid }}:{{ action.positions[sid] }}
+                  {{ JOINT_SHORT_LABELS[Number(sid)] || sid }} {{ action.positions[sid] }}
                 </span>
               </div>
             </div>
@@ -233,22 +300,31 @@
 
           <div class="play-row">
             <span class="play-label">间隔</span>
-            <a-input-number v-model:value="intervalMs" size="small" :min="100" :max="20000" :step="100" class="dark-num" />
+            <a-input-number v-model:value="intervalMs" size="small" :min="100" :max="20000" :step="100" class="num-input" />
             <span class="play-unit">ms</span>
             <span class="play-label">循环</span>
-            <a-input-number v-model:value="loops" size="small" :min="1" :max="50" class="dark-num small" />
-            <a-button
-              size="small"
-              type="primary"
-              :disabled="playStatus.running || teachMode || !connected || !actions.length || servoErrors.length > 0"
-              @click="play"
-            >播放</a-button>
-            <a-button
-              size="small"
-              class="dock-btn"
-              :disabled="!playStatus.running"
-              @click="stopPlay"
-            >停止</a-button>
+            <a-input-number v-model:value="loops" size="small" :min="1" :max="50" class="num-input small" />
+            <a-tooltip title="播放序列">
+              <a-button
+                size="small"
+                shape="circle"
+                class="obsidian-btn"
+                :disabled="playStatus.running || teachMode || !connected || !actions.length || servoErrors.length > 0"
+                @click="play"
+              >
+                <template #icon><CaretRightOutlined /></template>
+              </a-button>
+            </a-tooltip>
+            <a-tooltip title="停止播放">
+              <a-button
+                size="small"
+                shape="circle"
+                :disabled="!playStatus.running"
+                @click="stopPlay"
+              >
+                <template #icon><PauseOutlined /></template>
+              </a-button>
+            </a-tooltip>
           </div>
 
           <div class="play-progress-row">
@@ -264,35 +340,6 @@
         </footer>
       </section>
     </aside>
-
-    <!-- 底部居中悬浮控制条（乐白风格） -->
-    <div class="hud-dock">
-      <a-radio-group v-model:value="viewMode" size="small" button-style="solid" class="dock-views">
-        <a-radio-button value="iso">等轴测</a-radio-button>
-        <a-radio-button value="front">正面</a-radio-button>
-        <a-radio-button value="side">侧面</a-radio-button>
-        <a-radio-button value="top">俯视</a-radio-button>
-      </a-radio-group>
-
-      <span class="dock-sep" />
-
-      <a-checkbox v-model:checked="showGrid" class="dock-check">网格</a-checkbox>
-      <a-checkbox v-model:checked="showAxes" class="dock-check">坐标轴</a-checkbox>
-
-      <span class="dock-sep" />
-
-      <a-button size="small" class="dock-btn" @click="resetView">复位视角</a-button>
-      <a-button size="small" class="dock-btn" @click="fitView">贴合姿态</a-button>
-
-      <span class="dock-sep" />
-
-      <span class="freeze-label">预览</span>
-      <a-switch v-model:checked="freeze" size="small" />
-
-      <a-button size="small" type="primary" class="dock-primary" @click="openCalibration">
-        姿态校准
-      </a-button>
-    </div>
   </main>
 
   <!-- 记录/重命名动作弹窗 -->
@@ -444,10 +491,17 @@ import {
 import {
   CameraOutlined,
   CaretRightOutlined,
+  ControlOutlined,
   DeleteOutlined,
   EditOutlined,
+  ExpandOutlined,
+  PauseOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  SlidersOutlined,
 } from '@ant-design/icons-vue'
 import AppHeader from '../components/AppHeader.vue'
+import ManualJogDrawer from '../components/ManualJogDrawer.vue'
 import RobotViewer from '../components/RobotViewer.vue'
 import { useTeachMode } from '../composables/useTeachMode'
 import { api, errorMessage } from '../api'
@@ -464,6 +518,7 @@ import type {
   ActionRecord,
   ActionsResponse,
   ConnectResponse,
+  ManualCommandResponse,
   PlayStartResponse,
   PlayStatus,
   ServoState,
@@ -512,8 +567,29 @@ const autoConnectAttempted = ref(false)
 
 const servos = ref<Record<string, ServoState>>({})
 const tcp = ref<TcpPose | null>(null)
+const showManualJog = ref(false)
+const jogAction = ref<string | null>(null)
 const previewTicks = ref<Record<string, number>>({ ...FALLBACK_TICKS })
 const stableTicks = ref<Record<string, number>>({})
+
+async function homeManualMove(action: string, stepMm = 15, silent = false): Promise<boolean> {
+  if (jogAction.value !== null || !connected.value) return false
+  jogAction.value = action
+  try {
+    const val = action.includes('爪') || action === '下探' || action === '抬起' ? 0 : stepMm
+    const res = await api<ManualCommandResponse>('/api/agent/manual_command', 'POST', {
+      action,
+      value_mm: val,
+    })
+    if (!silent) message.success(res.description)
+    return true
+  } catch (err) {
+    message.error(`点动失败: ${errorMessage(err)}`)
+    return false
+  } finally {
+    jogAction.value = null
+  }
+}
 
 const calibration = ref<ArmViewCalibration>(defaultArmViewCalibration())
 const calibOpen = ref(false)
@@ -526,7 +602,12 @@ const calibRows = JOINT_IDS.filter((sid) => sid <= 5).map((sid) => ({
 
 // ── 示教动作与播放状态 ───────────────────────────────────────────────────────
 const actions = ref<ActionRecord[]>([])
+const expandedActionId = ref<string | null>(null)
 const speedPercent = ref(100)
+
+function toggleActionDetail(id: string): void {
+  expandedActionId.value = expandedActionId.value === id ? null : id
+}
 const savingSpeed = ref(false)
 const intervalMs = ref<number | undefined>(1200)
 const loops = ref<number | undefined>(1)
@@ -1084,123 +1165,64 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.home-fullscreen {
-  position: relative;
+.home-workbench {
+  display: grid;
+  grid-template-columns: 276px minmax(0, 1fr) 304px;
   width: 100%;
   height: calc(100vh - 56px);
   overflow: hidden;
-  background: #0b101b;
+  background: #d8dde4;
 }
 
-.arm-viewport-bg {
-  position: absolute;
-  inset: 0;
-}
-
-.arm-viewport-bg :deep(.robot-viewer) {
-  width: 100%;
-  height: 100%;
-  min-height: 0;
-  border-radius: 0;
-}
-
-/* 顶部居中悬浮通知胶囊 */
-.hud-top-banners {
-  position: absolute;
-  top: 14px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 7;
-  pointer-events: auto;
-}
-
-.top-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  padding: 6px 14px;
-  border-radius: 999px;
-  font-size: 12px;
-  backdrop-filter: blur(12px);
-  box-shadow: 0 8px 24px rgba(2, 6, 23, 0.4);
-  white-space: nowrap;
-}
-
-.top-pill.info {
-  background: rgba(15, 23, 42, 0.82);
-  border: 1px solid rgba(96, 165, 250, 0.35);
-  color: #e2e8f0;
-}
-
-.top-pill.success {
-  background: rgba(6, 78, 59, 0.82);
-  border: 1px solid rgba(52, 211, 153, 0.45);
-  color: #d1fae5;
-}
-
-.top-pill.danger {
-  background: rgba(127, 29, 29, 0.88);
-  border: 1px solid rgba(248, 113, 113, 0.5);
-  color: #fee2e2;
-}
-
-/* 左右悬浮毛玻璃侧栏 */
-.hud-left,
-.hud-right {
-  position: absolute;
-  top: 14px;
-  bottom: 72px;
-  z-index: 6;
+/* 低眩光哑光石灰色工程侧栏（温润耐看） */
+.inspector-col {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  pointer-events: none;
+  min-height: 0;
+  background: #f5f6f8;
+  z-index: 4;
 }
 
-.hud-left {
-  left: 14px;
-  width: 274px;
+.inspector-col.left {
+  border-right: 1px solid rgba(15, 23, 42, 0.085);
 }
 
-.hud-right {
-  right: 14px;
-  width: 344px;
+.inspector-col.right {
+  border-left: 1px solid rgba(15, 23, 42, 0.085);
 }
 
-.hud-panel {
-  pointer-events: auto;
-  background: rgba(15, 23, 42, 0.74);
-  backdrop-filter: blur(14px);
-  border: 1px solid rgba(148, 163, 184, 0.18);
-  border-radius: 12px;
-  padding: 11px 12px;
-  color: #e2e8f0;
-  box-shadow: 0 10px 28px rgba(2, 6, 23, 0.42);
+.inspector-section {
+  padding: 15px 16px;
 }
 
-.panel-scroll {
+.inspector-section + .inspector-section {
+  border-top: 1px solid rgba(15, 23, 42, 0.075);
+}
+
+.scroll-area {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   scrollbar-width: thin;
-  scrollbar-color: rgba(148, 163, 184, 0.3) transparent;
+  scrollbar-color: rgba(100, 116, 139, 0.28) transparent;
 }
 
-.hud-head {
+.sec-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 9px;
+  margin-bottom: 12px;
 }
 
-.hud-title {
-  font-size: 13px;
+.sec-title {
+  font-size: 12px;
   font-weight: 600;
-  color: #f8fafc;
+  color: #525c6b;
+  letter-spacing: 0.04em;
 }
 
-.hud-link {
+.sec-link {
   padding: 0;
   height: auto;
   font-size: 12px;
@@ -1210,55 +1232,125 @@ onBeforeUnmount(() => {
   margin-inline-end: 0;
 }
 
-/* 左侧 TCP 网格 */
-.pose-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 6px;
+.obsidian-btn {
+  background: #242933 !important;
+  border-color: #242933 !important;
+  color: #f8fafc !important;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.16);
 }
 
-.pose-box {
-  background: rgba(30, 41, 59, 0.62);
-  border: 1px solid rgba(148, 163, 184, 0.14);
-  border-radius: 7px;
-  padding: 5px 6px;
-  text-align: center;
+.obsidian-btn:hover:not(:disabled) {
+  background: #11151c !important;
+  border-color: #11151c !important;
+  color: #ffffff !important;
+}
+
+.obsidian-btn:disabled {
+  background: #cbd5e1 !important;
+  border-color: #cbd5e1 !important;
+  color: #f8fafc !important;
+  box-shadow: none;
+}
+
+.flat-icon-btn {
+  color: #64748b;
+  transition: color 0.14s, background-color 0.14s;
+}
+
+.flat-icon-btn:hover:not(:disabled) {
+  color: #1c2128;
+  background: rgba(15, 23, 42, 0.065);
+}
+
+.flat-icon-btn.active {
+  color: #1c2128;
+  background: rgba(15, 23, 42, 0.09);
+}
+
+.flat-icon-btn.play:hover:not(:disabled) {
+  color: #1c2128;
+  background: rgba(15, 23, 42, 0.08);
+}
+
+.flat-icon-btn.danger:hover:not(:disabled) {
+  color: #dc2626;
+  background: rgba(220, 38, 38, 0.08);
+}
+
+/* 左侧 TCP 微凹槽数值板（低反光、易读耐看） */
+.pose-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  row-gap: 10px;
+  padding: 10px 4px;
+  border-radius: 10px;
+  background: #eceff3;
+  border: 1px solid rgba(15, 23, 42, 0.045);
+}
+
+.pose-cell {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  align-items: center;
+  gap: 2px;
+  position: relative;
+}
+
+.pose-cell:not(:nth-child(3n + 1))::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 4px;
+  bottom: 4px;
+  width: 1px;
+  background: rgba(15, 23, 42, 0.075);
 }
 
 .pose-label {
-  font-size: 10px;
-  color: #94a3b8;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: #7b8494;
 }
 
 .pose-val {
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 600;
-  color: #f8fafc;
+  color: #1e242d;
   font-variant-numeric: tabular-nums;
 }
 
 .pose-val small {
   margin-left: 1px;
-  font-size: 9px;
+  font-size: 10px;
   font-weight: 400;
-  color: #94a3b8;
+  color: #848d9c;
 }
 
-/* 左侧关节遥测 & 预览 */
+/* 左侧点动键适配窄栏 */
+.inspector-section :deep(.pad-row) {
+  grid-template-columns: repeat(3, 32px);
+  gap: 5px;
+}
+
+.inspector-section :deep(.pad-spacer),
+.inspector-section :deep(.key-btn) {
+  width: 32px;
+  height: 30px;
+}
+
+/* 左侧关节遥测 & 预览（平铺发丝行，无厚重黑框） */
 .joint-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
 }
 
 .joint-row {
-  padding: 6px 8px;
-  border: 1px solid rgba(148, 163, 184, 0.14);
-  border-radius: 8px;
-  background: rgba(30, 41, 59, 0.56);
+  padding: 8px 0;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.055);
+}
+
+.joint-row:last-child {
+  border-bottom: none;
 }
 
 .joint-main {
@@ -1272,21 +1364,19 @@ onBeforeUnmount(() => {
 .joint-name {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  color: #e2e8f0;
+  gap: 6px;
+  color: #334155;
+  font-weight: 500;
 }
 
 .joint-id {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #64748b;
+  background: #f1f5f9;
+  padding: 0 5px;
   border-radius: 4px;
-  background: rgba(59, 130, 246, 0.25);
-  color: #93c5fd;
-  font-size: 10px;
-  font-weight: 700;
 }
 
 .joint-reading {
@@ -1298,37 +1388,37 @@ onBeforeUnmount(() => {
 
 .tick-val {
   font-weight: 600;
-  color: #f8fafc;
+  color: #0f172a;
 }
 
 .deg-val {
   color: #94a3b8;
-  min-width: 42px;
+  min-width: 40px;
   text-align: right;
   font-size: 11px;
 }
 
 .joint-bar {
   height: 3px;
-  margin: 4px 0 3px;
-  border-radius: 2px;
-  background: rgba(148, 163, 184, 0.2);
+  margin: 5px 0 4px;
+  border-radius: 99px;
+  background: #f1f5f9;
   overflow: hidden;
 }
 
 .joint-bar-fill {
   display: block;
   height: 100%;
-  border-radius: 2px;
-  background: linear-gradient(90deg, #38bdf8, #3b82f6);
+  border-radius: 99px;
+  background: #334155;
   transition: width 0.08s linear;
 }
 
 .joint-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 10px;
+  gap: 10px;
+  font-size: 10.5px;
   color: #94a3b8;
   font-variant-numeric: tabular-nums;
 }
@@ -1344,26 +1434,139 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11px;
+  font-size: 11.5px;
 }
 
 .preview-value {
-  color: #cbd5e1;
+  color: #64748b;
   font-variant-numeric: tabular-nums;
 }
 
 .preview-row :deep(.ant-slider) {
-  margin: 4px 4px 8px;
+  margin: 4px 4px 10px;
 }
 
 .empty-hint {
-  padding: 18px 8px;
+  padding: 28px 8px;
   text-align: center;
   color: #94a3b8;
   font-size: 12px;
 }
 
-/* 右侧示教动作序列面板 */
+/* 中央低眩光哑光石灰色 3D 视口 */
+.viewport-col {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: #d8dde4;
+}
+
+.arm-viewport-bg {
+  position: absolute;
+  inset: 0;
+}
+
+.arm-viewport-bg::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(circle at 50% 45%, transparent 55%, rgba(15, 23, 42, 0.07) 100%);
+}
+
+.arm-viewport-bg :deep(.robot-viewer) {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border-radius: 0;
+}
+
+/* 顶部轻量状态胶囊 */
+.hud-top-banners {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 7;
+  pointer-events: auto;
+}
+
+.top-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  backdrop-filter: blur(10px);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+  white-space: nowrap;
+}
+
+.top-pill.info {
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  color: #334155;
+}
+
+.top-pill.success {
+  background: rgba(236, 253, 245, 0.94);
+  border: 1px solid #a7f3d0;
+  color: #065f46;
+}
+
+.top-pill.danger {
+  background: rgba(254, 242, 242, 0.96);
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+}
+
+/* 底部浅色悬浮工具条 */
+.hud-dock {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: rgba(245, 246, 248, 0.9);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.09);
+  white-space: nowrap;
+  max-width: calc(100% - 24px);
+}
+
+.dock-sep {
+  width: 1px;
+  height: 16px;
+  background: rgba(15, 23, 42, 0.1);
+  flex-shrink: 0;
+}
+
+.dock-check {
+  color: #475569;
+  font-size: 12px;
+  margin-inline-start: 0 !important;
+}
+
+.dock-check :deep(.ant-checkbox + span) {
+  padding-inline-start: 5px;
+  padding-inline-end: 0;
+}
+
+.freeze-label {
+  font-size: 12px;
+  color: #475569;
+}
+
+/* 右侧示教动作序列（干净克制的平铺列表） */
 .teach-panel {
   height: 100%;
   display: flex;
@@ -1375,54 +1578,56 @@ onBeforeUnmount(() => {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding-right: 2px;
+  margin: 0 -8px;
+  padding: 0 8px;
   scrollbar-width: thin;
-  scrollbar-color: rgba(148, 163, 184, 0.3) transparent;
+  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
 }
 
 .action-list {
   display: flex;
   flex-direction: column;
-  gap: 7px;
 }
 
 .action-item {
-  padding: 8px 9px;
-  border-radius: 9px;
-  background: rgba(30, 41, 59, 0.6);
-  border: 1px solid rgba(148, 163, 184, 0.16);
-  transition: border-color 0.15s, background-color 0.15s;
+  padding: 9px 8px;
+  border-radius: 8px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.05);
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.action-item:last-child {
+  border-bottom: none;
+}
+
+.action-item:hover {
+  background: #eceff3;
 }
 
 .action-item.active {
-  border-color: #3b82f6;
-  background: rgba(30, 58, 138, 0.42);
+  background: #e6ebf1;
+  box-shadow: inset 2.5px 0 0 #242933;
 }
 
 .action-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .action-index {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 6px;
-  background: rgba(59, 130, 246, 0.22);
-  color: #93c5fd;
+  font-family: var(--font-mono);
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 600;
+  color: #94a3b8;
   flex-shrink: 0;
 }
 
 .action-name {
   font-size: 13px;
-  font-weight: 600;
-  color: #f8fafc;
+  font-weight: 500;
+  color: #0f172a;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1432,55 +1637,47 @@ onBeforeUnmount(() => {
 
 .lock-pill {
   font-size: 10px;
+  font-weight: 500;
   padding: 1px 6px;
   border-radius: 4px;
-  background: rgba(245, 158, 11, 0.2);
-  color: #fcd34d;
+  background: #f1f5f9;
+  color: #64748b;
   flex-shrink: 0;
 }
 
 .action-buttons {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   flex-shrink: 0;
-}
-
-.dark-icon-btn {
-  background: rgba(15, 23, 42, 0.65);
-  border-color: rgba(148, 163, 184, 0.25);
-  color: #cbd5e1;
-}
-
-.dark-icon-btn:hover {
-  border-color: #60a5fa;
-  color: #ffffff;
 }
 
 .position-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
-  margin-top: 6px;
+  margin-top: 7px;
+  padding-left: 22px;
 }
 
 .pos-chip {
-  font-size: 10px;
-  padding: 1px 5px;
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  padding: 1px 6px;
   border-radius: 4px;
-  background: rgba(15, 23, 42, 0.55);
-  color: #94a3b8;
+  background: #f1f5f9;
+  color: #64748b;
   font-variant-numeric: tabular-nums;
 }
 
 /* 示教播放底栏 */
 .teach-playbar {
   margin-top: 10px;
-  padding-top: 9px;
-  border-top: 1px solid rgba(148, 163, 184, 0.18);
+  padding-top: 12px;
+  border-top: 1px solid rgba(15, 23, 42, 0.07);
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 9px;
   flex-shrink: 0;
 }
 
@@ -1491,14 +1688,14 @@ onBeforeUnmount(() => {
 }
 
 .play-label {
-  font-size: 11px;
-  color: #94a3b8;
+  font-size: 11.5px;
+  color: #64748b;
   flex-shrink: 0;
 }
 
 .play-unit {
-  font-size: 10px;
-  color: #64748b;
+  font-size: 10.5px;
+  color: #94a3b8;
   margin-left: -3px;
 }
 
@@ -1508,23 +1705,27 @@ onBeforeUnmount(() => {
 }
 
 .speed-pill {
-  border: 1px solid rgba(96, 165, 250, 0.35);
-  background: rgba(30, 58, 138, 0.45);
-  color: #bfdbfe;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: #f8fafc;
+  color: #334155;
   font-size: 11px;
   font-weight: 600;
-  border-radius: 5px;
+  border-radius: 6px;
   padding: 1px 6px;
   cursor: pointer;
   font-variant-numeric: tabular-nums;
 }
 
-.dark-num {
-  width: 68px;
+.speed-pill:hover {
+  background: #f1f5f9;
 }
 
-.dark-num.small {
-  width: 48px;
+.num-input {
+  width: 66px;
+}
+
+.num-input.small {
+  width: 46px;
 }
 
 .play-progress-row {
@@ -1535,16 +1736,16 @@ onBeforeUnmount(() => {
 
 .play-track {
   flex: 1;
-  height: 4px;
+  height: 3px;
   border-radius: 999px;
-  background: rgba(148, 163, 184, 0.22);
+  background: #f1f5f9;
   overflow: hidden;
 }
 
 .play-fill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #38bdf8, #3b82f6);
+  background: #1677ff;
   transition: width 0.2s ease;
 }
 
@@ -1557,83 +1758,6 @@ onBeforeUnmount(() => {
   color: #94a3b8;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-
-/* 底部居中悬浮控制条 */
-.hud-dock {
-  position: absolute;
-  left: 50%;
-  bottom: 16px;
-  transform: translateX(-50%);
-  z-index: 8;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 7px 14px;
-  border-radius: 14px;
-  background: rgba(15, 23, 42, 0.82);
-  backdrop-filter: blur(14px);
-  border: 1px solid rgba(148, 163, 184, 0.2);
-  box-shadow: 0 12px 32px rgba(2, 6, 23, 0.5);
-  white-space: nowrap;
-  max-width: calc(100vw - 28px);
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.hud-dock::-webkit-scrollbar {
-  display: none;
-}
-
-.dock-sep {
-  width: 1px;
-  height: 16px;
-  background: rgba(148, 163, 184, 0.25);
-  flex-shrink: 0;
-}
-
-.dock-check {
-  color: #e2e8f0;
-  font-size: 12px;
-  margin-inline-start: 0 !important;
-}
-
-.dock-check :deep(.ant-checkbox + span) {
-  padding-inline-start: 5px;
-  padding-inline-end: 0;
-}
-
-.dock-btn {
-  background: rgba(30, 41, 59, 0.85);
-  border-color: rgba(148, 163, 184, 0.28);
-  color: #e2e8f0;
-}
-
-.dock-btn:hover {
-  background: rgba(51, 65, 85, 0.9);
-  border-color: #60a5fa;
-  color: #ffffff;
-}
-
-.dock-views :deep(.ant-radio-button-wrapper) {
-  background: rgba(30, 41, 59, 0.8);
-  border-color: rgba(148, 163, 184, 0.25);
-  color: #cbd5e1;
-}
-
-.dock-views :deep(.ant-radio-button-wrapper-checked) {
-  background: #1677ff;
-  border-color: #1677ff;
-  color: #ffffff;
-}
-
-.freeze-label {
-  font-size: 12px;
-  color: #cbd5e1;
-}
-
-.dock-primary {
-  font-weight: 600;
 }
 
 /* 姿态校准抽屉 */
@@ -1766,13 +1890,16 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 1100px) {
-  .hud-left { width: 240px; }
-  .hud-right { width: 300px; }
+  .home-workbench {
+    grid-template-columns: 244px minmax(0, 1fr) 276px;
+  }
 }
 
-@media (max-width: 780px) {
-  .hud-left,
-  .hud-right {
+@media (max-width: 820px) {
+  .home-workbench {
+    grid-template-columns: 1fr;
+  }
+  .inspector-col {
     display: none;
   }
 }

@@ -233,6 +233,15 @@ def activate_profile(profile_id: str) -> dict[str, Any] | None:
     }
 
 
+def get_profile_secret(profile_id: str) -> dict[str, Any] | None:
+    """内部查询完整配置（含明文 api_key），仅供后端测试连通性与拉取模型使用。"""
+    if not profile_id:
+        return None
+    store = _load_store()
+    target = next((p for p in store["profiles"] if p["id"] == profile_id), None)
+    return dict(target) if target is not None else None
+
+
 def delete_profile(profile_id: str) -> dict[str, Any] | None:
     store = _load_store()
     before = len(store["profiles"])

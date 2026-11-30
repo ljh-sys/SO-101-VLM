@@ -43,7 +43,7 @@ def _prewarm_background(cancel_event: Any) -> None:
     if CAMERA_GST is not None and not cancel_event.is_set():
         try:
             dev = settings_repo.get("camera_device") or ""
-            if dev.startswith("/dev/video") and Path(dev).exists():
+            if config.CAMERA_DEVICE_RE.fullmatch(dev) and Path(dev).exists():
                 res = settings_repo.get("camera_resolution") or "640x480"
                 parts = res.lower().split("x")
                 w = int(parts[0]) if len(parts) == 2 and parts[0].isdigit() else 640

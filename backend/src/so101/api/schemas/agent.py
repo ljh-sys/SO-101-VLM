@@ -8,8 +8,7 @@ class AgentRunRequest(BaseModel):
     instruction: str = Field(..., min_length=1, max_length=600)
     max_motion_s: float = Field(45.0, ge=5.0, le=120.0)
     dry_run: bool = False
-    camera_view: str = Field("front_facing", max_length=40)
-    camera2_view: str = Field("side_right", max_length=40)
+    camera_view: str = Field("wrist_eye_in_hand", max_length=40)
 
 
 class ManualCommandRequest(BaseModel):

@@ -1,7 +1,8 @@
-"""闭环轨迹执行与堵转检测。"""
+"""闭环轨迹执行：余弦关节平滑、显式速度上限、关节限位双重裁剪与堵转检测。"""
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import Callable
 
@@ -9,16 +10,70 @@ from so101.domain.pose import MotionResult
 from so101.domain.servo import (
     CLAMP_TICKS,
     CONTROL_HZ,
+    JOINT_LIMITS_DEG,
     LEAD_TICKS,
     POSITION_CENTER,
     POSITION_MAX,
     POSITION_MIN,
+    TICKS_PER_DEG,
 )
 from so101.hardware.servo_bus import ServoBus, ServoError
-from so101.kinematics.fk import fk_ticks
+from so101.kinematics.fk import fk_ticks, joint_deg_to_tick
 from so101.kinematics.vertical import compute_vertical_wrist_tick
 
 logger = logging.getLogger(__name__)
+
+# 显式关节角速度软上限（rad/s），通过舵机硬件 Goal_Speed + Acceleration 平滑执行，杜绝软件微步顿挫
+DEFAULT_MAX_JOINT_SPEED_RAD_S = 1.60
+DEFAULT_SERVO_ACCEL = 40  # 4000 ticks/s²，STS3215 内部 1kHz 平滑加减速，兼顾顺滑与响应速度
+WAYPOINT_BLEND_TICKS = 95  # 连续路径中间路点融合半径（约 8.3°），到区即切下一点不停顿
+TRIM_MAX_TICKS = 85  # 重力静差补偿上限（仅用于承重俯仰轴 J2/J3/J4）
+TICKS_PER_RAD = TICKS_PER_DEG * (180.0 / math.pi)
+
+
+def _apply_smooth_hardware_profile(
+    bus: ServoBus,
+    start_ticks: dict[int, int],
+    waypoints_ticks: list[dict[int, int]],
+    max_speed_rad_s: float,
+) -> None:
+    """将显式角速度上限与平滑加速度写入舵机硬件寄存器，并按各轴总路程比例分配同步速度。"""
+    eff_rad = max(0.45, min(2.8, float(max_speed_rad_s)))
+    peak_ticks_s = max(320, min(2200, int(round(eff_rad * TICKS_PER_RAD))))
+    # 累加相邻路点总行程（防止多路点中段折返导致起终净差极小、单轴被错误限成蜗牛速）
+    deltas = {sid: 0 for sid in range(1, 6)}
+    prev = start_ticks
+    for wp in waypoints_ticks:
+        for sid in range(1, 6):
+            deltas[sid] += abs(int(wp[sid]) - int(prev[sid]))
+        prev = wp
+    max_span = max(deltas.values(), default=0)
+    speeds: dict[int, int] = {}
+    for sid in range(1, 6):
+        if max_span > 20 and deltas[sid] > 0:
+            # 同步比例速度，并保留 240 ticks/s 下限防止承重轴低速克服不了静摩擦/重力
+            speeds[sid] = max(240, int(round(peak_ticks_s * (deltas[sid] / float(max_span)))))
+        else:
+            speeds[sid] = peak_ticks_s
+    try:
+        if hasattr(bus, "sync_set_acceleration"):
+            bus.sync_set_acceleration([1, 2, 3, 4, 5], DEFAULT_SERVO_ACCEL)
+        if hasattr(bus, "sync_set_goal_speeds"):
+            bus.sync_set_goal_speeds(speeds)
+    except ServoError:
+        pass
+
+
+def clamp_joint_tick_to_limits(sid: int, tick: int) -> int:
+    """将 1..5 号关节刻度双重裁剪到物理限位与 URDF 关节限位内（兼容正反标定符号）。"""
+    t = max(POSITION_MIN, min(POSITION_MAX, int(tick)))
+    if 1 <= sid <= 5:
+        lo_deg, hi_deg = JOINT_LIMITS_DEG[sid - 1]
+        t_a = joint_deg_to_tick(sid, lo_deg)
+        t_b = joint_deg_to_tick(sid, hi_deg)
+        j_lo, j_hi = (t_a, t_b) if t_a <= t_b else (t_b, t_a)
+        t = max(j_lo, min(j_hi, t))
+    return t
 
 
 def read_arm_state(
@@ -45,43 +100,71 @@ def read_arm_ticks(bus: ServoBus, fallback: dict[int, int]) -> dict[int, int]:
     return positions
 
 
-def execute_safe_trajectory(
+def execute_cartesian_path(
     bus: ServoBus,
     start_ticks: dict[int, int],
-    target_ticks: dict[int, int],
+    waypoints_ticks: list[dict[int, int]],
     timeout_s: float = 10.0,
     keep_vertical: bool = False,
     abort_fn: Callable[[], bool] | None = None,
+    settle_after_s: float = 0.22,
+    max_speed_rad_s: float = DEFAULT_MAX_JOINT_SPEED_RAD_S,
 ) -> MotionResult:
-    """闭环限幅运动，带静差补偿与堵转检测。"""
+    """连续平滑轨迹执行器：利用舵机硬件 1kHz 加减速 + 多轴同步速度 + 中间路点无停顿融合，彻底消除步进顿挫。"""
+    if not waypoints_ticks:
+        pose = fk_ticks(start_ticks)
+        return MotionResult(
+            achieved_ticks=dict(start_ticks),
+            achieved_pose=pose,
+            elapsed_s=0.0,
+            blocked=False,
+            aborted=False,
+        )
+
     t0 = time.monotonic()
-    cur = {sid: int(start_ticks.get(sid, POSITION_CENTER)) for sid in range(1, 7)}
-    tgt = {sid: int(target_ticks.get(sid, cur[sid])) for sid in range(1, 7)}
-    if keep_vertical:
-        tgt[4] = compute_vertical_wrist_tick(tgt[2], tgt[3])
-        tgt[5] = 2048
+    start_ref = {sid: int(start_ticks.get(sid, POSITION_CENTER)) for sid in range(1, 7)}
+    norm_wps: list[dict[int, int]] = []
+    prev_wp = start_ref
+    for raw_wp in waypoints_ticks:
+        wp = {
+            sid: clamp_joint_tick_to_limits(sid, int(raw_wp.get(sid, prev_wp[sid])))
+            for sid in range(1, 7)
+        }
+        if keep_vertical:
+            wp[4] = clamp_joint_tick_to_limits(4, compute_vertical_wrist_tick(wp[2], wp[3]))
+            wp[5] = clamp_joint_tick_to_limits(5, 2048)
+        norm_wps.append(wp)
+        prev_wp = wp
+
+    final_tgt = norm_wps[-1]
+    wp_idx = 0
+    tgt = norm_wps[wp_idx]
 
     try:
         bus.sync_set_torque([1, 2, 3, 4, 5, 6], True)
     except ServoError:
         pass
 
-    arm_only = tgt[6] == cur[6]
+    # 用全部路点累计行程配置硬件平滑加速度与各轴同步速度，由舵机 1kHz MCU 丝滑执行
+    _apply_smooth_hardware_profile(bus, start_ref, norm_wps, max_speed_rad_s)
+
+    arm_only = all(wp[6] == start_ref[6] for wp in norm_wps)
     poll_sids = (1, 2, 3, 4, 5) if arm_only else (1, 2, 3, 4, 5, 6)
 
     history: list[tuple[float, dict[int, int]]] = []
     trim = {sid: 0 for sid in range(1, 7)}
-    trim_anchor_pos = dict(cur)
+    trim_anchor_pos = dict(start_ref)
     trim_anchor_bias = {sid: 0 for sid in range(1, 7)}
     trim_stuck_since: dict[int, float | None] = {sid: None for sid in range(1, 7)}
+    stopped_streak = {sid: 0 for sid in range(1, 7)}
+    last_cmd_sent: dict[int, int] | None = None
     blocked = False
     aborted = False
     period = 1.0 / CONTROL_HZ
     settle_window_s = 0.30
 
-    present = dict(cur)
+    present = dict(start_ref)
     loads = {sid: 0 for sid in range(1, 7)}
-    prev_t = t0
     while True:
         if abort_fn is not None and abort_fn():
             aborted = True
@@ -94,123 +177,139 @@ def execute_safe_trajectory(
             break
 
         step_start = time.monotonic()
-        dt = max(0.02, min(0.25, step_start - prev_t))
-        prev_t = step_start
-
         prev_present = dict(present)
         present, loads = read_arm_state(bus, present, poll_sids)
         history.append((step_start, dict(present)))
 
-        max_advance = max(CLAMP_TICKS, int(1800.0 * dt))
+        # 中间路点融合：进入融合半径即无缝切到下一路点，绝不在中途刹停顿挫
+        while wp_idx < len(norm_wps) - 1:
+            wp_gap = max(abs(tgt[sid] - present[sid]) for sid in range(1, 6))
+            if wp_gap <= WAYPOINT_BLEND_TICKS:
+                wp_idx += 1
+                tgt = norm_wps[wp_idx]
+            else:
+                break
+
+        at_final_wp = wp_idx == len(norm_wps) - 1
         cmd_step: dict[int, int] = {}
         hard_blocked = False
         for sid in range(1, 7):
-            diff = tgt[sid] - cur[sid]
-            if abs(diff) <= 120:
-                nxt = tgt[sid]
-            else:
-                step_lim = min(max_advance, max(24, int(abs(diff) * 0.55)))
-                if diff > step_lim:
-                    nxt = cur[sid] + step_lim
-                elif diff < -step_lim:
-                    nxt = cur[sid] - step_lim
-                else:
-                    nxt = tgt[sid]
-            nxt = max(present[sid] - LEAD_TICKS, min(present[sid] + LEAD_TICKS, nxt))
-            nxt = max(POSITION_MIN, min(POSITION_MAX, int(nxt)))
-            cur[sid] = nxt
+            # 直接下发当前路点目标（仅受安全牵引绳 present ± LEAD_TICKS 和关节限位约束），
+            # 让舵机内部 1kHz 硬件加减速平滑连续运行
+            nxt = max(present[sid] - LEAD_TICKS, min(present[sid] + LEAD_TICKS, tgt[sid]))
+            nxt = clamp_joint_tick_to_limits(sid, nxt)
 
-            # 起步后补偿重力静差
-            if sid <= 5 and abs(tgt[sid] - cur[sid]) <= 4 and step_start - t0 >= 0.16:
+            step_moved = abs(present[sid] - prev_present[sid])
+            if step_moved <= 2:
+                stopped_streak[sid] += 1
+            else:
+                stopped_streak[sid] = 0
+
+            # 仅在到达最终路点且该轴已真正停稳（连续 >=3 拍位移 <=2）后，才对承重俯仰轴 J2/J3/J4 做重力静差补偿或堵转判定
+            # 绝不在正常滑行阶段积分，且绝不对无重力下垂的水平旋转轴 J1/J5 积分（避免末端晃动/扭动）
+            if at_final_wp and sid <= 5 and abs(tgt[sid] - nxt) <= 4 and step_start - t0 >= 0.30:
                 err = tgt[sid] - present[sid]
-                step_moved = abs(present[sid] - prev_present[sid])
-                stall_bias_limit = 38 if loads[sid] >= 550 else 55
-                if loads[sid] >= 620 and abs(err) > 25:
+                if loads[sid] >= 620 and abs(err) > 25 and stopped_streak[sid] >= 2:
                     hard_blocked = True
-                elif abs(err) > 7 and step_moved <= 7:
-                    if abs(present[sid] - trim_anchor_pos[sid]) >= 4:
-                        trim_anchor_pos[sid] = present[sid]
-                        trim_anchor_bias[sid] = trim[sid]
+                elif sid in (2, 3, 4) and stopped_streak[sid] >= 3 and abs(err) > 8:
+                    # 抗积分饱和/防反向过冲：一旦误差与已有补偿异号，立即回收补偿不再摇摆
+                    if trim[sid] != 0 and (err * trim[sid]) < 0:
+                        trim[sid] = int(trim[sid] * 0.5)
                         trim_stuck_since[sid] = None
                     else:
-                        if trim_stuck_since[sid] is None:
-                            trim_stuck_since[sid] = step_start
-                        stuck_s = step_start - (trim_stuck_since[sid] or step_start)
-                        if (
-                            abs(trim[sid] - trim_anchor_bias[sid]) >= stall_bias_limit
-                            and stuck_s >= 0.75
-                            and abs(err) > 25
-                        ):
-                            trim[sid] = trim_anchor_bias[sid]
-                            hard_blocked = True
-                            biased = max(POSITION_MIN, min(POSITION_MAX, cur[sid] + trim[sid]))
-                            biased = max(present[sid] - LEAD_TICKS, min(present[sid] + LEAD_TICKS, biased))
-                            cmd_step[sid] = biased
-                            continue
+                        if abs(present[sid] - trim_anchor_pos[sid]) >= 4:
+                            trim_anchor_pos[sid] = present[sid]
+                            trim_anchor_bias[sid] = trim[sid]
+                            trim_stuck_since[sid] = None
+                        else:
+                            if trim_stuck_since[sid] is None:
+                                trim_stuck_since[sid] = step_start
+                            stuck_s = step_start - (trim_stuck_since[sid] or step_start)
+                            stall_bias_limit = 36 if loads[sid] >= 550 else 55
+                            if (
+                                abs(trim[sid] - trim_anchor_bias[sid]) >= stall_bias_limit
+                                and stuck_s >= 0.85
+                                and abs(err) > 30
+                            ):
+                                trim[sid] = trim_anchor_bias[sid]
+                                hard_blocked = True
+                                biased = clamp_joint_tick_to_limits(sid, nxt + trim[sid])
+                                biased = max(present[sid] - LEAD_TICKS, min(present[sid] + LEAD_TICKS, biased))
+                                cmd_step[sid] = clamp_joint_tick_to_limits(sid, biased)
+                                continue
 
-                    bias_step = int(round(err * 0.42))
-                    if bias_step == 0:
-                        bias_step = 1 if err > 0 else -1
-                    bias_step = max(-10, min(10, bias_step))
-                    trim[sid] = max(-100, min(100, trim[sid] + bias_step))
+                        # 稳步补偿重力下垂（每拍最多 6 ticks，上限 ±85 ticks），兼顾远端抬臂精度与无过冲
+                        bias_step = int(round(err * 0.24))
+                        if bias_step == 0:
+                            bias_step = 1 if err > 0 else -1
+                        bias_step = max(-6, min(6, bias_step))
+                        trim[sid] = max(-TRIM_MAX_TICKS, min(TRIM_MAX_TICKS, trim[sid] + bias_step))
                 else:
                     trim_stuck_since[sid] = None
 
-            biased = max(POSITION_MIN, min(POSITION_MAX, cur[sid] + trim[sid]))
+            biased = clamp_joint_tick_to_limits(sid, nxt + (trim[sid] if at_final_wp else 0))
             biased = max(present[sid] - LEAD_TICKS, min(present[sid] + LEAD_TICKS, biased))
-            cmd_step[sid] = biased
+            cmd_step[sid] = clamp_joint_tick_to_limits(sid, biased)
 
         if keep_vertical:
-            v_t4 = compute_vertical_wrist_tick(cur[2], cur[3])
-            cmd_step[4] = max(POSITION_MIN, min(POSITION_MAX, v_t4 + trim[4]))
-            cmd_step[5] = 2048
+            v_t4 = compute_vertical_wrist_tick(cmd_step[2], cmd_step[3])
+            cmd_step[4] = clamp_joint_tick_to_limits(4, v_t4 + (trim[4] if at_final_wp else 0))
+            cmd_step[5] = clamp_joint_tick_to_limits(5, 2048)
 
-        try:
-            bus.sync_set_goals(cmd_step)
-        except ServoError as exc:
-            logger.warning("sync_set_goals failed during trajectory: %s", exc)
-            blocked = True
-            break
+        # 目标未变化时不重复刷写 Goal_Position，避免反复打断 STS3215 内部 S 曲线减速规划器
+        if cmd_step != last_cmd_sent:
+            try:
+                bus.sync_set_goals(cmd_step)
+                last_cmd_sent = dict(cmd_step)
+            except ServoError as exc:
+                logger.warning("sync_set_goals failed during trajectory: %s", exc)
+                blocked = True
+                break
 
         if hard_blocked:
             blocked = True
             break
 
-        arm_gaps = [abs(tgt[sid] - present[sid]) for sid in range(1, 6)]
-        arm_delta = max(abs(present[sid] - prev_present[sid]) for sid in range(1, 6))
-        grip_gap = 0 if arm_only else abs(tgt[6] - present[6])
-        cmd_at_target = all(abs(tgt[sid] - cur[sid]) <= 4 for sid in range(1, 7))
+        if at_final_wp:
+            arm_gaps = [abs(tgt[sid] - present[sid]) for sid in range(1, 6)]
+            arm_delta = max(abs(present[sid] - prev_present[sid]) for sid in range(1, 6))
+            grip_gap = 0 if arm_only else abs(tgt[6] - present[6])
+            cmd_at_target = all(abs(tgt[sid] - present[sid]) <= LEAD_TICKS for sid in range(1, 7))
 
-        if (
-            cmd_at_target
-            and step_start - t0 >= 0.22
-            and max(arm_gaps) <= 9
-            and arm_delta <= 4
-            and (arm_only or grip_gap <= 25 or abs(present[6] - prev_present[6]) <= 2)
-        ):
-            break
+            if (
+                cmd_at_target
+                and step_start - t0 >= 0.22
+                and max(arm_gaps) <= 9
+                and arm_delta <= 4
+                and (arm_only or grip_gap <= 25 or abs(present[6] - prev_present[6]) <= 2)
+            ):
+                break
 
-        # 残差很小时提前结束，避免空转到超时
-        settled = False
-        if step_start - t0 >= 0.50:
-            past_ref = next(
-                (p for ts, p in reversed(history) if step_start - ts >= settle_window_s),
-                None,
+            settled = False
+            if step_start - t0 >= 0.50:
+                past_ref = next(
+                    (p for ts, p in reversed(history) if step_start - ts >= settle_window_s),
+                    None,
+                )
+                if past_ref is not None:
+                    settled = all(abs(present[sid] - past_ref[sid]) <= 2 for sid in range(1, 6))
+
+            trim_saturated = all(
+                abs(tgt[sid] - present[sid]) <= 14
+                or (sid in (1, 5) and stopped_streak[sid] >= 4 and abs(tgt[sid] - present[sid]) <= 32)
+                or abs(trim[sid]) >= (TRIM_MAX_TICKS - 5)
+                or loads[sid] >= 620
+                for sid in range(1, 6)
             )
-            if past_ref is not None:
-                settled = all(abs(present[sid] - past_ref[sid]) <= 2 for sid in range(1, 6))
-
-        trim_saturated = all(
-            abs(tgt[sid] - present[sid]) <= 14 or abs(trim[sid]) >= 95 or loads[sid] >= 620
-            for sid in range(1, 6)
-        )
-        if settled and cmd_at_target and (max(arm_gaps) <= 22 or trim_saturated):
-            if max(arm_gaps) > 35:
-                blocked = True
-            break
+            if settled and cmd_at_target and (max(arm_gaps) <= 16 or trim_saturated):
+                if max(arm_gaps) > 55:
+                    blocked = True
+                break
 
         if step_start - t0 >= timeout_s:
-            if max(arm_gaps) > 35 or grip_gap > 55:
+            arm_gaps = [abs(final_tgt[sid] - present[sid]) for sid in range(1, 6)]
+            grip_gap = 0 if arm_only else abs(final_tgt[6] - present[6])
+            if not at_final_wp or max(arm_gaps) > 55 or grip_gap > 65:
                 blocked = True
             break
 
@@ -218,14 +317,58 @@ def execute_safe_trajectory(
         if period > elapsed_tick:
             time.sleep(period - elapsed_tick)
 
-    time.sleep(0.05)
-    final_ticks = read_arm_ticks(bus, present)
+    # 到位静置缓冲（Settling Time）：消除 3D 打印臂残余晃动，连续 2 帧近零或达到缓冲上限后返回
+    if not aborted and settle_after_s > 0.0:
+        settle_deadline = time.monotonic() + min(0.35, float(settle_after_s))
+        stable_frames = 0
+        prev_snap = dict(present)
+        while time.monotonic() < settle_deadline:
+            if abort_fn is not None and abort_fn():
+                aborted = True
+                break
+            time.sleep(0.05)
+            snap = read_arm_ticks(bus, prev_snap)
+            if max(abs(snap[sid] - prev_snap[sid]) for sid in range(1, 6)) <= 2:
+                stable_frames += 1
+                if stable_frames >= 2 and (settle_deadline - time.monotonic()) <= 0.12:
+                    prev_snap = snap
+                    break
+            else:
+                stable_frames = 0
+            prev_snap = snap
+        final_ticks = prev_snap
+    else:
+        time.sleep(0.05)
+        final_ticks = read_arm_ticks(bus, present)
     return MotionResult(
         achieved_ticks=final_ticks,
         achieved_pose=fk_ticks(final_ticks),
         elapsed_s=round(time.monotonic() - t0, 2),
         blocked=blocked,
         aborted=aborted,
+    )
+
+
+def execute_safe_trajectory(
+    bus: ServoBus,
+    start_ticks: dict[int, int],
+    target_ticks: dict[int, int],
+    timeout_s: float = 10.0,
+    keep_vertical: bool = False,
+    abort_fn: Callable[[], bool] | None = None,
+    settle_after_s: float = 0.22,
+    max_speed_rad_s: float = DEFAULT_MAX_JOINT_SPEED_RAD_S,
+) -> MotionResult:
+    """单目标平滑轨迹（基于舵机硬件加减速 + 多轴同步速度 + 关节限位双重裁剪）。"""
+    return execute_cartesian_path(
+        bus,
+        start_ticks,
+        [target_ticks],
+        timeout_s=timeout_s,
+        keep_vertical=keep_vertical,
+        abort_fn=abort_fn,
+        settle_after_s=settle_after_s,
+        max_speed_rad_s=max_speed_rad_s,
     )
 
 

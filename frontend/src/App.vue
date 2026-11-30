@@ -19,11 +19,11 @@ const messageConfig = { duration: 1 }
 const theme = {
   token: {
     colorPrimary: '#1677ff',
-    colorBgLayout: '#f5f7fa',
-    colorText: '#1f2329',
-    colorTextSecondary: '#646a73',
+    colorBgLayout: '#f4f6fa',
+    colorText: '#141923',
+    colorTextSecondary: '#5b6472',
     borderRadius: 10,
-    fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
+    fontFamily: '"HarmonyOS Sans SC", "MiSans", "PingFang SC", "Segoe UI Variable Text", "Segoe UI", "Noto Sans CJK SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif',
   },
 }
 </script>

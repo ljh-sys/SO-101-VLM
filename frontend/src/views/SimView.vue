@@ -86,52 +86,58 @@
         <div class="surface-card">
           <header class="card-header">
             <span class="card-title">任务控制</span>
-            <RouterLink to="/agent" class="jump-link">前往智能体闭环 →</RouterLink>
+            <a-tooltip title="前往智能体闭环">
+              <RouterLink to="/agent" class="jump-icon-link">
+                <RightOutlined />
+              </RouterLink>
+            </a-tooltip>
           </header>
 
           <div class="control-body">
-            <div class="primary-actions">
+            <div class="sim-action-bar">
               <a-button
                 v-if="!sim.running_demo"
                 type="primary"
-                size="middle"
-                block
                 class="hero-btn"
                 :loading="busyAction === 'start'"
                 @click="startDemo(false)"
               >
-                运行抓球入杯
+                <template #icon><CaretRightOutlined /></template>
+                运行抓球
               </a-button>
               <a-button
                 v-else
                 danger
-                size="middle"
-                block
+                type="primary"
                 class="hero-btn"
                 :loading="busyAction === 'stop'"
                 @click="stopDemo"
               >
-                停止当前演示
+                <template #icon><PauseOutlined /></template>
+                停止
               </a-button>
-            </div>
 
-            <div class="secondary-actions">
-              <a-button block :loading="busyAction === 'random'" @click="startDemo(true)">
-                随机球位重抓
-              </a-button>
-              <a-button block :loading="busyAction === 'reset'" @click="resetScene">
-                重置场景
-              </a-button>
+              <a-tooltip title="随机球位重抓">
+                <a-button shape="circle" :loading="busyAction === 'random'" @click="startDemo(true)">
+                  <template #icon><SwapOutlined /></template>
+                </a-button>
+              </a-tooltip>
+
+              <a-tooltip title="重置场景">
+                <a-button shape="circle" :loading="busyAction === 'reset'" @click="resetScene">
+                  <template #icon><ReloadOutlined /></template>
+                </a-button>
+              </a-tooltip>
             </div>
 
             <div class="setting-list">
               <div class="setting-row">
-                <span class="setting-label">自动循环演示</span>
+                <span class="setting-label">自动循环</span>
                 <a-switch v-model:checked="loopDemo" size="small" />
               </div>
 
               <div class="setting-row">
-                <span class="setting-label">第 5 轴 (wrist_roll)</span>
+                <span class="setting-label">腕部旋转</span>
                 <a-radio-group v-model:value="wristRollDeg" size="small" @change="onWristRollChange">
                   <a-radio-button :value="-90">-90°</a-radio-button>
                   <a-radio-button :value="0">0°</a-radio-button>
@@ -144,27 +150,27 @@
 
         <div class="surface-card">
           <header class="card-header">
-            <span class="card-title">末端状态 (TCP)</span>
+            <span class="card-title">末端状态</span>
             <span class="grip-pill" :class="{ holding: sim.holding }">
-              {{ sim.holding ? '已夹持' : `开度 ${sim.pose.gripper_pct}%` }}
+              {{ sim.holding ? '持物' : `开度 ${sim.pose.gripper_pct}%` }}
             </span>
           </header>
 
           <div class="coord-grid">
             <div class="coord-tile">
-              <span class="coord-label">X 前方</span>
+              <span class="coord-label">X</span>
               <span class="coord-val mono">{{ sim.pose.x_mm }}<small>mm</small></span>
             </div>
             <div class="coord-tile">
-              <span class="coord-label">Y +左/-右</span>
+              <span class="coord-label">Y</span>
               <span class="coord-val mono">{{ sim.pose.y_mm }}<small>mm</small></span>
             </div>
             <div class="coord-tile">
-              <span class="coord-label">Z 高度</span>
+              <span class="coord-label">Z</span>
               <span class="coord-val mono">{{ sim.pose.z_mm }}<small>mm</small></span>
             </div>
             <div class="coord-tile">
-              <span class="coord-label">Pitch 俯仰</span>
+              <span class="coord-label">Pitch</span>
               <span class="coord-val mono">{{ sim.pose.pitch_deg }}<small>°</small></span>
             </div>
           </div>
@@ -221,7 +227,15 @@ import {
   RadioGroup as ARadioGroup,
   Slider as ASlider,
   Switch as ASwitch,
+  Tooltip as ATooltip,
 } from 'ant-design-vue'
+import {
+  CaretRightOutlined,
+  PauseOutlined,
+  ReloadOutlined,
+  RightOutlined,
+  SwapOutlined,
+} from '@ant-design/icons-vue'
 import AppHeader from '../components/AppHeader.vue'
 import { api, errorMessage } from '../api'
 import type { SimStatusResponse } from '../types'
@@ -566,24 +580,33 @@ onBeforeUnmount(() => {
 .telemetry-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
   margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
 }
 
 .metric-tile {
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--surface-muted);
-  border: 1px solid var(--border);
+  padding: 4px 10px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  transition: border-color 0.2s, background-color 0.2s;
+  gap: 3px;
+  position: relative;
+  border-radius: 8px;
+  transition: background-color 0.2s;
+}
+
+.metric-tile + .metric-tile::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 1px;
+  background: rgba(15, 23, 42, 0.06);
 }
 
 .metric-tile.highlight {
   background: #ecfdf5;
-  border-color: #a7f3d0;
 }
 
 .metric-label {
@@ -625,15 +648,31 @@ onBeforeUnmount(() => {
   color: var(--text);
 }
 
-.jump-link {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--primary);
-  text-decoration: none;
+.jump-icon-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  color: #64748b;
+  transition: background-color 0.15s, color 0.15s;
 }
 
-.jump-link:hover {
-  text-decoration: underline;
+.jump-icon-link:hover {
+  color: #1677ff;
+  background: rgba(22, 119, 255, 0.08);
+}
+
+.sim-action-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sim-action-bar .hero-btn {
+  flex: 1;
+  border-radius: 999px;
 }
 
 .control-body {
@@ -643,19 +682,8 @@ onBeforeUnmount(() => {
 }
 
 .hero-btn {
-  height: 38px;
+  height: 36px;
   font-weight: 600;
-  border-radius: 9px;
-}
-
-.secondary-actions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.secondary-actions :deep(.ant-btn) {
-  border-radius: 8px;
 }
 
 .setting-list {
@@ -692,18 +720,28 @@ onBeforeUnmount(() => {
 
 .coord-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding-top: 8px;
+  border-top: 1px solid rgba(15, 23, 42, 0.055);
 }
 
 .coord-tile {
-  background: var(--surface-muted);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 9px 11px;
+  padding: 4px 2px;
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 2px;
+  position: relative;
+}
+
+.coord-tile + .coord-tile::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 4px;
+  bottom: 4px;
+  width: 1px;
+  background: rgba(15, 23, 42, 0.06);
 }
 
 .coord-label {
@@ -712,17 +750,17 @@ onBeforeUnmount(() => {
 }
 
 .coord-val {
-  font-size: 17px;
-  font-weight: 700;
+  font-size: 14.5px;
+  font-weight: 600;
   color: var(--text);
   line-height: 1.25;
 }
 
 .coord-val small {
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--text-secondary);
-  margin-left: 2px;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--text-tertiary);
+  margin-left: 1px;
 }
 
 .gripper-bar-wrap {

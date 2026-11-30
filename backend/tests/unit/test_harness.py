@@ -115,8 +115,10 @@ class TestVerifierAndPrompt(unittest.TestCase):
             camera_view="wrist_eye_in_hand",
             cruise_z_mm=90.2,
             grasp_z_mm=15.2,
+            handeye_calibrated=True,
+            surface_z_mm=-5.1,
         )
-        self.assertIn("15.2 mm", prompt)
+        self.assertIn("-5.1 mm", prompt)
         self.assertIn("90.2 mm", prompt)
         self.assertIn("scan_tabletop", prompt)
 
@@ -179,15 +181,24 @@ class TestClosedLoopDryRunHarness(unittest.TestCase):
                 "tool_args": {"why": "扫描桌面"},
                 "thought": "扫描桌面",
             },
-            # Step 2: invalid out-of-reach move_to (must be blocked by guardrail without crashing)
+            # Step 2 (含原地静默重试 1 次): 两次均返回越界 move_to，重试后由 dispatch 护栏拦截并记 guardrail_blocks=1
             {
                 "latency_ms": 100,
-                "assistant_message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "move_to", "arguments": '{"x_mm":999,"y_mm":0,"z_mm":50,"why":"越界测试"}'}}]},
-                "tool_call_id": "c2",
+                "assistant_message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c2a", "type": "function", "function": {"name": "move_to", "arguments": '{"x_mm":999,"y_mm":0,"z_mm":50,"why":"越界测试"}'}}]},
+                "tool_call_id": "c2a",
                 "has_native_tool_call": True,
                 "tool_name": "move_to",
                 "tool_args": {"x_mm": 999, "y_mm": 0, "z_mm": 50, "why": "越界测试"},
                 "thought": "越界测试",
+            },
+            {
+                "latency_ms": 100,
+                "assistant_message": {"role": "assistant", "content": "", "tool_calls": [{"id": "c2b", "type": "function", "function": {"name": "move_to", "arguments": '{"x_mm":999,"y_mm":0,"z_mm":50,"why":"越界重试"}'}}]},
+                "tool_call_id": "c2b",
+                "has_native_tool_call": True,
+                "tool_name": "move_to",
+                "tool_args": {"x_mm": 999, "y_mm": 0, "z_mm": 50, "why": "越界重试"},
+                "thought": "越界重试",
             },
             # Step 3: valid pick_and_place_xy
             {
@@ -230,11 +241,10 @@ class TestClosedLoopDryRunHarness(unittest.TestCase):
             state.data.update({"status": "running", "steps": [], "step_count": 0, "motion_s": 0.0, "summary": "", "error": None})
 
         with (
-            patch("so101.agent.worker.call_llm_step", side_effect=lambda *a, **k: next(call_iter)),
-            patch("so101.agent.worker.agent_repo.add_step"),
-            patch("so101.agent.worker.agent_repo.finish_session"),
-            patch("so101.agent.worker.capture_fresh_frame", return_value=b"\xff\xd8\xff\xd9"),
-            patch("so101.agent.worker.detect_tabletop_objects", return_value={"ball": {"found": True, "x_mm": 240.0, "y_mm": -30.0}, "cup": {"found": True, "x_mm": 235.0, "y_mm": 95.0}, "surface_z_mm": -4.75}),
+            patch("so101.agent.loop.call_llm_step", side_effect=lambda *a, **k: next(call_iter)),
+            patch("so101.agent.loop.agent_repo.add_step"),
+            patch("so101.agent.loop.agent_repo.finish_session"),
+            patch("so101.agent.observe.capture_fresh_frame", return_value=b"\xff\xd8\xff\xd9"),
         ):
             run_closed_loop(
                 "test_sess_1",

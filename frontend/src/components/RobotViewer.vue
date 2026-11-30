@@ -166,23 +166,32 @@ function initScene() {
   renderer.outputColorSpace = THREE.SRGBColorSpace
 
   scene = new THREE.Scene()
-  scene.background = new THREE.Color(0x0d1117)
+  scene.background = new THREE.Color(0xd8dde4)
 
   camera = new THREE.PerspectiveCamera(42, w / h, 0.001, 10)
 
-  // 灯光
-  scene.add(new THREE.AmbientLight(0xffffff, 0.55))
-  const sun = new THREE.DirectionalLight(0xffffff, 1.4)
+  // 低眩光柔和工业棚拍布光（暖主光 + 冷轮廓补光）
+  scene.add(new THREE.AmbientLight(0xf8fafc, 0.72))
+  const sun = new THREE.DirectionalLight(0xfffaf0, 1.08)
   sun.position.set(0.6, 1.5, 0.9)
   sun.castShadow = true
   sun.shadow.mapSize.set(1024, 1024)
   scene.add(sun)
-  const fill = new THREE.DirectionalLight(0x93c5fd, 0.5)
+  const fill = new THREE.DirectionalLight(0xcbd5e1, 0.42)
   fill.position.set(-1, 0.5, -0.5)
   scene.add(fill)
 
-  // 地面网格与坐标轴
-  grid = new THREE.GridHelper(0.9, 18, 0x1e3a5f, 0x162032)
+  // 哑光深灰地面（承接机械臂柔和投影）+ 工程网格与坐标轴
+  const floor = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.9, 0.9),
+    new THREE.MeshStandardMaterial({ color: 0xc2c9d4, roughness: 0.92, metalness: 0.04 })
+  )
+  floor.rotation.x = -Math.PI / 2
+  floor.position.y = -0.001
+  floor.receiveShadow = true
+  scene.add(floor)
+
+  grid = new THREE.GridHelper(0.9, 18, 0x8a95a6, 0xa8b2c0)
   grid.visible = props.showGrid
   scene.add(grid)
   axes = new THREE.AxesHelper(0.07)

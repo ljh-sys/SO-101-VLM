@@ -1,4 +1,4 @@
-from so101.servo_bus import HEADER, build_frame
+from so101.hardware.servo_bus import HEADER, build_frame
 
 
 def test_build_frame_uses_sync_write_layout() -> None:

@@ -7,10 +7,14 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 
-from so101.domain.handeye import eval_table_z, pixel_to_robot_xy
+from so101.domain.handeye import eval_table_z, evaluate_reprojection, pixel_to_robot_xy
 from so101.repositories import settings_repo
 
 CALIB_SETTING_KEY = "handeye_calibration_json"
+HANDEYE_MAX_ERR_MM = 12.0
+HANDEYE_MEAN_ERR_MM = 8.0
+VLM_DEFAULT_MAX_SHORT_SIDE = 640
+VLM_DEFAULT_JPEG_QUALITY = 80
 
 
 def load_handeye_calibration() -> dict[str, Any] | None:
@@ -25,6 +29,103 @@ def load_handeye_calibration() -> dict[str, Any] | None:
     if not isinstance(data, dict) or not data.get("calibrated") or not data.get("homography"):
         return None
     return data
+
+
+def check_handeye_reprojection(
+    calib: dict[str, Any] | None,
+    *,
+    max_err_mm: float = HANDEYE_MAX_ERR_MM,
+    mean_err_mm: float = HANDEYE_MEAN_ERR_MM,
+) -> dict[str, Any]:
+    """手眼标定回投自检：用已知标定点计算单应矩阵回投误差，超阈值时触发降级告警。"""
+    if not isinstance(calib, dict) or not calib.get("homography"):
+        return {
+            "ok": False,
+            "checked": False,
+            "mean_error_mm": None,
+            "max_error_mm": None,
+            "warning": "未找到有效手眼标定矩阵",
+        }
+    points = calib.get("points")
+    if not isinstance(points, dict) or len(points) < 4:
+        return {
+            "ok": True,
+            "checked": False,
+            "mean_error_mm": None,
+            "max_error_mm": None,
+            "warning": "",
+        }
+    uvs: list[list[float]] = []
+    xys: list[list[float]] = []
+    for p in points.values():
+        if isinstance(p, dict) and all(k in p for k in ("u", "v", "x_mm", "y_mm")):
+            uvs.append([float(p["u"]), float(p["v"])])
+            xys.append([float(p["x_mm"]), float(p["y_mm"])])
+    if len(uvs) < 4:
+        return {
+            "ok": True,
+            "checked": False,
+            "mean_error_mm": None,
+            "max_error_mm": None,
+            "warning": "",
+        }
+    try:
+        metrics = evaluate_reprojection(calib["homography"], uvs, xys)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "checked": True,
+            "mean_error_mm": None,
+            "max_error_mm": None,
+            "warning": f"手眼标定矩阵回投自检失败（{exc}），已自动降级为 move_relative，请重新标定",
+        }
+    mean_e = float(metrics["mean_error_mm"])
+    max_e = float(metrics["max_error_mm"])
+    ok = mean_e <= mean_err_mm and max_e <= max_err_mm
+    warning = (
+        ""
+        if ok
+        else (
+            f"手眼标定回投误差过大（均值 {mean_e:.1f}mm / 最大 {max_e:.1f}mm，"
+            f"阈值 {mean_err_mm:.0f}/{max_err_mm:.0f}mm），已自动禁用标定像素工具并降级为 move_relative，请前往标定中心重标"
+        )
+    )
+    return {
+        "ok": ok,
+        "checked": True,
+        "mean_error_mm": mean_e,
+        "max_error_mm": max_e,
+        "errors_mm": metrics["errors_mm"],
+        "warning": warning,
+    }
+
+
+def _resize_for_vlm(im: Image.Image, max_short_side: int) -> Image.Image:
+    w, h = im.size
+    short_side = min(w, h)
+    if max_short_side > 0 and short_side > max_short_side:
+        scale = float(max_short_side) / float(short_side)
+        new_w = max(160, int(round(w * scale)))
+        new_h = max(120, int(round(h * scale)))
+        return im.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    return im
+
+
+def compress_vlm_image(
+    jpeg_bytes: bytes,
+    *,
+    max_short_side: int = VLM_DEFAULT_MAX_SHORT_SIDE,
+    jpeg_quality: int = VLM_DEFAULT_JPEG_QUALITY,
+) -> bytes:
+    """发给 VLM 前统一缩放短边到 512~640px 并按 JPEG 80% 压缩，降低网络与编码延迟（本地标定仍用原图）。"""
+    try:
+        with Image.open(io.BytesIO(jpeg_bytes)) as im:
+            rgb = _resize_for_vlm(im.convert("RGB"), max_short_side)
+    except Exception:
+        return jpeg_bytes
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=max(50, min(95, int(jpeg_quality))), optimize=True)
+    return buf.getvalue()
 
 
 def norm_pixel_to_robot_xyz(
@@ -51,11 +152,13 @@ def draw_vlm_coordinate_grid(
     *,
     show_center_cross: bool = False,
     show_horizontal_guide: bool = False,
+    max_short_side: int = VLM_DEFAULT_MAX_SHORT_SIDE,
+    jpeg_quality: int = VLM_DEFAULT_JPEG_QUALITY,
 ) -> bytes:
-    """在发给 VLM 的图像上叠加半透明 0..1000 坐标参考网格，便于纯 VLM 精准读取任意物体像素位置。"""
+    """在发给 VLM 的图像上缩放压缩并叠加半透明 0..1000 坐标参考网格，便于纯 VLM 精准读取任意物体像素位置。"""
     try:
         with Image.open(io.BytesIO(jpeg_bytes)) as im:
-            base = im.convert("RGBA")
+            base = _resize_for_vlm(im.convert("RGBA"), max_short_side)
     except Exception:
         return jpeg_bytes
 
@@ -104,5 +207,5 @@ def draw_vlm_coordinate_grid(
 
     composed = Image.alpha_composite(base, overlay).convert("RGB")
     buf = io.BytesIO()
-    composed.save(buf, format="JPEG", quality=88)
+    composed.save(buf, format="JPEG", quality=max(50, min(95, int(jpeg_quality))), optimize=True)
     return buf.getvalue()

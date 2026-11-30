@@ -1,0 +1,806 @@
+"""Agent 工具调度层：参数校验、物理防摔/防空放护栏、运动原语分发与失败归因。"""
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from so101 import kinematics
+from so101.agent.harness import HarnessMetrics, classify_failure_tag, validate_tool_call
+from so101.agent.sim import DryRunArm
+from so101.agent.state import state
+from so101.agent.verifier import verify_done
+from so101.domain.agent import AgentRunSpec
+from so101.domain.handeye import eval_table_z
+from so101.domain.pose import MotionResult
+from so101.domain.vision import norm_pixel_to_robot_xyz
+from so101.hardware.servo_bus import ServoBus
+from so101.motion import execute_gripper, execute_safe_trajectory, read_arm_ticks, safe_move_to_preset
+from so101.motion.calibrated_pick import (
+    execute_descend_and_pick,
+    execute_hover_xy,
+    execute_pick_and_place_xy,
+    execute_pick_xy,
+    execute_place_here,
+    execute_place_xy,
+)
+
+
+@dataclass
+class SessionContext:
+    """单次 Agent 闭环会话的可变运行上下文（替代大闭包 nonlocal 状态）。"""
+
+    spec: AgentRunSpec
+    bus: ServoBus | None
+    dry_arm: DryRunArm | None
+    init_ticks: dict[int, int]
+    handeye_calib: dict[str, Any] | None
+    surface_z_mm: float | None
+    table_plane: list[float] | None
+    scan_ticks_map: dict[int, int] | None
+    cruise_z: float
+    grasp_z: float
+    get_home_ticks: Callable[[], dict[int, int]] | None = None
+    metrics: HarnessMetrics = field(default_factory=HarnessMetrics)
+    at_scan_pose: bool = False
+    close_commanded: bool = False
+    last_holding: bool = False
+    ever_held: bool = False
+    placed_ok: bool = False
+    last_blocked: bool = False
+    at_home_after_task: bool = False
+    held_object_width_mm: float | None = None
+    has_initial_empty_scan: bool = False
+    saved_place_uv: tuple[float, float] | None = None
+
+    def read_ticks_now(self) -> dict[int, int]:
+        if self.dry_arm is not None:
+            return self.dry_arm.snapshot_ticks()
+        assert self.bus is not None
+        return read_arm_ticks(self.bus, self.init_ticks)
+
+    def run_ticks(self, src_ticks: dict[int, int], dst_ticks: dict[int, int]) -> MotionResult:
+        if self.dry_arm is not None:
+            return self.dry_arm.move_to_ticks(dst_ticks)
+        assert self.bus is not None
+        return execute_safe_trajectory(
+            self.bus,
+            src_ticks,
+            dst_ticks,
+            timeout_s=4.5,
+            keep_vertical=False,
+            abort_fn=state.abort_event.is_set,
+        )
+
+
+def dispatch_tool_call(
+    ctx: SessionContext,
+    tool_name: str,
+    raw_args: dict[str, Any],
+    curr_ticks: dict[int, int],
+) -> tuple[dict[str, Any], float, bool, bool, bool]:
+    """执行单个工具调用并统一附加失败归因标签 `failure_tag`。"""
+    out, move_s, is_done, done_ok, holding_now = _dispatch_inner(ctx, tool_name, raw_args, curr_ticks)
+    tag = classify_failure_tag(tool_name, out)
+    if tag:
+        out["failure_tag"] = tag
+    return out, move_s, is_done, done_ok, holding_now
+
+
+def _dispatch_inner(
+    ctx: SessionContext,
+    tool_name: str,
+    args: dict[str, Any],
+    curr_ticks: dict[int, int],
+) -> tuple[dict[str, Any], float, bool, bool, bool]:
+    curr_pose = kinematics.fk_ticks(curr_ticks)
+    val = validate_tool_call(tool_name, args, surface_z_mm=ctx.surface_z_mm)
+    if not val.ok:
+        ctx.metrics.guardrail_blocks += 1
+        return {
+            "ok": False,
+            "guardrail_blocked": True,
+            "ungraspable": val.ungraspable,
+            "error": val.error,
+            "achieved": curr_pose,
+        }, 0.0, False, False, ctx.last_holding
+    args = val.sanitized_args
+
+    if tool_name == "done":
+        ok = bool(args.get("success", False))
+        summary = str(args.get("summary") or ("任务已完成" if ok else "任务停止"))
+        if not ok:
+            return {
+                "ok": True,
+                "done": True,
+                "success": False,
+                "verify_ok": True,
+                "summary": summary,
+            }, 0.0, True, False, ctx.last_holding
+        pose_now = kinematics.fk_ticks(ctx.read_ticks_now())
+        check = verify_done(
+            success=True,
+            instruction=ctx.spec.instruction,
+            blocked=ctx.last_blocked,
+            aborted=state.abort_event.is_set(),
+            close_commanded=ctx.close_commanded,
+            last_holding=ctx.last_holding,
+            ever_held=ctx.ever_held,
+            z_mm=pose_now["z_mm"],
+            grasp_z=ctx.grasp_z,
+            placed_ok=ctx.placed_ok,
+        )
+        if not check.ok:
+            return {
+                "ok": True,
+                "done": False,
+                "success": False,
+                "verify_ok": False,
+                "reason": check.reason,
+                "evidence": check.evidence,
+                "summary": check.reason,
+            }, 0.0, False, False, ctx.last_holding
+        return {
+            "ok": True,
+            "done": True,
+            "success": True,
+            "verify_ok": True,
+            "reason": check.reason,
+            "evidence": check.evidence,
+            "summary": summary,
+        }, 0.0, True, True, ctx.last_holding
+
+    curr_g_tick = curr_ticks.get(6, kinematics.gripper_open_tick())
+    holding_live = ctx.last_holding or (ctx.close_commanded and kinematics.is_gripper_holding(curr_g_tick))
+
+    # 防摔硬护栏
+    if holding_live and tool_name in ("hover_pixel", "descend_and_pick", "pick_pixel", "pick_xy", "pick_and_place_xy"):
+        ctx.metrics.guardrail_blocks += 1
+        return {
+            "ok": False,
+            "guardrail_blocked": True,
+            "holding": True,
+            "error": (
+                f"安全拦截：当前夹爪正持物（tick={curr_g_tick}, holding=true），严禁调用 `{tool_name}` 张爪导致物体从高空摔落！"
+                "若要将手中物体稳稳放到桌面，请调用 `place_here(place_height_mm=...)`；若要放到指定位置/杯中，请调用 `place_pixel`。"
+            ),
+            "achieved": curr_pose,
+        }, 0.0, False, False, True
+
+    # 防空飞放置硬护栏
+    if not holding_live and tool_name in ("place_pixel", "place_here"):
+        ctx.metrics.guardrail_blocks += 1
+        return {
+            "ok": False,
+            "guardrail_blocked": True,
+            "holding": False,
+            "placed": False,
+            "error": (
+                f"安全拦截：当前夹爪为空（tick={curr_g_tick}, holding=false），并未夹起物体，严禁空爪调用 `{tool_name}` 飞向放置点！"
+                "请先观察最新画面，微调对准后重新调用 `descend_and_pick`（或调用 `scan_tabletop` 重新定位），确认 `holding=true` 后再放置。"
+            ),
+            "achieved": curr_pose,
+        }, 0.0, False, False, False
+
+    if tool_name == "scan_tabletop":
+        # 防遮挡硬护栏：若本任务已在空爪扫描位拍过无遮挡全景图（已永久保留在上下文第 1 帧）或已预记录放置坐标，
+        # 严禁持物回扫描位隔着被夹物体重读被遮挡的杯口/盘子（会导致 30~50mm 偏位！）
+        if holding_live and (ctx.has_initial_empty_scan or ctx.saved_place_uv is not None):
+            ctx.metrics.guardrail_blocks += 1
+            saved_hint = (
+                f"后端已记住空爪扫描位预记录的放置目标坐标 (u={ctx.saved_place_uv[0]}, v={ctx.saved_place_uv[1]})，"
+                if ctx.saved_place_uv is not None
+                else "上下文第 1 帧已永久保留空爪无遮挡扫描位高清原图，"
+            )
+            return {
+                "ok": False,
+                "guardrail_blocked": True,
+                "holding": True,
+                "saved_place_uv": list(ctx.saved_place_uv) if ctx.saved_place_uv is not None else None,
+                "error": (
+                    f"防遮挡拦截：当前腕部夹爪正持物（会严重遮挡腕部相机镜头导致杯口坐标偏位 30~50mm），禁止调用 `scan_tabletop`！"
+                    f"{saved_hint}请直接从中读取精确目的地 (u, v) 并调用 `place_pixel(u, v, place_height_mm=...)`。"
+                ),
+                "achieved": curr_pose,
+            }, 0.0, False, False, True
+
+        move_s = 0.0
+        if ctx.scan_ticks_map is not None:
+            scan_target = dict(ctx.scan_ticks_map)
+            scan_target[6] = curr_g_tick
+            if ctx.dry_arm is not None:
+                mr_sc = ctx.dry_arm.move_to_ticks(scan_target)
+                move_s = mr_sc.elapsed_s
+                ctx.at_scan_pose = True
+                ctx.last_blocked = False
+            elif ctx.bus is not None:
+                _, mr_sc = safe_move_to_preset(
+                    ctx.bus, curr_ticks, scan_target, abort_fn=state.abort_event.is_set
+                )
+                move_s = mr_sc.elapsed_s
+                ctx.at_scan_pose = not mr_sc.aborted
+                ctx.last_blocked = bool(mr_sc.blocked)
+        new_ticks = ctx.read_ticks_now()
+        return {
+            "ok": ctx.handeye_calib is not None,
+            "calibrated": ctx.handeye_calib is not None,
+            "at_scan_pose": ctx.at_scan_pose,
+            "surface_z_mm": ctx.surface_z_mm,
+            "holding": holding_live,
+            "placed": ctx.placed_ok,
+            "note": "已回到标定扫描位，下一帧将提供带 0..1000 网格的新画面。"
+            if ctx.handeye_calib is not None
+            else "尚未完成手眼标定，请使用 move_relative / move_to 视觉对准。",
+            "achieved": kinematics.fk_ticks(new_ticks),
+            "joints_deg": kinematics.joints_deg_from_ticks(new_ticks),
+        }, round(move_s, 2), False, False, holding_live
+
+    if tool_name == "place_here":
+        place_h = float(args.get("place_height_mm", 28.0))
+        ctx.at_scan_pose = False
+        if ctx.dry_arm is not None:
+            ctx.placed_ok = True
+            ctx.close_commanded = False
+            ctx.last_holding = False
+            ctx.last_blocked = False
+            ctx.held_object_width_mm = None
+            new_ticks = ctx.read_ticks_now()
+            return {
+                "ok": True,
+                "dry_run": True,
+                "placed": True,
+                "holding": False,
+                "achieved": kinematics.fk_ticks(new_ticks),
+                "elapsed_s": 0.9,
+            }, 0.9, False, False, False
+        if ctx.bus is None:
+            return {"ok": False, "error": "place_here 需要已连接机械臂"}, 0.0, False, False, ctx.last_holding
+        res_ph = execute_place_here(
+            ctx.bus,
+            curr_ticks,
+            surface_z_mm=float(ctx.surface_z_mm) if ctx.surface_z_mm is not None else 0.0,
+            table_plane=ctx.table_plane,
+            place_height_mm=place_h,
+            abort_fn=state.abort_event.is_set,
+        )
+        ctx.last_blocked = bool(res_ph.get("blocked", False))
+        if res_ph.get("ok"):
+            ctx.placed_ok = True
+            ctx.close_commanded = False
+            ctx.last_holding = False
+            ctx.held_object_width_mm = None
+        return res_ph, float(res_ph.get("elapsed_s", 0.0)), False, False, False
+
+    if tool_name == "go_home":
+        home_target = (
+            dict(ctx.get_home_ticks())
+            if ctx.get_home_ticks is not None
+            else {**kinematics.SAFE_HOME_TICKS, 6: kinematics.gripper_open_tick()}
+        )
+        if holding_live:
+            home_target[6] = curr_g_tick
+        ctx.at_scan_pose = False
+        if ctx.dry_arm is not None:
+            mr_h = ctx.dry_arm.move_to_ticks(home_target)
+        else:
+            assert ctx.bus is not None
+            _, mr_h = safe_move_to_preset(
+                ctx.bus, curr_ticks, home_target, abort_fn=state.abort_event.is_set
+            )
+        ctx.last_blocked = bool(mr_h.blocked)
+        if not mr_h.aborted and not mr_h.blocked:
+            ctx.at_home_after_task = True
+        return {
+            "ok": not mr_h.aborted,
+            "at_home": not mr_h.aborted and not mr_h.blocked,
+            "blocked": mr_h.blocked,
+            "aborted": mr_h.aborted,
+            "holding": holding_live,
+            "achieved": mr_h.achieved_pose,
+            "joints_deg": kinematics.joints_deg_from_ticks(mr_h.achieved_ticks),
+        }, mr_h.elapsed_s, False, False, holding_live
+
+    if tool_name == "hover_pixel":
+        if ctx.handeye_calib is None:
+            return {"ok": False, "error": "尚未完成手眼标定，无法将像素坐标转为机械臂坐标"}, 0.0, False, False, ctx.last_holding
+        tx, ty, local_z = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["u"]), float(args["v"]))
+        if args.get("place_u") is not None and args.get("place_v") is not None:
+            ctx.saved_place_uv = (round(float(args["place_u"]), 1), round(float(args["place_v"]), 1))
+        clearance = float(args.get("height_above_table_mm", 95.0))
+        obj_w = float(args.get("object_width_mm", 25.0))
+        roll_val = float(args.get("roll_deg", -90.0))
+        ctx.at_scan_pose = False
+        ctx.close_commanded = False
+        ctx.last_holding = False
+        ctx.held_object_width_mm = obj_w
+        if ctx.dry_arm is not None:
+            cmd_x, cmd_y, jaw_shift = kinematics.compensate_single_jaw_xy(
+                tx, ty, local_z + clearance, object_width_mm=obj_w, pitch_deg=90.0, roll_deg=roll_val, seed_ticks=curr_ticks
+            )
+            sol_h, _, _ = kinematics.solve_ik_flexible_pitch(
+                cmd_x, cmd_y, local_z + clearance, preferred_pitch_deg=90.0, roll_deg=roll_val, seed_ticks=curr_ticks
+            )
+            if sol_h is not None:
+                ctx.dry_arm.move_to_ticks({**curr_ticks, **sol_h, 6: kinematics.gripper_open_tick()})
+            new_ticks = ctx.read_ticks_now()
+            return {
+                "ok": True,
+                "dry_run": True,
+                "pixel_uv": [args["u"], args["v"]],
+                "object_center_xy_mm": [tx, ty],
+                "target_xy_mm": [cmd_x, cmd_y],
+                "jaw_shift_mm": [jaw_shift[0], jaw_shift[1]],
+                "local_table_z_mm": local_z,
+                "hover_z_mm": round(local_z + clearance, 1),
+                "achieved": kinematics.fk_ticks(new_ticks),
+            }, 0.8, False, False, False
+        if ctx.bus is None:
+            return {"ok": False, "error": "hover_pixel 需要已连接机械臂"}, 0.0, False, False, ctx.last_holding
+        res_h = execute_hover_xy(
+            ctx.bus,
+            curr_ticks,
+            target_x_mm=tx,
+            target_y_mm=ty,
+            surface_z_mm=float(ctx.surface_z_mm) if ctx.surface_z_mm is not None else 0.0,
+            table_plane=ctx.table_plane,
+            hover_clearance_mm=clearance,
+            object_width_mm=obj_w,
+            roll_deg=roll_val,
+            open_gripper=True,
+            abort_fn=state.abort_event.is_set,
+        )
+        res_h["pixel_uv"] = [args["u"], args["v"]]
+        ctx.last_blocked = bool(res_h.get("blocked", False))
+        return res_h, float(res_h.get("elapsed_s", 0.0)), False, False, False
+
+    if tool_name == "descend_and_pick":
+        surface_z_val = float(ctx.surface_z_mm) if ctx.surface_z_mm is not None else 0.0
+        obj_h = float(args.get("object_height_mm", 25.0))
+        roll_opt = float(args["roll_deg"]) if args.get("roll_deg") is not None else None
+        ctx.at_scan_pose = False
+        if ctx.dry_arm is not None:
+            ctx.ever_held = True
+            ctx.close_commanded = True
+            ctx.last_holding = True
+            ctx.last_blocked = False
+            new_ticks = ctx.read_ticks_now()
+            return {
+                "ok": True,
+                "dry_run": True,
+                "holding": True,
+                "object_height_mm": obj_h,
+                "achieved": kinematics.fk_ticks(new_ticks),
+                "elapsed_s": 0.9,
+            }, 0.9, False, False, True
+        if ctx.bus is None:
+            return {"ok": False, "error": "descend_and_pick 需要已连接机械臂"}, 0.0, False, False, ctx.last_holding
+        res_dp = execute_descend_and_pick(
+            ctx.bus,
+            curr_ticks,
+            surface_z_mm=surface_z_val,
+            table_plane=ctx.table_plane,
+            object_height_mm=obj_h,
+            roll_deg=roll_opt,
+            abort_fn=state.abort_event.is_set,
+        )
+        ctx.last_holding = bool(res_dp.get("holding", False))
+        ctx.close_commanded = ctx.last_holding
+        if not ctx.last_holding:
+            ctx.held_object_width_mm = None
+        ctx.ever_held = ctx.ever_held or ctx.last_holding
+        ctx.last_blocked = bool(res_dp.get("blocked", False))
+        return res_dp, float(res_dp.get("elapsed_s", 0.0)), False, False, ctx.last_holding
+
+    if tool_name == "pick_pixel":
+        if ctx.handeye_calib is None:
+            return {"ok": False, "error": "尚未完成手眼标定，无法将像素坐标转为机械臂坐标"}, 0.0, False, False, ctx.last_holding
+        px, py, local_z = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["u"]), float(args["v"]))
+        obj_h = float(args.get("object_height_mm", 25.0))
+        obj_w = float(args.get("object_width_mm", 25.0))
+        roll_val = float(args.get("roll_deg", -90.0))
+        ctx.at_scan_pose = False
+        ctx.held_object_width_mm = obj_w
+        if ctx.dry_arm is not None:
+            ctx.ever_held = True
+            ctx.close_commanded = True
+            ctx.last_holding = True
+            ctx.last_blocked = False
+            new_ticks = ctx.read_ticks_now()
+            return {
+                "ok": True,
+                "dry_run": True,
+                "holding": True,
+                "pixel_uv": [args["u"], args["v"]],
+                "pick_xy_used_mm": [px, py],
+                "local_table_z_mm": local_z,
+                "achieved": kinematics.fk_ticks(new_ticks),
+                "elapsed_s": 1.0,
+            }, 1.0, False, False, True
+        if ctx.bus is None:
+            return {"ok": False, "error": "pick_pixel 需要已连接机械臂"}, 0.0, False, False, ctx.last_holding
+        res_ppix = execute_pick_xy(
+            ctx.bus,
+            curr_ticks,
+            pick_x_mm=px,
+            pick_y_mm=py,
+            surface_z_mm=float(ctx.surface_z_mm) if ctx.surface_z_mm is not None else 0.0,
+            table_plane=ctx.table_plane,
+            object_height_mm=obj_h,
+            object_width_mm=obj_w,
+            roll_deg=roll_val,
+            abort_fn=state.abort_event.is_set,
+        )
+        res_ppix["pixel_uv"] = [args["u"], args["v"]]
+        ctx.last_holding = bool(res_ppix.get("holding", False))
+        ctx.close_commanded = ctx.last_holding
+        if not ctx.last_holding:
+            ctx.held_object_width_mm = None
+        ctx.ever_held = ctx.ever_held or ctx.last_holding
+        ctx.last_blocked = bool(res_ppix.get("blocked", False))
+        return res_ppix, float(res_ppix.get("elapsed_s", 0.0)), False, False, ctx.last_holding
+
+    if tool_name == "place_pixel":
+        if ctx.handeye_calib is None:
+            return {"ok": False, "error": "尚未完成手眼标定，无法将像素坐标转为机械臂坐标"}, 0.0, False, False, ctx.last_holding
+        dx, dy, local_z = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["u"]), float(args["v"]))
+        place_h = float(args.get("place_height_mm", 35.0))
+        ctx.at_scan_pose = False
+        if ctx.dry_arm is not None:
+            ctx.placed_ok = True
+            ctx.close_commanded = False
+            ctx.last_holding = False
+            ctx.last_blocked = False
+            ctx.held_object_width_mm = None
+            new_ticks = ctx.read_ticks_now()
+            return {
+                "ok": True,
+                "dry_run": True,
+                "placed": True,
+                "holding": False,
+                "pixel_uv": [args["u"], args["v"]],
+                "placed_xy_mm": [dx, dy],
+                "local_table_z_mm": local_z,
+                "achieved": kinematics.fk_ticks(new_ticks),
+                "elapsed_s": 1.0,
+            }, 1.0, False, False, False
+        if ctx.bus is None:
+            return {"ok": False, "error": "place_pixel 需要已连接机械臂"}, 0.0, False, False, ctx.last_holding
+        res_pl = execute_place_xy(
+            ctx.bus,
+            curr_ticks,
+            place_x_mm=dx,
+            place_y_mm=dy,
+            surface_z_mm=float(ctx.surface_z_mm) if ctx.surface_z_mm is not None else 0.0,
+            table_plane=ctx.table_plane,
+            place_height_mm=place_h,
+            held_width_mm=ctx.held_object_width_mm,
+            abort_fn=state.abort_event.is_set,
+        )
+        res_pl["pixel_uv"] = [args["u"], args["v"]]
+        ctx.last_blocked = bool(res_pl.get("blocked", False))
+        if res_pl.get("ok"):
+            ctx.placed_ok = True
+            ctx.close_commanded = False
+            ctx.last_holding = False
+            ctx.held_object_width_mm = None
+        return res_pl, float(res_pl.get("elapsed_s", 0.0)), False, False, False
+
+    if tool_name == "pick_xy":
+        surface_z_val = float(ctx.surface_z_mm) if ctx.surface_z_mm is not None else 0.0
+        obj_h = float(args.get("object_height_mm", 25.0))
+        obj_w = float(args.get("object_width_mm", 25.0))
+        roll_val = float(args.get("roll_deg", -90.0))
+        ctx.at_scan_pose = False
+        ctx.held_object_width_mm = obj_w
+        if ctx.dry_arm is not None:
+            ctx.ever_held = True
+            ctx.close_commanded = True
+            ctx.last_holding = True
+            ctx.last_blocked = False
+            new_ticks = ctx.read_ticks_now()
+            return {
+                "ok": True,
+                "dry_run": True,
+                "holding": True,
+                "pick_xy_used_mm": [args["pick_x_mm"], args["pick_y_mm"]],
+                "achieved": kinematics.fk_ticks(new_ticks),
+                "elapsed_s": 0.9,
+            }, 0.9, False, False, True
+        if ctx.bus is None:
+            return {"ok": False, "error": "pick_xy 需要已连接机械臂或启用仿真试跑"}, 0.0, False, False, ctx.last_holding
+        res_p = execute_pick_xy(
+            ctx.bus,
+            curr_ticks,
+            pick_x_mm=float(args["pick_x_mm"]),
+            pick_y_mm=float(args["pick_y_mm"]),
+            surface_z_mm=surface_z_val,
+            table_plane=ctx.table_plane,
+            object_height_mm=obj_h,
+            object_width_mm=obj_w,
+            roll_deg=roll_val,
+            abort_fn=state.abort_event.is_set,
+        )
+        ctx.last_holding = bool(res_p.get("holding", False))
+        ctx.close_commanded = ctx.last_holding
+        if not ctx.last_holding:
+            ctx.held_object_width_mm = None
+        ctx.ever_held = ctx.ever_held or ctx.last_holding
+        ctx.last_blocked = bool(res_p.get("blocked", False))
+        return res_p, float(res_p.get("elapsed_s", 0.0)), False, False, ctx.last_holding
+
+    if tool_name == "pick_and_place_xy":
+        surface_z_val = float(ctx.surface_z_mm) if ctx.surface_z_mm is not None else 0.0
+        obj_h = float(args.get("object_height_mm", 25.0))
+        obj_w = float(args.get("object_width_mm", 25.0))
+        place_h = float(args.get("place_height_mm", 35.0))
+        ctx.at_scan_pose = False
+        if ctx.dry_arm is not None:
+            if ctx.scan_ticks_map is not None:
+                ctx.dry_arm.move_to_ticks(ctx.scan_ticks_map)
+                ctx.at_scan_pose = True
+            ctx.ever_held = True
+            ctx.placed_ok = True
+            ctx.close_commanded = False
+            ctx.last_holding = False
+            ctx.last_blocked = False
+            new_ticks = ctx.read_ticks_now()
+            return {
+                "ok": True,
+                "dry_run": True,
+                "holding": False,
+                "placed": True,
+                "pick_xy_mm": [args["pick_x_mm"], args["pick_y_mm"]],
+                "place_xy_mm": [args["place_x_mm"], args["place_y_mm"]],
+                "achieved": kinematics.fk_ticks(new_ticks),
+                "elapsed_s": 1.2,
+            }, 1.2, False, False, False
+        if ctx.bus is None:
+            return {"ok": False, "error": "pick_and_place_xy 需要已连接机械臂或启用仿真试跑"}, 0.0, False, False, ctx.last_holding
+        res_pp = execute_pick_and_place_xy(
+            ctx.bus,
+            curr_ticks,
+            pick_x_mm=float(args["pick_x_mm"]),
+            pick_y_mm=float(args["pick_y_mm"]),
+            place_x_mm=float(args["place_x_mm"]),
+            place_y_mm=float(args["place_y_mm"]),
+            surface_z_mm=surface_z_val,
+            table_plane=ctx.table_plane,
+            object_height_mm=obj_h,
+            object_width_mm=obj_w,
+            place_height_mm=place_h,
+            place_z_mm=float(args["place_z_mm"]) if args.get("place_z_mm") is not None else None,
+            roll_deg=float(args.get("roll_deg", -90.0)),
+            scan_ticks=ctx.scan_ticks_map,
+            abort_fn=state.abort_event.is_set,
+        )
+        ctx.last_blocked = bool(res_pp.get("blocked", False))
+        if res_pp.get("ok"):
+            ctx.ever_held = True
+            ctx.placed_ok = True
+            ctx.close_commanded = False
+            ctx.last_holding = False
+            if ctx.scan_ticks_map is not None:
+                ctx.at_scan_pose = True
+        else:
+            ctx.close_commanded = False
+            ctx.last_holding = False
+            ctx.held_object_width_mm = None
+        return res_pp, float(res_pp.get("elapsed_s", 0.0)), False, False, False
+
+    if tool_name == "open_gripper":
+        if holding_live and ctx.surface_z_mm is not None:
+            local_z_now = eval_table_z(ctx.table_plane, curr_pose["x_mm"], curr_pose["y_mm"], ctx.surface_z_mm)
+            height_above = curr_pose["z_mm"] - local_z_now
+            is_container_drop = bool(re.search(r"杯|盒|桶|篮|cup|box|bin|drop", ctx.spec.instruction, re.IGNORECASE))
+            if height_above > 80.0 and not is_container_drop:
+                ctx.metrics.guardrail_blocks += 1
+                return {
+                    "ok": False,
+                    "guardrail_blocked": True,
+                    "holding": True,
+                    "error": (
+                        f"高空防摔拦截：当前持物距桌面高达 {height_above:.0f}mm，直接张爪会让物体摔落！"
+                        "请调用 `place_here(place_height_mm=30)` 稳稳下降到桌面后再松爪。"
+                    ),
+                    "achieved": curr_pose,
+                }, 0.0, False, False, True
+        was_holding_before_open = holding_live
+        ctx.close_commanded = False
+        ctx.last_holding = False
+        ctx.last_blocked = False
+        ctx.held_object_width_mm = None
+        res = (
+            ctx.dry_arm.gripper(True)
+            if ctx.dry_arm is not None
+            else execute_gripper(ctx.bus, open_gripper=True, abort_fn=state.abort_event.is_set)  # type: ignore[arg-type]
+        )
+        if was_holding_before_open:
+            ctx.placed_ok = True
+        new_ticks = ctx.read_ticks_now()
+        return {
+            "achieved": kinematics.fk_ticks(new_ticks),
+            "joints_deg": kinematics.joints_deg_from_ticks(new_ticks),
+            "placed": was_holding_before_open,
+            **res,
+        }, float(res["elapsed_s"]), False, False, False
+
+    if tool_name == "close_gripper":
+        ctx.close_commanded = True
+        ctx.last_blocked = False
+        res = (
+            ctx.dry_arm.gripper(False)
+            if ctx.dry_arm is not None
+            else execute_gripper(ctx.bus, open_gripper=False, abort_fn=state.abort_event.is_set)  # type: ignore[arg-type]
+        )
+        ctx.last_holding = bool(res["holding"])
+        ctx.ever_held = ctx.ever_held or ctx.last_holding
+        if ctx.last_holding and res.get("gripper_tick") is not None:
+            ctx.held_object_width_mm = kinematics.estimate_jaw_opening_mm(res["gripper_tick"])
+        new_ticks = ctx.read_ticks_now()
+        return {
+            "achieved": kinematics.fk_ticks(new_ticks),
+            "joints_deg": kinematics.joints_deg_from_ticks(new_ticks),
+            **res,
+        }, float(res["elapsed_s"]), False, False, bool(res["holding"])
+
+    if tool_name == "park_out_of_view":
+        ctx.at_scan_pose = False
+        park_target = dict(kinematics.PARK_OUT_OF_VIEW_TICKS)
+        park_target[6] = curr_g_tick if holding_live else kinematics.gripper_open_tick()
+        if ctx.dry_arm is not None:
+            mr = ctx.dry_arm.move_to_ticks(park_target)
+        else:
+            assert ctx.bus is not None
+            _, mr = safe_move_to_preset(
+                ctx.bus, curr_ticks, park_target, abort_fn=state.abort_event.is_set
+            )
+        ctx.last_blocked = bool(mr.blocked)
+        return {
+            "parked": True,
+            "blocked": mr.blocked,
+            "aborted": mr.aborted,
+            "achieved": mr.achieved_pose,
+            "joints_deg": kinematics.joints_deg_from_ticks(mr.achieved_ticks),
+        }, mr.elapsed_s, False, False, ctx.last_holding
+
+    safe_clear_z = min(kinematics.Z_MAX_MM, max(ctx.cruise_z, ctx.grasp_z + 48.0))
+    target_xyz_meta: dict[str, float] | None = None
+    ik_err = 0.0
+    safety_note = ""
+    total_elapsed = 0.0
+
+    if tool_name == "move_joints":
+        ctx.at_scan_pose = False
+        joint_map = {1: "shoulder_pan", 2: "shoulder_lift", 3: "elbow_flex", 4: "wrist_flex", 5: "wrist_roll"}
+        updates = {sid: float(args[k]) for sid, k in joint_map.items() if args.get(k) is not None}
+        grip_pct = float(args["gripper_pct"]) if args.get("gripper_pct") is not None else None
+        if not updates and grip_pct is None:
+            return {"error": "move_joints 至少需指定一个关节角度或 gripper_pct", "achieved": curr_pose}, 0.0, False, False, False
+        target_ticks = kinematics.clamp_joint_targets(updates, grip_pct, curr_ticks)
+        if grip_pct is not None:
+            ctx.close_commanded = grip_pct < 60.0
+        mr = ctx.run_ticks(curr_ticks, target_ticks)
+        total_elapsed = mr.elapsed_s
+    else:
+        ctx.at_scan_pose = False
+        if tool_name == "move_to":
+            tx = float(args.get("x_mm", curr_pose["x_mm"]))
+            ty = float(args.get("y_mm", curr_pose["y_mm"]))
+            tz = float(args.get("z_mm", curr_pose["z_mm"]))
+            pitch = float(args.get("pitch_deg", 90.0))
+            roll = float(args.get("roll_deg", curr_pose["roll_deg"]))
+        elif tool_name == "move_relative":
+            direction = str(args.get("direction", "")).strip().lower()
+            dist = max(5.0, min(120.0, float(args.get("distance_mm", 20.0))))
+            tx, ty = curr_pose["x_mm"], curr_pose["y_mm"]
+            tz = max(kinematics.Z_FLOOR_MM, curr_pose["z_mm"])
+            pitch = 90.0 if curr_pose["pitch_deg"] > 65.0 else curr_pose["pitch_deg"]
+            roll = curr_pose["roll_deg"]
+            if direction in ("forward", "向前"):
+                tx += dist
+            elif direction in ("backward", "向后"):
+                tx -= dist
+            elif direction in ("left", "向左"):
+                ty += dist
+            elif direction in ("right", "向右"):
+                ty -= dist
+            elif direction in ("up", "向上", "抬起"):
+                tz += dist
+            elif direction in ("down", "向下", "下探"):
+                tz -= dist
+            else:
+                return {"error": f"不支持的移动方向: {direction}", "achieved": curr_pose}, 0.0, False, False, False
+        else:
+            return {"error": f"未知工具: {tool_name}", "achieved": curr_pose}, 0.0, False, False, False
+
+        xy_dist = math.hypot(tx - curr_pose["x_mm"], ty - curr_pose["y_mm"])
+        low_zone_z = safe_clear_z - 5.0
+        if not ctx.close_commanded and xy_dist > 15.0 and (curr_pose["z_mm"] < low_zone_z or tz < low_zone_z):
+            step_ticks = dict(curr_ticks)
+            if curr_pose["z_mm"] < low_zone_z:
+                sol_up, _, _ = kinematics.solve_ik_flexible_pitch(
+                    curr_pose["x_mm"], curr_pose["y_mm"], safe_clear_z, pitch, roll, step_ticks
+                )
+                if sol_up is not None:
+                    up_target = {**step_ticks, **sol_up, 6: kinematics.gripper_open_tick()}
+                    mr_up = ctx.run_ticks(step_ticks, up_target)
+                    total_elapsed += mr_up.elapsed_s
+                    step_ticks = mr_up.achieved_ticks
+            travel_z = safe_clear_z if (tool_name == "move_relative" or tz >= low_zone_z) else tz
+            if tool_name == "move_relative" and tz < low_zone_z:
+                tz = safe_clear_z
+                safety_note = f"为防低空横扫撞滚球体，已先抬升至安全净空高度 Z={safe_clear_z:.1f}mm 再平移，请观察新画面后垂直下探"
+            if tz < low_zone_z:
+                sol_xy, _, _ = kinematics.solve_ik_flexible_pitch(tx, ty, safe_clear_z, pitch, roll, step_ticks)
+                if sol_xy is not None:
+                    mr_xy = ctx.run_ticks(step_ticks, {**step_ticks, **sol_xy, 6: kinematics.gripper_open_tick()})
+                    total_elapsed += mr_xy.elapsed_s
+                    step_ticks = mr_xy.achieved_ticks
+            sol, ik_err, msg = kinematics.solve_ik_flexible_pitch(
+                tx, ty, travel_z if tz >= low_zone_z else tz, preferred_pitch_deg=pitch, roll_deg=roll, seed_ticks=step_ticks
+            )
+            if sol is None:
+                cur_after = kinematics.fk_ticks(step_ticks)
+                return {
+                    "unreachable": True,
+                    "error": f"目标位置 ({tx:.1f}, {ty:.1f}, {tz:.1f}, pitch={pitch:.0f}) 不可达: {msg}",
+                    "achieved": cur_after,
+                }, round(total_elapsed, 2), False, False, False
+            target_xyz_meta = {"x_mm": round(tx, 1), "y_mm": round(ty, 1), "z_mm": round(tz, 1)}
+            target_ticks = {**step_ticks, **sol, 6: kinematics.gripper_open_tick()}
+            mr = ctx.run_ticks(step_ticks, target_ticks)
+            total_elapsed += mr.elapsed_s
+        else:
+            sol, ik_err, msg = kinematics.solve_ik_flexible_pitch(
+                tx, ty, tz, preferred_pitch_deg=pitch, roll_deg=roll, seed_ticks=curr_ticks
+            )
+            if sol is None:
+                return {
+                    "unreachable": True,
+                    "error": f"目标位置 ({tx:.1f}, {ty:.1f}, {tz:.1f}, pitch={pitch:.0f}) 不可达: {msg}",
+                    "achieved": curr_pose,
+                }, 0.0, False, False, False
+            target_xyz_meta = {"x_mm": round(tx, 1), "y_mm": round(ty, 1), "z_mm": round(tz, 1)}
+            target_ticks = dict(curr_ticks)
+            target_ticks.update(sol)
+            if not ctx.close_commanded and tz <= ctx.grasp_z + 25.0:
+                target_ticks[6] = kinematics.gripper_open_tick()
+            mr = ctx.run_ticks(curr_ticks, target_ticks)
+            total_elapsed = mr.elapsed_s
+
+    holding_now = (
+        ctx.close_commanded
+        and kinematics.is_gripper_holding(mr.achieved_ticks.get(6, kinematics.gripper_open_tick()))
+    )
+    ctx.last_holding = holding_now
+    ctx.ever_held = ctx.ever_held or holding_now
+    ctx.last_blocked = bool(mr.blocked)
+    ap = mr.achieved_pose
+    mismatch_mm = (
+        round(
+            math.sqrt(
+                (ap["x_mm"] - target_xyz_meta["x_mm"]) ** 2
+                + (ap["y_mm"] - target_xyz_meta["y_mm"]) ** 2
+                + (ap["z_mm"] - target_xyz_meta["z_mm"]) ** 2
+            ),
+            1,
+        )
+        if target_xyz_meta is not None
+        else 0.0
+    )
+    out: dict[str, Any] = {
+        "unreachable": False,
+        "blocked": mr.blocked,
+        "aborted": mr.aborted,
+        "ik_error_mm": ik_err,
+        "position_mismatch_mm": mismatch_mm,
+        "achieved": ap,
+        "joints_deg": kinematics.joints_deg_from_ticks(mr.achieved_ticks),
+        "holding": holding_now,
+    }
+    if target_xyz_meta is not None:
+        out["target"] = target_xyz_meta
+    if safety_note:
+        out["safety_note"] = safety_note
+    return out, round(total_elapsed, 2), False, False, holding_now

@@ -78,19 +78,23 @@ class AgentService:
             session_id = uuid.uuid4().hex[:12]
             state.begin(session_id, spec.instruction, spec.dry_run, spec.max_motion_s)
 
-        agent_repo.create_session(session_id, spec.instruction, cfg["llm_model"], dry_run=spec.dry_run)
-        thread = threading.Thread(
-            target=run_closed_loop,
-            args=(session_id, spec, cfg),
-            kwargs={
-                "get_bus": self._get_bus,
-                "get_ticks": self._current_ticks,
-                "append_step": state.append_step,
-                "get_home_ticks": self._home_ticks,
-            },
-            daemon=True,
-        )
-        thread.start()
+        try:
+            agent_repo.create_session(session_id, spec.instruction, cfg["llm_model"], dry_run=spec.dry_run)
+            thread = threading.Thread(
+                target=run_closed_loop,
+                args=(session_id, spec, cfg),
+                kwargs={
+                    "get_bus": self._get_bus,
+                    "get_ticks": self._current_ticks,
+                    "append_step": state.append_step,
+                    "get_home_ticks": self._home_ticks,
+                },
+                daemon=True,
+            )
+            thread.start()
+        except Exception:
+            state.finish("error", "启动闭环线程失败")
+            raise
         return {"ok": True, "session_id": session_id}
 
     def status(self) -> dict[str, Any]:

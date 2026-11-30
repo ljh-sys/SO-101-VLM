@@ -82,6 +82,15 @@ class AgentRunState:
                 snap["elapsed_s"] = round(time.monotonic() - snap["started_at"], 1)
             return snap
 
+    def finish(self, status: str, summary: str) -> None:
+        with self.lock:
+            self.running = False
+            self.data["running"] = False
+            self.data["status"] = status
+            self.data["summary"] = summary
+            if self.data.get("started_at"):
+                self.data["elapsed_s"] = round(time.monotonic() - self.data["started_at"], 1)
+
     def request_abort(self) -> None:
         self.abort_event.set()
         with self.lock:

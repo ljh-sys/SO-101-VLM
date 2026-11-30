@@ -24,8 +24,7 @@ def create_router(service: AgentService) -> APIRouter:
                 instruction=req.instruction,
                 max_motion_s=req.max_motion_s,
                 dry_run=req.dry_run,
-                camera_view=req.camera_view,
-                camera2_view=req.camera2_view,
+                camera_view="wrist_eye_in_hand",
             )
         )
 

@@ -42,6 +42,8 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     },
                     "height_above_table_mm": {"type": "number", "description": "Hover clearance above tabletop in mm (default 95; use 110..130 for tall objects)."},
                     "roll_deg": {"type": "number", "description": "5th axis wrist_roll angle in degrees (default -90; choose angle so jaws open perpendicular to an elongated object's long axis)."},
+                    "place_u": {"type": "number", "description": "Optional [0..1000] horizontal coordinate of the placement destination (cup rim/plate center) observed in this unoccluded empty-gripper scan image, remembered by backend so you never need to re-scan while holding."},
+                    "place_v": {"type": "number", "description": "Optional [0..1000] vertical coordinate of the placement destination (cup rim/plate center) observed in this unoccluded empty-gripper scan image."},
                     "why": {"type": "string", "description": "Brief reasoning."},
                 },
                 "required": ["u", "v", "why"],

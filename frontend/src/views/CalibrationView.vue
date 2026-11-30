@@ -3,23 +3,29 @@
     :connected="headerConnected"
     :status-text="headerStatusText"
   >
-    <a-button
-      v-if="activeTab === 'handeye'"
-      size="small"
-      danger
-      :loading="busy === 'reset'"
-      @click="resetAll"
-    >
-      清空标定
-    </a-button>
-    <a-button
-      v-else
-      size="small"
-      danger
-      @click="resetEndEffector"
-    >
-      恢复末端默认
-    </a-button>
+    <a-tooltip v-if="activeTab === 'handeye'" title="清空手眼标定">
+      <a-button
+        size="small"
+        shape="circle"
+        danger
+        ghost
+        :loading="busy === 'reset'"
+        @click="resetAll"
+      >
+        <template #icon><DeleteOutlined /></template>
+      </a-button>
+    </a-tooltip>
+    <a-tooltip v-else title="恢复末端默认标定">
+      <a-button
+        size="small"
+        shape="circle"
+        danger
+        ghost
+        @click="resetEndEffector"
+      >
+        <template #icon><UndoOutlined /></template>
+      </a-button>
+    </a-tooltip>
   </AppHeader>
 
   <main class="page calib-shell">
@@ -43,10 +49,10 @@
               class="clickable-steps"
               @change="onHandeyeStepChange"
             >
-              <a-step title="1. 扫描位与拍图" :status="handeyeStepStatus(0)" />
-              <a-step title="2. 图中选靶点" :status="handeyeStepStatus(1)" />
-              <a-step title="3. 录爪尖坐标" :status="handeyeStepStatus(2)" />
-              <a-step title="4. 飞往验收" :status="handeyeStepStatus(3)" />
+              <a-step title="扫描位与拍图" :status="handeyeStepStatus(0)" />
+              <a-step title="图中选靶点" :status="handeyeStepStatus(1)" />
+              <a-step title="录爪尖坐标" :status="handeyeStepStatus(2)" />
+              <a-step title="飞往验收" :status="handeyeStepStatus(3)" />
             </a-steps>
           </a-card>
 
@@ -88,50 +94,58 @@
             <aside class="control-col">
               <a-card :bordered="false" size="small" class="panel-card">
                 <template #title>
-                  <span class="card-title">第 1 步 · 确定扫描位并拍图</span>
+                  <span class="card-title">扫描位与拍图</span>
                 </template>
 
                 <div class="step-actions-vertical">
                   <div class="action-item">
                     <div class="action-meta">
-                      <strong>扫描位</strong>
-                      <span class="live-tcp">{{ calib.scan_ticks ? '已保存' : '未保存' }}</span>
+                      <strong>① 确定扫描位</strong>
+                      <span class="live-tcp">{{ calib.scan_ticks ? '已保存' : '摆好俯拍视野后保存' }}</span>
                     </div>
-                    <a-space :size="8">
-                      <a-button
-                        size="small"
-                        type="primary"
-                        ghost
-                        :disabled="!robot.connected"
-                        :loading="busy === 'save_scan'"
-                        @click="saveScanPose"
-                      >
-                        保存扫描位
-                      </a-button>
-                      <a-button
-                        size="small"
-                        :disabled="!robot.connected || !calib.scan_ticks || robot.teach_mode"
-                        :loading="busy === 'goto_scan'"
-                        @click="gotoScanPose"
-                      >
-                        回到扫描位
-                      </a-button>
+                    <a-space :size="6">
+                      <a-tooltip title="保存当前姿态为扫描位">
+                        <a-button
+                          size="small"
+                          shape="circle"
+                          type="primary"
+                          :disabled="!robot.connected"
+                          :loading="busy === 'save_scan'"
+                          @click="saveScanPose"
+                        >
+                          <template #icon><SaveOutlined /></template>
+                        </a-button>
+                      </a-tooltip>
+                      <a-tooltip title="回到已保存扫描位">
+                        <a-button
+                          size="small"
+                          shape="circle"
+                          :disabled="!robot.connected || !calib.scan_ticks || robot.teach_mode"
+                          :loading="busy === 'goto_scan'"
+                          @click="gotoScanPose"
+                        >
+                          <template #icon><AimOutlined /></template>
+                        </a-button>
+                      </a-tooltip>
                     </a-space>
                   </div>
 
                   <div class="action-item">
                     <div class="action-meta">
-                      <strong>标定图</strong>
-                      <span class="live-tcp">{{ hasSnapshot ? `${calib.image_width}×${calib.image_height}` : '未拍摄' }}</span>
+                      <strong>② 拍摄标定图</strong>
+                      <span class="live-tcp">{{ hasSnapshot ? `${calib.image_width}×${calib.image_height} px` : '确保桌面 4 个角点完整入镜' }}</span>
                     </div>
-                    <a-button
-                      size="small"
-                      type="primary"
-                      :loading="busy === 'capture'"
-                      @click="captureSnapshot"
-                    >
-                      拍摄标定图
-                    </a-button>
+                    <a-tooltip title="拍摄标定图">
+                      <a-button
+                        size="small"
+                        shape="circle"
+                        type="primary"
+                        :loading="busy === 'capture'"
+                        @click="captureSnapshot"
+                      >
+                        <template #icon><CameraOutlined /></template>
+                      </a-button>
+                    </a-tooltip>
                   </div>
                 </div>
 
@@ -141,7 +155,7 @@
                     :disabled="!hasSnapshot"
                     @click="goHandeyeStep(1)"
                   >
-                    下一步：图中选靶点
+                    下一步
                   </a-button>
                 </div>
               </a-card>
@@ -228,7 +242,7 @@
             <aside class="control-col">
               <a-card :bordered="false" size="small" class="panel-card">
                 <template #title>
-                  <span class="card-title">第 2 步 · 图中点选靶点像素</span>
+                  <span class="card-title">靶点像素</span>
                 </template>
 
                 <div class="point-list">
@@ -243,13 +257,16 @@
                         {{ calib.points[pid]?.u != null ? `${Math.round(calib.points[pid].u!)}, ${Math.round(calib.points[pid].v!)} px` : '待点图' }}
                       </span>
                     </div>
-                    <a-button
-                      size="small"
-                      :type="pickingPoint === pid ? 'primary' : 'default'"
-                      @click="pickingPoint = pid"
-                    >
-                      点图
-                    </a-button>
+                    <a-tooltip :title="`在左侧图中点选 ${pid} 中心`">
+                      <a-button
+                        size="small"
+                        shape="circle"
+                        :type="pickingPoint === pid ? 'primary' : 'default'"
+                        @click="pickingPoint = pid"
+                      >
+                        <template #icon><AimOutlined /></template>
+                      </a-button>
+                    </a-tooltip>
                   </div>
                 </div>
 
@@ -334,7 +351,7 @@
               <a-card :bordered="false" size="small" class="panel-card">
                 <template #title>
                   <div class="head-row">
-                    <span class="card-title">第 3 步 · 录入爪尖坐标</span>
+                    <span class="card-title">录入爪尖坐标</span>
                     <span v-if="robot.pose" class="live-tcp">
                       ({{ robot.pose.x_mm }}, {{ robot.pose.y_mm }}, {{ robot.pose.z_mm }}) mm
                     </span>
@@ -360,16 +377,18 @@
                         }}
                       </span>
                     </div>
-                    <a-button
-                      size="small"
-                      type="primary"
-                      ghost
-                      :disabled="!robot.connected"
-                      :loading="busy === `robot_${pid}`"
-                      @click="recordRobotPoint(pid)"
-                    >
-                      录爪尖
-                    </a-button>
+                    <a-tooltip :title="`录入当前爪尖坐标到 ${pid}`">
+                      <a-button
+                        size="small"
+                        shape="circle"
+                        type="primary"
+                        :disabled="!robot.connected"
+                        :loading="busy === `robot_${pid}`"
+                        @click="recordRobotPoint(pid)"
+                      >
+                        <template #icon><PushpinOutlined /></template>
+                      </a-button>
+                    </a-tooltip>
                   </div>
                 </div>
 
@@ -489,23 +508,29 @@
                       <a-select-option :value="10">悬停 +10mm</a-select-option>
                       <a-select-option :value="15">悬停 +15mm</a-select-option>
                     </a-select>
-                    <a-button
-                      size="small"
-                      type="primary"
-                      :disabled="!robot.connected || robot.teach_mode"
-                      :loading="busy === 'verify'"
-                      @click="verifyGoto(verifyPin.u, verifyPin.v)"
-                    >
-                      飞往验收
-                    </a-button>
-                    <a-button
-                      size="small"
-                      :disabled="!robot.connected"
-                      :loading="busy === 'refine'"
-                      @click="refineOffset(verifyPin.u, verifyPin.v)"
-                    >
-                      消除当前残差
-                    </a-button>
+                    <a-tooltip title="飞往预测点验收">
+                      <a-button
+                        size="small"
+                        shape="circle"
+                        type="primary"
+                        :disabled="!robot.connected || robot.teach_mode"
+                        :loading="busy === 'verify'"
+                        @click="verifyGoto(verifyPin.u, verifyPin.v)"
+                      >
+                        <template #icon><SendOutlined /></template>
+                      </a-button>
+                    </a-tooltip>
+                    <a-tooltip title="以当前爪尖位置消除残差">
+                      <a-button
+                        size="small"
+                        shape="circle"
+                        :disabled="!robot.connected"
+                        :loading="busy === 'refine'"
+                        @click="refineOffset(verifyPin.u, verifyPin.v)"
+                      >
+                        <template #icon><CompassOutlined /></template>
+                      </a-button>
+                    </a-tooltip>
                   </a-space>
                 </div>
               </a-card>
@@ -514,7 +539,7 @@
             <aside class="control-col">
               <a-card :bordered="false" size="small" class="panel-card">
                 <template #title>
-                  <span class="card-title">第 4 步 · 精度验收与残差清零</span>
+                  <span class="card-title">精度验收与残差清零</span>
                 </template>
 
                 <div class="result-grid">
@@ -592,7 +617,18 @@ import {
   Space as ASpace,
   Step as AStep,
   Steps as ASteps,
+  Tooltip as ATooltip,
 } from 'ant-design-vue'
+import {
+  AimOutlined,
+  CameraOutlined,
+  CompassOutlined,
+  DeleteOutlined,
+  PushpinOutlined,
+  SaveOutlined,
+  SendOutlined,
+  UndoOutlined,
+} from '@ant-design/icons-vue'
 import AppHeader from '../components/AppHeader.vue'
 import EndEffectorCalibPanel from '../components/EndEffectorCalibPanel.vue'
 import { useTeachMode } from '../composables/useTeachMode'

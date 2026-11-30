@@ -38,6 +38,20 @@ class LlmProfileRequest(BaseModel):
     activate: bool = True
 
 
+class LlmModelsRequest(BaseModel):
+    base_url: str = Field("", max_length=300)
+    api_key: str = Field("", max_length=500)
+    profile_id: str = Field("", max_length=64)
+
+
+class LlmTestRequest(BaseModel):
+    base_url: str = Field("", max_length=300)
+    api_key: str = Field("", max_length=500)
+    model: str = Field("", max_length=160)
+    profile_id: str = Field("", max_length=64)
+    check_vision: bool = True
+
+
 class CameraSettingsRequest(BaseModel):
     slot: int = Field(1, ge=1, le=2)
     device: str = Field("", max_length=64)

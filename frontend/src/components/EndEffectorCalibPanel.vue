@@ -2,9 +2,9 @@
   <div class="ee-wizard">
     <a-card :bordered="false" size="small" class="step-card">
       <a-steps :current="activeStep" size="small" class="clickable-steps" @change="onStepChange">
-        <a-step title="1. 夹爪行程标定" :status="stepStatus(0)" />
-        <a-step title="2. 多姿态定点采点" :status="stepStatus(1)" />
-        <a-step title="3. TCP 确认与完成" :status="stepStatus(2)" />
+        <a-step title="夹爪行程标定" :status="stepStatus(0)" />
+        <a-step title="多姿态定点采点" :status="stepStatus(1)" />
+        <a-step title="TCP 确认与完成" :status="stepStatus(2)" />
       </a-steps>
     </a-card>
 
@@ -12,7 +12,7 @@
     <a-card v-if="activeStep === 0" :bordered="false" size="small" class="panel-card">
       <template #title>
         <div class="head-row">
-          <span class="card-title">第 1 步 · 夹爪行程与持物阈值</span>
+          <span class="card-title">夹爪行程与持物阈值</span>
           <span v-if="robot.gripper_tick != null" class="live-meta">
             实时 {{ robot.gripper_tick }} tick · {{ robot.gripper_pct ?? 0 }}%
           </span>
@@ -20,7 +20,7 @@
       </template>
       <template #extra>
         <span class="hold-pill" :class="{ active: robot.gripper_holding }">
-          {{ robot.connected ? (robot.gripper_holding ? '判定：已夹持' : '判定：未夹持') : '未连接' }}
+          {{ robot.connected ? (robot.gripper_holding ? '已夹持' : '未夹持') : '未连接' }}
         </span>
       </template>
 
@@ -37,79 +37,107 @@
           />
         </div>
         <div class="gauge-labels">
-          <span>空闭 {{ form.close_tick }}</span>
-          <span class="gauge-hold-text">持物区间 {{ form.hold_min_tick }} ~ {{ form.hold_max_tick }}</span>
-          <span>张开 {{ form.open_tick }}</span>
+          <span>空闭 {{ calib.close_tick }} tick</span>
+          <span class="gauge-hold-text">持物区间 {{ calib.hold_min_tick }} ~ {{ calib.hold_max_tick }} tick</span>
+          <span>张开 {{ calib.open_tick }} tick</span>
         </div>
       </div>
 
-      <div class="btn-row">
-        <a-button
-          type="primary"
-          ghost
-          :disabled="!robot.connected"
-          :loading="busy === 'rec_open'"
-          @click="recordGripper('open')"
-        >
-          录张开位
-        </a-button>
-        <a-button
-          type="primary"
-          ghost
-          :disabled="!robot.connected"
-          :loading="busy === 'rec_close'"
-          @click="recordGripper('close')"
-        >
-          录空闭位
-        </a-button>
-        <a-button
-          :disabled="!robot.connected"
-          :loading="busy === 'rec_hold'"
-          @click="recordGripper('hold_sample')"
-        >
-          录夹持样本
-        </a-button>
-        <span class="btn-divider" />
-        <a-button
-          :disabled="!robot.connected || robot.teach_mode"
-          :loading="busy === 'test_open'"
-          @click="testGripper(true)"
-        >
-          测试张爪
-        </a-button>
-        <a-button
-          type="primary"
-          :disabled="!robot.connected || robot.teach_mode"
-          :loading="busy === 'test_close'"
-          @click="testGripper(false)"
-        >
-          测试闭爪
-        </a-button>
+      <!-- 流程 A：依次采集夹爪关键位 -->
+      <div class="flow-section">
+        <div class="flow-sec-head">
+          <span class="flow-badge">流程 A</span>
+          <span class="flow-sec-title">实机采集行程刻度</span>
+          <span class="flow-sec-hint">建议开启顶部「示教模式」手掰夹爪依次记录</span>
+        </div>
+
+        <div class="capture-cards">
+          <div class="capture-card">
+            <div class="cap-top">
+              <span class="cap-step">1</span>
+              <span class="cap-title">最大张开位</span>
+              <span class="cap-val">{{ calib.open_tick }} <small>tick</small></span>
+            </div>
+            <p class="cap-desc">将夹爪掰至最大张开状态</p>
+            <a-button
+              block
+              :disabled="!robot.connected"
+              :loading="busy === 'rec_open'"
+              @click="recordGripper('open')"
+            >
+              记录张开位
+            </a-button>
+          </div>
+
+          <div class="capture-card">
+            <div class="cap-top">
+              <span class="cap-step">2</span>
+              <span class="cap-title">完全空闭位</span>
+              <span class="cap-val">{{ calib.close_tick }} <small>tick</small></span>
+            </div>
+            <p class="cap-desc">空爪完全闭合贴紧无物体</p>
+            <a-button
+              block
+              :disabled="!robot.connected"
+              :loading="busy === 'rec_close'"
+              @click="recordGripper('close')"
+            >
+              记录空闭位
+            </a-button>
+          </div>
+
+          <div class="capture-card">
+            <div class="cap-top">
+              <span class="cap-step">3</span>
+              <span class="cap-title">夹持样本 <em class="opt-tag">可选</em></span>
+              <span class="cap-val">{{ calib.hold_min_tick }}~{{ calib.hold_max_tick }}</span>
+            </div>
+            <p class="cap-desc">夹住测试物后记录以精调阈值</p>
+            <a-button
+              block
+              :disabled="!robot.connected"
+              :loading="busy === 'rec_hold'"
+              @click="recordGripper('hold_sample')"
+            >
+              记录夹持样本
+            </a-button>
+          </div>
+        </div>
       </div>
 
-      <div class="num-grid four">
-        <label class="num-item">
-          <span>张开刻度</span>
-          <a-input-number v-model:value="form.open_tick" :min="0" :max="4095" class="num-input" />
-        </label>
-        <label class="num-item">
-          <span>空闭刻度</span>
-          <a-input-number v-model:value="form.close_tick" :min="0" :max="4095" class="num-input" />
-        </label>
-        <label class="num-item">
-          <span>持物下限</span>
-          <a-input-number v-model:value="form.hold_min_tick" :min="0" :max="4095" class="num-input" />
-        </label>
-        <label class="num-item">
-          <span>持物上限</span>
-          <a-input-number v-model:value="form.hold_max_tick" :min="0" :max="4095" class="num-input" />
-        </label>
+      <!-- 流程 B：退出示教后实机验证 -->
+      <div class="verify-strip">
+        <div class="verify-info">
+          <span class="flow-badge neutral">流程 B</span>
+          <span class="flow-sec-title">开合验证</span>
+          <span class="flow-sec-hint">
+            {{ robot.teach_mode ? '请先关闭顶部「示教模式」后再测试驱动' : '驱动夹爪确认张开与闭合行程准确' }}
+          </span>
+        </div>
+        <div class="verify-btns">
+          <a-button
+            size="small"
+            :disabled="!robot.connected || robot.teach_mode"
+            :loading="busy === 'test_open'"
+            @click="testGripper(true)"
+          >
+            <template #icon><ArrowsAltOutlined /></template>
+            张开
+          </a-button>
+          <a-button
+            size="small"
+            type="primary"
+            :disabled="!robot.connected || robot.teach_mode"
+            :loading="busy === 'test_close'"
+            @click="testGripper(false)"
+          >
+            <template #icon><ShrinkOutlined /></template>
+            闭合
+          </a-button>
+        </div>
       </div>
 
-      <div class="wizard-footer">
-        <a-button :loading="busy === 'save_gripper'" @click="saveGripperParams">
-          保存当前数值
-        </a-button>
+      <div class="wizard-footer end">
         <a-button type="primary" @click="goStep(1)">
           下一步：多姿态定点采点
         </a-button>
@@ -158,23 +186,31 @@
       <a-card :bordered="false" size="small" class="panel-card">
         <template #title>
           <div class="head-row">
-            <span class="card-title">第 2 步 · 录入 4 组定点姿态</span>
+            <span class="card-title">录入 4 组定点姿态</span>
             <span v-if="robot.pose" class="live-meta">
               Pitch {{ robot.pose.pitch_deg }}° · Roll {{ robot.pose.roll_deg }}°
             </span>
           </div>
         </template>
         <template #extra>
-          <a-button
-            size="small"
-            type="text"
-            :disabled="recordedSampleCount === 0"
-            :loading="busy === 'clear_samples'"
-            @click="clearTcpSamples"
-          >
-            清空姿态
-          </a-button>
+          <a-tooltip title="清空已录姿态">
+            <a-button
+              size="small"
+              type="text"
+              shape="circle"
+              danger
+              :disabled="recordedSampleCount === 0"
+              :loading="busy === 'clear_samples'"
+              @click="clearTcpSamples"
+            >
+              <template #icon><DeleteOutlined /></template>
+            </a-button>
+          </a-tooltip>
         </template>
+
+        <div class="flow-guide">
+          开启示教模式，让闭合爪尖始终顶住桌面同一固定点，依次摆出 4 种姿态并点击录入（至少 3 组即可解算）。
+        </div>
 
         <div class="sample-list">
           <div v-for="slot in TCP_SLOTS" :key="slot" class="sample-row">
@@ -191,24 +227,29 @@
               </template>
               <span v-else class="sample-val">待录姿态</span>
             </div>
-            <a-space :size="4">
-              <a-button
-                size="small"
-                :type="previewMode === 'demo' && activeDemoSlot === slot ? 'primary' : 'default'"
-                ghost
-                @click="selectDemoSlot(slot)"
-              >
-                看姿势
-              </a-button>
-              <a-button
-                size="small"
-                type="primary"
-                :disabled="!robot.connected"
-                :loading="busy === `tcp_${slot}`"
-                @click="recordTcpSample(slot)"
-              >
-                录姿态
-              </a-button>
+            <a-space :size="6">
+              <a-tooltip :title="`预览 ${slot} 示范姿势`">
+                <a-button
+                  size="small"
+                  shape="circle"
+                  :type="previewMode === 'demo' && activeDemoSlot === slot ? 'primary' : 'default'"
+                  @click="selectDemoSlot(slot)"
+                >
+                  <template #icon><EyeOutlined /></template>
+                </a-button>
+              </a-tooltip>
+              <a-tooltip :title="`录入当前姿态到 ${slot}`">
+                <a-button
+                  size="small"
+                  shape="circle"
+                  type="primary"
+                  :disabled="!robot.connected"
+                  :loading="busy === `tcp_${slot}`"
+                  @click="recordTcpSample(slot)"
+                >
+                  <template #icon><PushpinOutlined /></template>
+                </a-button>
+              </a-tooltip>
             </a-space>
           </div>
         </div>
@@ -216,17 +257,14 @@
         <div class="wizard-footer stacked">
           <div class="wizard-footer-row">
             <a-button @click="goStep(0)">上一步</a-button>
-            <a-space :size="8">
-              <a-button @click="goStep(2)">手动填写 TCP</a-button>
-              <a-button
-                type="primary"
-                :disabled="recordedSampleCount < 3"
-                :loading="busy === 'solve_tcp'"
-                @click="solveTcpAndNext"
-              >
-                解算并下一步
-              </a-button>
-            </a-space>
+            <a-button
+              type="primary"
+              :disabled="recordedSampleCount < 3"
+              :loading="busy === 'solve_tcp'"
+              @click="solveTcpAndNext"
+            >
+              解算并下一步
+            </a-button>
           </div>
         </div>
       </a-card>
@@ -236,7 +274,7 @@
     <a-card v-else :bordered="false" size="small" class="panel-card">
       <template #title>
         <div class="head-row">
-          <span class="card-title">第 3 步 · 末端指尖偏置 (TCP) 确认</span>
+          <span class="card-title">末端指尖偏置 (TCP) 确认</span>
           <span v-if="robot.pose" class="live-meta">
             当前爪尖 ({{ robot.pose.x_mm }}, {{ robot.pose.y_mm }}, {{ robot.pose.z_mm }}) mm
           </span>
@@ -255,49 +293,28 @@
         <div class="res-box">
           <span class="res-k">定点拟合残差</span>
           <span class="res-v" :class="{ good: (calib.tcp_fit_error_mm ?? 99) < 2.5 }">
-            {{ calib.tcp_fit_error_mm != null ? `${calib.tcp_fit_error_mm} mm` : '手动参数' }}
+            {{ calib.tcp_fit_error_mm != null ? `${calib.tcp_fit_error_mm} mm` : '未解算' }}
           </span>
         </div>
         <div class="res-box">
           <span class="res-k">夹爪持物区间</span>
-          <span class="res-v">{{ calib.hold_min_tick }} ~ {{ calib.hold_max_tick }}</span>
+          <span class="res-v">{{ calib.hold_min_tick }} ~ {{ calib.hold_max_tick }} tick</span>
         </div>
       </div>
 
-      <div class="num-grid three">
-        <label class="num-item">
-          <span>指尖偏心 ΔX (mm)</span>
-          <a-input-number
-            v-model:value="form.tip_x_mm"
-            :min="-80"
-            :max="80"
-            :step="0.5"
-            :precision="2"
-            class="num-input"
-          />
-        </label>
-        <label class="num-item">
-          <span>指尖偏心 ΔY (mm)</span>
-          <a-input-number
-            v-model:value="form.tip_y_mm"
-            :min="-80"
-            :max="80"
-            :step="0.5"
-            :precision="2"
-            class="num-input"
-          />
-        </label>
-        <label class="num-item">
-          <span>指尖长度 Z (mm)</span>
-          <a-input-number
-            v-model:value="form.tip_z_mm"
-            :min="-200"
-            :max="-20"
-            :step="0.5"
-            :precision="2"
-            class="num-input"
-          />
-        </label>
+      <div class="result-grid three">
+        <div class="res-box">
+          <span class="res-k">指尖偏心 ΔX</span>
+          <span class="res-v">{{ calib.tip_x_mm.toFixed(2) }} mm</span>
+        </div>
+        <div class="res-box">
+          <span class="res-k">指尖偏心 ΔY</span>
+          <span class="res-v">{{ calib.tip_y_mm.toFixed(2) }} mm</span>
+        </div>
+        <div class="res-box">
+          <span class="res-k">指尖长度 Z</span>
+          <span class="res-v">{{ calib.tip_z_mm.toFixed(2) }} mm</span>
+        </div>
       </div>
 
       <div class="wizard-footer">
@@ -307,10 +324,7 @@
             恢复原厂指尖 ({{ defaults.tip_z_mm }}mm)
           </a-button>
         </a-space>
-        <a-space :size="8">
-          <a-button :loading="busy === 'save_tcp'" @click="saveTcpParams">保存 TCP 参数</a-button>
-          <a-button type="primary" @click="emit('go-handeye')">完成，前往手眼标定</a-button>
-        </a-space>
+        <a-button type="primary" @click="emit('go-handeye')">完成，前往手眼标定</a-button>
       </div>
     </a-card>
   </div>
@@ -322,13 +336,20 @@ import {
   App as AntApp,
   Button as AButton,
   Card as ACard,
-  InputNumber as AInputNumber,
   RadioButton as ARadioButton,
   RadioGroup as ARadioGroup,
   Space as ASpace,
   Step as AStep,
   Steps as ASteps,
+  Tooltip as ATooltip,
 } from 'ant-design-vue'
+import {
+  ArrowsAltOutlined,
+  DeleteOutlined,
+  EyeOutlined,
+  PushpinOutlined,
+  ShrinkOutlined,
+} from '@ant-design/icons-vue'
 import RobotViewer from './RobotViewer.vue'
 import { api, errorMessage } from '../api'
 import { defaultArmViewCalibration, normalizeArmViewCalibration } from '../armCalibration'
@@ -903,10 +924,157 @@ onBeforeUnmount(() => {
   position: relative;
   width: 100%;
   height: 360px;
-  border-radius: 8px;
+  border-radius: 10px;
   overflow: hidden;
   border: 1px solid var(--border);
-  background: #0d1117;
+  background: #eef1f6;
+}
+
+.flow-section {
+  margin-top: 18px;
+}
+
+.flow-sec-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.flow-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #1d4ed8;
+  background: #eff6ff;
+}
+
+.flow-badge.neutral {
+  color: #475569;
+  background: #e2e8f0;
+}
+
+.flow-sec-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.flow-sec-hint {
+  font-size: 12px;
+  color: #64748b;
+}
+
+.capture-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.capture-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cap-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.cap-step {
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: #1d4ed8;
+  background: #dbeafe;
+  flex-shrink: 0;
+}
+
+.cap-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+  flex: 1;
+}
+
+.opt-tag {
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: #94a3b8;
+  margin-left: 2px;
+}
+
+.cap-val {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+}
+
+.cap-val small {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: #94a3b8;
+}
+
+.cap-desc {
+  margin: 0;
+  font-size: 12px;
+  color: #64748b;
+  line-height: 1.45;
+}
+
+.verify-strip {
+  margin-top: 14px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  background: #f8fafc;
+  border: 1px dashed rgba(15, 23, 42, 0.12);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.verify-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.verify-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.flow-guide {
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .demo-caption {
@@ -993,6 +1161,11 @@ onBeforeUnmount(() => {
   gap: 10px;
 }
 
+.result-grid.three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-top: 10px;
+}
+
 .res-box {
   padding: 10px 12px;
   border-radius: 8px;
@@ -1029,6 +1202,10 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
+.wizard-footer.end {
+  justify-content: flex-end;
+}
+
 .wizard-footer.stacked {
   display: block;
 }
@@ -1042,10 +1219,10 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 1080px) {
-  .tcp-step-layout {
+  .tcp-step-layout,
+  .capture-cards {
     grid-template-columns: 1fr;
   }
-  .num-grid.four,
   .result-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

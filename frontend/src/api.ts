@@ -1,3 +1,5 @@
+import { translateHardwareError } from './servoError'
+
 export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const res = await fetch(path, {
     method,
@@ -18,5 +20,6 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
 }
 
 export function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
+  const raw = err instanceof Error ? err.message : String(err)
+  return translateHardwareError(raw)
 }

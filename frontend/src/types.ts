@@ -211,6 +211,7 @@ export interface AgentLoopStep {
   args: Record<string, unknown>
   thought: string
   result: Record<string, unknown>
+  failure_tag?: string
   xyz: { x: number; y: number; z: number }
   holding: boolean
   blocked: boolean

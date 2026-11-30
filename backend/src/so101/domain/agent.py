@@ -9,5 +9,4 @@ class AgentRunSpec:
     instruction: str
     max_motion_s: float = 45.0
     dry_run: bool = False
-    camera_view: str = "front_facing"
-    camera2_view: str = "side_right"
+    camera_view: str = "wrist_eye_in_hand"

@@ -2,37 +2,49 @@
   <section class="camera-panel" :class="{ compact }">
     <header class="camera-panel-head">
       <div class="camera-panel-title">
+        <span class="cam-live-dot" :class="{ active: mode === 'server' && hasFrame }" />
         <span>{{ title }}</span>
       </div>
       <div class="camera-panel-actions">
         <template v-if="!compact">
           <a-select
             v-model:value="selectedDevice"
+            size="small"
             class="device-select"
             :options="deviceOptions"
             :loading="loadingDevices"
-            placeholder="选择相机设备"
+            placeholder="选择设备"
             @change="onDeviceChange"
           />
           <a-select
             v-model:value="resolution"
+            size="small"
             class="resolution-select"
             :options="RESOLUTION_OPTIONS"
             @change="onResolutionChange"
           />
           <a-select
             v-model:value="rotation"
+            size="small"
             class="rotation-select"
             :options="ROTATION_OPTIONS"
             @change="onRotationChange"
           />
-          <a-button :disabled="mode !== 'server'" :loading="snapping" @click="takeSnapshot">拍照</a-button>
+          <a-tooltip title="拍照保存">
+            <a-button size="small" shape="circle" :disabled="mode !== 'server'" :loading="snapping" @click="takeSnapshot">
+              <template #icon><CameraOutlined /></template>
+            </a-button>
+          </a-tooltip>
         </template>
-        <a-button size="small" type="text" @click="reload">刷新</a-button>
+        <a-tooltip title="刷新画面">
+          <a-button size="small" type="text" shape="circle" @click="reload">
+            <template #icon><ReloadOutlined /></template>
+          </a-button>
+        </a-tooltip>
       </div>
     </header>
 
-    <div class="camera-stage">
+    <div class="camera-stage" :style="stageStyle">
       <canvas
         v-show="mode === 'server' && hasFrame"
         ref="canvasEl"
@@ -48,9 +60,9 @@
     <div v-if="error" class="camera-error">{{ error }}</div>
 
     <div v-if="!compact" class="meta-row">
-      <span>分辨率:{{ resolutionText || '--' }}</span>
-      <span>来源:{{ sourceLabel }}</span>
-      <span>设备:{{ deviceLabel || '--' }}</span>
+      <span class="meta-chip">{{ resolutionText || '--' }}</span>
+      <span class="meta-chip">{{ sourceLabel }}</span>
+      <span class="meta-chip device" :title="deviceLabel">{{ deviceLabel || '--' }}</span>
     </div>
   </section>
 </template>
@@ -61,8 +73,9 @@ import {
   App as AntApp,
   Button as AButton,
   Select as ASelect,
+  Tooltip as ATooltip,
 } from 'ant-design-vue'
-import { VideoCameraOutlined } from '@ant-design/icons-vue'
+import { CameraOutlined, ReloadOutlined, VideoCameraOutlined } from '@ant-design/icons-vue'
 import { api, errorMessage } from '../api'
 import type { CameraDevice, CameraDevicesResponse, SettingsResponse } from '../types'
 
@@ -142,6 +155,18 @@ function currentSize(): { width: number; height: number } {
   const [width, height] = resolution.value.split('x').map(Number)
   return { width: width || 640, height: height || 480 }
 }
+
+const stageStyle = computed(() => {
+  if (props.compact) return undefined
+  const { width, height } = currentSize()
+  const swap = rotation.value === 90 || rotation.value === 270
+  const w = swap ? height : width
+  const h = swap ? width : height
+  return {
+    aspectRatio: `${w} / ${h}`,
+    maxWidth: `min(100%, calc((100vh - 210px) * ${w} / ${h}))`,
+  }
+})
 
 function indexOfBytes(haystack: Uint8Array, needle: Uint8Array, from = 0): number {
   const limit = haystack.length - needle.length
@@ -489,11 +514,15 @@ onBeforeUnmount(() => {
 .camera-panel {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  padding: 16px 18px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 16px;
   background: var(--surface);
+  box-shadow: var(--shadow-surface);
 }
 
 .camera-panel-head {
@@ -501,14 +530,29 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 10px;
 }
 
 .camera-panel-title {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 8px;
+  font-size: 14px;
   font-weight: 600;
+  color: #0f172a;
+}
+
+.cam-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #cbd5e1;
+  transition: background-color 0.2s, box-shadow 0.2s;
+}
+
+.cam-live-dot.active {
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16);
 }
 
 .camera-tag {
@@ -533,10 +577,13 @@ onBeforeUnmount(() => {
 
 .camera-stage {
   position: relative;
-  aspect-ratio: 16 / 9;
+  width: 100%;
+  max-height: calc(100vh - 210px);
+  margin: 0 auto;
+  aspect-ratio: 4 / 3;
   overflow: hidden;
-  border-radius: 8px;
-  background: #111;
+  border-radius: 12px;
+  background: #0f172a;
 }
 
 .preview-media {
@@ -580,18 +627,54 @@ onBeforeUnmount(() => {
 .meta-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 20px;
-  color: var(--text-tertiary);
-  font-size: 12px;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.meta-chip {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #475569;
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  flex-shrink: 0;
+}
+
+.meta-chip.device {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .camera-panel.compact {
-  padding: 8px;
-  background: var(--surface-muted);
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  gap: 10px;
+}
+
+.camera-panel.compact .camera-panel-head {
+  padding: 0 2px;
+}
+
+.camera-panel.compact .camera-panel-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #0f172a;
 }
 
 .camera-panel.compact .camera-stage {
   aspect-ratio: 4 / 3;
+  border-radius: 12px;
+  background: #0f172a;
 }
 
 @media (max-width: 640px) {

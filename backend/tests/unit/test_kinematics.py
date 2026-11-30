@@ -4,10 +4,12 @@ from so101 import kinematics
 
 
 def test_gripper_percentage_matches_physical_endpoints() -> None:
-    assert kinematics.gripper_tick_to_pct(kinematics.GRIPPER_CLOSE) == 0.0
-    assert kinematics.gripper_tick_to_pct(kinematics.GRIPPER_OPEN) == 100.0
-    assert kinematics.gripper_tick_to_pct(1400) == 0.0
-    assert kinematics.gripper_tick_to_pct(3000) == 100.0
+    close_t = kinematics.gripper_close_tick()
+    open_t = kinematics.gripper_open_tick()
+    assert kinematics.gripper_tick_to_pct(close_t) == 0.0
+    assert kinematics.gripper_tick_to_pct(open_t) == 100.0
+    assert kinematics.gripper_tick_to_pct(min(close_t, open_t) - 100) == (0.0 if close_t <= open_t else 100.0)
+    assert kinematics.gripper_tick_to_pct(max(close_t, open_t) + 100) == (100.0 if open_t >= close_t else 0.0)
 
 
 @pytest.mark.parametrize(

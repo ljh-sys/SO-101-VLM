@@ -15,11 +15,13 @@ import CameraPanel from '../components/CameraPanel.vue'
 
 <style scoped>
 .camera-page {
-  max-width: 980px;
+  max-width: 920px;
+  width: 100%;
+  margin: 0 auto;
 }
 
 .camera-single {
-  display: grid;
-  grid-template-columns: 1fr;
+  width: 100%;
+  min-width: 0;
 }
 </style>

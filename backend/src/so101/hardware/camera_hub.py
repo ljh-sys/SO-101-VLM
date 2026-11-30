@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import fcntl
+import json
 import logging
 import os
 import shutil
@@ -26,8 +27,156 @@ DEFAULT_JPEG_QUALITY = 90
 _VIDIOC_ENUM_FMT = 0xC0405602
 _VIDIOC_ENUM_FRAMESIZES = 0xC02C564A
 _VIDIOC_ENUM_FRAMEINTERVALS = 0xC034564B
+_VIDIOC_QUERYCTRL = 0xC0445624
+_VIDIOC_G_CTRL = 0xC008561B
+_VIDIOC_S_CTRL = 0xC008561C
 _V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
 _PR_SET_PDEATHSIG = 1
+
+_CAMERA_LOCK_SETTINGS_KEY = "camera_lock_controls_json"
+_V4L2_LOCK_CONTROLS: dict[str, int] = {
+    "auto_white_balance": 0x0098090C,
+    "white_balance_temperature": 0x0098091A,
+    "exposure_auto": 0x009A0901,
+    "exposure_absolute": 0x009A0902,
+    "focus_auto": 0x009A090C,
+    "focus_absolute": 0x009A090A,
+}
+
+
+def default_camera_lock_config() -> dict[str, Any]:
+    return {
+        "enabled": False,
+        "lock_awb": True,
+        "white_balance_temperature": None,
+        "lock_ae": True,
+        "exposure_absolute": None,
+        "lock_af": True,
+        "focus_absolute": None,
+    }
+
+
+def load_camera_lock_config() -> dict[str, Any]:
+    cfg = default_camera_lock_config()
+    try:
+        raw = settings_repo.get(_CAMERA_LOCK_SETTINGS_KEY)
+        if raw:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                for k in cfg:
+                    if k in parsed:
+                        cfg[k] = parsed[k]
+    except Exception:
+        pass
+    cfg["enabled"] = bool(cfg.get("enabled", False))
+    cfg["lock_awb"] = bool(cfg.get("lock_awb", True))
+    cfg["lock_ae"] = bool(cfg.get("lock_ae", True))
+    cfg["lock_af"] = bool(cfg.get("lock_af", True))
+    return cfg
+
+
+def save_camera_lock_config(updates: dict[str, Any]) -> dict[str, Any]:
+    cfg = load_camera_lock_config()
+    for k in cfg:
+        if k in updates:
+            cfg[k] = updates[k]
+    cfg["enabled"] = bool(cfg["enabled"])
+    cfg["lock_awb"] = bool(cfg["lock_awb"])
+    cfg["lock_ae"] = bool(cfg["lock_ae"])
+    cfg["lock_af"] = bool(cfg["lock_af"])
+    settings_repo.set(_CAMERA_LOCK_SETTINGS_KEY, json.dumps(cfg, ensure_ascii=False))
+    return cfg
+
+
+def probe_v4l2_controls(device: str) -> dict[str, dict[str, Any]]:
+    """纯 Python V4L2 ioctl 探测相机支持的 AF/AE/AWB 控制项及当前值（无需外部 v4l2-ctl）。"""
+    canon = _canonical_device(device)
+    result: dict[str, dict[str, Any]] = {}
+    try:
+        fd = os.open(canon, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        return result
+    try:
+        for name, cid in _V4L2_LOCK_CONTROLS.items():
+            qbuf = bytearray(68)
+            struct.pack_into("<I", qbuf, 0, cid)
+            try:
+                fcntl.ioctl(fd, _VIDIOC_QUERYCTRL, qbuf, True)
+                _, _ctype, cname_raw, mn, mx, step, default, _flags = struct.unpack_from("<II32siiiiI", qbuf, 0)
+                gbuf = bytearray(8)
+                struct.pack_into("<Ii", gbuf, 0, cid, 0)
+                fcntl.ioctl(fd, _VIDIOC_G_CTRL, gbuf, True)
+                _, cur_val = struct.unpack_from("<Ii", gbuf, 0)
+                result[name] = {
+                    "label": cname_raw.split(b"\x00")[0].decode("ascii", "replace"),
+                    "value": int(cur_val),
+                    "min": int(mn),
+                    "max": int(mx),
+                    "step": int(step),
+                    "default": int(default),
+                }
+            except OSError:
+                continue
+    finally:
+        os.close(fd)
+    return result
+
+
+def apply_v4l2_locks(device: str, lock_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """按配置通过 V4L2 ioctl 锁定/解锁 AF/AE/AWB，不支持的控制项静默跳过。"""
+    cfg = lock_cfg if lock_cfg is not None else load_camera_lock_config()
+    canon = _canonical_device(device)
+    applied: dict[str, int] = {}
+    skipped: list[str] = []
+    if not cfg.get("enabled"):
+        return {"enabled": False, "applied": applied, "skipped": skipped}
+    supported = probe_v4l2_controls(canon)
+    if not supported:
+        return {"enabled": True, "applied": applied, "skipped": list(_V4L2_LOCK_CONTROLS.keys())}
+
+    try:
+        fd = os.open(canon, os.O_RDWR | os.O_NONBLOCK)
+    except OSError:
+        return {"enabled": True, "applied": applied, "skipped": list(_V4L2_LOCK_CONTROLS.keys())}
+
+    def _set_ctrl(name: str, val: int) -> bool:
+        if name not in supported:
+            skipped.append(name)
+            return False
+        info = supported[name]
+        clamped = max(int(info["min"]), min(int(info["max"]), int(val)))
+        sbuf = bytearray(8)
+        struct.pack_into("<Ii", sbuf, 0, _V4L2_LOCK_CONTROLS[name], clamped)
+        try:
+            fcntl.ioctl(fd, _VIDIOC_S_CTRL, sbuf, True)
+            applied[name] = clamped
+            return True
+        except OSError:
+            skipped.append(name)
+            return False
+
+    try:
+        if cfg.get("lock_awb"):
+            _set_ctrl("auto_white_balance", 0)
+            wb = cfg.get("white_balance_temperature")
+            if wb is not None:
+                _set_ctrl("white_balance_temperature", int(wb))
+        if cfg.get("lock_ae"):
+            # V4L2_EXPOSURE_MANUAL = 1
+            _set_ctrl("exposure_auto", 1)
+            exp = cfg.get("exposure_absolute")
+            if exp is not None:
+                _set_ctrl("exposure_absolute", int(exp))
+        if cfg.get("lock_af"):
+            _set_ctrl("focus_auto", 0)
+            foc = cfg.get("focus_absolute")
+            if foc is not None:
+                _set_ctrl("focus_absolute", int(foc))
+    finally:
+        os.close(fd)
+    if applied:
+        logger.info("相机 %s 已锁定 V4L2 参数: %s", canon, applied)
+    return {"enabled": True, "applied": applied, "skipped": skipped}
 
 
 def _set_pdeathsig() -> None:
@@ -40,7 +189,13 @@ def _set_pdeathsig() -> None:
 
 def _cleanup_stale_gst(device: str, keep_pids: set[int]) -> None:
     """清理本机遗留占用同一 V4L2 设备的孤儿 gst-launch-1.0 进程，避免 Device or resource busy 导致黑屏。"""
-    target_arg = f"device={device}"
+    target_args = {f"device={device}"}
+    try:
+        real_dev = os.path.realpath(device)
+        if real_dev:
+            target_args.add(f"device={real_dev}")
+    except OSError:
+        pass
     killed: list[int] = []
     try:
         entries = os.listdir("/proc")
@@ -59,7 +214,7 @@ def _cleanup_stale_gst(device: str, keep_pids: set[int]) -> None:
         if not raw:
             continue
         parts = [p.decode("utf-8", "replace") for p in raw.split(b"\x00") if p]
-        if any("gst-launch-1.0" in p for p in parts) and target_arg in parts:
+        if any("gst-launch-1.0" in p for p in parts) and any(arg in parts for arg in target_args):
             # 仅清理真正的孤儿进程 (PPID=1)，避免误杀另一个正常运行中的服务子进程
             try:
                 stat_txt = open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace").read()
@@ -414,6 +569,10 @@ class _StreamWorker:
                 time.sleep(0.15)
             _cleanup_stale_gst(self.device, keep_pids or set())
             try:
+                apply_v4l2_locks(self.device)
+            except Exception as lock_exc:
+                logger.warning("应用相机 %s V4L2 锁定参数失败（已忽略）: %s", self.device, lock_exc)
+            try:
                 cmd = self._build_cmd()
                 self._proc = subprocess.Popen(
                     cmd,
@@ -518,24 +677,35 @@ class _StreamWorker:
         with self._lock:
             return self._frame_seq
 
-    def capture_fresh(self, min_seq: int = 0, timeout_s: float = 3.0) -> bytes:
-        """必要时启动管线并返回 min_seq 之后的新帧。"""
+    def capture_fresh(
+        self,
+        min_seq: int = 0,
+        timeout_s: float = 3.0,
+        max_age_s: float = 1.5,
+    ) -> bytes:
+        """必要时启动管线并返回 min_seq 之后的新鲜帧；严禁返回过期旧图。"""
         self.ensure_started()
         deadline = time.monotonic() + timeout_s
         with self._cond:
             target_seq = max(min_seq, self._frame_seq) if min_seq == 0 else min_seq
             while True:
-                self._last_demand_ts = time.monotonic()
-                if self._latest_jpeg is not None and (
-                    (min_seq == 0 and self._frame_seq > 0 and time.monotonic() - self._last_frame_ts < 0.8)
+                now = time.monotonic()
+                self._last_demand_ts = now
+                frame_age = (now - self._last_frame_ts) if self._last_frame_ts > 0.0 else float("inf")
+                if self._latest_jpeg is not None and frame_age <= max_age_s and (
+                    (min_seq == 0 and self._frame_seq > 0 and frame_age < min(0.8, max_age_s))
                     or self._frame_seq > target_seq
                 ):
                     return self._latest_jpeg
-                rem = deadline - time.monotonic()
+                rem = deadline - now
                 if rem <= 0:
-                    if self._latest_jpeg is not None:
+                    if self._latest_jpeg is not None and frame_age <= max_age_s and (min_seq == 0 or self._frame_seq > target_seq):
                         return self._latest_jpeg
-                    raise RuntimeError(self._error or f"相机 {self.device} 在 {timeout_s}s 内未输出图像帧")
+                    if self._latest_jpeg is not None and frame_age > max_age_s:
+                        raise RuntimeError(
+                            f"相机 {self.device} 图像帧已过期（{frame_age:.2f}s > {max_age_s:.1f}s 未更新），拒绝使用旧图决策"
+                        )
+                    raise RuntimeError(self._error or f"相机 {self.device} 在 {timeout_s}s 内未输出新图像帧")
                 self._cond.wait(timeout=min(rem, 0.2))
 
     def iter_mjpeg(self) -> Iterator[bytes]:
@@ -578,6 +748,16 @@ class _StreamWorker:
             self.remove_client()
 
 
+def _canonical_device(device: str) -> str:
+    """将 /dev/v4l/by-id/... 符号链接归一到真实 /dev/videoN 节点，防止同一物理相机被重复打开报设备忙。"""
+    if not device:
+        return device
+    try:
+        return os.path.realpath(device)
+    except OSError:
+        return device
+
+
 class CameraHub:
     """相机共享协调器。"""
 
@@ -612,34 +792,36 @@ class CameraHub:
         fps: int = 30,
         rotate: int = 0,
     ) -> _StreamWorker:
+        canon = _canonical_device(device)
         with self._lock:
             self._shutdown = False
-            existing = self._workers.get(device)
+            existing = self._workers.get(canon)
             initial_seq = 0
             if existing is not None:
-                if existing.matches(device, width, height, fps, rotate):
+                if existing.matches(canon, width, height, fps, rotate):
                     return existing
                 initial_seq = existing.current_seq()
                 existing.stop()
-            worker = _StreamWorker(device, width, height, fps, rotate, initial_seq=initial_seq)
-            self._workers[device] = worker
+            worker = _StreamWorker(canon, width, height, fps, rotate, initial_seq=initial_seq)
+            self._workers[canon] = worker
             return worker
 
     def get_active_worker(self, device: str) -> _StreamWorker | None:
+        canon = _canonical_device(device)
         with self._lock:
-            worker = self._workers.get(device)
+            worker = self._workers.get(canon)
             if worker is not None and not worker.is_closed():
                 return worker
             return None
 
     def current_seq(self, device: str | None = None) -> int:
-        dev = device or self.get_default_camera_params()[0]
+        dev = _canonical_device(device or self.get_default_camera_params()[0])
         with self._lock:
             worker = self._workers.get(dev)
             return worker.current_seq() if worker is not None else 0
 
     def health(self, device: str | None = None) -> dict[str, Any]:
-        dev = device or self.get_default_camera_params()[0]
+        dev = _canonical_device(device or self.get_default_camera_params()[0])
         with self._lock:
             worker = self._workers.get(dev)
         if worker is None:
@@ -649,10 +831,13 @@ class CameraHub:
     def get_camera_params_for_device(self, device: str | None) -> tuple[str, int, int, int]:
         primary = self.get_default_camera_params(1)
         secondary = self.get_default_camera_params(2)
-        if device and secondary[0] and device == secondary[0]:
-            return secondary
-        if device and device != primary[0]:
-            return device, DEFAULT_WIDTH, DEFAULT_HEIGHT, 0
+        if device:
+            canon = _canonical_device(device)
+            if secondary[0] and canon == _canonical_device(secondary[0]):
+                return secondary
+            if primary[0] and canon == _canonical_device(primary[0]):
+                return primary
+            return canon, DEFAULT_WIDTH, DEFAULT_HEIGHT, 0
         return primary
 
     def capture_fresh_jpeg(
@@ -660,10 +845,11 @@ class CameraHub:
         device: str | None = None,
         after_seq: int = 0,
         timeout_s: float = 3.0,
+        max_age_s: float = 1.5,
     ) -> bytes:
         dev, width, height, rotate = self.get_camera_params_for_device(device)
         worker = self.get_worker(dev, width, height, 30, rotate)
-        return worker.capture_fresh(min_seq=after_seq, timeout_s=timeout_s)
+        return worker.capture_fresh(min_seq=after_seq, timeout_s=timeout_s, max_age_s=max_age_s)
 
     async def aiter_mjpeg(
         self,

@@ -231,6 +231,54 @@ def gripper_relief_ticks() -> int:
         return int(_cache["relief_ticks"])
 
 
+# SO-101 标称夹爪行程（约 1475 ticks，即 3065 - 1590），用于 70%~130% 校准行程体检
+NOMINAL_GRIPPER_SPAN_TICKS = 1475
+STROKE_MIN_RATIO = 0.70
+STROKE_MAX_RATIO = 1.30
+
+
+def check_gripper_stroke_health(open_tick: int, close_tick: int) -> dict[str, Any]:
+    """校准行程体检：检查张闭行程是否在标称行程 70%~130% 内，提前发现扫程不全或齿轮打滑。"""
+    span = abs(int(open_tick) - int(close_tick))
+    ratio = span / float(NOMINAL_GRIPPER_SPAN_TICKS)
+    ratio_pct = round(ratio * 100.0, 1)
+    if ratio < 0.35 or ratio > 1.80:
+        return {
+            "ok": False,
+            "level": "error",
+            "span_ticks": span,
+            "nominal_ticks": NOMINAL_GRIPPER_SPAN_TICKS,
+            "ratio_pct": ratio_pct,
+            "warning": f"夹爪行程严重异常（{span} ticks，占标称 {ratio_pct}%），疑似未扫全或舵机齿轮打滑，请重新标定",
+        }
+    if ratio < STROKE_MIN_RATIO:
+        return {
+            "ok": False,
+            "level": "warn",
+            "span_ticks": span,
+            "nominal_ticks": NOMINAL_GRIPPER_SPAN_TICKS,
+            "ratio_pct": ratio_pct,
+            "warning": f"夹爪行程偏小（{span} ticks，仅占标称 {ratio_pct}% < 70%），请确认张开/空闭到位或排查齿轮打滑",
+        }
+    if ratio > STROKE_MAX_RATIO:
+        return {
+            "ok": False,
+            "level": "warn",
+            "span_ticks": span,
+            "nominal_ticks": NOMINAL_GRIPPER_SPAN_TICKS,
+            "ratio_pct": ratio_pct,
+            "warning": f"夹爪行程偏大（{span} ticks，占标称 {ratio_pct}% > 130%），请确认舵机中位与限位正常",
+        }
+    return {
+        "ok": True,
+        "level": "ok",
+        "span_ticks": span,
+        "nominal_ticks": NOMINAL_GRIPPER_SPAN_TICKS,
+        "ratio_pct": ratio_pct,
+        "warning": "",
+    }
+
+
 def is_gripper_holding(tick: int | float) -> bool:
     """判断给定夹爪刻度是否处于有效持物区间。"""
     hmin, hmax = gripper_hold_range()

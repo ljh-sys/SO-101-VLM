@@ -16,8 +16,12 @@ BACKEND_DIR = ROOT / "backend"
 FRONTEND_DIST = ROOT / "frontend" / "dist"
 SETTINGS_PATH = BACKEND_DIR / "settings.json"
 
-CAMERA_DEVICE_RE = re.compile(r"^/dev/video\d+$")
-SERIAL_PORT_RE = re.compile(r"^/dev/(?:ttyUSB|ttyACM)\d+$")
+CAMERA_DEVICE_RE = re.compile(
+    r"^(?:/dev/video\d+|/dev/v4l/by-id/[A-Za-z0-9._:@+-]+)$"
+)
+SERIAL_PORT_RE = re.compile(
+    r"^(?:/dev/(?:ttyUSB|ttyACM)\d+|/dev/serial/by-id/[A-Za-z0-9._:@+-]+)$"
+)
 
 DEFAULT_SERIAL_PORT = "/dev/ttyUSB0"
 DEFAULT_SERIAL_BAUD = 1_000_000

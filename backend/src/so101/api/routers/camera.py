@@ -10,9 +10,17 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
+from pydantic import BaseModel
 
 from so101 import config
-from so101.hardware.camera_hub import CAMERA_GST, camera_hub
+from so101.hardware.camera_hub import (
+    CAMERA_GST,
+    apply_v4l2_locks,
+    camera_hub,
+    load_camera_lock_config,
+    probe_v4l2_controls,
+    save_camera_lock_config,
+)
 
 router = APIRouter(tags=["camera"])
 
@@ -26,7 +34,8 @@ RGB_FOURCCS = {"MJPG", "YUYV", "UYVY", "RGB3", "BGR3", "NV12", "YU12", "H264"}
 
 def _camera_device_name(path: str) -> str:
     try:
-        return Path(f"/sys/class/video4linux/{Path(path).name}/name").read_text(
+        real_name = Path(path).resolve().name
+        return Path(f"/sys/class/video4linux/{real_name}/name").read_text(
             encoding="utf-8"
         ).strip()
     except OSError:
@@ -88,6 +97,17 @@ def _camera_fourccs(path: str) -> list[str]:
 
 @router.get("/api/camera/devices")
 def camera_devices() -> dict[str, Any]:
+    # 建立 /dev/videoN -> /dev/v4l/by-id/... 稳定符号链接反查表，防止拔插/重启后设备号漂移
+    by_id_map: dict[str, str] = {}
+    for link in sorted(glob.glob("/dev/v4l/by-id/*")):
+        if not config.CAMERA_DEVICE_RE.fullmatch(link):
+            continue
+        try:
+            real_path = str(Path(link).resolve())
+            by_id_map.setdefault(real_path, link)
+        except OSError:
+            continue
+
     paths = sorted(
         glob.glob("/dev/video*"),
         key=lambda path: int(Path(path).name[5:]) if Path(path).name[5:].isdigit() else 0,
@@ -102,10 +122,12 @@ def camera_devices() -> dict[str, Any]:
         if fourccs and all(f in ("Z16", "Y16", "GREY", "BA81") for f in fourccs):
             continue
         base_name = _camera_device_name(path) or path
+        stable_path = by_id_map.get(path, path)
+        suffix = f" ({Path(path).name})" if stable_path != path else ""
         if any(f in ("MJPG", "YUYV", "RGB3", "BGR3") for f in fourccs):
-            rgb_devices.append({"device": path, "name": f"{base_name} [RGB]"})
+            rgb_devices.append({"device": stable_path, "name": f"{base_name} [RGB]{suffix}"})
         elif any(f in RGB_FOURCCS for f in fourccs) or not fourccs:
-            other_devices.append({"device": path, "name": base_name})
+            other_devices.append({"device": stable_path, "name": f"{base_name}{suffix}"})
     devices = rgb_devices if rgb_devices else other_devices
     return {"devices": devices}
 
@@ -160,3 +182,45 @@ def camera_snapshot(device: str | None = Query(None)) -> Response:
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"获取相机画面失败: {exc}") from exc
     return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+class CameraLockControlsRequest(BaseModel):
+    device: str | None = None
+    enabled: bool = True
+    lock_awb: bool = True
+    white_balance_temperature: int | None = None
+    lock_ae: bool = True
+    exposure_absolute: int | None = None
+    lock_af: bool = True
+    focus_absolute: int | None = None
+
+
+@router.get("/api/camera/controls")
+def get_camera_controls(device: str | None = Query(None)) -> dict[str, Any]:
+    """查询相机支持的 V4L2 AF/AE/AWB 控制项及当前锁定配置。"""
+    dev = device or camera_hub.get_default_camera_params(1)[0]
+    if dev:
+        _check_camera_device(dev)
+    return {
+        "ok": True,
+        "device": dev,
+        "lock_config": load_camera_lock_config(),
+        "controls": probe_v4l2_controls(dev) if dev else {},
+    }
+
+
+@router.post("/api/camera/controls")
+def update_camera_controls(req: CameraLockControlsRequest) -> dict[str, Any]:
+    """保存并立即下发相机 AF/AE/AWB 锁定参数。"""
+    dev = req.device or camera_hub.get_default_camera_params(1)[0]
+    if dev:
+        _check_camera_device(dev)
+    cfg = save_camera_lock_config(req.model_dump(exclude={"device"}))
+    apply_res = apply_v4l2_locks(dev, cfg) if dev else {"enabled": cfg["enabled"], "applied": {}, "skipped": []}
+    return {
+        "ok": True,
+        "device": dev,
+        "lock_config": cfg,
+        "apply_result": apply_res,
+        "controls": probe_v4l2_controls(dev) if dev else {},
+    }

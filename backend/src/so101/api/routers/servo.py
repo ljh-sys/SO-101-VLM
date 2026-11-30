@@ -5,11 +5,13 @@ import asyncio
 import glob
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 
-from so101 import kinematics
+from so101 import config, kinematics
+from so101.agent.state import state as agent_state
 from so101.api.schemas import (
     ConnectRequest,
     GoalRequest,
@@ -27,8 +29,44 @@ router = APIRouter(tags=["servo"])
 
 @router.get("/api/ports")
 def list_ports() -> dict[str, Any]:
-    ports = sorted(glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*"))
-    return {"ports": ports}
+    by_id = sorted(p for p in glob.glob("/dev/serial/by-id/*") if config.SERIAL_PORT_RE.fullmatch(p))
+    raw_ports = sorted(glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*"))
+    ports = by_id + raw_ports
+    port_details: list[dict[str, str]] = []
+    for p in by_id:
+        try:
+            target = Path(p).resolve().name
+        except OSError:
+            target = ""
+        label = f"{Path(p).name} ({target})" if target else Path(p).name
+        port_details.append({"port": p, "label": label, "stable": "true"})
+    for p in raw_ports:
+        port_details.append({"port": p, "label": p, "stable": "false"})
+    return {"ports": ports, "port_details": port_details}
+
+
+@router.post("/api/diagnose")
+def diagnose_serial(req: ConnectRequest) -> dict[str, Any]:
+    """只读串口诊断：扫描舵机并强制关闭力矩（Torque_Enable=0），不上电抽动。"""
+    if not config.SERIAL_PORT_RE.fullmatch(req.port):
+        raise HTTPException(status_code=400, detail="只支持 /dev/ttyUSB*、/dev/ttyACM* 或 /dev/serial/by-id/*")
+    try:
+        res = runtime.diagnose_readonly(req.port, req.baud)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"只读诊断失败: {exc}") from exc
+    return {"ok": True, **res}
+
+
+@router.post("/api/emergency-stop")
+def emergency_stop() -> dict[str, Any]:
+    """全局硬件急停：立即中断智能体闭环并将已连接舵机冻结在当前位置（防卸力砸桌）。"""
+    agent_state.request_abort()
+    frozen = runtime.freeze_in_place()
+    return {
+        "ok": True,
+        "frozen": frozen,
+        "message": "已触发全局急停并冻结当前位置" if frozen else "已下发全局急停信号",
+    }
 
 
 @router.get("/api/status")

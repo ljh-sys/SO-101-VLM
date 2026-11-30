@@ -13,7 +13,9 @@ from so101.api.schemas import (
     ArmViewCalibrationRequest,
     CameraSettingsRequest,
     LlmConfigRequest,
+    LlmModelsRequest,
     LlmProfileRequest,
+    LlmTestRequest,
     SerialSettingsRequest,
     SpeedSettingsRequest,
     VerticalModeRequest,
@@ -22,6 +24,7 @@ from so101.domain import llm_profiles
 from so101.domain.calibration import fit_vertical_model
 from so101.hardware.runtime import runtime
 from so101.hardware.servo_bus import goal_speed_limit
+from so101.integrations.llm import fetch_available_models, test_vlm_connectivity
 from so101.repositories import settings_repo, vertical_repo
 
 logger = logging.getLogger(__name__)
@@ -142,7 +145,7 @@ def update_serial_settings(req: SerialSettingsRequest) -> dict[str, Any]:
     if not config.SERIAL_PORT_RE.fullmatch(req.port):
         raise HTTPException(
             status_code=400,
-            detail="只支持外部串口 /dev/ttyUSB* 或 /dev/ttyACM*",
+            detail="只支持外部串口 /dev/ttyUSB*、/dev/ttyACM* 或 /dev/serial/by-id/*",
         )
     with runtime.lock:
         runtime.state["serial_port"] = req.port
@@ -351,3 +354,53 @@ def delete_llm_profile(profile_id: str) -> dict[str, Any]:
     if res is None:
         raise HTTPException(status_code=404, detail="未找到对应的大模型配置")
     return res
+
+
+def _resolve_llm_credentials(
+    *,
+    base_url: str,
+    api_key: str,
+    model: str = "",
+    profile_id: str = "",
+) -> tuple[str, str, str]:
+    saved = llm_profiles.get_profile_secret(profile_id.strip()) if profile_id.strip() else None
+    resolved_base = base_url.strip() or (str(saved.get("base_url") or "") if saved else "")
+    resolved_key = api_key.strip() or (str(saved.get("api_key") or "") if saved else "")
+    resolved_model = model.strip() or (str(saved.get("model") or "") if saved else "")
+    if not resolved_key and not profile_id.strip():
+        # 未指定 profile_id 时可回退到当前已保存的全局 llm_api_key
+        resolved_key = (settings_repo.get("llm_api_key") or "").strip()
+    if not resolved_base:
+        resolved_base = (settings_repo.get("llm_base_url") or config.LLM_DEFAULTS["base_url"]).strip()
+    return resolved_base, resolved_key, resolved_model
+
+
+@router.post("/api/llm/models")
+def fetch_llm_models(req: LlmModelsRequest) -> dict[str, Any]:
+    base_url, api_key, _ = _resolve_llm_credentials(
+        base_url=req.base_url,
+        api_key=req.api_key,
+        profile_id=req.profile_id,
+    )
+    try:
+        return fetch_available_models(base_url, api_key)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/api/llm/test")
+def test_llm_connection(req: LlmTestRequest) -> dict[str, Any]:
+    base_url, api_key, model = _resolve_llm_credentials(
+        base_url=req.base_url,
+        api_key=req.api_key,
+        model=req.model,
+        profile_id=req.profile_id,
+    )
+    if not model:
+        raise HTTPException(status_code=400, detail="请先填写或选择模型名称")
+    return test_vlm_connectivity(
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        check_vision=req.check_vision,
+    )

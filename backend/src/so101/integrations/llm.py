@@ -1,12 +1,17 @@
 """OpenAI 兼容的大模型客户端（支持 Chat Completions 与 Responses API）。"""
 from __future__ import annotations
 
+import base64
+import io
 import json
+import re
 import time
 import urllib.error
 import urllib.request
 import uuid
 from typing import Any
+
+from PIL import Image
 
 from so101.core.errors import ConfigurationError
 from so101.repositories import settings_repo
@@ -65,19 +70,236 @@ def build_responses_endpoint(raw_base: str) -> str:
     return f"{base}/responses"
 
 
-def extract_json_fallback(text: str) -> tuple[str, dict[str, Any]] | None:
-    """解析模型输出的 JSON 文本动作。"""
-    clean = text.strip()
+def build_models_endpoint(raw_base: str) -> str:
+    """构造 OpenAI 兼容的 `/models` 列表拉取地址。"""
+    base = (raw_base or "https://api.openai.com/v1").strip().rstrip("/")
+    for suffix in ("/chat/completions", "/responses", "/models"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+    if not re.search(r"/v\d+(beta)?$", base, re.IGNORECASE):
+        base += "/v1"
+    return f"{base}/models"
+
+
+def _make_probe_jpeg_b64() -> str:
+    """生成 48x48 红蓝双色块测试图，用于校验接口是否支持多模态视觉输入。"""
+    img = Image.new("RGB", (48, 48), (255, 255, 255))
+    px = img.load()
+    for y in range(8, 40):
+        for x in range(8, 24):
+            px[x, y] = (220, 20, 20)
+        for x in range(24, 40):
+            px[x, y] = (20, 90, 220)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def fetch_available_models(base_url: str, api_key: str, *, timeout_s: float = 12.0) -> dict[str, Any]:
+    """向大模型网关拉取可用模型列表（OpenAI 兼容 `/models` 接口）。"""
+    endpoint = build_models_endpoint(base_url)
+    headers = {"User-Agent": "so101-agent/1.0"}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    req = urllib.request.Request(endpoint, headers=headers, method="GET")
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"拉取模型列表失败 (HTTP {exc.code}): {body[:260]}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"拉取模型列表失败: {exc}") from exc
+
+    latency_ms = int((time.monotonic() - t0) * 1000)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"模型列表响应不是合法 JSON: {raw[:160]}") from exc
+
+    models: list[str] = []
+    if isinstance(data, dict):
+        items = data.get("data") if isinstance(data.get("data"), list) else data.get("models")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, str) and item.strip():
+                    models.append(item.strip())
+                elif isinstance(item, dict):
+                    mid = item.get("id") or item.get("name") or item.get("model")
+                    if isinstance(mid, str) and mid.strip():
+                        models.append(mid.strip().removeprefix("models/"))
+    elif isinstance(data, list):
+        for item in data:
+            if isinstance(item, str) and item.strip():
+                models.append(item.strip())
+            elif isinstance(item, dict) and isinstance(item.get("id"), str):
+                models.append(item["id"].strip())
+
+    unique_models = sorted(dict.fromkeys(models))
+    return {
+        "ok": True,
+        "endpoint": endpoint,
+        "latency_ms": latency_ms,
+        "count": len(unique_models),
+        "models": unique_models,
+    }
+
+
+def test_vlm_connectivity(
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+    check_vision: bool = True,
+    timeout_s: float = 20.0,
+) -> dict[str, Any]:
+    """测试大模型 API 连通性与多模态识图能力（自动兼容 Chat Completions 与 Responses API）。"""
+    clean_model = (model or "").strip()
+    if not clean_model:
+        return {"ok": False, "error": "请先填写模型名称"}
+    cfg = {"llm_base_url": base_url.strip(), "llm_model": clean_model, "llm_api_key": api_key.strip()}
+    responses_mode = use_responses_api(cfg)
+    endpoint = build_responses_endpoint(base_url) if responses_mode else build_chat_endpoint(base_url)
+
+    t0 = time.monotonic()
+    if responses_mode:
+        content_parts: list[dict[str, Any]] = [
+            {"type": "input_text", "text": "只回复 OK 两个字母，用于连通性测试。"}
+        ]
+        if check_vision:
+            b64 = _make_probe_jpeg_b64()
+            content_parts.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"})
+        payload: dict[str, Any] = {
+            "model": clean_model,
+            "input": [{"type": "message", "role": "user", "content": content_parts}],
+            "max_output_tokens": 32,
+        }
+    else:
+        user_content: Any
+        if check_vision:
+            b64 = _make_probe_jpeg_b64()
+            user_content = [
+                {"type": "text", "text": "只回复 OK 两个字母，用于多模态连通性测试。"},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+            ]
+        else:
+            user_content = "只回复 OK 两个字母，用于连通性测试。"
+        payload = {
+            "model": clean_model,
+            "messages": [{"role": "user", "content": user_content}],
+            "max_tokens": 32,
+            "temperature": 0.0,
+        }
+
+    headers = {"Content-Type": "application/json", "User-Agent": "so101-agent/1.0"}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        data = json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        body = exc.read().decode("utf-8", errors="replace")
+        return {
+            "ok": False,
+            "endpoint": endpoint,
+            "api_mode": "responses" if responses_mode else "chat",
+            "vision_checked": check_vision,
+            "latency_ms": latency_ms,
+            "error": f"HTTP {exc.code}: {body[:260]}",
+        }
+    except Exception as exc:
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        return {
+            "ok": False,
+            "endpoint": endpoint,
+            "api_mode": "responses" if responses_mode else "chat",
+            "vision_checked": check_vision,
+            "latency_ms": latency_ms,
+            "error": str(exc),
+        }
+
+    reply_text = ""
+    if responses_mode:
+        if isinstance(data.get("output_text"), str):
+            reply_text = data["output_text"].strip()
+        else:
+            chunks: list[str] = []
+            for item in data.get("output") or []:
+                if isinstance(item, dict) and item.get("type") == "message":
+                    for part in item.get("content") or []:
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            chunks.append(part["text"])
+            reply_text = "".join(chunks).strip()
+    else:
+        choice = (data.get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
+        reply_text = str(msg.get("content") or msg.get("reasoning_content") or "").strip()
+
+    return {
+        "ok": True,
+        "endpoint": endpoint,
+        "api_mode": "responses" if responses_mode else "chat",
+        "vision_checked": check_vision,
+        "latency_ms": latency_ms,
+        "reply": reply_text[:120] or "(空响应)",
+    }
+
+
+def _clean_json_text(raw: str) -> str:
+    """清洗模型偶发包裹的 Markdown 代码块、多余尾随逗号及前后杂文本。"""
+    clean = raw.strip()
     if "```json" in clean:
-        clean = clean.split("```json")[1].split("```")[0].strip()
+        clean = clean.split("```json", 1)[1].split("```", 1)[0].strip()
     elif "```" in clean:
-        clean = clean.split("```")[1].split("```")[0].strip()
+        clean = clean.split("```", 1)[1].split("```", 1)[0].strip()
     start = clean.find("{")
     end = clean.rfind("}")
-    if start == -1 or end == -1 or end <= start:
+    if start != -1 and end > start:
+        clean = clean[start : end + 1]
+    # 去掉对象或数组末尾多余逗号，如 {"u": 500,}
+    clean = re.sub(r",\s*([}\]])", r"\1", clean)
+    return clean
+
+
+def parse_tool_arguments(raw_args: Any) -> tuple[dict[str, Any], str]:
+    """容错解析 VLM 工具参数，返回 (args_dict, parse_error)。"""
+    if raw_args is None:
+        return {}, ""
+    if isinstance(raw_args, dict):
+        return dict(raw_args), ""
+    if not isinstance(raw_args, str):
+        return {}, f"工具参数类型错误（期望 JSON 对象，收到 {type(raw_args).__name__}）"
+    text = raw_args.strip()
+    if not text:
+        return {}, ""
+    for candidate in (text, _clean_json_text(text)):
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return obj, ""
+            return {}, "工具参数必须为 JSON 对象"
+        except json.JSONDecodeError:
+            continue
+    return {}, f"工具参数 JSON 解析失败: {text[:120]}"
+
+
+def extract_json_fallback(text: str) -> tuple[str, dict[str, Any]] | None:
+    """解析模型输出的 JSON 文本动作（自动清洗 Markdown 围栏与尾逗号）。"""
+    clean = _clean_json_text(text)
+    if not clean.startswith("{"):
         return None
     try:
-        obj = json.loads(clean[start : end + 1])
+        obj = json.loads(clean)
     except json.JSONDecodeError:
         return None
     if not isinstance(obj, dict):
@@ -300,10 +522,7 @@ def _call_responses_step(
         call_id = str(fn_call.get("call_id") or fn_call.get("id") or f"call_{uuid.uuid4().hex[:8]}")
         tool_name = str(fn_call.get("name", "")).strip()
         raw_args = fn_call.get("arguments", "{}")
-        try:
-            args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-        except json.JSONDecodeError:
-            args = {}
+        args, parse_err = parse_tool_arguments(raw_args)
         assistant_message = {
             "role": "assistant",
             "content": content,
@@ -313,7 +532,7 @@ def _call_responses_step(
                     "type": "function",
                     "function": {
                         "name": tool_name,
-                        "arguments": raw_args if isinstance(raw_args, str) else json.dumps(args, ensure_ascii=False),
+                        "arguments": json.dumps(args, ensure_ascii=False) if not parse_err else str(raw_args),
                     },
                 }
             ],
@@ -325,7 +544,8 @@ def _call_responses_step(
             "has_native_tool_call": True,
             "tool_name": tool_name,
             "tool_args": args,
-            "thought": args.get("why") or reasoning or content or f"调用 {tool_name}",
+            "parse_error": parse_err,
+            "thought": args.get("why") or args.get("summary") or reasoning or content or f"调用 {tool_name}",
         }
 
     parsed = extract_json_fallback(content)
@@ -385,10 +605,7 @@ def call_llm_step(
         fn = tc.get("function") or {}
         tool_name = str(fn.get("name", "")).strip()
         raw_args = fn.get("arguments", "{}")
-        try:
-            args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-        except json.JSONDecodeError:
-            args = {}
+        args, parse_err = parse_tool_arguments(raw_args)
         return {
             "latency_ms": latency_ms,
             "assistant_message": message,
@@ -396,7 +613,8 @@ def call_llm_step(
             "has_native_tool_call": True,
             "tool_name": tool_name,
             "tool_args": args,
-            "thought": args.get("why") or reasoning or content or f"调用 {tool_name}",
+            "parse_error": parse_err,
+            "thought": args.get("why") or args.get("summary") or reasoning or content or f"调用 {tool_name}",
         }
 
     # 没有原生 tool_call 时尝试解析 JSON 文本

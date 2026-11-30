@@ -13,9 +13,83 @@ from so101.hardware.servo_bus import ServoBus, goal_speed_limit
 
 logger = logging.getLogger(__name__)
 
+# 舵机健康监测阈值（温度 °C / 电压 V）
+TEMP_WARN_C = 55
+TEMP_CRIT_C = 60
+VOLT_12V_DETECT_THRESHOLD = 9.0
+VOLT_12V_WARN_V = 10.5
+VOLT_12V_CRIT_V = 9.8
+VOLT_6V_WARN_V = 5.8
+VOLT_6V_CRIT_V = 5.2
+VOLT_OVER_CRIT_V = 14.5
+
+
+def evaluate_bus_health(
+    servos: dict[str, Any],
+    *,
+    nominal_12v: bool | None = None,
+) -> dict[str, Any]:
+    """评估总线电压跌落与全局温度健康状态，返回 ok / warn / critical 与中文告警列表。"""
+    voltages: list[tuple[str, float]] = []
+    temps: list[tuple[str, int]] = []
+    for sid_str, s in servos.items():
+        if not isinstance(s, dict):
+            continue
+        v = s.get("voltage")
+        t = s.get("temperature")
+        if isinstance(v, (int, float)) and v > 0.5:
+            voltages.append((sid_str, float(v)))
+        if isinstance(t, (int, float)) and t > 0:
+            temps.append((sid_str, int(t)))
+
+    alerts: list[str] = []
+    level = "ok"
+
+    def _raise_level(new_lvl: str) -> None:
+        nonlocal level
+        order = {"ok": 0, "warn": 1, "critical": 2}
+        if order[new_lvl] > order[level]:
+            level = new_lvl
+
+    min_v = round(min((v for _, v in voltages), default=0.0), 1) if voltages else None
+    max_v = round(max((v for _, v in voltages), default=0.0), 1) if voltages else None
+    max_t = max((t for _, t in temps), default=None)
+
+    if voltages:
+        is_12v = nominal_12v if nominal_12v is not None else (max(v for _, v in voltages) >= VOLT_12V_DETECT_THRESHOLD)
+        warn_v = VOLT_12V_WARN_V if is_12v else VOLT_6V_WARN_V
+        crit_v = VOLT_12V_CRIT_V if is_12v else VOLT_6V_CRIT_V
+        for sid_str, v in voltages:
+            if v >= VOLT_OVER_CRIT_V:
+                _raise_level("critical")
+                alerts.append(f"舵机 #{sid_str} 过压 {v:.1f}V（≥{VOLT_OVER_CRIT_V:.1f}V）")
+            elif v < crit_v:
+                _raise_level("critical")
+                alerts.append(f"舵机 #{sid_str} 严重欠压 {v:.1f}V（<{crit_v:.1f}V，存在卸力砸桌风险）")
+            elif v < warn_v:
+                _raise_level("warn")
+                alerts.append(f"舵机 #{sid_str} 电压偏低 {v:.1f}V（<{warn_v:.1f}V）")
+
+    for sid_str, t in temps:
+        if t >= TEMP_CRIT_C:
+            _raise_level("critical")
+            alerts.append(f"舵机 #{sid_str} 过温 {t}°C（≥{TEMP_CRIT_C}°C，已触发软停保护）")
+        elif t >= TEMP_WARN_C:
+            _raise_level("warn")
+            alerts.append(f"舵机 #{sid_str} 温度偏高 {t}°C（≥{TEMP_WARN_C}°C）")
+
+    return {
+        "ok": level == "ok",
+        "level": level,
+        "alerts": alerts,
+        "min_voltage": min_v,
+        "max_voltage": max_v,
+        "max_temperature": max_t,
+    }
+
 
 class ArmRuntime:
-    """管理串口连接、轮询线程与实时状态。"""
+    """管理串口连接、轮询线程、健康监测与安全停机。"""
 
     def __init__(self) -> None:
         config.migrate_legacy_settings()
@@ -28,12 +102,14 @@ class ArmRuntime:
             "baud": None,
             "ids": [],
             "servos": {},
+            "health": evaluate_bus_health({}),
             "teach_mode": False,
             "vertical_teach_mode": False,
             "speed_percent": initial["speed_percent"],
             "serial_port": initial["serial_port"],
             "serial_baud": initial["serial_baud"],
         }
+        self._nominal_12v: bool | None = None
         self._poll_thread: threading.Thread | None = None
         self._poll_stop = threading.Event()
 
@@ -101,6 +177,22 @@ class ArmRuntime:
                 continue
             with self.lock:
                 self.state["servos"] = snapshot
+                # 首次收到有效高压样本后锁存 12V 标称总线判定，确保欠压跌破 9V 时仍按 12V 阈值告警
+                if self._nominal_12v is None:
+                    valid_vs = [
+                        float(s["voltage"])
+                        for s in snapshot.values()
+                        if isinstance(s.get("voltage"), (int, float)) and float(s["voltage"]) > 0.5
+                    ]
+                    if valid_vs:
+                        self._nominal_12v = max(valid_vs) >= VOLT_12V_DETECT_THRESHOLD
+                health = evaluate_bus_health(snapshot, nominal_12v=self._nominal_12v)
+                prev_level = (self.state.get("health") or {}).get("level")
+                self.state["health"] = health
+            if health["level"] == "critical" and prev_level != "critical":
+                logger.error("硬件健康严重告警: %s", "; ".join(health["alerts"]))
+            elif health["level"] == "warn" and prev_level == "ok":
+                logger.warning("硬件健康预警: %s", "; ".join(health["alerts"]))
             self._poll_stop.wait(0.03)
 
     def start_polling(self) -> None:
@@ -115,8 +207,40 @@ class ArmRuntime:
             self._poll_thread.join(timeout=2)
             self._poll_thread = None
 
+    def health_snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            return dict(self.state.get("health") or evaluate_bus_health({}))
+
+    def diagnose_readonly(self, port: str, baud: int) -> dict[str, Any]:
+        """只读诊断扫描：强制关闭所有发现舵机力矩（Torque_Enable=0），防止上电抽动。"""
+        bus = ServoBus(port, baud, exclusive=True)
+        try:
+            found = bus.scan(1, 20)
+            if found:
+                bus.sync_set_torque(found, False)
+            readings: dict[str, Any] = {}
+            for sid in found:
+                r = bus.read_status(sid)
+                readings[str(sid)] = {
+                    "position": r.position,
+                    "load": r.load,
+                    "voltage": r.voltage,
+                    "temperature": r.temperature,
+                    "error": r.error,
+                }
+            return {
+                "port": port,
+                "baud": baud,
+                "ids": found,
+                "torque_disabled": True,
+                "servos": readings,
+                "health": evaluate_bus_health(readings),
+            }
+        finally:
+            bus.close()
+
     def open_serial(self, port: str, baud: int) -> list[int]:
-        """打开串口、扫描舵机并开始轮询。"""
+        """打开串口、只读扫描舵机（不自动上力矩/不下发位置目标）并开始轮询。"""
         with self.lock:
             old_bus: ServoBus | None = self.state["bus"]
             speed_percent = int(self.state["speed_percent"])
@@ -124,17 +248,28 @@ class ArmRuntime:
             with contextlib.suppress(Exception):
                 old_bus.close()
 
-        bus = ServoBus(port, baud)
+        bus = ServoBus(port, baud, exclusive=True)
         try:
             found = bus.scan(1, 20)
-            bus.sync_set_goal_speed(found, goal_speed_limit(speed_percent))
+            if found:
+                bus.sync_set_goal_speed(found, goal_speed_limit(speed_percent))
         except Exception:
             with contextlib.suppress(Exception):
                 bus.close()
             raise
 
         with self.lock:
-            self.state.update({"bus": bus, "port": port, "baud": baud, "ids": found, "servos": {}})
+            self._nominal_12v = None
+            self.state.update(
+                {
+                    "bus": bus,
+                    "port": port,
+                    "baud": baud,
+                    "ids": found,
+                    "servos": {},
+                    "health": evaluate_bus_health({}),
+                }
+            )
         self.start_polling()
         return found
 
@@ -143,7 +278,17 @@ class ArmRuntime:
         self.stop_polling()
         with self.lock:
             bus: ServoBus | None = self.state["bus"]
-            self.state.update({"bus": None, "port": None, "baud": None, "ids": [], "servos": {}})
+            self._nominal_12v = None
+            self.state.update(
+                {
+                    "bus": None,
+                    "port": None,
+                    "baud": None,
+                    "ids": [],
+                    "servos": {},
+                    "health": evaluate_bus_health({}),
+                }
+            )
         if bus is not None:
             with contextlib.suppress(Exception):
                 bus.close()
@@ -157,8 +302,29 @@ class ArmRuntime:
                 "baud": self.state["baud"],
                 "ids": self.state["ids"],
                 "servos": self.state["servos"],
+                "health": dict(self.state.get("health") or evaluate_bus_health({})),
                 "teach_mode": self.state["teach_mode"],
             }
+
+    def freeze_in_place(self) -> bool:
+        """急停冻结：读取当前实际位置并立即锁定在当前位置（不突然断力矩，防机械臂砸桌）。"""
+        with self.lock:
+            bus: ServoBus | None = self.state["bus"]
+            ids: list[int] = list(self.state["ids"])
+            teach = bool(self.state["teach_mode"])
+        if bus is None or not bus.is_open or not ids or teach:
+            return False
+        present: dict[int, int] = {}
+        for sid in ids:
+            with contextlib.suppress(Exception):
+                r = bus.read_status(sid)
+                if r.position is not None:
+                    present[sid] = r.position
+        if present:
+            with contextlib.suppress(Exception):
+                bus.sync_set_goals(present)
+            return True
+        return False
 
     def startup_autoconnect(self) -> None:
         """启动时自动连接配置的串口。"""
@@ -177,10 +343,16 @@ class ArmRuntime:
         logger.info("自动连接 %s @ %s 成功,发现舵机: %s", port, baud, found)
 
     def shutdown(self) -> None:
-        """退出时停止轮询并关闭串口。"""
+        """退出时先安全中止智能体与冻结运动，再停止轮询并关闭串口。"""
+        with contextlib.suppress(Exception):
+            from so101.agent.state import state as agent_state
+            agent_state.request_abort()
+        with contextlib.suppress(Exception):
+            self.freeze_in_place()
         self.stop_polling()
         with self.lock:
             bus: ServoBus | None = self.state["bus"]
+            self.state["bus"] = None
         if bus is not None:
             with contextlib.suppress(Exception):
                 bus.close()

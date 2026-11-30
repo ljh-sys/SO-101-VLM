@@ -1,0 +1,214 @@
+"""Agent 观测层：新鲜帧采集、网格叠加、上下文状态与进度提示组装。"""
+from __future__ import annotations
+
+import base64
+import json
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from so101 import kinematics
+from so101.agent.prompts import format_step_history
+from so101.domain.handeye import eval_table_z
+from so101.domain.vision import compress_vlm_image, draw_vlm_coordinate_grid
+from so101.hardware.camera_hub import camera_hub
+from so101.hardware.mujoco_sim import mujoco_sim
+
+logger = logging.getLogger(__name__)
+
+
+def _placeholder_jpeg() -> bytes:
+    return (
+        b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00H\x00H\x00\x00\xff\xdb"
+        b"\x00C\x00\x08\x06\x06\x07\x06\x05\x08\x07\x07\x07\t\t\x08\n\x0c\x14\r\x0c"
+        b"\x0b\x0b\x0c\x19\x12\x13\x0f\x14\x1d\x1a\x1f\x1e\x1d\x1a\x1c\x1c $.' \",#\x1c\x1c"
+        b"(7),01444\x1f'9=82<.342\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+        b"\xff\xc4\x00\x1f\x00\x00\x01\x05\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00"
+        b"\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\xff\xda\x00\x08\x01\x01\x00\x00"
+        b"?\x00\xbf\x00\xff\xd9"
+    )
+
+
+def capture_fresh_frame(
+    device: str | None = None,
+    after_seq: int = 0,
+    timeout_s: float = 3.0,
+    max_age_s: float = 1.5,
+    allow_placeholder: bool = False,
+) -> bytes:
+    """取一帧严格新鲜图像（拒绝超时旧帧；仿真试跑优先使用 MuJoCo 腕部仿真相机）。"""
+    if allow_placeholder and mujoco_sim.available:
+        try:
+            return mujoco_sim.get_jpeg(camera="wrist", timeout_s=timeout_s)
+        except Exception as sim_exc:
+            logger.warning("MuJoCo 腕部相机取帧失败 (%s)，回退真实相机或占位图", sim_exc)
+    try:
+        return camera_hub.capture_fresh_jpeg(
+            device=device,
+            after_seq=after_seq,
+            timeout_s=timeout_s,
+            max_age_s=max_age_s,
+        )
+    except Exception as exc:
+        if allow_placeholder:
+            logger.warning("Dry-Run 模式下相机不可用 (%s)，使用占位图", exc)
+            return _placeholder_jpeg()
+        raise RuntimeError(f"相机采集失败，已安全中止（避免盲目动作）: {exc}") from exc
+
+
+@dataclass
+class ObservationFrame:
+    curr_ticks: dict[int, int]
+    curr_pose: dict[str, Any]
+    holding_est: bool
+    img_primary: bytes
+    img_secondary: bytes | None
+    content: list[dict[str, Any]]
+    seq_primary: int
+    seq_secondary: int
+
+
+def build_observation(
+    *,
+    step_idx: int,
+    instruction: str,
+    primary_camera: str,
+    secondary_camera: str = "",
+    last_seq_primary: int,
+    last_seq_secondary: int = 0,
+    dry_run: bool,
+    curr_ticks: dict[int, int],
+    at_scan_pose: bool,
+    close_commanded: bool,
+    held_object_width_mm: float | None,
+    surface_z_mm: float | None,
+    table_plane: list[float] | None,
+    is_place_task: bool,
+    placed_ok: bool,
+    ever_held: bool,
+    wants_home: bool,
+    at_home_after_task: bool,
+    grasp_z: float,
+    max_motion_s: float,
+    motion_used: float,
+    recent_steps: list[dict[str, Any]],
+    last_motion_alert: str,
+    has_initial_empty_scan: bool = False,
+    saved_place_uv: tuple[float, float] | None = None,
+) -> ObservationFrame:
+    """采集新鲜观测帧，叠加参考网格与压缩，并组装发给 VLM 的多模态上下文。"""
+    raw_primary = capture_fresh_frame(
+        device=primary_camera,
+        after_seq=last_seq_primary if step_idx > 0 else 0,
+        timeout_s=2.5,
+        max_age_s=1.5,
+        allow_placeholder=dry_run,
+    )
+    new_seq_primary = camera_hub.current_seq(primary_camera)
+
+    curr_pose = kinematics.fk_ticks(curr_ticks)
+    curr_joints = kinematics.joints_deg_from_ticks(curr_ticks)
+    hover_overhead = (not at_scan_pose) and float(curr_pose["pitch_deg"]) >= 68.0
+    img_primary = draw_vlm_coordinate_grid(
+        raw_primary,
+        show_center_cross=False,
+        show_horizontal_guide=hover_overhead,
+    )
+    b64_primary = base64.b64encode(img_primary).decode("utf-8")
+
+    img_secondary: bytes | None = None
+    new_seq_secondary = last_seq_secondary
+
+    holding_est = (
+        close_commanded
+        and kinematics.is_gripper_holding(curr_ticks.get(6, kinematics.gripper_open_tick()))
+    )
+    local_table_z = (
+        round(eval_table_z(table_plane, curr_pose["x_mm"], curr_pose["y_mm"], surface_z_mm), 1)
+        if surface_z_mm is not None
+        else None
+    )
+    holding_banner = (
+        f"- ⚠️ 当前夹爪正稳稳持物（holding=true，估计物宽≈{held_object_width_mm or kinematics.estimate_jaw_opening_mm(curr_ticks.get(6, 0)):.0f}mm），"
+        "严禁在空中张爪或调用 hover_pixel/pick_pixel！若要稳稳放回桌面，请直接调用 `place_here(place_height_mm=...)`。\n"
+        if holding_est
+        else ""
+    )
+    view_mode_desc = (
+        "标定扫描位（可直接读取任意物体/目的地网格坐标 u,v 调用 hover_pixel / pick_pixel / place_pixel）"
+        if at_scan_pose
+        else (
+            "正上方悬停俯拍（①前后方向必须复核：扫描位对有高度物体和边缘区域有前向视差，先看物体中心相对绿色水平线 v=500 及爪尖前后是否偏下/偏上，若偏下请先 move_relative('backward', 12..25) 对齐；②左右方向已做单动爪退让补偿，切勿为了对齐 u=500 盲目左右移，只要左右落在两片黑色爪尖开口跨度内且前后已对齐，即调用 descend_and_pick）"
+            if hover_overhead
+            else "非扫描位视角（如需重新从全局读取像素坐标，先调用 scan_tabletop）"
+        )
+    )
+    if is_place_task:
+        if placed_ok and ever_held and not holding_est:
+            if wants_home and not at_home_after_task:
+                progress_line = "- 【当前任务进度】✅ 抓取与放置已完成（placed=true），只差最后一步：请调用 `go_home()` 回到初始位置，随后立即调用 `done(success=true)` 结束。\n"
+            else:
+                progress_line = (
+                    "- 【当前任务进度】✅ 抓取与放置均已完成（ever_held=true, placed=true）！"
+                    "若画面已确认目标到位，请**立即调用 `done(success=true)` 结束任务**；若视野受限不确定落点，最多调用 1 次 `scan_tabletop` 复核后立刻调用 `done(success=true)`。\n"
+                )
+        elif holding_est:
+            if saved_place_uv is not None:
+                progress_line = (
+                    f"- 【当前任务进度】✅ 阶段 1/2 已抓起物体（holding=true）→ 空爪扫描位已预记录放置目的地 `(u={saved_place_uv[0]}, v={saved_place_uv[1]})`，"
+                    "请直接调用 `place_pixel(u, v, place_height_mm=...)`（严禁持物调用 `scan_tabletop` 避免手中物体遮挡镜头）！\n"
+                )
+            elif has_initial_empty_scan:
+                progress_line = (
+                    "- 【当前任务进度】✅ 阶段 1/2 已抓起物体（holding=true）→ 请直接对照上下文保留的**第 1 步空爪无遮挡扫描图**读取杯口/盘子精确 `(u, v)` 并调用 `place_pixel`（严禁持物调用 `scan_tabletop`，手中物体会遮挡腕部镜头导致偏位）！\n"
+                )
+            else:
+                progress_line = "- 【当前任务进度】✅ 阶段 1/2 已抓起物体（holding=true）→ 请执行阶段 2/2 放置（`place_pixel` 或 `place_here`）。\n"
+        else:
+            progress_line = "- 【当前任务进度】⏳ 阶段 1/2 尚未抓起物体（holding=false）→ 必须先夹起并确认 `holding=true`，严禁空爪调用放置工具。\n"
+    else:
+        if holding_est and curr_pose["z_mm"] >= grasp_z + 25.0:
+            if wants_home and not at_home_after_task:
+                progress_line = "- 【当前任务进度】✅ 已抓起并抬离桌面（holding=true），请调用 `go_home()` 后再调用 `done(success=true)`。\n"
+            else:
+                progress_line = "- 【当前任务进度】✅ 目标已稳稳抓起并抬离桌面（holding=true），确认画面无误后请**立即调用 `done(success=true)` 结束任务**！\n"
+        elif holding_est:
+            progress_line = "- 【当前任务进度】✅ 已夹住物体（holding=true），请垂直抬升至安全高度后调用 `done(success=true)`。\n"
+        else:
+            progress_line = "- 【当前任务进度】⏳ 尚未夹住目标（holding=false），请继续视觉对准并抓取。\n"
+
+    alert_line = f"- {last_motion_alert}\n" if last_motion_alert else ""
+    history_text = format_step_history(recent_steps)
+    state_text = (
+        f"第 {step_idx + 1} 步观测：\n"
+        f"【本次执行上下文】\n"
+        f"- 用户任务：{instruction}\n"
+        f"{progress_line}"
+        f"{holding_banner}"
+        f"- 当前视角状态：{view_mode_desc}\n"
+        f"- 已完成步骤（最近 6 步）：\n{history_text}\n"
+        f"- 当前指尖位姿：{json.dumps(curr_pose, ensure_ascii=False)}"
+        + (f"（当前处桌面高度 Z≈{local_table_z}mm）\n" if local_table_z is not None else "\n")
+        + f"- 当前关节角度：{json.dumps(curr_joints, ensure_ascii=False)}\n"
+        f"- 夹爪估计持物：{holding_est} (开度 {curr_pose['gripper_pct']}%)\n"
+        f"- 剩余运动时间预算：{max(0.0, max_motion_s - motion_used):.1f}s\n"
+        f"{alert_line}"
+        "请结合带 0..1000 网格的最新画面与历史步骤，调用 1 个最合适的控制工具。"
+    )
+
+    content: list[dict[str, Any]] = [
+        {"type": "text", "text": state_text},
+        {"type": "text", "text": "【腕部相机】"},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_primary}"}},
+    ]
+
+    return ObservationFrame(
+        curr_ticks=curr_ticks,
+        curr_pose=curr_pose,
+        holding_est=holding_est,
+        img_primary=img_primary,
+        img_secondary=img_secondary,
+        content=content,
+        seq_primary=new_seq_primary,
+        seq_secondary=new_seq_secondary,
+    )

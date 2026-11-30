@@ -1,14 +1,43 @@
-"""安全位姿与预设运动。"""
+"""安全位姿与预设运动（含防自碰 pre-park 过渡位姿）。"""
 from __future__ import annotations
 
 from typing import Callable
 
 from so101.domain.pose import MotionResult
 from so101.hardware.servo_bus import ServoBus
-from so101.kinematics.fk import fk_ticks
+from so101.kinematics.fk import fk_ticks, joint_deg_to_tick, joint_tick_to_deg
 from so101.kinematics.gripper import gripper_open_tick
 from so101.kinematics.ik import solve_ik_flexible_pitch
 from so101.motion.trajectory import execute_safe_trajectory
+
+# 防自碰过渡位姿：先展平腕部并安全收臂，再折叠到 home/park，避免高腕俯仰（如 70°~98°）直接折撞底座或桌面
+PRE_PARK_JOINT_DEG: dict[int, float] = {
+    2: -45.0,
+    3: 45.0,
+    4: 20.0,
+    5: 0.0,
+}
+
+
+def build_pre_park_ticks(curr_ticks: dict[int, int]) -> dict[int, int]:
+    """基于当前底座偏航与夹爪开度构造防自碰 pre-park 中间刻度。"""
+    out = dict(curr_ticks)
+    for sid, deg in PRE_PARK_JOINT_DEG.items():
+        out[sid] = joint_deg_to_tick(sid, deg)
+    out.setdefault(6, gripper_open_tick())
+    return out
+
+
+def _needs_pre_park(curr_ticks: dict[int, int], preset_ticks: dict[int, int]) -> bool:
+    """当目标为折叠停靠/初始位姿且当前手腕大角度下折或大翻转时，先走 pre-park 避免自碰。"""
+    curr_j4 = joint_tick_to_deg(4, curr_ticks.get(4, 2048))
+    curr_j5 = joint_tick_to_deg(5, curr_ticks.get(5, 2048))
+    tgt_j2 = joint_tick_to_deg(2, preset_ticks.get(2, 2048))
+    tgt_j4 = joint_tick_to_deg(4, preset_ticks.get(4, 2048))
+    # 目标肩部后仰折叠（如 home/park），且当前腕俯仰偏大（>=55°）或目标与当前腕角跨度大
+    folding_home = tgt_j2 <= -25.0 and tgt_j4 <= 65.0
+    steep_wrist = curr_j4 >= 55.0 or abs(curr_j5) >= 45.0
+    return folding_home and steep_wrist
 
 
 def safe_move_to_preset(
@@ -17,8 +46,9 @@ def safe_move_to_preset(
     preset_ticks: dict[int, int],
     abort_fn: Callable[[], bool] | None = None,
     timeout_s: float = 5.5,
+    use_pre_park: bool | None = None,
 ) -> tuple[bool, MotionResult]:
-    """低位先抬升，再移动到预设位姿。"""
+    """低位先抬升、大腕角折叠前先过 pre-park 过渡位姿，再移动到预设位姿。"""
     ticks = dict(start_ticks)
     if all(abs(ticks.get(sid, 0) - preset_ticks[sid]) <= 22 for sid in range(1, 7)):
         return True, MotionResult(
@@ -46,6 +76,24 @@ def safe_move_to_preset(
                 abort_fn=abort_fn,
             )
             ticks = mr_lift.achieved_ticks
+            if mr_lift.aborted:
+                return False, mr_lift
+
+    should_pre_park = use_pre_park if use_pre_park is not None else _needs_pre_park(ticks, preset_ticks)
+    if should_pre_park:
+        pre_ticks = build_pre_park_ticks(ticks)
+        if any(abs(ticks.get(sid, 0) - pre_ticks[sid]) > 45 for sid in (2, 3, 4, 5)):
+            mr_pre = execute_safe_trajectory(
+                bus,
+                ticks,
+                pre_ticks,
+                timeout_s=3.5,
+                keep_vertical=False,
+                abort_fn=abort_fn,
+            )
+            ticks = mr_pre.achieved_ticks
+            if mr_pre.aborted:
+                return False, mr_pre
 
     mr = execute_safe_trajectory(
         bus, ticks, preset_ticks, timeout_s=timeout_s, keep_vertical=False, abort_fn=abort_fn

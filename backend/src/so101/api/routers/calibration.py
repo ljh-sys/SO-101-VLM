@@ -572,9 +572,16 @@ def record_end_effector_gripper(req: EndEffectorRecordGripperRequest) -> dict[st
                     calib["hold_min_tick"] = min(calib["hold_max_tick"] - 30, open_t + margin_open)
         calib["gripper_calibrated"] = True
         calib["calibrated"] = True
+        stroke_health = kinematics.check_gripper_stroke_health(int(calib["open_tick"]), int(calib["close_tick"]))
         saved = kinematics.save_end_effector_calib(calib)
 
-    return {"ok": True, "recorded_tick": int(g_tick), "calibration": saved, "robot": _live_ee_robot_info()}
+    return {
+        "ok": True,
+        "recorded_tick": int(g_tick),
+        "stroke_health": stroke_health,
+        "calibration": saved,
+        "robot": _live_ee_robot_info(),
+    }
 
 
 @router.post("/end-effector/save")
@@ -593,8 +600,11 @@ def save_end_effector_params(req: EndEffectorSaveRequest) -> dict[str, Any]:
             if val is not None:
                 calib[k] = val
                 tcp_touched = True
+        stroke_health = kinematics.check_gripper_stroke_health(int(calib["open_tick"]), int(calib["close_tick"]))
         if abs(int(calib["open_tick"]) - int(calib["close_tick"])) < 50:
             raise HTTPException(status_code=400, detail="张开刻度与空闭刻度差值不能小于 50")
+        if gripper_touched and stroke_health["level"] == "error":
+            raise HTTPException(status_code=400, detail=stroke_health["warning"])
         if gripper_touched:
             calib["gripper_calibrated"] = True
         if tcp_touched:
@@ -602,7 +612,7 @@ def save_end_effector_params(req: EndEffectorSaveRequest) -> dict[str, Any]:
         if gripper_touched or tcp_touched:
             calib["calibrated"] = True
         saved = kinematics.save_end_effector_calib(calib)
-    return {"ok": True, "calibration": saved, "robot": _live_ee_robot_info()}
+    return {"ok": True, "stroke_health": stroke_health, "calibration": saved, "robot": _live_ee_robot_info()}
 
 
 @router.post("/end-effector/test-gripper")

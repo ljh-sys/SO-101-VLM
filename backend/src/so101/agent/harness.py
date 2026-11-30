@@ -36,12 +36,44 @@ _OPPOSITE_DIRS = {
 }
 
 
+MAX_GRASPABLE_WIDTH_MM = 105.0
+MAX_GRASP_RETRIES = 3
+STUCK_CONSECUTIVE_STEPS = 3
+STUCK_DISPLACEMENT_MM = 3.0
+
+
 @dataclass(frozen=True)
 class ValidationResult:
     ok: bool
     error: str = ""
     sanitized_args: dict[str, Any] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
+    ungraspable: bool = False
+
+
+def classify_failure_tag(tool_name: str, result: dict[str, Any]) -> str:
+    """为每步执行结果打上标准化失败归因标签，便于落库统计与前端展示。"""
+    if not isinstance(result, dict):
+        return ""
+    if result.get("ungraspable"):
+        return "ungraspable"
+    if result.get("slipped_after_lift"):
+        return "slip_after_lift"
+    if result.get("timed_out"):
+        return "timeout"
+    if result.get("unreachable"):
+        return "unreachable"
+    if result.get("blocked"):
+        return "blocked"
+    if result.get("guardrail_blocked"):
+        return "guardrail"
+    if tool_name == "done" and result.get("verify_ok") is False:
+        return "verify_rejected"
+    if tool_name in ("descend_and_pick", "pick_pixel", "pick_xy", "close_gripper") and result.get("holding") is False:
+        return "empty_grasp"
+    if result.get("ok") is False and result.get("error"):
+        return "error"
+    return ""
 
 
 def _to_float(val: Any, name: str) -> tuple[float | None, str | None]:
@@ -174,6 +206,15 @@ def validate_tool_call(
             if err:
                 return ValidationResult(ok=False, error=err)
             assert ow_val is not None
+            if ow_val > MAX_GRASPABLE_WIDTH_MM:
+                return ValidationResult(
+                    ok=False,
+                    ungraspable=True,
+                    error=(
+                        f"可抓性拒绝：目标估算宽度 {ow_val:.0f}mm 超过 SO-101 夹爪最大行程 {MAX_GRASPABLE_WIDTH_MM:.0f}mm，"
+                        "物理上无法夹取，请直接调用 done(success=false) 礼貌回复用户。"
+                    ),
+                )
             args["object_width_mm"] = round(max(4.0, min(90.0, ow_val)), 1)
         if args.get("place_height_mm") is not None:
             ph_val, err = _to_float(args["place_height_mm"], "place_height_mm")
@@ -187,6 +228,23 @@ def validate_tool_call(
                 return ValidationResult(ok=False, error=err)
             assert roll is not None
             args["roll_deg"] = round(max(-120.0, min(120.0, roll)), 1)
+        if args.get("place_u") is not None or args.get("place_v") is not None:
+            if args.get("place_u") is None or args.get("place_v") is None:
+                return ValidationResult(ok=False, error="预记录放置坐标需同时提供 place_u 与 place_v")
+            pu, err = _to_float(args["place_u"], "place_u")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            pv, err = _to_float(args["place_v"], "place_v")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert pu is not None and pv is not None
+            if not (0.0 <= pu <= 1000.0 and 0.0 <= pv <= 1000.0):
+                return ValidationResult(
+                    ok=False,
+                    error=f"预记录放置坐标 ({pu}, {pv}) 必须在 [0, 1000] 内",
+                )
+            args["place_u"] = round(pu, 1)
+            args["place_v"] = round(pv, 1)
         return ValidationResult(ok=True, sanitized_args=args)
 
     if tool_name == "place_here":
@@ -213,6 +271,23 @@ def validate_tool_call(
                 return ValidationResult(ok=False, error=err)
             assert roll is not None
             args["roll_deg"] = round(max(-120.0, min(120.0, roll)), 1)
+        if args.get("place_u") is not None or args.get("place_v") is not None:
+            if args.get("place_u") is None or args.get("place_v") is None:
+                return ValidationResult(ok=False, error="预记录放置坐标需同时提供 place_u 与 place_v")
+            pu, err = _to_float(args["place_u"], "place_u")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            pv, err = _to_float(args["place_v"], "place_v")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert pu is not None and pv is not None
+            if not (0.0 <= pu <= 1000.0 and 0.0 <= pv <= 1000.0):
+                return ValidationResult(
+                    ok=False,
+                    error=f"预记录放置坐标 ({pu}, {pv}) 必须在 [0, 1000] 内",
+                )
+            args["place_u"] = round(pu, 1)
+            args["place_v"] = round(pv, 1)
         return ValidationResult(ok=True, sanitized_args=args)
 
     if tool_name == "pick_xy":
@@ -245,6 +320,15 @@ def validate_tool_call(
             if err:
                 return ValidationResult(ok=False, error=err)
             assert ow_val is not None
+            if ow_val > MAX_GRASPABLE_WIDTH_MM:
+                return ValidationResult(
+                    ok=False,
+                    ungraspable=True,
+                    error=(
+                        f"可抓性拒绝：目标估算宽度 {ow_val:.0f}mm 超过 SO-101 夹爪最大行程 {MAX_GRASPABLE_WIDTH_MM:.0f}mm，"
+                        "物理上无法夹取，请直接调用 done(success=false) 礼貌回复用户。"
+                    ),
+                )
             args["object_width_mm"] = round(max(4.0, min(90.0, ow_val)), 1)
         if args.get("roll_deg") is not None:
             roll, err = _to_float(args["roll_deg"], "roll_deg")
@@ -290,6 +374,15 @@ def validate_tool_call(
             if err:
                 return ValidationResult(ok=False, error=err)
             assert ow_val is not None
+            if ow_val > MAX_GRASPABLE_WIDTH_MM:
+                return ValidationResult(
+                    ok=False,
+                    ungraspable=True,
+                    error=(
+                        f"可抓性拒绝：目标估算宽度 {ow_val:.0f}mm 超过 SO-101 夹爪最大行程 {MAX_GRASPABLE_WIDTH_MM:.0f}mm，"
+                        "物理上无法夹取，请直接调用 done(success=false) 礼貌回复用户。"
+                    ),
+                )
             args["object_width_mm"] = round(max(4.0, min(90.0, ow_val)), 1)
         if args.get("place_height_mm") is not None:
             ph_val, err = _to_float(args["place_height_mm"], "place_height_mm")
@@ -322,10 +415,28 @@ def validate_tool_call(
 
 
 class LoopGuard:
-    """检测重复无效调用、往复振荡与连续受阻，并生成给模型的纠偏提示。"""
+    """检测重复无效调用、往复振荡、连续受阻、抓取重试上限（3 次）与原地卡死（连续 3 步位移 < 3mm）。"""
+
+    _GRASP_TOOLS = {"descend_and_pick", "pick_pixel", "pick_xy", "close_gripper"}
+    _MOTION_TOOLS = {
+        "hover_pixel",
+        "descend_and_pick",
+        "pick_pixel",
+        "place_pixel",
+        "place_here",
+        "move_to",
+        "move_relative",
+        "move_joints",
+        "pick_xy",
+        "pick_and_place_xy",
+    }
 
     def __init__(self) -> None:
         self._history: list[tuple[str, dict[str, Any], bool, bool]] = []
+        self._last_tcp: tuple[float, float, float] | None = None
+        self.grasp_failures: int = 0
+        self.stuck_count: int = 0
+        self.abort_reason: str = ""
 
     def record(
         self,
@@ -334,9 +445,46 @@ class LoopGuard:
         *,
         blocked: bool = False,
         unreachable: bool = False,
+        tcp_xyz: tuple[float, float, float] | None = None,
+        holding: bool = False,
+        placed: bool = False,
     ) -> str:
         self._history.append((tool_name, dict(args), blocked, unreachable))
         alerts: list[str] = []
+
+        # 0a. 抓取重试上限检测（连续 3 次抓取失败即触发卡点上报）
+        if holding or placed:
+            self.grasp_failures = 0
+        elif tool_name in self._GRASP_TOOLS and not holding:
+            self.grasp_failures += 1
+            if self.grasp_failures >= MAX_GRASP_RETRIES:
+                self.abort_reason = (
+                    f"连续 {self.grasp_failures} 次抓取未成功（上限 {MAX_GRASP_RETRIES} 次），已自动上报卡点中止，请检查物体位置或标定精度"
+                )
+                alerts.append(f"【抓取重试超限】{self.abort_reason}")
+
+        # 0b. 原地卡死检测（连续 3 步运动目标位移 < 3mm 且未形成夹持/放置进展）
+        if tcp_xyz is not None and tool_name in self._MOTION_TOOLS:
+            if holding or placed:
+                self.stuck_count = 0
+            elif self._last_tcp is not None:
+                disp = math.sqrt(
+                    (tcp_xyz[0] - self._last_tcp[0]) ** 2
+                    + (tcp_xyz[1] - self._last_tcp[1]) ** 2
+                    + (tcp_xyz[2] - self._last_tcp[2]) ** 2
+                )
+                if disp < STUCK_DISPLACEMENT_MM:
+                    self.stuck_count += 1
+                else:
+                    self.stuck_count = 0
+            self._last_tcp = tcp_xyz
+            if self.stuck_count >= STUCK_CONSECUTIVE_STEPS and not self.abort_reason:
+                self.abort_reason = (
+                    f"连续 {self.stuck_count} 步运动末端位移小于 {STUCK_DISPLACEMENT_MM:.0f}mm 且未收敛，判定原地卡死并自动中止"
+                )
+                alerts.append(f"【原地卡死检测】{self.abort_reason}")
+        elif tcp_xyz is not None:
+            self._last_tcp = tcp_xyz
 
         # 1. 连续 2 次相同动作且参数几乎一致
         if len(self._history) >= 2:
@@ -359,7 +507,7 @@ class LoopGuard:
                 d2 = str(a2.get("direction", ""))
                 if _OPPOSITE_DIRS.get(d1) == d2:
                     alerts.append(
-                        f"【振荡检测】刚刚出现 `{d1}` ↔ `{d2}` 反向往复移动，请减小步长（10~15mm）或直接改用 `scan_tabletop` + `pick_and_place_xy`。"
+                        f"【振荡检测】刚刚出现 `{d1}` ↔ `{d2}` 反向往复移动，请减小步长（10~15mm）或直接改用 `scan_tabletop` 重新定位。"
                     )
 
         # 3. 连续 2 次不可达或受阻
