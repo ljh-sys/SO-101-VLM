@@ -10,21 +10,7 @@
       <!-- 左栏（吸顶硬件工作坞）：腕部实时画面 + 末端遥测与点动 -->
       <aside class="left-col">
         <section class="surface vision-surface">
-          <div v-if="dryRun" class="sim-stage">
-            <header class="vision-head">
-              <span class="vision-title">
-                <span class="live-dot sim" />
-                腕部仿真相机
-              </span>
-              <a-tooltip title="打开物理工作台">
-                <RouterLink to="/sim" class="subtle-link">工作台</RouterLink>
-              </a-tooltip>
-            </header>
-            <div class="sim-cam-frame">
-              <img :src="'/api/sim/stream?camera=wrist'" alt="MuJoCo 腕部仿真相机" class="sim-cam-img">
-            </div>
-          </div>
-          <CameraPanel v-else :index="1" title="腕部相机" compact />
+          <CameraPanel :index="1" title="腕部相机" compact />
         </section>
 
         <section class="surface telemetry-surface">
@@ -99,7 +85,7 @@
             </div>
 
             <label class="sim-switch">
-              <span>仿真</span>
+              <span>试跑</span>
               <a-switch v-model:checked="dryRun" size="small" :disabled="loopRunning" />
             </label>
           </div>
@@ -792,34 +778,6 @@ onBeforeUnmount(() => {
   height: 7px;
   border-radius: 50%;
   background: #10b981;
-}
-
-.live-dot.sim {
-  background: #8b5cf6;
-}
-
-.subtle-link {
-  font-size: 12px;
-  color: #64748b;
-  text-decoration: none;
-}
-
-.subtle-link:hover {
-  color: #1677ff;
-}
-
-.sim-cam-frame {
-  aspect-ratio: 4 / 3;
-  border-radius: 12px;
-  overflow: hidden;
-  background: #0f172a;
-}
-
-.sim-cam-img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
 }
 
 /* 末端遥测区 */

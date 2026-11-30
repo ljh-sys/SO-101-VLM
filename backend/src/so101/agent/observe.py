@@ -12,7 +12,6 @@ from so101.agent.prompts import format_step_history
 from so101.domain.handeye import eval_table_z
 from so101.domain.vision import compress_vlm_image, draw_vlm_coordinate_grid
 from so101.hardware.camera_hub import camera_hub
-from so101.hardware.mujoco_sim import mujoco_sim
 
 logger = logging.getLogger(__name__)
 
@@ -36,12 +35,7 @@ def capture_fresh_frame(
     max_age_s: float = 1.5,
     allow_placeholder: bool = False,
 ) -> bytes:
-    """取一帧严格新鲜图像（拒绝超时旧帧；仿真试跑优先使用 MuJoCo 腕部仿真相机）。"""
-    if allow_placeholder and mujoco_sim.available:
-        try:
-            return mujoco_sim.get_jpeg(camera="wrist", timeout_s=timeout_s)
-        except Exception as sim_exc:
-            logger.warning("MuJoCo 腕部相机取帧失败 (%s)，回退真实相机或占位图", sim_exc)
+    """取一帧严格新鲜图像（拒绝超时旧帧；Dry-Run 相机不可用时允许回退占位图）。"""
     try:
         return camera_hub.capture_fresh_jpeg(
             device=device,

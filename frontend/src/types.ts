@@ -287,24 +287,6 @@ export interface ManualCommandResponse {
   target_servos?: Record<string, number>
 }
 
-export interface SimStatusResponse {
-  available: boolean
-  running_demo: boolean
-  loop_demo: boolean
-  phase: string
-  wrist_roll_deg: number
-  sim_time: number
-  ticks: Record<string, number>
-  joints_rad: number[]
-  pose: TcpPose
-  holding: boolean
-  ball_in_cup: boolean
-  ball_xyz: [number, number, number]
-  cup_xyz: [number, number, number]
-  xy_error_mm: number
-  error?: string
-}
-
 export interface CalibrationPointData {
   u: number | null
   v: number | null

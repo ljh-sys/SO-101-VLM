@@ -9,17 +9,16 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from so101 import config
-from so101.api.routers import agent, calibration, camera, servo, settings, sim, teach
+from so101.api.routers import agent, calibration, camera, servo, settings, teach
 from so101.container import build_container
 from so101.core.errors import AppError
-from so101.hardware.mujoco_sim import mujoco_sim
 from so101.hardware.runtime import runtime
 
-SPA_ROUTES = ("/", "/teach", "/settings", "/camera", "/agent", "/arm", "/sim", "/calibration")
+SPA_ROUTES = ("/", "/teach", "/settings", "/camera", "/agent", "/arm", "/calibration")
 
 
 def _prewarm_background(cancel_event: Any) -> None:
-    """后台预热 MuJoCo 物理仿真与主相机，确保首次打开页面即秒出画面。"""
+    """后台预热串口连接与主相机，确保首次打开页面即秒出画面。"""
     import logging
     from pathlib import Path
     from so101.hardware.camera_hub import CAMERA_GST, camera_hub
@@ -35,11 +34,6 @@ def _prewarm_background(cancel_event: Any) -> None:
             runtime.startup_autoconnect()
         except Exception as exc:
             log.warning("串口自动连接失败: %s", exc)
-    if mujoco_sim.available and not cancel_event.is_set():
-        try:
-            mujoco_sim.ensure_started()
-        except Exception as exc:
-            log.warning("MuJoCo 预热失败: %s", exc)
     if CAMERA_GST is not None and not cancel_event.is_set():
         try:
             dev = settings_repo.get("camera_device") or ""
@@ -57,7 +51,7 @@ def _prewarm_background(cancel_event: Any) -> None:
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """管理串口自动连接、仿真/相机后台常驻预热与关闭清理（不阻塞 8000 端口监听）。"""
+    """管理串口自动连接、主相机后台常驻预热与关闭清理（不阻塞 8000 端口监听）。"""
     import threading
     cancel_prewarm = threading.Event()
     threading.Thread(target=_prewarm_background, args=(cancel_prewarm,), daemon=True, name="prewarm").start()
@@ -66,7 +60,6 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     finally:
         cancel_prewarm.set()
         await camera.shutdown_camera()
-        mujoco_sim.shutdown()
         runtime.shutdown()
 
 
@@ -94,7 +87,6 @@ def create_app() -> FastAPI:
     app.include_router(servo.router)
     app.include_router(settings.router)
     app.include_router(camera.router)
-    app.include_router(sim.router)
     app.include_router(calibration.router)
     app.include_router(teach.create_router(container.teach_service))
     app.include_router(agent.create_router(container.agent_service))

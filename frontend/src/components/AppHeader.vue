@@ -141,15 +141,11 @@ const statusPillText = computed(() => {
   if (agentRunning.value) {
     return agentDryRun.value ? '干跑运行中' : '真机运行中'
   }
-  if (route.path === '/sim') {
-    return props.connected ? '仿真就绪' : '仿真未就绪'
-  }
   return effectiveConnected.value ? '真机已连接' : '未连机'
 })
 
 const statusPillClass = computed(() => {
   if (agentRunning.value) return agentDryRun.value ? 'is-dry' : 'is-running'
-  if (route.path === '/sim') return props.connected ? 'is-sim' : 'is-offline'
   return effectiveConnected.value ? 'is-online' : 'is-offline'
 })
 
