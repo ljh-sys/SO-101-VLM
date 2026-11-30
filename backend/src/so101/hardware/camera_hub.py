@@ -768,7 +768,7 @@ class CameraHub:
 
     def get_default_camera_params(self, slot: int = 1) -> tuple[str, int, int, int]:
         prefix = "camera" if slot == 1 else f"camera{slot}"
-        device = settings_repo.get(f"{prefix}_device") or ("/dev/video0" if slot == 1 else "")
+        device = (settings_repo.get(f"{prefix}_device") or "").strip()
         res = settings_repo.get(f"{prefix}_resolution") or f"{DEFAULT_WIDTH}x{DEFAULT_HEIGHT}"
         rot_raw = settings_repo.get(f"{prefix}_rotation") or "0"
         try:

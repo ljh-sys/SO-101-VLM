@@ -69,7 +69,11 @@ def classify_failure_tag(tool_name: str, result: dict[str, Any]) -> str:
         return "guardrail"
     if tool_name == "done" and result.get("verify_ok") is False:
         return "verify_rejected"
-    if tool_name in ("descend_and_pick", "pick_pixel", "pick_xy", "close_gripper") and result.get("holding") is False:
+    if (
+        tool_name in ("descend_and_pick", "pick_pixel", "pick_xy", "close_gripper")
+        and result.get("holding") is False
+        and not result.get("placed")
+    ):
         return "empty_grasp"
     if result.get("ok") is False and result.get("error"):
         return "error"
@@ -228,6 +232,12 @@ def validate_tool_call(
                 return ValidationResult(ok=False, error=err)
             assert roll is not None
             args["roll_deg"] = round(max(-120.0, min(120.0, roll)), 1)
+        if args.get("place_height_mm") is not None:
+            ph, err = _to_float(args["place_height_mm"], "place_height_mm")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert ph is not None
+            args["place_height_mm"] = round(max(8.0, min(190.0, ph)), 1)
         if args.get("place_u") is not None or args.get("place_v") is not None:
             if args.get("place_u") is None or args.get("place_v") is None:
                 return ValidationResult(ok=False, error="预记录放置坐标需同时提供 place_u 与 place_v")
@@ -245,6 +255,12 @@ def validate_tool_call(
                 )
             args["place_u"] = round(pu, 1)
             args["place_v"] = round(pv, 1)
+        if args.get("place_target_height_mm") is not None:
+            pth, err = _to_float(args["place_target_height_mm"], "place_target_height_mm")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert pth is not None
+            args["place_target_height_mm"] = round(max(0.0, min(160.0, pth)), 1)
         return ValidationResult(ok=True, sanitized_args=args)
 
     if tool_name == "place_here":
@@ -271,6 +287,12 @@ def validate_tool_call(
                 return ValidationResult(ok=False, error=err)
             assert roll is not None
             args["roll_deg"] = round(max(-120.0, min(120.0, roll)), 1)
+        if args.get("place_height_mm") is not None:
+            ph, err = _to_float(args["place_height_mm"], "place_height_mm")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert ph is not None
+            args["place_height_mm"] = round(max(8.0, min(190.0, ph)), 1)
         if args.get("place_u") is not None or args.get("place_v") is not None:
             if args.get("place_u") is None or args.get("place_v") is None:
                 return ValidationResult(ok=False, error="预记录放置坐标需同时提供 place_u 与 place_v")
@@ -288,6 +310,12 @@ def validate_tool_call(
                 )
             args["place_u"] = round(pu, 1)
             args["place_v"] = round(pv, 1)
+        if args.get("place_target_height_mm") is not None:
+            pth, err = _to_float(args["place_target_height_mm"], "place_target_height_mm")
+            if err:
+                return ValidationResult(ok=False, error=err)
+            assert pth is not None
+            args["place_target_height_mm"] = round(max(0.0, min(160.0, pth)), 1)
         return ValidationResult(ok=True, sanitized_args=args)
 
     if tool_name == "pick_xy":

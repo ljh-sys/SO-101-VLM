@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import math
 import re
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -14,7 +16,7 @@ from so101.agent.verifier import verify_done
 from so101.domain.agent import AgentRunSpec
 from so101.domain.handeye import eval_table_z
 from so101.domain.pose import MotionResult
-from so101.domain.vision import norm_pixel_to_robot_xyz
+from so101.domain.vision import correct_ray_height_parallax, norm_pixel_to_robot_xyz
 from so101.hardware.servo_bus import ServoBus
 from so101.motion import execute_gripper, execute_safe_trajectory, read_arm_ticks, safe_move_to_preset
 from so101.motion.calibrated_pick import (
@@ -53,6 +55,80 @@ class SessionContext:
     held_object_width_mm: float | None = None
     has_initial_empty_scan: bool = False
     saved_place_uv: tuple[float, float] | None = None
+    saved_place_target_height_mm: float | None = None
+    scan_raw_primary: bytes | None = None
+    abort_event: threading.Event | None = None
+    refine_pixel_fn: Callable[..., dict[str, Any] | None] | None = None
+    _place_prefetch: dict[str, Any] | None = field(default=None, repr=False)
+
+    def start_place_prefetch(
+        self, u0: float, v0: float, why_text: str = "", target_height_mm: float = 0.0
+    ) -> None:
+        """在后台线程并行执行放置点局部放大精读，与抓取运动完全重叠（零额外串行等待）。"""
+        if self.dry_arm is not None or not self.scan_raw_primary or self.refine_pixel_fn is None:
+            return
+        raw_jpg = self.scan_raw_primary
+        fn = self.refine_pixel_fn
+        done = threading.Event()
+        entry: dict[str, Any] = {
+            "u0": float(u0),
+            "v0": float(v0),
+            "done": done,
+            "result": None,
+        }
+        self._place_prefetch = entry
+
+        def _run() -> None:
+            try:
+                entry["result"] = fn(raw_jpg, float(u0), float(v0), why_text, float(target_height_mm))
+            except Exception:
+                entry["result"] = None
+            finally:
+                done.set()
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def resolve_place_pixel(
+        self,
+        u0: float,
+        v0: float,
+        why_text: str = "",
+        target_height_mm: float = 0.0,
+    ) -> dict[str, Any] | None:
+        """优先命中后台已并行的精读结果；若未命中或未预取则现场执行轻量化精读。"""
+        if self.dry_arm is not None or not self.scan_raw_primary or self.refine_pixel_fn is None:
+            return None
+        abort_ev = self.abort_event or state.abort_event
+        t0 = time.monotonic()
+        pref = self._place_prefetch
+        if (
+            isinstance(pref, dict)
+            and abs(float(pref["u0"]) - float(u0)) <= 45.0
+            and abs(float(pref["v0"]) - float(v0)) <= 45.0
+        ):
+            done_ev: threading.Event = pref["done"]
+            # 后台预取在抓取期间已提前跑了 12~18s；若尚未返回最多再等 8.0s，确保边缘目标的精读能稳稳接住
+            wait_deadline = time.monotonic() + 8.0
+            while not done_ev.wait(0.05):
+                if abort_ev.is_set():
+                    return {"ok": False, "status": "aborted", "prefetched": True, "wait_ms": int((time.monotonic() - t0) * 1000)}
+                if time.monotonic() >= wait_deadline:
+                    return {"ok": False, "status": "wait_timeout", "prefetched": True, "wait_ms": int((time.monotonic() - t0) * 1000)}
+            res = pref.get("result")
+            if isinstance(res, dict):
+                out = dict(res)
+                out["prefetched"] = True
+                out["wait_ms"] = int((time.monotonic() - t0) * 1000)
+                return out
+            return {"ok": False, "status": "empty", "prefetched": True, "wait_ms": int((time.monotonic() - t0) * 1000)}
+
+        res = self.refine_pixel_fn(self.scan_raw_primary, float(u0), float(v0), why_text, float(target_height_mm))
+        if isinstance(res, dict):
+            out = dict(res)
+            out["prefetched"] = False
+            out["wait_ms"] = int((time.monotonic() - t0) * 1000)
+            return out
+        return {"ok": False, "status": "empty", "prefetched": False, "wait_ms": int((time.monotonic() - t0) * 1000)}
 
     def read_ticks_now(self) -> dict[int, int]:
         if self.dry_arm is not None:
@@ -72,6 +148,22 @@ class SessionContext:
             keep_vertical=False,
             abort_fn=state.abort_event.is_set,
         )
+
+
+def _workspace_reach_error(x_mm: float, y_mm: float, *, margin_mm: float = 10.0) -> str | None:
+    """检查手眼换算出的桌面 (x, y) 是否超出物理工作区，避免静默截断造成假到位。"""
+    if (
+        x_mm < kinematics.X_MIN_MM - margin_mm
+        or x_mm > kinematics.X_MAX_MM + margin_mm
+        or y_mm < kinematics.Y_MIN_MM - margin_mm
+        or y_mm > kinematics.Y_MAX_MM + margin_mm
+    ):
+        return (
+            f"换算后的桌面坐标 ({x_mm:.1f}, {y_mm:.1f}) mm 超出机械臂可达工作区 "
+            f"(X:[{kinematics.X_MIN_MM:.0f},{kinematics.X_MAX_MM:.0f}], Y:[{kinematics.Y_MIN_MM:.0f},{kinematics.Y_MAX_MM:.0f}])；"
+            "若读取了高容器/物体顶部口沿，请改读底部与桌面接触处中心，否则说明物体过远无法触及。"
+        )
+    return None
 
 
 def dispatch_tool_call(
@@ -304,19 +396,48 @@ def _dispatch_inner(
     if tool_name == "hover_pixel":
         if ctx.handeye_calib is None:
             return {"ok": False, "error": "尚未完成手眼标定，无法将像素坐标转为机械臂坐标"}, 0.0, False, False, ctx.last_holding
-        tx, ty, local_z = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["u"]), float(args["v"]))
-        if args.get("place_u") is not None and args.get("place_v") is not None:
-            ctx.saved_place_uv = (round(float(args["place_u"]), 1), round(float(args["place_v"]), 1))
         clearance = float(args.get("height_above_table_mm", 95.0))
         obj_w = float(args.get("object_width_mm", 25.0))
+        obj_h_opt = float(args["object_height_mm"]) if args.get("object_height_mm") is not None else None
+        # 立体物体视觉中心距桌面高度 h ≈ height/2（未传 height 时按宽度保守估计，上限 35mm）
+        center_h = (obj_h_opt * 0.5) if obj_h_opt is not None else min(35.0, obj_w * 0.45)
+        raw_tx, raw_ty, local_z = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["u"]), float(args["v"]))
+        tx, ty, parallax_shift = correct_ray_height_parallax(
+            ctx.handeye_calib, raw_tx, raw_ty, local_z, object_center_height_mm=center_h
+        )
+        reach_err = _workspace_reach_error(tx, ty)
+        if reach_err is not None:
+            return {
+                "ok": False,
+                "unreachable": True,
+                "pixel_uv": [args["u"], args["v"]],
+                "object_center_xy_mm": [tx, ty],
+                "error": reach_err,
+                "achieved": curr_pose,
+            }, 0.0, False, False, False
+        if args.get("place_u") is not None and args.get("place_v") is not None:
+            ctx.saved_place_uv = (round(float(args["place_u"]), 1), round(float(args["place_v"]), 1))
+            ctx.saved_place_target_height_mm = (
+                round(float(args["place_target_height_mm"]), 1)
+                if args.get("place_target_height_mm") is not None
+                else None
+            )
+            # 立刻启动后台并行精读：与悬停/复核/抓取动作完全重叠，到 place_pixel 时直接 0ms 命中
+            ctx.start_place_prefetch(
+                ctx.saved_place_uv[0],
+                ctx.saved_place_uv[1],
+                str(args.get("why") or ""),
+                target_height_mm=float(ctx.saved_place_target_height_mm or 0.0),
+            )
         roll_val = float(args.get("roll_deg", -90.0))
         ctx.at_scan_pose = False
+        ctx.placed_ok = False
         ctx.close_commanded = False
         ctx.last_holding = False
         ctx.held_object_width_mm = obj_w
         if ctx.dry_arm is not None:
             cmd_x, cmd_y, jaw_shift = kinematics.compensate_single_jaw_xy(
-                tx, ty, local_z + clearance, object_width_mm=obj_w, pitch_deg=90.0, roll_deg=roll_val, seed_ticks=curr_ticks
+                tx, ty, local_z + clearance, object_width_mm=obj_w, pitch_deg=90.0, roll_deg=roll_val, seed_ticks=curr_ticks, clearance_mm=10.0
             )
             sol_h, _, _ = kinematics.solve_ik_flexible_pitch(
                 cmd_x, cmd_y, local_z + clearance, preferred_pitch_deg=90.0, roll_deg=roll_val, seed_ticks=curr_ticks
@@ -329,6 +450,7 @@ def _dispatch_inner(
                 "dry_run": True,
                 "pixel_uv": [args["u"], args["v"]],
                 "object_center_xy_mm": [tx, ty],
+                "parallax_shift_mm": [parallax_shift[0], parallax_shift[1]],
                 "target_xy_mm": [cmd_x, cmd_y],
                 "jaw_shift_mm": [jaw_shift[0], jaw_shift[1]],
                 "local_table_z_mm": local_z,
@@ -348,9 +470,10 @@ def _dispatch_inner(
             object_width_mm=obj_w,
             roll_deg=roll_val,
             open_gripper=True,
-            abort_fn=state.abort_event.is_set,
+            abort_fn=(ctx.abort_event or state.abort_event).is_set,
         )
         res_h["pixel_uv"] = [args["u"], args["v"]]
+        res_h["parallax_shift_mm"] = [parallax_shift[0], parallax_shift[1]]
         ctx.last_blocked = bool(res_h.get("blocked", False))
         return res_h, float(res_h.get("elapsed_s", 0.0)), False, False, False
 
@@ -358,12 +481,44 @@ def _dispatch_inner(
         surface_z_val = float(ctx.surface_z_mm) if ctx.surface_z_mm is not None else 0.0
         obj_h = float(args.get("object_height_mm", 25.0))
         roll_opt = float(args["roll_deg"]) if args.get("roll_deg") is not None else None
+        place_h_opt = float(args["place_height_mm"]) if args.get("place_height_mm") is not None else None
+        if args.get("place_u") is not None and args.get("place_v") is not None:
+            ctx.saved_place_uv = (round(float(args["place_u"]), 1), round(float(args["place_v"]), 1))
+        can_chain_place = bool(
+            place_h_opt is not None
+            and ctx.saved_place_uv is not None
+            and ctx.handeye_calib is not None
+        )
+        abort_ev = ctx.abort_event or state.abort_event
         ctx.at_scan_pose = False
+        ctx.placed_ok = False
         if ctx.dry_arm is not None:
             ctx.ever_held = True
+            ctx.last_blocked = False
+            if can_chain_place:
+                assert ctx.saved_place_uv is not None and ctx.handeye_calib is not None and place_h_opt is not None
+                u_pl, v_pl = ctx.saved_place_uv
+                dx, dy, local_z = norm_pixel_to_robot_xyz(ctx.handeye_calib, u_pl, v_pl)
+                ctx.placed_ok = True
+                ctx.close_commanded = False
+                ctx.last_holding = False
+                ctx.held_object_width_mm = None
+                new_ticks = ctx.read_ticks_now()
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "holding": False,
+                    "placed": True,
+                    "chained_place": True,
+                    "object_height_mm": obj_h,
+                    "pixel_uv": [u_pl, v_pl],
+                    "placed_xy_mm": [dx, dy],
+                    "local_table_z_mm": local_z,
+                    "achieved": kinematics.fk_ticks(new_ticks),
+                    "elapsed_s": 1.6,
+                }, 1.6, False, False, False
             ctx.close_commanded = True
             ctx.last_holding = True
-            ctx.last_blocked = False
             new_ticks = ctx.read_ticks_now()
             return {
                 "ok": True,
@@ -382,24 +537,124 @@ def _dispatch_inner(
             table_plane=ctx.table_plane,
             object_height_mm=obj_h,
             roll_deg=roll_opt,
-            abort_fn=state.abort_event.is_set,
+            settle_after_lift_s=0.0 if can_chain_place else 0.14,
+            abort_fn=abort_ev.is_set,
         )
         ctx.last_holding = bool(res_dp.get("holding", False))
         ctx.close_commanded = ctx.last_holding
-        if not ctx.last_holding:
+        if ctx.last_holding and res_dp.get("gripper_tick") is not None:
+            # 夹稳后用 6 号舵机实时编码器实测宽度覆盖 VLM 预估宽度，消除放置补偿的估算偏差
+            ctx.held_object_width_mm = kinematics.estimate_jaw_opening_mm(float(res_dp["gripper_tick"]))
+        elif not ctx.last_holding:
             ctx.held_object_width_mm = None
         ctx.ever_held = ctx.ever_held or ctx.last_holding
         ctx.last_blocked = bool(res_dp.get("blocked", False))
-        return res_dp, float(res_dp.get("elapsed_s", 0.0)), False, False, ctx.last_holding
+        total_elapsed = float(res_dp.get("elapsed_s", 0.0))
+
+        # 抓放无缝接力：仅在抬升二次复核确认稳稳夹住且未急停时，直接衔接后台已精读的投放动作
+        if can_chain_place and ctx.last_holding and not res_dp.get("aborted") and not abort_ev.is_set():
+            assert ctx.saved_place_uv is not None and ctx.handeye_calib is not None and place_h_opt is not None
+            u_init, v_init = ctx.saved_place_uv
+            u_use, v_use = u_init, v_init
+            eff_w_est = float(ctx.held_object_width_mm or 30.0)
+            is_container_instr = bool(re.search(r"杯|盒|桶|碗|cup|box|bin|mug|bowl", ctx.spec.instruction, re.IGNORECASE))
+            if args.get("place_target_height_mm") is not None:
+                place_target_h = float(args["place_target_height_mm"])
+            elif ctx.saved_place_target_height_mm is not None:
+                place_target_h = float(ctx.saved_place_target_height_mm)
+            elif is_container_instr and place_h_opt >= 65.0:
+                # 兜底：若模型未显式传 place_target_height_mm，按释放指尖高度扣除被夹物突出高度反推容器口沿高度
+                place_target_h = round(max(0.0, place_h_opt - max(25.0, eff_w_est * 0.55)), 1)
+            else:
+                place_target_h = 0.0
+            refine_meta = ctx.resolve_place_pixel(
+                u_init, v_init, str(args.get("why") or ""), target_height_mm=place_target_h
+            )
+            if not abort_ev.is_set():
+                if isinstance(refine_meta, dict) and refine_meta.get("ok"):
+                    u_use = float(refine_meta["u"])
+                    v_use = float(refine_meta["v"])
+                raw_dx, raw_dy, local_z_pl = norm_pixel_to_robot_xyz(ctx.handeye_calib, u_use, v_use)
+                dx, dy, place_parallax = correct_ray_height_parallax(
+                    ctx.handeye_calib,
+                    raw_dx,
+                    raw_dy,
+                    local_z_pl,
+                    object_center_height_mm=place_target_h,
+                )
+                if _workspace_reach_error(dx, dy) is None:
+                    post_pick_ticks = ctx.read_ticks_now()
+                    res_pl = execute_place_xy(
+                        ctx.bus,
+                        post_pick_ticks,
+                        place_x_mm=dx,
+                        place_y_mm=dy,
+                        surface_z_mm=surface_z_val,
+                        table_plane=ctx.table_plane,
+                        place_height_mm=place_h_opt,
+                        held_width_mm=ctx.held_object_width_mm,
+                        target_height_mm=place_target_h,
+                        abort_fn=abort_ev.is_set,
+                    )
+                    total_elapsed = round(total_elapsed + float(res_pl.get("elapsed_s", 0.0)), 2)
+                    res_pl["chained_place"] = True
+                    res_pl["pick_grasp_z_mm"] = res_dp.get("grasp_z_mm")
+                    res_pl["pick_gripper_tick"] = res_dp.get("gripper_tick")
+                    res_pl["pixel_uv"] = [round(u_use, 1), round(v_use, 1)]
+                    res_pl["place_target_height_mm"] = round(place_target_h, 1)
+                    res_pl["place_parallax_shift_mm"] = [place_parallax[0], place_parallax[1]]
+                    res_pl["elapsed_s"] = total_elapsed
+                    if res_pl.get("ok"):
+                        res_pl["reason"] = "已稳稳夹起物体并无缝接力投放到目标位置（placed=true，松爪抬离后当前为空爪状态，请确认画面落位后立即调用 done）"
+                    if isinstance(refine_meta, dict) and refine_meta.get("ok"):
+                        res_pl["initial_uv"] = [round(u_init, 1), round(v_init, 1)]
+                        res_pl["refine_delta_uv"] = [round(u_use - u_init, 1), round(v_use - v_init, 1)]
+                        res_pl["refine_status"] = str(refine_meta.get("status") or "ok")
+                        res_pl["refine_latency_ms"] = int(refine_meta.get("latency_ms", 0))
+                        res_pl["refine_wait_ms"] = int(refine_meta.get("wait_ms", 0))
+                        res_pl["refine_prefetched"] = bool(refine_meta.get("prefetched", False))
+                        if refine_meta.get("why"):
+                            res_pl["refine_why"] = str(refine_meta["why"])
+                    elif isinstance(refine_meta, dict):
+                        res_pl["refine_status"] = str(refine_meta.get("status") or "fallback")
+                        res_pl["refine_wait_ms"] = int(refine_meta.get("wait_ms", 0))
+                        if refine_meta.get("latency_ms") is not None:
+                            res_pl["refine_latency_ms"] = int(refine_meta["latency_ms"])
+                    ctx.last_blocked = ctx.last_blocked or bool(res_pl.get("blocked", False))
+                    if res_pl.get("ok"):
+                        ctx.placed_ok = True
+                        ctx.close_commanded = False
+                        ctx.last_holding = False
+                        ctx.held_object_width_mm = None
+                    else:
+                        ctx.last_holding = bool(res_pl.get("holding", True))
+                        ctx.close_commanded = ctx.last_holding
+                    return res_pl, total_elapsed, False, False, ctx.last_holding
+
+        return res_dp, total_elapsed, False, False, ctx.last_holding
 
     if tool_name == "pick_pixel":
         if ctx.handeye_calib is None:
             return {"ok": False, "error": "尚未完成手眼标定，无法将像素坐标转为机械臂坐标"}, 0.0, False, False, ctx.last_holding
-        px, py, local_z = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["u"]), float(args["v"]))
         obj_h = float(args.get("object_height_mm", 25.0))
         obj_w = float(args.get("object_width_mm", 25.0))
+        raw_px, raw_py, local_z = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["u"]), float(args["v"]))
+        px, py, parallax_shift = correct_ray_height_parallax(
+            ctx.handeye_calib, raw_px, raw_py, local_z, object_center_height_mm=obj_h * 0.5
+        )
+        reach_err = _workspace_reach_error(px, py)
+        if reach_err is not None:
+            return {
+                "ok": False,
+                "unreachable": True,
+                "pixel_uv": [args["u"], args["v"]],
+                "pick_xy_used_mm": [px, py],
+                "error": reach_err,
+                "achieved": curr_pose,
+            }, 0.0, False, False, False
         roll_val = float(args.get("roll_deg", -90.0))
         ctx.at_scan_pose = False
+        ctx.placed_ok = False
         ctx.held_object_width_mm = obj_w
         if ctx.dry_arm is not None:
             ctx.ever_held = True
@@ -434,7 +689,9 @@ def _dispatch_inner(
         res_ppix["pixel_uv"] = [args["u"], args["v"]]
         ctx.last_holding = bool(res_ppix.get("holding", False))
         ctx.close_commanded = ctx.last_holding
-        if not ctx.last_holding:
+        if ctx.last_holding and res_ppix.get("gripper_tick") is not None:
+            ctx.held_object_width_mm = kinematics.estimate_jaw_opening_mm(float(res_ppix["gripper_tick"]))
+        elif not ctx.last_holding:
             ctx.held_object_width_mm = None
         ctx.ever_held = ctx.ever_held or ctx.last_holding
         ctx.last_blocked = bool(res_ppix.get("blocked", False))
@@ -443,8 +700,67 @@ def _dispatch_inner(
     if tool_name == "place_pixel":
         if ctx.handeye_calib is None:
             return {"ok": False, "error": "尚未完成手眼标定，无法将像素坐标转为机械臂坐标"}, 0.0, False, False, ctx.last_holding
-        dx, dy, local_z = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["u"]), float(args["v"]))
+        abort_ev = ctx.abort_event or state.abort_event
+        u_init = float(args["u"])
+        v_init = float(args["v"])
+        u_use, v_use = u_init, v_init
         place_h = float(args.get("place_height_mm", 35.0))
+        eff_w_est = float(ctx.held_object_width_mm or 30.0)
+        is_container_instr = bool(re.search(r"杯|盒|桶|碗|cup|box|bin|mug|bowl", ctx.spec.instruction, re.IGNORECASE))
+        if args.get("place_target_height_mm") is not None:
+            place_target_h = float(args["place_target_height_mm"])
+        elif ctx.saved_place_target_height_mm is not None:
+            place_target_h = float(ctx.saved_place_target_height_mm)
+        elif is_container_instr and place_h >= 65.0:
+            place_target_h = round(max(0.0, place_h - max(25.0, eff_w_est * 0.55)), 1)
+        else:
+            place_target_h = 0.0
+        refine_meta: dict[str, Any] | None = None
+        # 实机放置前优先复用后台已并行的局部 3x 放大精读结果（零串行等待），未预取时自动快速精读
+        if ctx.dry_arm is None and ctx.scan_raw_primary and ctx.refine_pixel_fn is not None:
+            refine_res = ctx.resolve_place_pixel(
+                u_init,
+                v_init,
+                str(args.get("why") or ""),
+                target_height_mm=place_target_h,
+            )
+            if abort_ev.is_set():
+                return {
+                    "ok": False,
+                    "aborted": True,
+                    "holding": True,
+                    "placed": False,
+                    "pixel_uv": [u_init, v_init],
+                    "achieved": curr_pose,
+                    "elapsed_s": 0.0,
+                }, 0.0, False, False, True
+            if isinstance(refine_res, dict):
+                refine_meta = refine_res
+                if refine_res.get("ok"):
+                    u_use = float(refine_res["u"])
+                    v_use = float(refine_res["v"])
+
+        raw_dx, raw_dy, local_z = norm_pixel_to_robot_xyz(ctx.handeye_calib, u_use, v_use)
+        dx, dy, place_parallax = correct_ray_height_parallax(
+            ctx.handeye_calib,
+            raw_dx,
+            raw_dy,
+            local_z,
+            object_center_height_mm=place_target_h,
+        )
+        reach_err = _workspace_reach_error(dx, dy)
+        if reach_err is not None:
+            return {
+                "ok": False,
+                "unreachable": True,
+                "holding": True,
+                "placed": False,
+                "initial_uv": [round(u_init, 1), round(v_init, 1)],
+                "pixel_uv": [round(u_use, 1), round(v_use, 1)],
+                "destination_xy_mm": [dx, dy],
+                "error": reach_err,
+                "achieved": curr_pose,
+            }, 0.0, False, False, True
         ctx.at_scan_pose = False
         if ctx.dry_arm is not None:
             ctx.placed_ok = True
@@ -458,7 +774,9 @@ def _dispatch_inner(
                 "dry_run": True,
                 "placed": True,
                 "holding": False,
-                "pixel_uv": [args["u"], args["v"]],
+                "pixel_uv": [round(u_use, 1), round(v_use, 1)],
+                "place_target_height_mm": round(place_target_h, 1),
+                "place_parallax_shift_mm": [place_parallax[0], place_parallax[1]],
                 "placed_xy_mm": [dx, dy],
                 "local_table_z_mm": local_z,
                 "achieved": kinematics.fk_ticks(new_ticks),
@@ -475,9 +793,27 @@ def _dispatch_inner(
             table_plane=ctx.table_plane,
             place_height_mm=place_h,
             held_width_mm=ctx.held_object_width_mm,
-            abort_fn=state.abort_event.is_set,
+            target_height_mm=place_target_h,
+            abort_fn=abort_ev.is_set,
         )
-        res_pl["pixel_uv"] = [args["u"], args["v"]]
+        res_pl["pixel_uv"] = [round(u_use, 1), round(v_use, 1)]
+        res_pl["place_target_height_mm"] = round(place_target_h, 1)
+        res_pl["place_parallax_shift_mm"] = [place_parallax[0], place_parallax[1]]
+        if refine_meta is not None:
+            if refine_meta.get("ok"):
+                res_pl["initial_uv"] = [round(u_init, 1), round(v_init, 1)]
+                res_pl["refine_delta_uv"] = [round(u_use - u_init, 1), round(v_use - v_init, 1)]
+                res_pl["refine_status"] = str(refine_meta.get("status") or "ok")
+                res_pl["refine_latency_ms"] = int(refine_meta.get("latency_ms", 0))
+                res_pl["refine_wait_ms"] = int(refine_meta.get("wait_ms", 0))
+                res_pl["refine_prefetched"] = bool(refine_meta.get("prefetched", False))
+                if refine_meta.get("why"):
+                    res_pl["refine_why"] = str(refine_meta["why"])
+            else:
+                res_pl["refine_status"] = str(refine_meta.get("status") or "fallback")
+                res_pl["refine_wait_ms"] = int(refine_meta.get("wait_ms", 0))
+                if refine_meta.get("latency_ms") is not None:
+                    res_pl["refine_latency_ms"] = int(refine_meta["latency_ms"])
         ctx.last_blocked = bool(res_pl.get("blocked", False))
         if res_pl.get("ok"):
             ctx.placed_ok = True
@@ -523,7 +859,9 @@ def _dispatch_inner(
         )
         ctx.last_holding = bool(res_p.get("holding", False))
         ctx.close_commanded = ctx.last_holding
-        if not ctx.last_holding:
+        if ctx.last_holding and res_p.get("gripper_tick") is not None:
+            ctx.held_object_width_mm = kinematics.estimate_jaw_opening_mm(float(res_p["gripper_tick"]))
+        elif not ctx.last_holding:
             ctx.held_object_width_mm = None
         ctx.ever_held = ctx.ever_held or ctx.last_holding
         ctx.last_blocked = bool(res_p.get("blocked", False))

@@ -202,8 +202,8 @@ def test_post_lift_secondary_grasp_verification_detects_slip(monkeypatch):
     def fake_read(bus, fallback):
         read_calls["n"] += 1
         out = dict(fallback)
-        # 第 3 次读取是抬升后二次复核，模拟物体滑落后爪子闭合到 close_tick
-        out[6] = kinematics.gripper_close_tick() + 5 if read_calls["n"] >= 3 else 2080
+        # 第 2 次读取是抬升后二次复核（第 1 次为闭爪后），模拟物体滑落后爪子闭合到 close_tick
+        out[6] = kinematics.gripper_close_tick() + 5 if read_calls["n"] >= 2 else 2080
         return out
 
     monkeypatch.setattr("so101.motion.calibrated_pick.motion.read_arm_ticks", fake_read)

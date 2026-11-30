@@ -72,6 +72,10 @@ class AgentService:
             self._get_bus()
             self._current_ticks()
 
+        # 若上一轮已触发急停正在收尾，短暂等待工作线程释放锁，避免用户急停后立刻点开始误报 409
+        if state.running and state.abort_event.is_set():
+            state.wait_idle(1.5)
+
         with state.lock:
             if state.running:
                 raise HTTPException(status_code=409, detail="智能体正在运行闭环任务中，请先停止或等待完成")
@@ -93,7 +97,7 @@ class AgentService:
             )
             thread.start()
         except Exception:
-            state.finish("error", "启动闭环线程失败")
+            state.finish("error", "启动闭环线程失败", session_id=session_id)
             raise
         return {"ok": True, "session_id": session_id}
 
@@ -211,7 +215,15 @@ class AgentService:
                 raise HTTPException(status_code=400, detail=desc)
 
             mr = motion.execute_safe_trajectory(
-                bus, ticks, target_ticks, timeout_s=2.5, keep_vertical=False, abort_fn=state.abort_event.is_set
+                bus,
+                ticks,
+                target_ticks,
+                timeout_s=2.0,
+                keep_vertical=False,
+                abort_fn=state.abort_event.is_set,
+                settle_after_s=0.0,
+                max_speed_rad_s=2.2,
+                enable_gravity_trim=False,
             )
             return {
                 "ok": True,

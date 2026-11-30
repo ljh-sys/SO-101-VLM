@@ -417,11 +417,15 @@ def _post_json_with_retry(
     endpoint: str,
     api_key: str,
     payload: dict[str, Any],
+    *,
+    timeout_s: float = 45.0,
+    max_retries: int = 3,
 ) -> tuple[dict[str, Any], int]:
     t0 = time.monotonic()
     last_err: Exception | None = None
     data: dict[str, Any] | None = None
-    backoff_delays = (0.8, 1.8, 3.2)
+    backoff_delays = (0.8, 1.8, 3.2)[: max(0, int(max_retries))]
+    req_timeout = max(5.0, float(timeout_s))
 
     for attempt in range(len(backoff_delays) + 1):
         req = urllib.request.Request(
@@ -433,7 +437,7 @@ def _post_json_with_retry(
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             break
         except urllib.error.HTTPError as exc:
@@ -448,6 +452,16 @@ def _post_json_with_retry(
             # 某些推理模型不支持 temperature 时去掉后重试
             if "temperature" in payload and exc.code in (400, 422) and "temperature" in body_l:
                 payload.pop("temperature", None)
+                last_err = exc
+                continue
+            # 某些非阿里云兼容网关不支持 thinking_budget / enable_thinking 时自动剥离重试
+            if (
+                ("thinking_budget" in payload or "enable_thinking" in payload)
+                and exc.code in (400, 422)
+                and ("thinking" in body_l or "extra" in body_l or "unknown" in body_l or "invalid" in body_l)
+            ):
+                payload.pop("thinking_budget", None)
+                payload.pop("enable_thinking", None)
                 last_err = exc
                 continue
             is_transient = exc.code in _TRANSIENT_HTTP_CODES or any(m in body_l for m in _TRANSIENT_MARKERS)
@@ -473,6 +487,10 @@ def _call_responses_step(
     cfg: dict[str, str],
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
+    *,
+    max_tokens: int = 4096,
+    timeout_s: float = 45.0,
+    max_retries: int = 3,
 ) -> dict[str, Any]:
     endpoint = build_responses_endpoint(cfg.get("llm_base_url", ""))
     instructions, input_items = _convert_messages_for_responses(messages)
@@ -481,7 +499,7 @@ def _call_responses_step(
     payload: dict[str, Any] = {
         "model": cfg["llm_model"],
         "input": input_items,
-        "max_output_tokens": 4096,
+        "max_output_tokens": int(max_tokens),
     }
     if instructions:
         payload["instructions"] = instructions
@@ -489,7 +507,9 @@ def _call_responses_step(
         payload["tools"] = resp_tools
         payload["tool_choice"] = "auto"
 
-    data, latency_ms = _post_json_with_retry(endpoint, cfg["llm_api_key"], payload)
+    data, latency_ms = _post_json_with_retry(
+        endpoint, cfg["llm_api_key"], payload, timeout_s=timeout_s, max_retries=max_retries
+    )
 
     output_items = data.get("output") or []
     text_parts: list[str] = []
@@ -576,10 +596,18 @@ def call_llm_step(
     cfg: dict[str, str],
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
+    *,
+    max_tokens: int = 4096,
+    timeout_s: float = 45.0,
+    max_retries: int = 3,
+    thinking_budget: int | None = None,
+    tool_choice: Any = "auto",
 ) -> dict[str, Any]:
     """调用大模型单步决策（自动适配 Chat Completions 与 Responses API），失败时退避重试。"""
     if use_responses_api(cfg):
-        return _call_responses_step(cfg, messages, tools)
+        return _call_responses_step(
+            cfg, messages, tools, max_tokens=max_tokens, timeout_s=timeout_s, max_retries=max_retries
+        )
 
     endpoint = build_chat_endpoint(cfg.get("llm_base_url", ""))
 
@@ -587,12 +615,27 @@ def call_llm_step(
         "model": cfg["llm_model"],
         "messages": messages,
         "tools": tools,
-        "tool_choice": "auto",
+        "tool_choice": tool_choice,
         "temperature": 0.2,
-        "max_tokens": 4096,
+        "max_tokens": int(max_tokens),
     }
+    if thinking_budget is not None and int(thinking_budget) > 0:
+        payload["thinking_budget"] = int(thinking_budget)
 
-    data, latency_ms = _post_json_with_retry(endpoint, cfg["llm_api_key"], payload)
+    try:
+        data, latency_ms = _post_json_with_retry(
+            endpoint, cfg["llm_api_key"], payload, timeout_s=timeout_s, max_retries=max_retries
+        )
+    except RuntimeError as exc:
+        # 兼容不支持 thinking_budget 或强制 tool_choice 对象语法的网关：HTTP 400 时自动降级重试一次
+        if ("thinking_budget" in payload or payload.get("tool_choice") != "auto") and "HTTP 400" in str(exc):
+            payload.pop("thinking_budget", None)
+            payload["tool_choice"] = "auto"
+            data, latency_ms = _post_json_with_retry(
+                endpoint, cfg["llm_api_key"], payload, timeout_s=timeout_s, max_retries=max_retries
+            )
+        else:
+            raise
 
     choice = (data.get("choices") or [{}])[0]
     message = choice.get("message") or {}

@@ -35,7 +35,7 @@ def test_llm_json_tolerance_strips_markdown_and_trailing_commas():
 def test_format_retry_recovers_in_place_without_burning_step(monkeypatch):
     calls = {"n": 0}
 
-    def fake_call(cfg, msgs, tools):
+    def fake_call(cfg, msgs, tools, **_kwargs):
         calls["n"] += 1
         if calls["n"] == 1:
             # 第一次返回越界坐标 u=1500
@@ -277,7 +277,7 @@ def test_closed_loop_releases_running_lock_after_completion(monkeypatch):
     monkeypatch.setattr("so101.agent.loop.agent_repo.add_step", lambda *a, **kw: None)
     monkeypatch.setattr(
         "so101.agent.loop.call_llm_step",
-        lambda cfg, msgs, tools: {
+        lambda cfg, msgs, tools, **_kw: {
             "latency_ms": 10,
             "assistant_message": {"role": "assistant", "content": ""},
             "tool_call_id": "done1",
@@ -301,3 +301,66 @@ def test_closed_loop_releases_running_lock_after_completion(monkeypatch):
     assert agent_state.running is False
     assert agent_state.data["running"] is False
     assert agent_state.data["status"] == "failed"
+
+
+def test_out_of_workspace_pixel_is_rejected_and_regrasp_resets_placed_ok():
+    init_ticks = dict(kinematics.SAFE_HOME_TICKS)
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="把物体放到容器中", dry_run=True),
+        bus=None,
+        dry_arm=DryRunArm(init_ticks),
+        init_ticks=init_ticks,
+        handeye_calib={
+            "calibrated": True,
+            # u=950 -> u_px=608 -> x = 0.6*608 + 50 = 414.8mm (明显超出 X_MAX=325mm)
+            "homography": [[0.6, 0.0, 50.0], [0.0, 0.3, -70.0], [0.0, 0.0, 1.0]],
+            "image_width": 640,
+            "image_height": 480,
+            "surface_z_mm": 0.0,
+        },
+        surface_z_mm=0.0,
+        table_plane=None,
+        scan_ticks_map=dict(init_ticks),
+        cruise_z=95.0,
+        grasp_z=18.0,
+        placed_ok=True,
+    )
+    # 1. 超出工作区的像素不应静默截断，直接报 unreachable
+    out_far, _, _, _, _ = dispatch_tool_call(
+        ctx, "hover_pixel", {"u": 950, "v": 200, "object_width_mm": 50}, ctx.read_ticks_now()
+    )
+    assert out_far["ok"] is False
+    assert out_far.get("unreachable") is True
+    assert out_far.get("failure_tag") == "unreachable"
+
+    # 2. 合法重抓 hover_pixel 应清零旧的 placed_ok
+    out_ok, _, _, _, _ = dispatch_tool_call(
+        ctx, "hover_pixel", {"u": 400, "v": 400, "object_width_mm": 40}, ctx.read_ticks_now()
+    )
+    assert out_ok["ok"] is True
+    assert ctx.placed_ok is False
+
+    # 3. 提示词包含高容器顶部开口 3D 视差校正规则
+    prompt = build_system_prompt("把物体放到容器中", handeye_calibrated=True, surface_z_mm=0.0)
+    assert "place_target_height_mm" in prompt
+    assert "底部与桌面接触处的中心" in prompt
+
+
+def test_place_pixel_3d_rim_parallax_correction_left_and_right():
+    """验证高容器顶部开口 3D 射线视差校正：左右两侧杯口均精准向相机光轴内缩，平面放置(h=0)零偏移。"""
+    from so101.domain.vision import correct_ray_height_parallax
+
+    cal = {
+        "calibrated": True,
+        "scan_ticks": dict(kinematics.SAFE_HOME_TICKS),
+    }
+    cx, cy, cz = kinematics.wrist_camera_pos_mm(kinematics.SAFE_HOME_TICKS)
+    # 左侧杯口（Y 远大于 cy）：反投 85mm 后应明显向 -Y 方向（靠近光轴）收缩
+    lx, ly, (lsx, lsy) = correct_ray_height_parallax(cal, cx - 50.0, cy + 120.0, 0.0, object_center_height_mm=85.0)
+    assert lsy < -20.0 and lsx > 5.0
+    # 右侧杯口（Y 远小于 cy）：反投 85mm 后应明显向 +Y 方向（靠近光轴）收缩
+    rx, ry, (rsx, rsy) = correct_ray_height_parallax(cal, cx - 30.0, cy - 120.0, 0.0, object_center_height_mm=85.0)
+    assert rsy > 20.0 and rsx > 3.0
+    # 平面放置（h=0）：零偏移
+    fx, fy, (fsx, fsy) = correct_ray_height_parallax(cal, cx - 30.0, cy - 120.0, 0.0, object_center_height_mm=0.0)
+    assert fsx == 0.0 and fsy == 0.0 and fx == round(cx - 30.0, 1) and fy == round(cy - 120.0, 1)

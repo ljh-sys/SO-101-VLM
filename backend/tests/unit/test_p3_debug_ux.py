@@ -104,3 +104,20 @@ def test_servo_status_bits_chinese_translation():
     assert describe_status_bits(0x20) == "过载堵转"
     assert describe_status_bits(0x24) == "过热保护、过载堵转"
     assert describe_status_bits(0x10) == "通信校验错误"
+
+
+def test_manual_jog_preserves_current_wrist_roll():
+    from so101 import kinematics
+    from so101.motion.commands import parse_and_apply_command
+
+    # 构造 roll=-90° 的悬停姿态（与实机一致）
+    sol, _, _ = kinematics.solve_ik_flexible_pitch(190.0, 0.0, 90.0, 90.0, -90.0, kinematics.SAFE_HOME_TICKS)
+    assert sol is not None
+    curr = dict(kinematics.SAFE_HOME_TICKS)
+    curr.update(sol)
+    j5_before = curr[5]
+
+    for action in ("向前", "向后", "向左", "向右", "向上", "向下"):
+        target, _, desc = parse_and_apply_command(action, 15.0, curr)
+        assert target is not None, f"{action} failed: {desc}"
+        assert abs(target[5] - j5_before) <= 3, f"{action} rotated J5 from {j5_before} to {target[5]}"

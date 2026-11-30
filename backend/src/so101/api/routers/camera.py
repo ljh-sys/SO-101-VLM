@@ -135,7 +135,7 @@ def camera_devices() -> dict[str, Any]:
 @router.get("/api/camera/stream")
 async def camera_stream(
     request: Request,
-    device: str = Query("/dev/video0"),
+    device: str = Query(""),
     width: int = Query(640, ge=160, le=1920),
     height: int = Query(480, ge=120, le=1080),
     fps: int = Query(30, ge=1, le=60),
@@ -145,6 +145,8 @@ async def camera_stream(
         raise HTTPException(status_code=503, detail="主机未安装 GStreamer(gst-launch-1.0)")
     if rotate not in (0, 90, 180, 270):
         raise HTTPException(status_code=400, detail="rotate 仅支持 0/90/180/270")
+    if not device.strip():
+        raise HTTPException(status_code=400, detail="未指定相机设备，请先在「相机」页面选择腕部相机")
     _check_camera_device(device)
     return StreamingResponse(
         camera_hub.aiter_mjpeg(

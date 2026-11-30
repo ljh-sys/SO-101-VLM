@@ -358,7 +358,7 @@ const showManualJog = ref(false)
 const jogAction = ref<string | null>(null)
 const resetting = ref(false)
 
-const instruction = ref('把小球放到杯子里')
+const instruction = ref('')
 const dryRun = ref(false)
 const handeyeCalibrated = ref(false)
 const handeyeSurfaceZ = ref<number | null>(null)
@@ -502,7 +502,8 @@ function failureTagOf(step: AgentLoopStep): string {
   if (
     ['descend_and_pick', 'pick_pixel', 'pick_xy', 'close_gripper'].includes(step.tool) &&
     step.result &&
-    step.result.holding === false
+    step.result.holding === false &&
+    !step.result.placed
   ) {
     return 'empty_grasp'
   }
@@ -689,7 +690,7 @@ async function manualMove(action: string, stepMm = 15, silent = false): Promise<
   if (busy.value) return false
   jogAction.value = action
   try {
-    const val = action.includes('爪') || action === '下探' || action === '抬起' ? 0 : stepMm
+    const val = action.includes('爪') ? 0 : stepMm
     const res = await api<ManualCommandResponse>('/api/agent/manual_command', 'POST', {
       action,
       value_mm: val,
@@ -697,8 +698,8 @@ async function manualMove(action: string, stepMm = 15, silent = false): Promise<
     if (!silent) message.success(res.description)
     cartesian.value = res.after
     if (res.holding !== undefined) holding.value = res.holding
-    if (action.includes('张爪') || action.includes('松爪') || action === '下探') gripperOpen.value = true
-    if (action.includes('闭爪') || action.includes('抓爪') || action === '抬起') gripperOpen.value = false
+    if (action.includes('张爪') || action.includes('松爪')) gripperOpen.value = true
+    if (action.includes('闭爪') || action.includes('抓爪')) gripperOpen.value = false
     return true
   } catch (err) {
     message.error(`执行失败: ${errorMessage(err)}`)

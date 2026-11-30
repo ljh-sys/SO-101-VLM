@@ -39,6 +39,7 @@ from so101.kinematics.fk import (
     joints_deg_from_ticks,
     refresh_arm_calib,
     tick_to_deg,
+    wrist_camera_pos_mm,
 )
 from so101.kinematics.gripper import (
     DEFAULT_TIP_X_MM,

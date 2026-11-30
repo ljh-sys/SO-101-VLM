@@ -7,7 +7,7 @@ from so101.domain.servo import POSITION_CENTER
 
 
 class ConnectRequest(BaseModel):
-    port: str = "/dev/ttyUSB0"
+    port: str = ""
     baud: int = 1_000_000
 
 

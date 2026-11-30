@@ -147,6 +147,44 @@ def norm_pixel_to_robot_xyz(
     return round(float(x_mm), 1), round(float(y_mm), 1), round(float(z_mm), 1)
 
 
+def correct_ray_height_parallax(
+    calib: dict[str, Any] | None,
+    x_table_mm: float,
+    y_table_mm: float,
+    z_table_mm: float,
+    *,
+    object_center_height_mm: float,
+) -> tuple[float, float, tuple[float, float]]:
+    """沿扫描位腕部相机光心 3D 射线将桌面单应点反投回目标平面高度 Z = z_table + h，消除立体物体及高容器顶口视差。
+
+    既解决物体位于机械臂两侧时 2D 桌面投影外漂导致定爪砸顶的问题，也解决敞口杯/盒等高容器在画面左右两侧时
+    顶部开口相对桌面投影外漂 35~60mm 的透视偏差。
+    """
+    h = max(0.0, min(150.0, float(object_center_height_mm)))
+    if not isinstance(calib, dict) or h <= 1.0:
+        return round(float(x_table_mm), 1), round(float(y_table_mm), 1), (0.0, 0.0)
+    raw_st = calib.get("scan_ticks")
+    if not isinstance(raw_st, dict) or len(raw_st) < 5:
+        return round(float(x_table_mm), 1), round(float(y_table_mm), 1), (0.0, 0.0)
+
+    from so101.kinematics.fk import wrist_camera_pos_mm
+
+    scan_ticks = {int(k): int(v) for k, v in raw_st.items()}
+    xc, yc, zc = wrist_camera_pos_mm(scan_ticks)
+    dz = zc - float(z_table_mm)
+    if dz <= 45.0:
+        return round(float(x_table_mm), 1), round(float(y_table_mm), 1), (0.0, 0.0)
+
+    t = max(0.0, min(0.68, h / dz))
+    dx = -t * (float(x_table_mm) - xc)
+    dy = -t * (float(y_table_mm) - yc)
+    return (
+        round(float(x_table_mm) + dx, 1),
+        round(float(y_table_mm) + dy, 1),
+        (round(dx, 1), round(dy, 1)),
+    )
+
+
 def draw_vlm_coordinate_grid(
     jpeg_bytes: bytes,
     *,
@@ -169,11 +207,18 @@ def draw_vlm_coordinate_grid(
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    # 每 100 归一化单位画一条细线 (u, v = 100..900)
-    line_color = (56, 189, 248, 105)
-    major_color = (250, 204, 21, 145)
+    # 每 50 归一化单位画极细辅助网格，每 100 单位画主网格并在四边标注刻度
+    minor_color = (56, 189, 248, 52)
+    line_color = (56, 189, 248, 110)
+    major_color = (250, 204, 21, 150)
     label_bg = (15, 23, 42, 175)
     label_fg = (255, 255, 255, 245)
+
+    for step in range(50, 1000, 100):
+        x = int(round(w * step / 1000.0))
+        y = int(round(h * step / 1000.0))
+        draw.line([(x, 0), (x, h)], fill=minor_color, width=1)
+        draw.line([(0, y), (w, y)], fill=minor_color, width=1)
 
     for step in range(100, 1000, 100):
         x = int(round(w * step / 1000.0))
@@ -182,15 +227,19 @@ def draw_vlm_coordinate_grid(
         draw.line([(x, 0), (x, h)], fill=col, width=1)
         draw.line([(0, y), (w, y)], fill=col, width=1)
 
-        # 顶部标注 u (水平)
+        # 顶部 & 底部标注 u (水平)
         tx = max(2, min(w - 28, x - 11))
         draw.rectangle([tx - 2, 2, tx + 24, 14], fill=label_bg)
         draw.text((tx, 3), str(step), fill=label_fg)
+        draw.rectangle([tx - 2, h - 14, tx + 24, h - 2], fill=label_bg)
+        draw.text((tx, h - 13), str(step), fill=label_fg)
 
-        # 左侧标注 v (垂直)
-        ty = max(16, min(h - 14, y - 6))
+        # 左侧 & 右侧标注 v (垂直)，边缘目标无需跨全图溯源读数
+        ty = max(16, min(h - 28, y - 6))
         draw.rectangle([2, ty - 1, 26, ty + 11], fill=label_bg)
         draw.text((4, ty), str(step), fill=label_fg)
+        draw.rectangle([w - 26, ty - 1, w - 2, ty + 11], fill=label_bg)
+        draw.text((w - 24, ty), str(step), fill=label_fg)
 
     # 悬停微调阶段：优先绘制绿色水平参考线 v=500 辅助判断前后（forward/backward）视差对齐，
     # 不画竖线以免误导 VLM 把已做单动爪退让补偿的物体强行拉回左右正中 u=500
@@ -209,3 +258,110 @@ def draw_vlm_coordinate_grid(
     buf = io.BytesIO()
     composed.save(buf, format="JPEG", quality=max(50, min(95, int(jpeg_quality))), optimize=True)
     return buf.getvalue()
+
+
+def draw_local_zoom_crop(
+    jpeg_bytes: bytes,
+    center_u: float,
+    center_v: float,
+    *,
+    half_span_norm: float = 135.0,
+    output_size: int = 512,
+    jpeg_quality: int = 85,
+) -> tuple[bytes, dict[str, float]]:
+    """从原始扫描位图像围绕初估 (center_u, center_v) 裁切放大并绘制全局 0..1000 精读网格（细线 25 / 标注 50）。"""
+    with Image.open(io.BytesIO(jpeg_bytes)) as im:
+        src = im.convert("RGB")
+
+    src_w, src_h = src.size
+    if src_w < 80 or src_h < 80:
+        raise ValueError("原始图像分辨率过小，无法进行局部放大精读")
+
+    cu = max(0.0, min(1000.0, float(center_u)))
+    cv = max(0.0, min(1000.0, float(center_v)))
+    span = max(80.0, min(400.0, float(half_span_norm) * 2.0))
+
+    u_min = max(0.0, min(1000.0 - span, cu - span * 0.5))
+    u_max = min(1000.0, u_min + span)
+    v_min = max(0.0, min(1000.0 - span, cv - span * 0.5))
+    v_max = min(1000.0, v_min + span)
+
+    left = int(round(src_w * u_min / 1000.0))
+    right = max(left + 16, int(round(src_w * u_max / 1000.0)))
+    top = int(round(src_h * v_min / 1000.0))
+    bottom = max(top + 16, int(round(src_h * v_max / 1000.0)))
+
+    # 实际裁剪后的精确归一化边界，保证网格线与真实原图像素严格零偏差
+    u_min = (left / src_w) * 1000.0
+    u_max = (right / src_w) * 1000.0
+    v_min = (top / src_h) * 1000.0
+    v_max = (bottom / src_h) * 1000.0
+
+    crop_w = right - left
+    crop_h = bottom - top
+    scale = float(output_size) / float(max(crop_w, crop_h))
+    out_w = max(160, int(round(crop_w * scale)))
+    out_h = max(160, int(round(crop_h * scale)))
+
+    cropped = src.crop((left, top, right, bottom)).resize((out_w, out_h), Image.Resampling.LANCZOS).convert("RGBA")
+    overlay = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    minor_col = (56, 189, 248, 80)
+    major_col = (250, 204, 21, 155)
+    label_bg = (15, 23, 42, 195)
+    label_fg = (255, 255, 255, 250)
+
+    def _u_to_x(u_val: float) -> int:
+        return int(round((u_val - u_min) / max(1e-6, u_max - u_min) * out_w))
+
+    def _v_to_y(v_val: float) -> int:
+        return int(round((v_val - v_min) / max(1e-6, v_max - v_min) * out_h))
+
+    first_u = int((u_min // 25) * 25)
+    for u_val in range(first_u, int(u_max) + 1, 25):
+        if u_val <= u_min + 2 or u_val >= u_max - 2:
+            continue
+        x = _u_to_x(float(u_val))
+        is_major = (u_val % 50) == 0
+        draw.line([(x, 0), (x, out_h)], fill=major_col if is_major else minor_col, width=1)
+        if is_major:
+            tx = max(2, min(out_w - 28, x - 11))
+            draw.rectangle([tx - 2, 2, tx + 24, 14], fill=label_bg)
+            draw.text((tx, 3), str(u_val), fill=label_fg)
+            draw.rectangle([tx - 2, out_h - 14, tx + 24, out_h - 2], fill=label_bg)
+            draw.text((tx, out_h - 13), str(u_val), fill=label_fg)
+
+    first_v = int((v_min // 25) * 25)
+    for v_val in range(first_v, int(v_max) + 1, 25):
+        if v_val <= v_min + 2 or v_val >= v_max - 2:
+            continue
+        y = _v_to_y(float(v_val))
+        is_major = (v_val % 50) == 0
+        draw.line([(0, y), (out_w, y)], fill=major_col if is_major else minor_col, width=1)
+        if is_major:
+            ty = max(16, min(out_h - 28, y - 6))
+            draw.rectangle([2, ty - 1, 26, ty + 11], fill=label_bg)
+            draw.text((4, ty), str(v_val), fill=label_fg)
+            draw.rectangle([out_w - 26, ty - 1, out_w - 2, ty + 11], fill=label_bg)
+            draw.text((out_w - 24, ty), str(v_val), fill=label_fg)
+
+    # 红色细十字标记初估 (center_u, center_v)，便于 VLM 直观看出偏差方向与幅度
+    rx = _u_to_x(cu)
+    ry = _v_to_y(cv)
+    red = (239, 68, 68, 235)
+    draw.ellipse([rx - 6, ry - 6, rx + 6, ry + 6], outline=red, width=2)
+    draw.line([(rx - 14, ry), (rx - 4, ry)], fill=red, width=2)
+    draw.line([(rx + 4, ry), (rx + 14, ry)], fill=red, width=2)
+    draw.line([(rx, ry - 14), (rx, ry - 4)], fill=red, width=2)
+    draw.line([(rx, ry + 4), (rx, ry + 14)], fill=red, width=2)
+
+    composed = Image.alpha_composite(cropped, overlay).convert("RGB")
+    buf = io.BytesIO()
+    composed.save(buf, format="JPEG", quality=max(60, min(95, int(jpeg_quality))), optimize=True)
+    return buf.getvalue(), {
+        "u_min": round(u_min, 1),
+        "u_max": round(u_max, 1),
+        "v_min": round(v_min, 1),
+        "v_max": round(v_max, 1),
+    }

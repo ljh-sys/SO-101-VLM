@@ -90,9 +90,9 @@
 
       <span class="pad-divider" />
 
-      <!-- 右侧 3x2 升降与夹爪键（与左侧完全对称齐高） -->
+      <!-- 右侧 2x2 升降与夹爪键（纯增量点动，无硬编码高度） -->
       <div class="pad-group">
-        <div class="pad-row">
+        <div class="pad-row two-col">
           <a-tooltip title="上升 +Z (R / PgUp · 长按连续)">
             <a-button
               size="small"
@@ -107,17 +107,6 @@
               <template #icon><UpOutlined /></template>
             </a-button>
           </a-tooltip>
-          <a-tooltip title="抬起至安全高度">
-            <a-button
-              size="small"
-              class="key-btn"
-              :disabled="disabled || busy"
-              :loading="activeAction === '抬起'"
-              @click="triggerSingle('抬起')"
-            >
-              <template #icon><VerticalAlignTopOutlined /></template>
-            </a-button>
-          </a-tooltip>
           <a-tooltip title="张开夹爪 (O)">
             <a-button
               size="small"
@@ -130,7 +119,7 @@
             </a-button>
           </a-tooltip>
         </div>
-        <div class="pad-row">
+        <div class="pad-row two-col">
           <a-tooltip title="下降 -Z (F / PgDn · 长按连续)">
             <a-button
               size="small"
@@ -143,17 +132,6 @@
               @pointercancel="stopHold"
             >
               <template #icon><DownOutlined /></template>
-            </a-button>
-          </a-tooltip>
-          <a-tooltip title="下探至抓取深度">
-            <a-button
-              size="small"
-              class="key-btn"
-              :disabled="disabled || busy"
-              :loading="activeAction === '下探'"
-              @click="triggerSingle('下探')"
-            >
-              <template #icon><VerticalAlignBottomOutlined /></template>
             </a-button>
           </a-tooltip>
           <a-tooltip title="闭合夹爪 (C)">
@@ -190,8 +168,6 @@ import {
   DownOutlined,
   ShrinkOutlined,
   UpOutlined,
-  VerticalAlignBottomOutlined,
-  VerticalAlignTopOutlined,
 } from '@ant-design/icons-vue'
 
 const props = withDefaults(
@@ -226,7 +202,7 @@ async function runHoldLoop(action: string): Promise<void> {
       const ok = await props.executeAction(action, stepDistance.value, stepIndex > 0)
       stepIndex += 1
       if (!ok || holdingAction !== action) break
-      await new Promise((resolve) => setTimeout(resolve, 90))
+      await new Promise((resolve) => setTimeout(resolve, 20))
     }
   } finally {
     holdLoopRunning = false
@@ -389,6 +365,10 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: repeat(3, 36px);
   gap: 6px;
+}
+
+.pad-row.two-col {
+  grid-template-columns: repeat(2, 36px);
 }
 
 .pad-spacer {

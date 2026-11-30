@@ -328,3 +328,39 @@ def test_j1_deadband_exits_promptly_without_waiting_full_timeout():
     )
     assert not mr.aborted and not mr.blocked
     assert mr.elapsed_s < 1.5
+    # J1 停稳静摩擦微补应将 24 ticks 死区拉回 <= 9 ticks（< 2.5mm），不再静默偏出 6~8mm
+    assert abs(mr.achieved_ticks[1] - 2300) <= 9
+
+
+def test_tilted_drop_compensates_held_object_center_3d():
+    """高空投放导致 pitch<90° 时，grip_center_up_mm 应精准抵消指轴倾斜带来的向内偏移。"""
+    import math
+    from so101 import kinematics
+    from so101.kinematics import fk, gripper, transforms
+
+    dst_x, dst_y, drop_z = 149.2, 121.1, 132.7
+    held_w = 60.0
+    up_mm = min(18.0, held_w * 0.25)
+    cmd_x, cmd_y, _ = kinematics.compensate_single_jaw_xy(
+        dst_x,
+        dst_y,
+        drop_z,
+        object_width_mm=held_w,
+        pitch_deg=90.0,
+        roll_deg=-90.0,
+        clearance_mm=0.0,
+        grip_center_up_mm=up_mm,
+    )
+    sol, err, _ = kinematics.solve_ik_flexible_pitch(
+        cmd_x, cmd_y, drop_z, preferred_pitch_deg=90.0, roll_deg=-90.0
+    )
+    assert sol is not None and err < 2.0
+    pose = kinematics.fk_ticks(sol)
+    ex, ey, _ = fk.jaw_opening_dir_world(sol)
+    tw = fk.fk_wrist_tf_ticks(sol)
+    tt = transforms.matmul(tw, gripper.get_tcp_tip_tf())
+    ux, uy, uz = tw[0][3] - tt[0][3], tw[1][3] - tt[1][3], tw[2][3] - tt[2][3]
+    un = math.sqrt(ux * ux + uy * uy + uz * uz)
+    ball_x = pose["x_mm"] + ex * (held_w * 0.5) + (ux / un) * up_mm
+    ball_y = pose["y_mm"] + ey * (held_w * 0.5) + (uy / un) * up_mm
+    assert math.hypot(ball_x - dst_x, ball_y - dst_y) < 1.0

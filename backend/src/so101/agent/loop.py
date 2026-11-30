@@ -1,9 +1,13 @@
 """Agent 闭环主循环层：观测 → VLM 决策（含格式容错原地重试 1 次）→ 工具调度 → 护栏/卡死收口与落库。"""
 from __future__ import annotations
 
+import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import math
 import re
+import threading
 import time
 from typing import Any, Callable
 
@@ -16,7 +20,11 @@ from so101.agent.sim import DryRunArm
 from so101.agent.state import state
 from so101.agent.tools import AGENT_TOOLS
 from so101.domain.agent import AgentRunSpec
-from so101.domain.vision import check_handeye_reprojection, load_handeye_calibration
+from so101.domain.vision import (
+    check_handeye_reprojection,
+    draw_local_zoom_crop,
+    load_handeye_calibration,
+)
 from so101.hardware.camera_hub import camera_hub
 from so101.hardware.runtime import runtime
 from so101.hardware.servo_bus import ServoBus
@@ -34,18 +42,221 @@ def _rotation(key: str) -> int:
         return 0
 
 
+_REFINE_PLACE_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "confirm_place_pixel",
+            "description": (
+                "Return the refined global normalized [0..1000] destination center (u, v) "
+                "read from the zoomed-in local crop."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "u": {"type": "number", "description": "Refined horizontal coordinate in [0..1000]."},
+                    "v": {"type": "number", "description": "Refined vertical coordinate in [0..1000]."},
+                    "why": {"type": "string", "description": "Brief 1-sentence justification."},
+                },
+                "required": ["u", "v", "why"],
+            },
+        },
+    }
+]
+
+
+def _call_llm_abortable(
+    cfg: dict[str, str],
+    messages: list[dict[str, Any]],
+    abort_event: threading.Event,
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    max_tokens: int = 4096,
+    timeout_s: float = 45.0,
+    max_retries: int = 3,
+    thinking_budget: int | None = None,
+    tool_choice: Any = "auto",
+) -> dict[str, Any]:
+    """在独立守护线程中调用 VLM，并在急停触发后 50ms 内立即解除阻塞。"""
+    if abort_event.is_set():
+        return {
+            "tool_name": "",
+            "tool_args": {},
+            "thought": "",
+            "latency_ms": 0,
+            "has_native_tool_call": False,
+            "assistant_message": {},
+            "tool_call_id": "",
+            "aborted": True,
+        }
+    done = threading.Event()
+    box: dict[str, Any] = {}
+    use_tools = tools if tools is not None else AGENT_TOOLS
+
+    def _worker() -> None:
+        try:
+            call_kwargs: dict[str, Any] = {
+                "max_tokens": max_tokens,
+                "timeout_s": timeout_s,
+                "max_retries": max_retries,
+            }
+            if thinking_budget is not None:
+                call_kwargs["thinking_budget"] = thinking_budget
+            if tool_choice != "auto":
+                call_kwargs["tool_choice"] = tool_choice
+            box["res"] = call_llm_step(
+                cfg,
+                messages,
+                use_tools,
+                **call_kwargs,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            box["exc"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=_worker, daemon=True).start()
+    while not done.wait(0.05):
+        if abort_event.is_set():
+            return {
+                "tool_name": "",
+                "tool_args": {},
+                "thought": "",
+                "latency_ms": 0,
+                "has_native_tool_call": False,
+                "assistant_message": {},
+                "tool_call_id": "",
+                "aborted": True,
+            }
+    if "exc" in box:
+        raise box["exc"]
+    return box["res"]
+
+
+def _refine_place_pixel_crop(
+    cfg: dict[str, str],
+    raw_jpeg: bytes,
+    u0: float,
+    v0: float,
+    why_text: str,
+    *,
+    instruction: str,
+    abort_event: threading.Event,
+    target_height_mm: float = 0.0,
+) -> dict[str, Any] | None:
+    """用扫描位原图围绕初估 (u0, v0) 局部 3x 放大 + 25/50 精细网格复读（后台异步预取，不增加主流程等待）。"""
+    if abort_event.is_set() or not raw_jpeg:
+        return None
+    try:
+        crop_jpg, bounds = draw_local_zoom_crop(
+            raw_jpeg, u0, v0, half_span_norm=135.0, output_size=448, jpeg_quality=82
+        )
+        b64 = base64.b64encode(crop_jpg).decode("ascii")
+        is_elevated_opening = float(target_height_mm) > 15.0 or bool(
+            re.search(r"杯|盒|桶|碗|cup|box|bin|mug|bowl", instruction, re.IGNORECASE)
+        )
+        if is_elevated_opening:
+            target_rule = (
+                "- 当前放置目标为**敞口高容器（杯子/盒/碗等）**，后端会自动按 3D 相机射线扣除口沿高度视差！\n"
+                "- **切勿猜测被杯壁遮挡的底部！** 请直接量取画面中最清晰、无遮挡的**顶部开口（杯口/盒口最外侧完整亮白椭圆口沿）**的左/右/上/下 4 条切线中点 `( (u_left+u_right)/2, (v_top+v_bottom)/2 )` 作为精准中心。"
+            )
+        else:
+            target_rule = "- 请对准目标放置区域贴桌面的正中心，量取其左/右/上/下边缘中点。"
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "你是高精度视觉定位校验器。请根据局部放大图上的全局 0..1000 网格"
+                    "（细蓝线每 25 单位、黄线与数字每 50 单位，红色十字为初估点），"
+                    "精确量出目标中心坐标，并立即调用 `confirm_place_pixel`（`why` 用 1 句列出左右上下边缘与中点）。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            f"任务：{instruction}\n"
+                            f"初估放置点：({u0:.0f}, {v0:.0f})（图中红色圆圈十字位置），初估理由：{why_text or '无'}\n"
+                            f"放大视窗范围：u∈[{bounds['u_min']:.0f},{bounds['u_max']:.0f}], v∈[{bounds['v_min']:.0f},{bounds['v_max']:.0f}]。\n"
+                            f"请严格检查红色十字是否落在目标正中心：\n{target_rule}\n"
+                            "请直接调用 `confirm_place_pixel(u, v, why)` 输出精读结果。"
+                        ),
+                    },
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                ],
+            },
+        ]
+        # 448px + thinking_budget=640 + max_tokens=1280 + 强制 confirm_place_pixel + timeout=22s + max_retries=0：
+        # 既给足 640 token 精量椭圆边缘，又杜绝 no_tool_call 空返回（实测 5.5~11s 完整隐藏在抓取并行窗口内）
+        res = _call_llm_abortable(
+            cfg,
+            messages,
+            abort_event,
+            tools=_REFINE_PLACE_TOOLS,
+            max_tokens=1280,
+            timeout_s=22.0,
+            max_retries=0,
+            thinking_budget=640,
+            tool_choice={"type": "function", "function": {"name": "confirm_place_pixel"}},
+        )
+        if abort_event.is_set() or res.get("aborted"):
+            return {"ok": False, "status": "aborted", "latency_ms": int(res.get("latency_ms", 0))}
+        if res.get("tool_name") != "confirm_place_pixel":
+            logger.warning(
+                "place_pixel 局部放大精读未返回 confirm_place_pixel（tool=%r, latency=%sms），回退初估坐标",
+                res.get("tool_name"),
+                res.get("latency_ms"),
+            )
+            return {"ok": False, "status": "no_tool_call", "latency_ms": int(res.get("latency_ms", 0))}
+        targs = res.get("tool_args") or {}
+        u_ref = float(targs["u"])
+        v_ref = float(targs["v"])
+        if not (math.isfinite(u_ref) and math.isfinite(v_ref)):
+            return {"ok": False, "status": "invalid_uv", "latency_ms": int(res.get("latency_ms", 0))}
+        if not (0.0 <= u_ref <= 1000.0 and 0.0 <= v_ref <= 1000.0):
+            return {"ok": False, "status": "out_of_range", "latency_ms": int(res.get("latency_ms", 0))}
+        # 防幻觉护栏：精读修正不允许偏离初估点超过 110 归一化单位
+        if abs(u_ref - u0) > 110.0 or abs(v_ref - v0) > 110.0:
+            logger.warning(
+                "局部放大精读偏差过大 (%.1f, %.1f) vs 初估 (%.1f, %.1f)，已忽略并沿用初估",
+                u_ref, v_ref, u0, v0,
+            )
+            return {"ok": False, "status": "rejected_far", "latency_ms": int(res.get("latency_ms", 0))}
+        return {
+            "ok": True,
+            "status": "ok",
+            "u": round(u_ref, 1),
+            "v": round(v_ref, 1),
+            "latency_ms": int(res.get("latency_ms", 0)),
+            "why": str(targs.get("why") or ""),
+        }
+    except Exception as exc:
+        logger.warning("place_pixel 局部放大精读失败，自动回退初估坐标: %s", exc)
+        return {"ok": False, "status": f"error:{type(exc).__name__}"}
+
+
 def _call_llm_with_format_retry(
     cfg: dict[str, str],
     messages: list[dict[str, Any]],
     *,
     surface_z_mm: float | None,
     keep_first_image: bool = False,
+    keep_last_images: int = 1,
+    abort_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """调用 VLM 决策；若出现无工具调用、JSON 解析失败或参数格式错误，不扣步数原地静默重试 1 次。"""
-    llm_res = call_llm_step(
-        cfg, prune_message_images(messages, keep_last=2, keep_first=keep_first_image), AGENT_TOOLS
+    ev = abort_event or state.abort_event
+    # 保证空间推理不被截断，同时用 25s 超时避免网关僵死
+    llm_res = _call_llm_abortable(
+        cfg,
+        prune_message_images(messages, keep_last=keep_last_images, keep_first=keep_first_image),
+        ev,
+        max_tokens=2048,
+        timeout_s=25.0,
     )
-    if state.abort_event.is_set():
+    if ev.is_set():
         return llm_res
 
     retry_hint = ""
@@ -69,9 +280,15 @@ def _call_llm_with_format_retry(
 
     if retry_hint:
         nudge_msgs = messages + [{"role": "user", "content": retry_hint}]
-        retry_res = call_llm_step(
-            cfg, prune_message_images(nudge_msgs, keep_last=2, keep_first=keep_first_image), AGENT_TOOLS
+        retry_res = _call_llm_abortable(
+            cfg,
+            prune_message_images(nudge_msgs, keep_last=keep_last_images, keep_first=keep_first_image),
+            ev,
+            max_tokens=2048,
+            timeout_s=25.0,
         )
+        if ev.is_set():
+            return retry_res
         if retry_res.get("tool_name") and not retry_res.get("parse_error"):
             return retry_res
         if retry_res.get("tool_name"):
@@ -93,13 +310,17 @@ def run_closed_loop(
     grasp_z = kinematics.DEFAULT_GRASP_Z
 
     primary_rotation = _rotation("camera_rotation")
-    primary_camera = settings_repo.get("camera_device") or "/dev/video0"
+    primary_camera = (settings_repo.get("camera_device") or "").strip()
     dry_arm: DryRunArm | None = None
     bus: ServoBus | None = None
+    abort_event = state.abort_event
+    db_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent-db")
     final_status = "failed"
     final_summary = "未完成任务"
 
     try:
+        if not spec.dry_run and not primary_camera:
+            raise RuntimeError("未配置腕部相机，请先前往「相机」页面选择设备")
         if spec.dry_run:
             try:
                 init_ticks = get_ticks()
@@ -141,7 +362,7 @@ def run_closed_loop(
                     scan_target = dict(scan_ticks_map)
                     scan_target[6] = init_g_tick
                     if bus is not None:
-                        _, mr_scan = safe_move_to_preset(bus, init_ticks, scan_target, abort_fn=state.abort_event.is_set)
+                        _, mr_scan = safe_move_to_preset(bus, init_ticks, scan_target, abort_fn=abort_event.is_set)
                         init_ticks = dict(mr_scan.achieved_ticks)
                         at_scan_pose = not mr_scan.aborted
                     elif dry_arm is not None:
@@ -167,6 +388,23 @@ def run_closed_loop(
             ever_held=init_holding,
             held_object_width_mm=kinematics.estimate_jaw_opening_mm(init_g_tick) if init_holding else None,
             has_initial_empty_scan=bool(at_scan_pose and not init_holding),
+            abort_event=abort_event,
+            refine_pixel_fn=(
+                None
+                if spec.dry_run
+                else (
+                    lambda raw_jpg, u0, v0, why_txt, target_h=0.0: _refine_place_pixel_crop(
+                        cfg,
+                        raw_jpg,
+                        u0,
+                        v0,
+                        why_txt,
+                        instruction=spec.instruction,
+                        abort_event=abort_event,
+                        target_height_mm=target_h,
+                    )
+                )
+            ),
         )
         loop_guard = LoopGuard()
         is_place_task = bool(re.search(r"放|入杯|进杯|丢|置|盘|盒|碗|place|drop|put|into", spec.instruction, re.IGNORECASE))
@@ -191,7 +429,7 @@ def run_closed_loop(
         last_motion_alert = handeye_reproj_alert
 
         while True:
-            if state.abort_event.is_set():
+            if abort_event.is_set():
                 final_status = "aborted"
                 final_summary = "用户主动触发急停中断"
                 break
@@ -215,7 +453,7 @@ def run_closed_loop(
                 break
 
             if step_idx > 0 and not spec.dry_run:
-                time.sleep(0.18)
+                # 各运动原语末尾已包含 0.22s 静置，无需再串行 sleep(0.18)；仅推进帧序确保取到动作完成后的新帧
                 last_seq_primary = max(last_seq_primary, camera_hub.current_seq(primary_camera))
 
             obs = build_observation(
@@ -244,14 +482,24 @@ def run_closed_loop(
                 saved_place_uv=ctx.saved_place_uv,
             )
             last_seq_primary = obs.seq_primary
+            # 缓存最新标定扫描位原图供 place_pixel 局部 3x 放大精读（优先永久保留空爪无遮挡扫描图）
+            if ctx.at_scan_pose and obs.raw_primary:
+                if not obs.holding_est:
+                    ctx.scan_raw_primary = obs.raw_primary
+                elif ctx.scan_raw_primary is None:
+                    ctx.scan_raw_primary = obs.raw_primary
             last_motion_alert = ""
             messages.append({"role": "user", "content": obs.content})
 
+            # 仅在持物且待放置时附带第 1 步空爪扫描原图；空爪悬停复核或已放完收尾时只需最新 1 张图，减少 50% 视觉 token 延迟
+            need_first_scan = bool(is_place_task and ctx.has_initial_empty_scan and obs.holding_est and not ctx.placed_ok)
             llm_res = _call_llm_with_format_retry(
                 cfg,
                 messages,
                 surface_z_mm=ctx.surface_z_mm,
-                keep_first_image=bool(is_place_task and ctx.has_initial_empty_scan),
+                keep_first_image=need_first_scan,
+                keep_last_images=1,
+                abort_event=abort_event,
             )
 
             step_idx += 1
@@ -260,7 +508,7 @@ def run_closed_loop(
             thought = llm_res["thought"]
             latency_ms = llm_res["latency_ms"]
 
-            if state.abort_event.is_set():
+            if abort_event.is_set():
                 final_status = "aborted"
                 final_summary = "模型推理期间收到急停指令"
                 break
@@ -316,7 +564,11 @@ def run_closed_loop(
                 placed=bool(tool_out.get("placed", False)),
             )
 
-            if tool_name in ("close_gripper", "descend_and_pick", "pick_pixel", "pick_xy") and not holding_now:
+            if (
+                tool_name in ("close_gripper", "descend_and_pick", "pick_pixel", "pick_xy")
+                and not holding_now
+                and not tool_out.get("placed")
+            ):
                 last_motion_alert = (
                     "【抓空重追告警】上一步未夹住物体（holding=false），物体仍在桌面或略有移位！"
                     "绝对不要调用 place_pixel / place_here 飞向放置点！请观察最新画面微调对准后重抓，或先调用 `scan_tabletop` 重新定位。"
@@ -356,21 +608,38 @@ def run_closed_loop(
             step_images = {"primary": obs.img_primary}
             append_step(session_id, step_record, step_images)
 
-            try:
-                agent_repo.add_step(
-                    session_id=session_id,
-                    step_index=step_idx,
-                    tool_name=tool_name,
-                    tool_args_json=json.dumps(tool_args, ensure_ascii=False),
-                    thought=thought,
-                    result_json=json.dumps(tool_out, ensure_ascii=False),
-                    tcp_xyz=tcp_tuple,
-                    holding=holding_now,
-                    blocked=blocked_flag,
-                    latency_ms=latency_ms,
-                )
-            except Exception as exc:
-                logger.warning("记录 agent_step 失败: %s", exc)
+            # 异步落库（单工作线程保序），不阻塞下一步观测与推理
+            _step_payload = (
+                session_id,
+                step_idx,
+                tool_name,
+                json.dumps(tool_args, ensure_ascii=False),
+                thought,
+                json.dumps(tool_out, ensure_ascii=False),
+                tcp_tuple,
+                holding_now,
+                blocked_flag,
+                latency_ms,
+            )
+
+            def _persist_step(args_tuple: tuple[Any, ...] = _step_payload) -> None:
+                try:
+                    agent_repo.add_step(
+                        session_id=args_tuple[0],
+                        step_index=args_tuple[1],
+                        tool_name=args_tuple[2],
+                        tool_args_json=args_tuple[3],
+                        thought=args_tuple[4],
+                        result_json=args_tuple[5],
+                        tcp_xyz=args_tuple[6],
+                        holding=args_tuple[7],
+                        blocked=args_tuple[8],
+                        latency_ms=args_tuple[9],
+                    )
+                except Exception as exc:
+                    logger.warning("记录 agent_step 失败: %s", exc)
+
+            db_writer.submit(_persist_step)
 
             if is_done:
                 final_status = "success" if done_ok else "failed"
@@ -416,9 +685,13 @@ def run_closed_loop(
             state.data["error"] = str(exc)
     finally:
         try:
+            db_writer.shutdown(wait=True)
+        except Exception:
+            pass
+        try:
             agent_repo.finish_session(
                 session_id, final_status, final_summary, int(state.data["step_count"])
             )
         except Exception:
             pass
-        state.finish(final_status, final_summary)
+        state.finish(final_status, final_summary, session_id=session_id)

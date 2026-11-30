@@ -66,6 +66,7 @@ class ObservationFrame:
     content: list[dict[str, Any]]
     seq_primary: int
     seq_secondary: int
+    raw_primary: bytes = b""
 
 
 def build_observation(
@@ -211,4 +212,5 @@ def build_observation(
         content=content,
         seq_primary=new_seq_primary,
         seq_secondary=new_seq_secondary,
+        raw_primary=raw_primary,
     )

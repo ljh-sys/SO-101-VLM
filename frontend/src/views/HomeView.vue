@@ -561,7 +561,7 @@ const freeze = ref(false)
 
 const connected = ref(false)
 const socketState = ref<SocketState>('connecting')
-const port = ref('/dev/ttyACM0')
+const port = ref('')
 const baud = ref<number | null>(1_000_000)
 const autoConnectAttempted = ref(false)
 
@@ -576,7 +576,7 @@ async function homeManualMove(action: string, stepMm = 15, silent = false): Prom
   if (jogAction.value !== null || !connected.value) return false
   jogAction.value = action
   try {
-    const val = action.includes('爪') || action === '下探' || action === '抬起' ? 0 : stepMm
+    const val = action.includes('爪') ? 0 : stepMm
     const res = await api<ManualCommandResponse>('/api/agent/manual_command', 'POST', {
       action,
       value_mm: val,
@@ -1330,6 +1330,10 @@ onBeforeUnmount(() => {
 .inspector-section :deep(.pad-row) {
   grid-template-columns: repeat(3, 32px);
   gap: 5px;
+}
+
+.inspector-section :deep(.pad-row.two-col) {
+  grid-template-columns: repeat(2, 32px);
 }
 
 .inspector-section :deep(.pad-spacer),

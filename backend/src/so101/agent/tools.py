@@ -38,12 +38,20 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     "v": {"type": "number", "description": "Vertical coordinate in [0..1000] of the object's TRUE center from the scan-pose grid image."},
                     "object_width_mm": {
                         "type": "number",
-                        "description": "Estimated grasp width of the object between the two jaws in mm (e.g. pen/thin rod=10..14, AA battery/eraser=15..22, small block=28..38, tennis ball=63). Used for automatic SO-101 single-moving-jaw centering.",
+                        "description": "Estimated grasp width of the object between the two jaws in mm based on its visual size. Used for automatic SO-101 single-moving-jaw centering.",
                     },
-                    "height_above_table_mm": {"type": "number", "description": "Hover clearance above tabletop in mm (default 95; use 110..130 for tall objects)."},
+                    "object_height_mm": {
+                        "type": "number",
+                        "description": "Optional estimated total height of the object in mm. Used for 3D camera-ray height parallax correction so elevated objects (especially on the right side) are centered accurately without fixed-jaw collision.",
+                    },
+                    "height_above_table_mm": {"type": "number", "description": "Hover clearance above tabletop in mm (choose safely above the object's top)."},
                     "roll_deg": {"type": "number", "description": "5th axis wrist_roll angle in degrees (default -90; choose angle so jaws open perpendicular to an elongated object's long axis)."},
-                    "place_u": {"type": "number", "description": "Optional [0..1000] horizontal coordinate of the placement destination (cup rim/plate center) observed in this unoccluded empty-gripper scan image, remembered by backend so you never need to re-scan while holding."},
-                    "place_v": {"type": "number", "description": "Optional [0..1000] vertical coordinate of the placement destination (cup rim/plate center) observed in this unoccluded empty-gripper scan image."},
+                    "place_u": {"type": "number", "description": "Optional [0..1000] horizontal coordinate of the placement target's clear visible TOP OPENING / surface center (for cups/boxes/bowls read the sharp unoccluded top rim center; backend applies exact 3D camera-ray parallax correction using place_target_height_mm)."},
+                    "place_v": {"type": "number", "description": "Optional [0..1000] vertical coordinate of the placement target's clear visible TOP OPENING / surface center observed in the scan image."},
+                    "place_target_height_mm": {
+                        "type": "number",
+                        "description": "Height above tabletop (mm) of the feature measured at (place_u, place_v): 0 for a flat tabletop/mat/plate, or estimated container rim height above tabletop (e.g. ~80-95 for a paper cup/mug, ~45-60 for a bowl). Used for exact 3D camera-ray parallax projection.",
+                    },
                     "why": {"type": "string", "description": "Brief reasoning."},
                 },
                 "required": ["u", "v", "why"],
@@ -57,18 +65,23 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "description": (
                 "Keep the current hover (x, y) exact, ensure gripper is open, descend straight down to grasp the object at its estimated height above the calibrated tabletop, "
                 "close the gripper with calibrated holding detection, and lift vertically. "
-                "Call this right after hover_pixel (and optional move_relative fine alignment) once the object sits cleanly centered between the jaws."
+                "Call this right after hover_pixel (and optional move_relative fine alignment) once the object sits cleanly centered between the jaws. "
+                "For pick-and-place tasks where a destination (place_u, place_v) was already memorized in hover_pixel, you MAY pass `place_height_mm` to seamlessly chain placement right after a verified grasp (skipping an extra round-trip; if the grasp misses, placement is automatically skipped)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "object_height_mm": {
                         "type": "number",
-                        "description": "Estimated total height of the target object in mm (e.g. flat battery/eraser/pen=12..18, small block=25..35, tennis ball=63). Controls safe grasp depth.",
+                        "description": "Estimated total height of the target object in mm based on visual observation. Controls safe grasp depth.",
                     },
                     "roll_deg": {
                         "type": "number",
                         "description": "Optional override for 5th axis wrist_roll deg (omit to keep current wrist roll).",
+                    },
+                    "place_height_mm": {
+                        "type": "number",
+                        "description": "Optional fingertip release height above tabletop in mm to immediately chain placement to the memorized (place_u, place_v) once grasp is verified holding=true. Remember the held object protrudes ~half its height below the fingertips: for tabletop use object half-height; for containers use container rim height + held-object half-height clearance so the object drops cleanly from just above the rim without crushing/tipping the container!",
                     },
                     "why": {"type": "string", "description": "Brief reasoning."},
                 },
@@ -90,8 +103,8 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                 "properties": {
                     "u": {"type": "number", "description": "Horizontal coordinate in [0..1000] of object center from the scan-pose grid image."},
                     "v": {"type": "number", "description": "Vertical coordinate in [0..1000] of object center from the scan-pose grid image."},
-                    "object_height_mm": {"type": "number", "description": "Estimated object height in mm (e.g. battery=15, block=30, ball=63)."},
-                    "object_width_mm": {"type": "number", "description": "Estimated grasp width between jaws in mm (e.g. pen=12, battery=18, block=30, ball=63)."},
+                    "object_height_mm": {"type": "number", "description": "Estimated object height in mm."},
+                    "object_width_mm": {"type": "number", "description": "Estimated grasp width between jaws in mm."},
                     "roll_deg": {"type": "number", "description": "5th axis wrist_roll deg (default -90)."},
                     "why": {"type": "string", "description": "Brief reasoning."},
                 },
@@ -110,11 +123,15 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "u": {"type": "number", "description": "Destination horizontal coordinate in [0..1000] from the scan-pose grid image."},
-                    "v": {"type": "number", "description": "Destination vertical coordinate in [0..1000] from the scan-pose grid image."},
+                    "u": {"type": "number", "description": "Destination horizontal coordinate in [0..1000] of the clear visible TOP OPENING / placement surface center (for cups/boxes/bowls read the sharp unoccluded top rim center, and provide place_target_height_mm so the backend projects it accurately via 3D camera-ray parallax)."},
+                    "v": {"type": "number", "description": "Destination vertical coordinate in [0..1000] of the clear visible TOP OPENING / placement surface center observed in the scan image."},
+                    "place_target_height_mm": {
+                        "type": "number",
+                        "description": "Height above tabletop (mm) of the measured feature at (u, v): 0 for a flat tabletop/mat/plate, or estimated container rim height above tabletop (e.g. ~80-95 for a paper cup/mug, ~45-60 for a bowl). Used for exact 3D parallax correction and rim-clearance safety.",
+                    },
                     "place_height_mm": {
                         "type": "number",
-                        "description": "Release height above tabletop in mm (use 20..35 for flat tabletop placement; use container_height + 20 such as 110 for dropping into a cup/box).",
+                        "description": "Fingertip release height above tabletop in mm (remember held object hangs ~half its height below fingertips: use object half-height for tabletop, or container rim height + held-object half-height clearance for dropping into a container without tipping it).",
                     },
                     "why": {"type": "string", "description": "Brief reasoning."},
                 },
@@ -137,7 +154,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                 "properties": {
                     "place_height_mm": {
                         "type": "number",
-                        "description": "Fingertip release height above calibrated tabletop in mm (use ~30..35 for a 63mm ball so its bottom touches the table; ~12..20 for flat/small objects like batteries or blocks).",
+                        "description": "Fingertip release height above calibrated tabletop in mm (estimate from held object's half-height so its bottom rests gently on the table).",
                     },
                     "why": {"type": "string", "description": "Brief reasoning."},
                 },
@@ -240,7 +257,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     "place_y_mm": {"type": "number", "description": "Destination Y in robot base frame (mm)."},
                     "object_height_mm": {"type": "number", "description": "Estimated picked object height in mm (default 25)."},
                     "object_width_mm": {"type": "number", "description": "Estimated grasp width in mm (default 25)."},
-                    "place_height_mm": {"type": "number", "description": "Release height above tabletop in mm (default 35; ~110 for cups)."},
+                    "place_height_mm": {"type": "number", "description": "Release height above tabletop in mm (estimate from object/container height)."},
                     "roll_deg": {"type": "number", "description": "5th axis wrist_roll deg (default -90)."},
                     "why": {"type": "string", "description": "Brief reasoning."},
                 },

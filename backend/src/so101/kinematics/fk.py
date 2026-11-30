@@ -12,7 +12,12 @@ from so101.domain.servo import (
     POSITION_MIN,
     TICKS_PER_DEG,
 )
-from so101.kinematics.gripper import get_tcp_tip_tf, gripper_open_tick, gripper_tick_to_pct
+from so101.kinematics.gripper import (
+    get_tcp_tip_tf,
+    gripper_close_tick,
+    gripper_open_tick,
+    gripper_tick_to_pct,
+)
 from so101.kinematics.transforms import STATIC_TFS, matmul, rot_z
 from so101.repositories import settings_repo
 
@@ -116,11 +121,31 @@ def jaw_opening_dir_world(ticks: dict[int, int]) -> tuple[float, float, float]:
     return (vx / norm, vy / norm, vz / norm)
 
 
+# SO-101 URDF moving_jaw_so101_v1 转轴至爪尖 (moving_jaw_sph_tip1 pos="-0.012 -0.078") 水平旋转臂长（mm）
+_MOVING_JAW_ARM_MM = math.hypot(12.0, 78.0)
+# SO-101 URDF wrist_cam 光心在 wrist_roll_follower 坐标系中的真实偏移（m）
+_WRIST_CAM_LOCAL_M = (-0.00296, 0.05436, -0.05310)
+
+
+def wrist_camera_pos_mm(ticks: dict[int, int]) -> tuple[float, float, float]:
+    """返回指定关节刻度下腕部相机光心在机械臂基座世界系中的 3D 坐标 (x, y, z)（mm）。"""
+    T = fk_wrist_tf_ticks(ticks)
+    cx, cy, cz = _WRIST_CAM_LOCAL_M
+    wx = (T[0][0] * cx + T[0][1] * cy + T[0][2] * cz + T[0][3]) * 1000.0
+    wy = (T[1][0] * cx + T[1][1] * cy + T[1][2] * cz + T[1][3]) * 1000.0
+    wz = (T[2][0] * cx + T[2][1] * cy + T[2][2] * cz + T[2][3]) * 1000.0
+    return (round(wx, 1), round(wy, 1), round(wz, 1))
+
+
 def estimate_jaw_opening_mm(gripper_tick: int | float) -> float:
-    """根据 6 号舵机刻度估算当前两爪尖之间的张开宽度（mm）。"""
-    pct = gripper_tick_to_pct(gripper_tick)
-    # 实测 URDF 几何在 0..60% 开度段近似线性（~1.45 mm/%），上限约 105mm
-    return round(max(0.0, min(105.0, pct * 1.45)), 1)
+    """根据 6 号舵机相对标定闭爪位的真实转角与 URDF 动爪臂长，计算两爪尖之间的张开弦长（mm）。"""
+    close_tick = float(gripper_close_tick())
+    open_tick = float(gripper_open_tick())
+    sign = 1.0 if open_tick >= close_tick else -1.0
+    delta_ticks = max(0.0, (float(gripper_tick) - close_tick) * sign)
+    delta_rad = math.radians(delta_ticks * DEG_PER_TICK)
+    opening_mm = 2.0 * _MOVING_JAW_ARM_MM * math.sin(min(math.pi * 0.5, delta_rad * 0.5))
+    return round(max(0.0, min(115.0, opening_mm)), 1)
 
 
 def fk_deg(q_deg: list[float]) -> tuple[float, float, float, float, float]:

@@ -2,13 +2,9 @@
 from __future__ import annotations
 
 from so101.domain.servo import (
-    DEFAULT_CRUISE_Z,
-    DEFAULT_GRASP_Z,
     DEFAULT_STEP_MM,
     MAX_STEP_MM,
     POSITION_CENTER,
-    Y_MAX_MM,
-    Y_MIN_MM,
     Z_FLOOR_MM,
     Z_MAX_MM,
 )
@@ -23,58 +19,48 @@ def parse_and_apply_command(
     value_mm: float,
     current_ticks: dict[int, int],
 ) -> tuple[dict[int, int] | None, tuple[float, float, float], str]:
-    """把方向指令转成目标刻度。"""
-    cruise_z = DEFAULT_CRUISE_Z
-    grasp_z = DEFAULT_GRASP_Z
+    """把相对方向与夹爪指令转成目标刻度（不做任何硬编码绝对高度）。"""
     val = max(5.0, min(MAX_STEP_MM, float(value_mm) if value_mm else DEFAULT_STEP_MM))
     action_clean = action.strip().lower()
 
     pose = fk_ticks(current_ticks)
     tx, ty = pose["x_mm"], pose["y_mm"]
     tz = max(Z_FLOOR_MM, pose["z_mm"])
-    pitch_v = pitch_target_deg()
-    # 方向指令下 J5 固定居中
-    roll_curr = 0.0
+    # 保持当前末端俯仰角与腕翻角，避免点动微调时强拉俯仰或旋转 90°
+    pitch_v = float(pose.get("pitch_deg", pitch_target_deg()))
+    roll_curr = float(pose.get("roll_deg", 0.0))
 
     target = dict(current_ticks)
     for sid in range(1, 7):
         target.setdefault(sid, POSITION_CENTER)
 
     if action_clean in ("向前", "forward", "front"):
-        sol, err, msg = solve_ik_flexible_pitch(tx + val, ty, tz, pitch_v, 0.0, target)
+        sol, err, msg = solve_ik_flexible_pitch(tx + val, ty, tz, pitch_v, roll_curr, target)
         if sol is None:
             return None, (tx, ty, tz), f"无法向前移动 {val:.0f}mm: {msg}"
         target.update(sol)
         desc = f"向前直线移动 {val:.0f} mm"
 
     elif action_clean in ("向后", "backward", "back"):
-        sol, err, msg = solve_ik_flexible_pitch(tx - val, ty, tz, pitch_v, 0.0, target)
+        sol, err, msg = solve_ik_flexible_pitch(tx - val, ty, tz, pitch_v, roll_curr, target)
         if sol is None:
             return None, (tx, ty, tz), f"无法向后移动 {val:.0f}mm: {msg}"
         target.update(sol)
         desc = f"向后直线移动 {val:.0f} mm"
 
     elif action_clean in ("向左", "left"):
-        sol, err, msg = solve_ik_flexible_pitch(tx, ty + val, tz, pitch_v, 0.0, target)
+        sol, err, msg = solve_ik_flexible_pitch(tx, ty + val, tz, pitch_v, roll_curr, target)
         if sol is None:
             return None, (tx, ty, tz), f"无法向左移动 {val:.0f}mm: {msg}"
         target.update(sol)
         desc = f"向左直线移动 {val:.0f} mm"
 
     elif action_clean in ("向右", "right"):
-        sol, err, msg = solve_ik_flexible_pitch(tx, ty - val, tz, pitch_v, 0.0, target)
+        sol, err, msg = solve_ik_flexible_pitch(tx, ty - val, tz, pitch_v, roll_curr, target)
         if sol is None:
             return None, (tx, ty, tz), f"无法向右移动 {val:.0f}mm: {msg}"
         target.update(sol)
         desc = f"向右直线移动 {val:.0f} mm"
-
-    elif action_clean in ("下探", "下潜", "dive"):
-        target[6] = gripper_open_tick()
-        sol, err, msg = solve_ik_flexible_pitch(tx, ty, grasp_z, pitch_v, roll_curr, target)
-        if sol is None:
-            return None, (tx, ty, tz), f"无法下探至 Z={grasp_z:.0f}mm: {msg}"
-        target.update(sol)
-        desc = f"张爪并垂直下探至抓取深度 (Z={grasp_z:.0f} mm)"
 
     elif action_clean in ("向下", "down"):
         step_z = max(2.0, float(value_mm) if value_mm else 10.0)
@@ -98,16 +84,6 @@ def parse_and_apply_command(
     elif action_clean in ("闭爪", "抓爪", "抓取", "close", "grip"):
         target[6] = gripper_close_tick()
         desc = "闭合夹爪抓紧物品"
-
-    elif action_clean in ("抬起", "拿起", "lift"):
-        lift_mm = float(value_mm) if value_mm and value_mm > 0 else 50.0
-        new_z = min(Z_MAX_MM, max(cruise_z + 10.0, tz + lift_mm))
-        sol, err, msg = solve_ik_flexible_pitch(tx, ty, new_z, pitch_v, roll_curr, target)
-        if sol is None:
-            return None, (tx, ty, tz), f"无法抬起至 Z={new_z:.0f}mm: {msg}"
-        target.update(sol)
-        target[6] = gripper_close_tick()
-        desc = f"垂直抬起至 Z={new_z:.0f} mm"
 
     elif action_clean in ("张爪", "松爪", "open", "release"):
         target[6] = gripper_open_tick()

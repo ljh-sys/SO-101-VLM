@@ -13,8 +13,15 @@ from so101.domain.servo import (
     Z_FLOOR_MM,
     Z_MAX_MM,
 )
-from so101.kinematics.fk import fk_deg, jaw_opening_dir_world, joint_deg_to_tick, joint_tick_to_deg
-from so101.kinematics.gripper import gripper_pct_to_tick
+from so101.kinematics.fk import (
+    fk_deg,
+    fk_wrist_tf_ticks,
+    jaw_opening_dir_world,
+    joint_deg_to_tick,
+    joint_tick_to_deg,
+)
+from so101.kinematics.gripper import get_tcp_tip_tf, gripper_pct_to_tick
+from so101.kinematics.transforms import matmul
 
 
 def clamp_joint_targets(
@@ -196,41 +203,69 @@ def compensate_single_jaw_xy(
     roll_deg: float = -90.0,
     seed_ticks: dict[int, int] | None = None,
     clearance_mm: float = 4.0,
+    grip_center_up_mm: float = 0.0,
 ) -> tuple[float, float, tuple[float, float]]:
     """SO-101 单动爪非对称张合中心补偿：将物体中心 (target_x, target_y) 换算为定爪尖应到达的目标 (cmd_x, cmd_y)。
 
     由于闭爪标定点位于定爪尖，而张爪时仅动爪沿 +e_x 方向摆开，定爪需向 -e_x 方向退让 (W/2 + clearance)，
     使两爪张开后精准将物体包在正中，避免定爪直接压顶撞歪/碰滚物体。
+    当高空投放导致末端略微仰起（pitch < 90°）时，若指定 `grip_center_up_mm > 0`（被夹物体中心位于指尖上方沿指轴的距离），
+    同步扣除指轴倾斜造成的水平向内偏移，确保释放瞬间物体质心正对目标中心。
     """
-    w = max(0.0, min(90.0, float(object_width_mm)))
-    if w <= 1.0:
+    w = max(0.0, min(95.0, float(object_width_mm)))
+    up_offset = max(0.0, min(30.0, float(grip_center_up_mm)))
+    if w <= 1.0 and up_offset <= 0.1:
         return round(float(target_x_mm), 1), round(float(target_y_mm), 1), (0.0, 0.0)
 
-    shift_dist = max(0.0, min(35.0, w * 0.5 + max(0.0, float(clearance_mm))))
-    ref_sol, _, _ = solve_ik_flexible_pitch(
-        target_x_mm, target_y_mm, target_z_mm,
-        preferred_pitch_deg=pitch_deg,
-        roll_deg=roll_deg,
-        seed_ticks=seed_ticks,
-    )
-    if ref_sol is not None:
-        ex, ey, _ = jaw_opening_dir_world(ref_sol)
-    else:
-        # 无法求参考逆解时用 J1 + J5 几何近似（向下俯仰时 +e_x 在水平面旋转角为 q1 + q5）
-        q1_rad = -math.atan2(target_y_mm, max(10.0, target_x_mm))
-        ang = -q1_rad + math.radians(roll_deg)
-        ex, ey = math.cos(ang), math.sin(ang)
+    # 放宽退让上限至 48mm（实机全张开跨度约 115mm），避免大物体被旧 35mm 上限截死导致定爪压顶砸偏物体
+    shift_dist = max(0.0, min(48.0, w * 0.5 + max(0.0, float(clearance_mm)))) if w > 1.0 else 0.0
+    cmd_x = float(target_x_mm)
+    cmd_y = float(target_y_mm)
+    shift_x, shift_y = 0.0, 0.0
+    # 3 次不动点迭代：在退让后的真实 (cmd_x, cmd_y) 位姿重算动爪张开方向与指轴倾斜偏移，
+    # 消除大偏航角（|Y| 较大）下因底座转角变化导致的 ~4mm 方向滞后误差以及高空倾角偏置
+    for _ in range(3):
+        ref_sol, _, _ = solve_ik_flexible_pitch(
+            cmd_x,
+            cmd_y,
+            target_z_mm,
+            preferred_pitch_deg=pitch_deg,
+            roll_deg=roll_deg,
+            seed_ticks=seed_ticks,
+        )
+        if ref_sol is not None:
+            ex, ey, _ = jaw_opening_dir_world(ref_sol)
+        else:
+            # 无法求参考逆解时用 J1 + J5 几何近似（向下俯仰时 +e_x 在水平面旋转角为 q1 + q5）
+            q1_rad = -math.atan2(cmd_y, max(10.0, cmd_x))
+            ang = -q1_rad + math.radians(roll_deg)
+            ex, ey = math.cos(ang), math.sin(ang)
 
-    hnorm = math.hypot(ex, ey)
-    if hnorm < 1e-6:
-        return round(float(target_x_mm), 1), round(float(target_y_mm), 1), (0.0, 0.0)
+        if shift_dist > 0.0 and math.hypot(ex, ey) < 1e-6:
+            return round(float(target_x_mm), 1), round(float(target_y_mm), 1), (0.0, 0.0)
 
-    hx, hy = ex / hnorm, ey / hnorm
-    shift_x = round(-hx * shift_dist, 1)
-    shift_y = round(-hy * shift_dist, 1)
-    cmd_x = round(max(X_MIN_MM, min(X_MAX_MM, float(target_x_mm) + shift_x)), 1)
-    cmd_y = round(max(Y_MIN_MM, min(Y_MAX_MM, float(target_y_mm) + shift_y)), 1)
-    return cmd_x, cmd_y, (shift_x, shift_y)
+        tilt_x, tilt_y = 0.0, 0.0
+        if up_offset > 0.1 and ref_sol is not None:
+            t_wrist = fk_wrist_tf_ticks(ref_sol)
+            t_tip = matmul(t_wrist, get_tcp_tip_tf())
+            ux = t_wrist[0][3] - t_tip[0][3]
+            uy = t_wrist[1][3] - t_tip[1][3]
+            uz = t_wrist[2][3] - t_tip[2][3]
+            unorm = math.sqrt(ux * ux + uy * uy + uz * uz)
+            if unorm > 1e-6:
+                tilt_x = (ux / unorm) * up_offset
+                tilt_y = (uy / unorm) * up_offset
+
+        next_x = max(X_MIN_MM, min(X_MAX_MM, float(target_x_mm) - ex * shift_dist - tilt_x))
+        next_y = max(Y_MIN_MM, min(Y_MAX_MM, float(target_y_mm) - ey * shift_dist - tilt_y))
+        converged = math.hypot(next_x - cmd_x, next_y - cmd_y) < 0.15
+        cmd_x, cmd_y = next_x, next_y
+        shift_x = cmd_x - float(target_x_mm)
+        shift_y = cmd_y - float(target_y_mm)
+        if converged:
+            break
+
+    return round(cmd_x, 1), round(cmd_y, 1), (round(shift_x, 1), round(shift_y, 1))
 
 
 def solve_vertical_descent_ik(

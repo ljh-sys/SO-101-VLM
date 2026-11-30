@@ -12,6 +12,8 @@ class AgentRunState:
         self.lock = threading.RLock()
         self.running = False
         self.abort_event = threading.Event()
+        self._idle_event = threading.Event()
+        self._idle_event.set()
         self.images: dict[str, dict[int, dict[str, bytes]]] = {}
         self.data: dict[str, Any] = {
             "session_id": None,
@@ -36,16 +38,18 @@ class AgentRunState:
         dry_run: bool,
         max_motion_s: float,
     ) -> None:
-        self.abort_event.clear()
-        self.running = True
-        self.images[session_id] = {}
-        # 最多保留 5 个会话的图像缓存
-        while len(self.images) > 5:
-            oldest = next(iter(self.images))
-            if oldest == session_id:
-                break
-            self.images.pop(oldest, None)
         with self.lock:
+            # 每次会话分配独立 Event，避免新会话 clear() 误解除旧线程的急停信号
+            self.abort_event = threading.Event()
+            self._idle_event.clear()
+            self.running = True
+            self.images[session_id] = {}
+            # 最多保留 5 个会话的图像缓存
+            while len(self.images) > 5:
+                oldest = next(iter(self.images))
+                if oldest == session_id:
+                    break
+                self.images.pop(oldest, None)
             self.data.update(
                 {
                     "session_id": session_id,
@@ -82,14 +86,22 @@ class AgentRunState:
                 snap["elapsed_s"] = round(time.monotonic() - snap["started_at"], 1)
             return snap
 
-    def finish(self, status: str, summary: str) -> None:
+    def finish(self, status: str, summary: str, *, session_id: str | None = None) -> None:
         with self.lock:
+            # 防止旧会话延迟收尾覆盖已启动的新会话状态
+            if session_id is not None and self.data.get("session_id") not in (None, session_id):
+                return
             self.running = False
             self.data["running"] = False
             self.data["status"] = status
             self.data["summary"] = summary
             if self.data.get("started_at"):
                 self.data["elapsed_s"] = round(time.monotonic() - self.data["started_at"], 1)
+            self._idle_event.set()
+
+    def wait_idle(self, timeout_s: float = 1.5) -> bool:
+        """等待正在收尾的会话释放运行锁。"""
+        return self._idle_event.wait(max(0.0, float(timeout_s)))
 
     def request_abort(self) -> None:
         self.abort_event.set()

@@ -62,14 +62,15 @@ def execute_gripper(
         except ServoError:
             pass
         hist.append(last_pos)
-        if abs(last_pos - target_tick) <= 25:
+        tol = 55 if open_gripper else 25
+        if abs(last_pos - target_tick) <= tol:
             converged = True
             break
-        if len(hist) >= 10 and max(abs(hist[-1] - x) for x in hist[-8:]) <= 6:
-            # 停止移动：到位或夹住物体
+        if len(hist) >= 6 and max(abs(hist[-1] - x) for x in hist[-6:]) <= 6:
+            # 停止移动：到位或夹住物体（约 0.21s 静止即可稳定确认）
             converged = True
             break
-        time.sleep(0.05)
+        time.sleep(0.035)
 
     timed_out = (not aborted) and (not converged)
     limit_warning = ""

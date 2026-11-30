@@ -23,7 +23,7 @@ SERIAL_PORT_RE = re.compile(
     r"^(?:/dev/(?:ttyUSB|ttyACM)\d+|/dev/serial/by-id/[A-Za-z0-9._:@+-]+)$"
 )
 
-DEFAULT_SERIAL_PORT = "/dev/ttyUSB0"
+DEFAULT_SERIAL_PORT = ""
 DEFAULT_SERIAL_BAUD = 1_000_000
 
 LLM_DEFAULTS: dict[str, Any] = {
