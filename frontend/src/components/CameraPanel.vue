@@ -30,17 +30,13 @@
             :options="ROTATION_OPTIONS"
             @change="onRotationChange"
           />
-          <a-tooltip title="拍照保存">
-            <a-button size="small" shape="circle" :disabled="mode !== 'server'" :loading="snapping" @click="takeSnapshot">
-              <template #icon><CameraOutlined /></template>
-            </a-button>
-          </a-tooltip>
-        </template>
-        <a-tooltip title="刷新画面">
-          <a-button size="small" type="text" shape="circle" @click="reload">
-            <template #icon><ReloadOutlined /></template>
+          <a-button size="small" shape="circle" aria-label="拍照保存" :disabled="mode !== 'server'" :loading="snapping" @click="takeSnapshot">
+            <template #icon><CameraOutlined /></template>
           </a-button>
-        </a-tooltip>
+        </template>
+        <a-button size="small" type="text" shape="circle" aria-label="刷新画面" @click="reload">
+          <template #icon><ReloadOutlined /></template>
+        </a-button>
       </div>
     </header>
 
@@ -73,7 +69,6 @@ import {
   App as AntApp,
   Button as AButton,
   Select as ASelect,
-  Tooltip as ATooltip,
 } from 'ant-design-vue'
 import { CameraOutlined, ReloadOutlined, VideoCameraOutlined } from '@ant-design/icons-vue'
 import { api, errorMessage } from '../api'

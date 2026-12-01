@@ -78,53 +78,50 @@
                 <span class="action-name">{{ action.name }}</span>
                 <a-tag v-if="action.locked" color="gold">固定初始位</a-tag>
                 <div class="action-buttons">
-                  <a-tooltip title="执行动作" placement="top">
-                    <a-button
-                      type="primary"
-                      shape="circle"
-                      size="middle"
-                      class="icon-btn-run"
-                      :disabled="teachMode || !connected || servoErrors.length > 0"
-                      @click="goto(action)"
-                    >
-                      <template #icon><CaretRightOutlined /></template>
-                    </a-button>
-                  </a-tooltip>
+                  <a-button
+                    type="primary"
+                    shape="circle"
+                    size="middle"
+                    class="icon-btn-run"
+                    aria-label="执行动作"
+                    :disabled="teachMode || !connected || servoErrors.length > 0"
+                    @click="goto(action)"
+                  >
+                    <template #icon><CaretRightOutlined /></template>
+                  </a-button>
 
-                  <a-tooltip title="用当前位姿覆盖" placement="top">
-                    <a-button
-                      shape="circle"
-                      size="middle"
-                      class="icon-btn"
-                      :disabled="!connected"
-                      @click="capture(action)"
-                    >
-                      <template #icon><CameraOutlined /></template>
-                    </a-button>
-                  </a-tooltip>
+                  <a-button
+                    shape="circle"
+                    size="middle"
+                    class="icon-btn"
+                    aria-label="用当前位姿覆盖"
+                    :disabled="!connected"
+                    @click="capture(action)"
+                  >
+                    <template #icon><CameraOutlined /></template>
+                  </a-button>
 
-                  <a-tooltip title="重命名" placement="top">
-                    <a-button
-                      shape="circle"
-                      size="middle"
-                      class="icon-btn"
-                      @click="openRename(action)"
-                    >
-                      <template #icon><EditOutlined /></template>
-                    </a-button>
-                  </a-tooltip>
+                  <a-button
+                    shape="circle"
+                    size="middle"
+                    class="icon-btn"
+                    aria-label="重命名"
+                    @click="openRename(action)"
+                  >
+                    <template #icon><EditOutlined /></template>
+                  </a-button>
 
-                  <a-tooltip v-if="!action.locked" title="删除动作" placement="top">
-                    <a-button
-                      shape="circle"
-                      size="middle"
-                      danger
-                      class="icon-btn"
-                      @click="remove(action)"
-                    >
-                      <template #icon><DeleteOutlined /></template>
-                    </a-button>
-                  </a-tooltip>
+                  <a-button
+                    v-if="!action.locked"
+                    shape="circle"
+                    size="middle"
+                    danger
+                    class="icon-btn"
+                    aria-label="删除动作"
+                    @click="remove(action)"
+                  >
+                    <template #icon><DeleteOutlined /></template>
+                  </a-button>
                 </div>
               </div>
               <div class="position-tags">
@@ -147,15 +144,13 @@
                 style="width: 120px; margin: 0 4px;"
                 @after-change="onSpeedChange"
               />
-              <a-tooltip :title="speedPercent === 100 ? '当前为 100% 最高速' : '点击快捷重置为 100%（最高速）'">
-                <a-tag
-                  :color="speedPercent === 100 ? 'blue' : 'cyan'"
-                  class="speed-tag"
-                  @click="resetSpeed"
-                >
-                  {{ speedPercent }}%
-                </a-tag>
-              </a-tooltip>
+              <a-tag
+                :color="speedPercent === 100 ? 'blue' : 'cyan'"
+                class="speed-tag"
+                @click="resetSpeed"
+              >
+                {{ speedPercent }}%
+              </a-tag>
             </div>
 
             <a-divider type="vertical" style="height: 20px; margin: 0 4px;" />
@@ -214,7 +209,6 @@ import {
   Slider as ASlider,
   Space as ASpace,
   Tag as ATag,
-  Tooltip as ATooltip,
 } from 'ant-design-vue'
 import {
   CameraOutlined,

@@ -13,12 +13,10 @@
           {{ s }}<small>mm</small>
         </button>
       </div>
-      <a-tooltip title="键盘微调：WASD/方向键 XY · R/F 升降 · O/C 开合爪 · 1/2/3 步长">
-        <label class="kb-toggle">
-          <span class="kb-icon" aria-hidden="true">⌨</span>
-          <a-switch v-model:checked="keyboardEnabled" size="small" />
-        </label>
-      </a-tooltip>
+      <label class="kb-toggle" title="">
+        <span class="kb-icon" aria-hidden="true">⌨</span>
+        <a-switch v-model:checked="keyboardEnabled" size="small" aria-label="键盘微调开关" />
+      </label>
     </div>
 
     <div class="jog-pads">
@@ -26,65 +24,61 @@
       <div class="pad-group">
         <div class="pad-row">
           <span class="pad-spacer" />
-          <a-tooltip title="向前 +X (W / ↑ · 长按连续)">
-            <a-button
-              size="small"
-              class="key-btn"
-              :disabled="disabled || (busy && activeAction !== '向前')"
-              :loading="activeAction === '向前'"
-              @pointerdown.prevent="startHold('向前')"
-              @pointerup="stopHold"
-              @pointerleave="stopHold"
-              @pointercancel="stopHold"
-            >
-              <template #icon><ArrowUpOutlined /></template>
-            </a-button>
-          </a-tooltip>
+          <a-button
+            size="small"
+            class="key-btn"
+            aria-label="向前 +X"
+            :disabled="disabled || (busy && activeAction !== '向前')"
+            :loading="activeAction === '向前'"
+            @pointerdown.prevent="startHold('向前')"
+            @pointerup="stopHold"
+            @pointerleave="stopHold"
+            @pointercancel="stopHold"
+          >
+            <template #icon><ArrowUpOutlined /></template>
+          </a-button>
           <span class="pad-spacer" />
         </div>
         <div class="pad-row">
-          <a-tooltip title="向左 +Y (A / ← · 长按连续)">
-            <a-button
-              size="small"
-              class="key-btn"
-              :disabled="disabled || (busy && activeAction !== '向左')"
-              :loading="activeAction === '向左'"
-              @pointerdown.prevent="startHold('向左')"
-              @pointerup="stopHold"
-              @pointerleave="stopHold"
-              @pointercancel="stopHold"
-            >
-              <template #icon><ArrowLeftOutlined /></template>
-            </a-button>
-          </a-tooltip>
-          <a-tooltip title="向后 -X (S / ↓ · 长按连续)">
-            <a-button
-              size="small"
-              class="key-btn"
-              :disabled="disabled || (busy && activeAction !== '向后')"
-              :loading="activeAction === '向后'"
-              @pointerdown.prevent="startHold('向后')"
-              @pointerup="stopHold"
-              @pointerleave="stopHold"
-              @pointercancel="stopHold"
-            >
-              <template #icon><ArrowDownOutlined /></template>
-            </a-button>
-          </a-tooltip>
-          <a-tooltip title="向右 -Y (D / → · 长按连续)">
-            <a-button
-              size="small"
-              class="key-btn"
-              :disabled="disabled || (busy && activeAction !== '向右')"
-              :loading="activeAction === '向右'"
-              @pointerdown.prevent="startHold('向右')"
-              @pointerup="stopHold"
-              @pointerleave="stopHold"
-              @pointercancel="stopHold"
-            >
-              <template #icon><ArrowRightOutlined /></template>
-            </a-button>
-          </a-tooltip>
+          <a-button
+            size="small"
+            class="key-btn"
+            aria-label="向左 +Y"
+            :disabled="disabled || (busy && activeAction !== '向左')"
+            :loading="activeAction === '向左'"
+            @pointerdown.prevent="startHold('向左')"
+            @pointerup="stopHold"
+            @pointerleave="stopHold"
+            @pointercancel="stopHold"
+          >
+            <template #icon><ArrowLeftOutlined /></template>
+          </a-button>
+          <a-button
+            size="small"
+            class="key-btn"
+            aria-label="向后 -X"
+            :disabled="disabled || (busy && activeAction !== '向后')"
+            :loading="activeAction === '向后'"
+            @pointerdown.prevent="startHold('向后')"
+            @pointerup="stopHold"
+            @pointerleave="stopHold"
+            @pointercancel="stopHold"
+          >
+            <template #icon><ArrowDownOutlined /></template>
+          </a-button>
+          <a-button
+            size="small"
+            class="key-btn"
+            aria-label="向右 -Y"
+            :disabled="disabled || (busy && activeAction !== '向右')"
+            :loading="activeAction === '向右'"
+            @pointerdown.prevent="startHold('向右')"
+            @pointerup="stopHold"
+            @pointerleave="stopHold"
+            @pointercancel="stopHold"
+          >
+            <template #icon><ArrowRightOutlined /></template>
+          </a-button>
         </div>
       </div>
 
@@ -93,59 +87,55 @@
       <!-- 右侧 2x2 升降与夹爪键（纯增量点动，无硬编码高度） -->
       <div class="pad-group">
         <div class="pad-row two-col">
-          <a-tooltip title="上升 +Z (R / PgUp · 长按连续)">
-            <a-button
-              size="small"
-              class="key-btn"
-              :disabled="disabled || (busy && activeAction !== '向上')"
-              :loading="activeAction === '向上'"
-              @pointerdown.prevent="startHold('向上')"
-              @pointerup="stopHold"
-              @pointerleave="stopHold"
-              @pointercancel="stopHold"
-            >
-              <template #icon><UpOutlined /></template>
-            </a-button>
-          </a-tooltip>
-          <a-tooltip title="张开夹爪 (O)">
-            <a-button
-              size="small"
-              class="key-btn"
-              :disabled="disabled || busy"
-              :loading="activeAction === '张爪'"
-              @click="triggerSingle('张爪')"
-            >
-              <template #icon><ArrowsAltOutlined /></template>
-            </a-button>
-          </a-tooltip>
+          <a-button
+            size="small"
+            class="key-btn"
+            aria-label="上升 +Z"
+            :disabled="disabled || (busy && activeAction !== '向上')"
+            :loading="activeAction === '向上'"
+            @pointerdown.prevent="startHold('向上')"
+            @pointerup="stopHold"
+            @pointerleave="stopHold"
+            @pointercancel="stopHold"
+          >
+            <template #icon><UpOutlined /></template>
+          </a-button>
+          <a-button
+            size="small"
+            class="key-btn"
+            aria-label="张开夹爪"
+            :disabled="disabled || busy"
+            :loading="activeAction === '张爪'"
+            @click="triggerSingle('张爪')"
+          >
+            <template #icon><ArrowsAltOutlined /></template>
+          </a-button>
         </div>
         <div class="pad-row two-col">
-          <a-tooltip title="下降 -Z (F / PgDn · 长按连续)">
-            <a-button
-              size="small"
-              class="key-btn"
-              :disabled="disabled || (busy && activeAction !== '向下')"
-              :loading="activeAction === '向下'"
-              @pointerdown.prevent="startHold('向下')"
-              @pointerup="stopHold"
-              @pointerleave="stopHold"
-              @pointercancel="stopHold"
-            >
-              <template #icon><DownOutlined /></template>
-            </a-button>
-          </a-tooltip>
-          <a-tooltip title="闭合夹爪 (C)">
-            <a-button
-              size="small"
-              type="primary"
-              class="key-btn"
-              :disabled="disabled || busy"
-              :loading="activeAction === '闭爪'"
-              @click="triggerSingle('闭爪')"
-            >
-              <template #icon><ShrinkOutlined /></template>
-            </a-button>
-          </a-tooltip>
+          <a-button
+            size="small"
+            class="key-btn"
+            aria-label="下降 -Z"
+            :disabled="disabled || (busy && activeAction !== '向下')"
+            :loading="activeAction === '向下'"
+            @pointerdown.prevent="startHold('向下')"
+            @pointerup="stopHold"
+            @pointerleave="stopHold"
+            @pointercancel="stopHold"
+          >
+            <template #icon><DownOutlined /></template>
+          </a-button>
+          <a-button
+            size="small"
+            type="primary"
+            class="key-btn"
+            aria-label="闭合夹爪"
+            :disabled="disabled || busy"
+            :loading="activeAction === '闭爪'"
+            @click="triggerSingle('闭爪')"
+          >
+            <template #icon><ShrinkOutlined /></template>
+          </a-button>
         </div>
       </div>
     </div>
@@ -157,7 +147,6 @@ import { onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   Button as AButton,
   Switch as ASwitch,
-  Tooltip as ATooltip,
 } from 'ant-design-vue'
 import {
   ArrowDownOutlined,

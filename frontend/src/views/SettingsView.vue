@@ -36,17 +36,13 @@
               </div>
 
               <div class="actions">
-                <a-tooltip title="保存并连接串口">
-                  <a-button type="primary" :loading="connecting" @click="connectSerial">
-                    <template #icon><LinkOutlined /></template>
-                    连接
-                  </a-button>
-                </a-tooltip>
-                <a-tooltip title="断开串口连接">
-                  <a-button :disabled="!connected" class="icon-btn" @click="disconnectSerial">
-                    <template #icon><DisconnectOutlined /></template>
-                  </a-button>
-                </a-tooltip>
+                <a-button type="primary" :loading="connecting" @click="connectSerial">
+                  <template #icon><LinkOutlined /></template>
+                  连接
+                </a-button>
+                <a-button :disabled="!connected" class="icon-btn" aria-label="断开串口连接" @click="disconnectSerial">
+                  <template #icon><DisconnectOutlined /></template>
+                </a-button>
               </div>
             </a-form>
           </a-card>
@@ -59,22 +55,18 @@
                 <h2 class="llm-title">大模型接入</h2>
                 <span class="llm-count">{{ profiles.length }}</span>
               </div>
-              <a-tooltip title="添加模型配置">
-                <a-button type="primary" shape="circle" class="add-btn" @click="openCreateModal">
-                  <template #icon><PlusOutlined /></template>
-                </a-button>
-              </a-tooltip>
+              <a-button type="primary" shape="circle" class="add-btn" aria-label="添加模型配置" @click="openCreateModal">
+                <template #icon><PlusOutlined /></template>
+              </a-button>
             </header>
 
             <div v-if="loadingProfiles && !profiles.length" class="empty-state">加载中...</div>
 
             <div v-else-if="!profiles.length" class="empty-state">
               <p>暂未配置大模型</p>
-              <a-tooltip title="添加模型配置">
-                <a-button type="primary" shape="circle" size="large" @click="openCreateModal">
-                  <template #icon><PlusOutlined /></template>
-                </a-button>
-              </a-tooltip>
+              <a-button type="primary" shape="circle" size="large" aria-label="添加模型配置" @click="openCreateModal">
+                <template #icon><PlusOutlined /></template>
+              </a-button>
             </div>
 
             <div v-else class="llm-list">
@@ -132,60 +124,56 @@
                 </div>
 
                 <div class="llm-row-actions">
-                  <a-tooltip title="测试多模态连通性">
-                    <a-button
-                      type="text"
-                      shape="circle"
-                      size="small"
-                      class="action-icon-btn"
-                      :loading="testingProfileId === item.id"
-                      @click="testSavedProfile(item)"
-                    >
-                      <template #icon><ApiOutlined /></template>
-                    </a-button>
-                  </a-tooltip>
+                  <a-button
+                    type="text"
+                    shape="circle"
+                    size="small"
+                    class="action-icon-btn"
+                    aria-label="测试多模态连通性"
+                    :loading="testingProfileId === item.id"
+                    @click="testSavedProfile(item)"
+                  >
+                    <template #icon><ApiOutlined /></template>
+                  </a-button>
 
-                  <a-tooltip :title="item.is_active ? '当前使用中' : '设为当前使用'">
-                    <a-button
-                      type="text"
-                      shape="circle"
-                      size="small"
-                      class="action-icon-btn"
-                      :class="{ 'is-active-icon': item.is_active }"
-                      :disabled="item.is_active"
-                      :loading="activatingId === item.id"
-                      @click="activateProfile(item.id)"
-                    >
-                      <template #icon>
-                        <CheckCircleFilled v-if="item.is_active" />
-                        <CheckCircleOutlined v-else />
-                      </template>
-                    </a-button>
-                  </a-tooltip>
+                  <a-button
+                    type="text"
+                    shape="circle"
+                    size="small"
+                    class="action-icon-btn"
+                    aria-label="设为当前使用"
+                    :class="{ 'is-active-icon': item.is_active }"
+                    :disabled="item.is_active"
+                    :loading="activatingId === item.id"
+                    @click="activateProfile(item.id)"
+                  >
+                    <template #icon>
+                      <CheckCircleFilled v-if="item.is_active" />
+                      <CheckCircleOutlined v-else />
+                    </template>
+                  </a-button>
 
-                  <a-tooltip title="编辑">
-                    <a-button
-                      type="text"
-                      shape="circle"
-                      size="small"
-                      class="action-icon-btn"
-                      @click="openEditModal(item)"
-                    >
-                      <template #icon><EditOutlined /></template>
-                    </a-button>
-                  </a-tooltip>
+                  <a-button
+                    type="text"
+                    shape="circle"
+                    size="small"
+                    class="action-icon-btn"
+                    aria-label="编辑"
+                    @click="openEditModal(item)"
+                  >
+                    <template #icon><EditOutlined /></template>
+                  </a-button>
 
-                  <a-tooltip title="删除">
-                    <a-button
-                      type="text"
-                      shape="circle"
-                      size="small"
-                      class="action-icon-btn danger-hover"
-                      @click="confirmDeleteProfile(item)"
-                    >
-                      <template #icon><DeleteOutlined /></template>
-                    </a-button>
-                  </a-tooltip>
+                  <a-button
+                    type="text"
+                    shape="circle"
+                    size="small"
+                    class="action-icon-btn danger-hover"
+                    aria-label="删除"
+                    @click="confirmDeleteProfile(item)"
+                  >
+                    <template #icon><DeleteOutlined /></template>
+                  </a-button>
                 </div>
               </div>
             </div>
@@ -221,15 +209,14 @@
                 placeholder="选择或输入模型名"
                 style="flex: 1"
               />
-              <a-tooltip title="从接口拉取模型列表">
-                <a-button
-                  class="icon-btn"
-                  :loading="fetchingModels"
-                  @click="fetchRemoteModels"
-                >
-                  <template #icon><SyncOutlined /></template>
-                </a-button>
-              </a-tooltip>
+              <a-button
+                class="icon-btn"
+                aria-label="从接口拉取模型列表"
+                :loading="fetchingModels"
+                @click="fetchRemoteModels"
+              >
+                <template #icon><SyncOutlined /></template>
+              </a-button>
             </div>
           </a-form-item>
         </div>
@@ -254,16 +241,15 @@
 
         <div class="modal-test-bar">
           <a-checkbox v-model:checked="formState.activate">保存后设为当前</a-checkbox>
-          <a-tooltip title="测试多模态连通性">
-            <a-button
-              size="small"
-              class="icon-btn"
-              :loading="testingModal"
-              @click="testModalConnection"
-            >
-              <template #icon><ApiOutlined /></template>
-            </a-button>
-          </a-tooltip>
+          <a-button
+            size="small"
+            class="icon-btn"
+            aria-label="测试多模态连通性"
+            :loading="testingModal"
+            @click="testModalConnection"
+          >
+            <template #icon><ApiOutlined /></template>
+          </a-button>
         </div>
 
         <a-alert

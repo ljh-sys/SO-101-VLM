@@ -7,18 +7,17 @@
       <section class="inspector-section">
         <header class="sec-head">
           <span class="sec-title">末端坐标</span>
-          <a-tooltip :title="showManualJog ? '收起手动点动' : '展开手动点动'">
-            <a-button
-              size="small"
-              type="text"
-              shape="circle"
-              class="flat-icon-btn"
-              :class="{ active: showManualJog }"
-              @click="showManualJog = !showManualJog"
-            >
-              <template #icon><ControlOutlined /></template>
-            </a-button>
-          </a-tooltip>
+          <a-button
+            size="small"
+            type="text"
+            shape="circle"
+            class="flat-icon-btn"
+            aria-label="展开或收起手动点动"
+            :class="{ active: showManualJog }"
+            @click="showManualJog = !showManualJog"
+          >
+            <template #icon><ControlOutlined /></template>
+          </a-button>
         </header>
 
         <div class="pose-grid">
@@ -160,29 +159,21 @@
 
         <span class="dock-sep" />
 
-        <a-tooltip title="复位视角">
-          <a-button size="small" type="text" shape="circle" class="flat-icon-btn" @click="resetView">
-            <template #icon><ReloadOutlined /></template>
-          </a-button>
-        </a-tooltip>
-        <a-tooltip title="贴合居中">
-          <a-button size="small" type="text" shape="circle" class="flat-icon-btn" @click="fitView">
-            <template #icon><ExpandOutlined /></template>
-          </a-button>
-        </a-tooltip>
+        <a-button size="small" type="text" shape="circle" class="flat-icon-btn" aria-label="复位视角" @click="resetView">
+          <template #icon><ReloadOutlined /></template>
+        </a-button>
+        <a-button size="small" type="text" shape="circle" class="flat-icon-btn" aria-label="贴合居中" @click="fitView">
+          <template #icon><ExpandOutlined /></template>
+        </a-button>
 
         <span class="dock-sep" />
 
-        <a-tooltip title="姿态拖拽预览">
-          <span class="freeze-label">预览</span>
-        </a-tooltip>
-        <a-switch v-model:checked="freeze" size="small" />
+        <span class="freeze-label">预览</span>
+        <a-switch v-model:checked="freeze" size="small" aria-label="姿态拖拽预览" />
 
-        <a-tooltip title="三维姿态校准">
-          <a-button size="small" type="text" shape="circle" class="flat-icon-btn" @click="openCalibration">
-            <template #icon><SlidersOutlined /></template>
-          </a-button>
-        </a-tooltip>
+        <a-button size="small" type="text" shape="circle" class="flat-icon-btn" aria-label="三维姿态校准" @click="openCalibration">
+          <template #icon><SlidersOutlined /></template>
+        </a-button>
       </div>
     </section>
 
@@ -191,17 +182,16 @@
       <section class="inspector-section teach-panel">
         <header class="sec-head">
           <span class="sec-title">示教序列</span>
-          <a-tooltip title="记录当前位姿">
-            <a-button
-              size="small"
-              shape="circle"
-              class="obsidian-btn"
-              :disabled="!canRecord"
-              @click="openRecord"
-            >
-              <template #icon><PlusOutlined /></template>
-            </a-button>
-          </a-tooltip>
+          <a-button
+            size="small"
+            shape="circle"
+            class="obsidian-btn"
+            aria-label="记录当前位姿"
+            :disabled="!canRecord"
+            @click="openRecord"
+          >
+            <template #icon><PlusOutlined /></template>
+          </a-button>
         </header>
 
         <div class="action-scroll">
@@ -220,55 +210,52 @@
                 <span class="action-name" :title="action.name">{{ action.name }}</span>
                 <span v-if="action.locked" class="lock-pill">初始</span>
                 <div class="action-buttons" @click.stop>
-                  <a-tooltip title="执行动作" placement="top">
-                    <a-button
-                      type="text"
-                      shape="circle"
-                      size="small"
-                      class="flat-icon-btn play"
-                      :disabled="teachMode || !connected || servoErrors.length > 0"
-                      @click="goto(action)"
-                    >
-                      <template #icon><CaretRightOutlined /></template>
-                    </a-button>
-                  </a-tooltip>
+                  <a-button
+                    type="text"
+                    shape="circle"
+                    size="small"
+                    class="flat-icon-btn play"
+                    aria-label="执行动作"
+                    :disabled="teachMode || !connected || servoErrors.length > 0"
+                    @click="goto(action)"
+                  >
+                    <template #icon><CaretRightOutlined /></template>
+                  </a-button>
 
-                  <a-tooltip title="用当前位姿覆盖" placement="top">
-                    <a-button
-                      type="text"
-                      shape="circle"
-                      size="small"
-                      class="flat-icon-btn"
-                      :disabled="!connected"
-                      @click="capture(action)"
-                    >
-                      <template #icon><CameraOutlined /></template>
-                    </a-button>
-                  </a-tooltip>
+                  <a-button
+                    type="text"
+                    shape="circle"
+                    size="small"
+                    class="flat-icon-btn"
+                    aria-label="用当前位姿覆盖"
+                    :disabled="!connected"
+                    @click="capture(action)"
+                  >
+                    <template #icon><CameraOutlined /></template>
+                  </a-button>
 
-                  <a-tooltip title="重命名" placement="top">
-                    <a-button
-                      type="text"
-                      shape="circle"
-                      size="small"
-                      class="flat-icon-btn"
-                      @click="openRename(action)"
-                    >
-                      <template #icon><EditOutlined /></template>
-                    </a-button>
-                  </a-tooltip>
+                  <a-button
+                    type="text"
+                    shape="circle"
+                    size="small"
+                    class="flat-icon-btn"
+                    aria-label="重命名"
+                    @click="openRename(action)"
+                  >
+                    <template #icon><EditOutlined /></template>
+                  </a-button>
 
-                  <a-tooltip v-if="!action.locked" title="删除" placement="top">
-                    <a-button
-                      type="text"
-                      shape="circle"
-                      size="small"
-                      class="flat-icon-btn danger"
-                      @click="remove(action)"
-                    >
-                      <template #icon><DeleteOutlined /></template>
-                    </a-button>
-                  </a-tooltip>
+                  <a-button
+                    v-if="!action.locked"
+                    type="text"
+                    shape="circle"
+                    size="small"
+                    class="flat-icon-btn danger"
+                    aria-label="删除"
+                    @click="remove(action)"
+                  >
+                    <template #icon><DeleteOutlined /></template>
+                  </a-button>
                 </div>
               </div>
 
@@ -293,9 +280,7 @@
               class="speed-slider"
               @after-change="onSpeedChange"
             />
-            <a-tooltip :title="speedPercent === 100 ? '100% 最高速' : '点击重置为 100%'">
-              <button type="button" class="speed-pill" @click="resetSpeed">{{ speedPercent }}%</button>
-            </a-tooltip>
+            <button type="button" class="speed-pill" @click="resetSpeed">{{ speedPercent }}%</button>
           </div>
 
           <div class="play-row">
@@ -304,27 +289,25 @@
             <span class="play-unit">ms</span>
             <span class="play-label">循环</span>
             <a-input-number v-model:value="loops" size="small" :min="1" :max="50" class="num-input small" />
-            <a-tooltip title="播放序列">
-              <a-button
-                size="small"
-                shape="circle"
-                class="obsidian-btn"
-                :disabled="playStatus.running || teachMode || !connected || !actions.length || servoErrors.length > 0"
-                @click="play"
-              >
-                <template #icon><CaretRightOutlined /></template>
-              </a-button>
-            </a-tooltip>
-            <a-tooltip title="停止播放">
-              <a-button
-                size="small"
-                shape="circle"
-                :disabled="!playStatus.running"
-                @click="stopPlay"
-              >
-                <template #icon><PauseOutlined /></template>
-              </a-button>
-            </a-tooltip>
+            <a-button
+              size="small"
+              shape="circle"
+              class="obsidian-btn"
+              aria-label="播放序列"
+              :disabled="playStatus.running || teachMode || !connected || !actions.length || servoErrors.length > 0"
+              @click="play"
+            >
+              <template #icon><CaretRightOutlined /></template>
+            </a-button>
+            <a-button
+              size="small"
+              shape="circle"
+              aria-label="停止播放"
+              :disabled="!playStatus.running"
+              @click="stopPlay"
+            >
+              <template #icon><PauseOutlined /></template>
+            </a-button>
           </div>
 
           <div class="play-progress-row">

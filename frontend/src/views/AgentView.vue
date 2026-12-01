@@ -20,18 +20,17 @@
               <span class="gripper-pill" :class="{ holding }">
                 {{ holding ? '持物' : `开度 ${Math.round(gripperPct)}%` }}
               </span>
-              <a-tooltip :title="showManualJog ? '收起手动微调' : '展开手动微调'">
-                <a-button
-                  size="small"
-                  type="text"
-                  shape="circle"
-                  class="icon-action"
-                  :class="{ active: showManualJog }"
-                  @click="showManualJog = !showManualJog"
-                >
-                  <template #icon><ControlOutlined /></template>
-                </a-button>
-              </a-tooltip>
+              <a-button
+                size="small"
+                type="text"
+                shape="circle"
+                class="icon-action"
+                aria-label="手动微调开关"
+                :class="{ active: showManualJog }"
+                @click="showManualJog = !showManualJog"
+              >
+                <template #icon><ControlOutlined /></template>
+              </a-button>
             </div>
           </header>
 
@@ -102,23 +101,21 @@
               @keydown.meta.enter.prevent="onHotkeyRun"
             />
             <div class="composer-cta">
-              <a-tooltip v-if="loopRunning" title="急停中断当前任务">
-                <a-button danger type="primary" shape="circle" size="large" @click="emergencyStop">
-                  <template #icon><PauseOutlined /></template>
-                </a-button>
-              </a-tooltip>
-              <a-tooltip v-else :title="dryRun ? '启动仿真闭环 (Ctrl+Enter)' : '开始执行 (Ctrl+Enter)'">
-                <a-button
-                  type="primary"
-                  shape="circle"
-                  size="large"
-                  class="run-btn"
-                  :disabled="!instruction.trim() || !llmReady || (!connected && !dryRun)"
-                  @click="startClosedLoop"
-                >
-                  <template #icon><ThunderboltFilled /></template>
-                </a-button>
-              </a-tooltip>
+              <a-button v-if="loopRunning" danger type="primary" shape="circle" size="large" aria-label="急停中断当前任务" @click="emergencyStop">
+                <template #icon><PauseOutlined /></template>
+              </a-button>
+              <a-button
+                v-else
+                type="primary"
+                shape="circle"
+                size="large"
+                class="run-btn"
+                aria-label="开始执行"
+                :disabled="!instruction.trim() || !llmReady || (!connected && !dryRun)"
+                @click="startClosedLoop"
+              >
+                <template #icon><ThunderboltFilled /></template>
+              </a-button>
             </div>
           </div>
         </section>
@@ -143,11 +140,9 @@
                 <span class="stat-sep">·</span>
                 <span>总计 {{ displayedStatus.elapsed_s }}s</span>
               </template>
-              <a-tooltip v-if="historyView" title="返回实时视图">
-                <a-button size="small" type="text" shape="circle" @click="historyView = null">
-                  <template #icon><CloseOutlined /></template>
-                </a-button>
-              </a-tooltip>
+              <a-button v-if="historyView" size="small" type="text" shape="circle" aria-label="返回实时视图" @click="historyView = null">
+                <template #icon><CloseOutlined /></template>
+              </a-button>
             </div>
           </header>
 
@@ -198,16 +193,16 @@
                       <span class="stat-sep">/</span>
                       <span>{{ s.move_s }}s</span>
                     </template>
-                    <a-tooltip v-if="formatArgs(s.args)" title="展开 / 收起调用参数">
-                      <button
-                        type="button"
-                        class="args-btn"
-                        :class="{ open: expandedArgs[s.step] }"
-                        @click="toggleArgs(s.step)"
-                      >
-                        <CodeOutlined />
-                      </button>
-                    </a-tooltip>
+                    <button
+                      v-if="formatArgs(s.args)"
+                      type="button"
+                      class="args-btn"
+                      aria-label="展开或收起调用参数"
+                      :class="{ open: expandedArgs[s.step] }"
+                      @click="toggleArgs(s.step)"
+                    >
+                      <CodeOutlined />
+                    </button>
                   </div>
                 </div>
 
@@ -257,11 +252,9 @@
         <section v-if="sessions.length" class="surface history-surface">
           <header class="surface-head">
             <span class="surface-title">最近记录</span>
-            <a-tooltip title="刷新记录">
-              <a-button size="small" type="text" shape="circle" class="icon-action" @click="loadSessions">
-                <template #icon><ReloadOutlined /></template>
-              </a-button>
-            </a-tooltip>
+            <a-button size="small" type="text" shape="circle" class="icon-action" aria-label="刷新记录" @click="loadSessions">
+              <template #icon><ReloadOutlined /></template>
+            </a-button>
           </header>
 
           <div class="session-list">

@@ -35,28 +35,24 @@
           class="hidden-file-input"
           @change="onEeImportFileChange"
         >
-        <a-tooltip title="从本地 JSON 文件导入末端标定参数">
-          <a-button
-            size="small"
-            :loading="busy === 'import'"
-            @click="triggerEeImport"
-          >
-            <template #icon><UploadOutlined /></template>
-            导入
-          </a-button>
-        </a-tooltip>
-        <a-tooltip title="将当前末端夹爪与 TCP 标定参数导出为 JSON 文件">
-          <a-button
-            size="small"
-            type="primary"
-            ghost
-            :loading="busy === 'export'"
-            @click="exportEndEffector"
-          >
-            <template #icon><DownloadOutlined /></template>
-            导出
-          </a-button>
-        </a-tooltip>
+        <a-button
+          size="small"
+          :loading="busy === 'import'"
+          @click="triggerEeImport"
+        >
+          <template #icon><UploadOutlined /></template>
+          导入
+        </a-button>
+        <a-button
+          size="small"
+          type="primary"
+          ghost
+          :loading="busy === 'export'"
+          @click="exportEndEffector"
+        >
+          <template #icon><DownloadOutlined /></template>
+          导出
+        </a-button>
       </div>
     </section>
 
@@ -285,19 +281,17 @@
           </div>
         </template>
         <template #extra>
-          <a-tooltip title="清空已录姿态">
-            <a-button
-              size="small"
-              type="text"
-              shape="circle"
-              danger
-              :disabled="recordedSampleCount === 0"
-              :loading="busy === 'clear_samples'"
-              @click="clearTcpSamples"
-            >
-              <template #icon><DeleteOutlined /></template>
-            </a-button>
-          </a-tooltip>
+          <a-button
+            size="small"
+            type="text"
+            danger
+            :disabled="recordedSampleCount === 0"
+            :loading="busy === 'clear_samples'"
+            @click="clearTcpSamples"
+          >
+            <template #icon><DeleteOutlined /></template>
+            清空
+          </a-button>
         </template>
 
         <div class="flow-guide">
@@ -320,28 +314,24 @@
               <span v-else class="sample-val">待录姿态</span>
             </div>
             <a-space :size="6">
-              <a-tooltip :title="`预览 ${slot} 示范姿势`">
-                <a-button
-                  size="small"
-                  shape="circle"
-                  :type="previewMode === 'demo' && activeDemoSlot === slot ? 'primary' : 'default'"
-                  @click="selectDemoSlot(slot)"
-                >
-                  <template #icon><EyeOutlined /></template>
-                </a-button>
-              </a-tooltip>
-              <a-tooltip :title="`录入当前姿态到 ${slot}`">
-                <a-button
-                  size="small"
-                  shape="circle"
-                  type="primary"
-                  :disabled="!robot.connected"
-                  :loading="busy === `tcp_${slot}`"
-                  @click="recordTcpSample(slot)"
-                >
-                  <template #icon><PushpinOutlined /></template>
-                </a-button>
-              </a-tooltip>
+              <a-button
+                size="small"
+                :type="previewMode === 'demo' && activeDemoSlot === slot ? 'primary' : 'default'"
+                @click="selectDemoSlot(slot)"
+              >
+                <template #icon><EyeOutlined /></template>
+                预览
+              </a-button>
+              <a-button
+                size="small"
+                type="primary"
+                :disabled="!robot.connected"
+                :loading="busy === `tcp_${slot}`"
+                @click="recordTcpSample(slot)"
+              >
+                <template #icon><PushpinOutlined /></template>
+                录入
+              </a-button>
             </a-space>
           </div>
         </div>
@@ -462,7 +452,6 @@ import {
   Space as ASpace,
   Step as AStep,
   Steps as ASteps,
-  Tooltip as ATooltip,
 } from 'ant-design-vue'
 import {
   ArrowsAltOutlined,
