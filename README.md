@@ -9,7 +9,7 @@
 Connect a physical SO-101 to teach a motion by hand or give the arm a grasping task in natural language. The agent chooses actions from the wrist camera view. Its timeline pairs each image with the tool call and execution result.
 
 <p align="center">
-  <a href="./docs/media/so101-console-home.png"><img src="./docs/media/so101-console-home.png" width="1100" alt="Connected SO-101 home screen showing tool pose and six joint readings on the left, the 3D arm in the center, and one home pose in the teaching sequence on the right."></a>
+  <a href="./docs/media/so101-console-home-light.png"><img src="./docs/media/so101-console-home-light.png" width="1100" alt="Connected SO-101 home screen showing tool pose and six joint readings on the left, the 3D arm in the center, and one home pose in the teaching sequence on the right."></a>
 </p>
 
 The left panel shows tool XYZ, pitch, roll and gripper ticks, along with angle, temperature and voltage for J1–J6. The 3D viewer offers front, side and top views. On the right, the sequence starts with a home pose (初始位姿). Select **＋** to record another pose, then set the playback speed, interval and repeat count below the sequence.
