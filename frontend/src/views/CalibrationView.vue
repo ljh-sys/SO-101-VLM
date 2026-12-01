@@ -2,143 +2,114 @@
   <AppHeader
     :connected="headerConnected"
     :status-text="headerStatusText"
-  >
-    <a-popconfirm
-      v-if="activeTab === 'handeye'"
-      title="确认清空当前手眼标定参数与采点数据？"
-      ok-text="确认清空"
-      cancel-text="取消"
-      ok-type="danger"
-      @confirm="resetAll"
-    >
-      <a-button
-        size="small"
-        danger
-        ghost
-        :loading="busy === 'reset'"
+  />
+
+  <main class="calib-workspace">
+    <aside class="calib-sidebar">
+      <div class="rail-label">标定模块</div>
+      <button
+        type="button"
+        class="sidebar-nav-item"
+        :class="{ active: activeTab === 'handeye' }"
+        @click="switchTab('handeye')"
       >
-        <template #icon><DeleteOutlined /></template>
-        清空标定
-      </a-button>
-    </a-popconfirm>
-    <a-popconfirm
-      v-else
-      title="确认将末端夹爪与 TCP 标定恢复为出厂默认值？"
-      ok-text="确认恢复"
-      cancel-text="取消"
-      ok-type="danger"
-      @confirm="resetEndEffector"
-    >
-      <a-button
-        size="small"
-        danger
-        ghost
+        <span class="nav-item-main">
+          <span class="nav-dot" :class="isHandeyeLocked ? 'ok' : (calib.calibrated ? 'warn' : 'idle')" />
+          <span class="nav-item-title">手眼标定</span>
+        </span>
+        <span class="status-text" :class="isHandeyeLocked ? 'ok' : (calib.calibrated ? 'warn' : 'idle')">
+          {{ isHandeyeLocked ? '已完成' : (calib.calibrated ? '待确认' : '未标定') }}
+        </span>
+      </button>
+
+      <button
+        type="button"
+        class="sidebar-nav-item"
+        :class="{ active: activeTab === 'end-effector' }"
+        @click="switchTab('end-effector')"
       >
-        <template #icon><UndoOutlined /></template>
-        恢复默认
-      </a-button>
-    </a-popconfirm>
-  </AppHeader>
+        <span class="nav-item-main">
+          <span class="nav-dot" :class="eeStatus.finalized ? 'ok' : (eeStatus.calibrated ? 'warn' : 'idle')" />
+          <span class="nav-item-title">末端标定</span>
+        </span>
+        <span class="status-text" :class="eeStatus.finalized ? 'ok' : (eeStatus.calibrated ? 'warn' : 'idle')">
+          {{ eeStatus.finalized ? '已完成' : (eeStatus.calibrated ? '进行中' : '未标定') }}
+        </span>
+      </button>
 
-  <main class="page calib-shell">
-    <div class="calib-shell-layout">
-      <aside class="calib-sidebar">
-        <div class="sidebar-group-label">标定模块</div>
-        <button
-          type="button"
-          class="sidebar-nav-item"
-          :class="{ active: activeTab === 'handeye' }"
-          @click="switchTab('handeye')"
+      <!-- 侧栏底部收拢配置操作（无叠标题、顶栏不抖动） -->
+      <div class="sidebar-footer">
+        <div class="sidebar-io-row">
+          <button
+            type="button"
+            class="sidebar-action-btn"
+            :disabled="(activeTab === 'handeye' ? busy : eeBusy) === 'import'"
+            @click="activeTab === 'handeye' ? triggerHandeyeImport() : triggerEeImportFromHeader()"
+          >
+            <UploadOutlined />
+            <span>导入</span>
+          </button>
+          <button
+            type="button"
+            class="sidebar-action-btn"
+            :disabled="(activeTab === 'handeye' ? busy : eeBusy) === 'export'"
+            @click="activeTab === 'handeye' ? exportHandeye() : exportEeFromHeader()"
+          >
+            <DownloadOutlined />
+            <span>导出</span>
+          </button>
+        </div>
+
+        <a-popconfirm
+          v-if="activeTab === 'handeye'"
+          title="确认清空当前手眼标定并重新开始？"
+          ok-text="确认清空"
+          cancel-text="取消"
+          ok-type="danger"
+          placement="topLeft"
+          @confirm="resetAll"
         >
-          <div class="nav-item-top">
-            <span class="nav-item-title">手眼标定</span>
-            <span class="status-tag" :class="calib.calibrated ? 'ok' : 'idle'">
-              {{ calib.calibrated ? '已标定' : '未标定' }}
-            </span>
-          </div>
-          <span class="nav-item-sub">
-            {{ calib.calibrated ? `Z ${calib.surface_z_mm ?? '--'}mm · 误差 ${calib.mean_error_mm ?? '--'}mm` : '相机像素与桌面空间映射' }}
-          </span>
-        </button>
+          <button type="button" class="sidebar-action-btn danger" :disabled="busy === 'reset'">
+            <DeleteOutlined />
+            <span>清空标定</span>
+          </button>
+        </a-popconfirm>
 
-        <button
-          type="button"
-          class="sidebar-nav-item"
-          :class="{ active: activeTab === 'end-effector' }"
-          @click="switchTab('end-effector')"
+        <a-popconfirm
+          v-else
+          title="确认将末端标定恢复为出厂默认值？"
+          ok-text="确认恢复"
+          cancel-text="取消"
+          ok-type="danger"
+          placement="topLeft"
+          @confirm="resetEndEffector"
         >
-          <div class="nav-item-top">
-            <span class="nav-item-title">末端标定</span>
-            <span class="status-tag" :class="eeStatus.calibrated ? 'ok' : 'idle'">
-              {{ eeStatus.calibrated ? '已标定' : '默认' }}
-            </span>
-          </div>
-          <span class="nav-item-sub">
-            {{ eeSummary.calibrated ? `行程 ${eeSummary.closeTick}~${eeSummary.openTick} · Z ${eeSummary.tipZ.toFixed(1)}mm` : '夹爪行程与指尖 TCP 偏置' }}
-          </span>
-        </button>
-      </aside>
+          <button type="button" class="sidebar-action-btn danger">
+            <UndoOutlined />
+            <span>恢复默认</span>
+          </button>
+        </a-popconfirm>
+      </div>
+    </aside>
 
-      <div class="calib-shell-content">
-        <!-- 手眼标定：4 步分步向导 -->
+    <div class="calib-shell-content">
+      <input
+        ref="handeyeImportInput"
+        type="file"
+        accept=".json,application/json"
+        class="hidden-file-input"
+        @change="onHandeyeImportFileChange"
+      >
+      <input
+        ref="eeHeaderImportInput"
+        type="file"
+        accept=".json,application/json"
+        class="hidden-file-input"
+        @change="onEeHeaderImportFileChange"
+      >
+        <!-- 手眼标定：未锁定时展示 4 步引导，结束后锁定完成页 -->
         <div v-if="activeTab === 'handeye'" class="calib-page">
-          <section class="summary-bar">
-            <div class="summary-left">
-              <div class="summary-title-row">
-                <span class="summary-title">手眼标定结果</span>
-                <span class="summary-badge" :class="calib.calibrated ? 'ok' : 'idle'">
-                  <span class="badge-dot" />
-                  {{ calib.calibrated ? '已生效' : '未完成解算' }}
-                </span>
-                <span v-if="calib.updated_at" class="summary-time">
-                  更新于 {{ calib.updated_at }}
-                </span>
-              </div>
-              <div class="summary-chips">
-                <span class="metric-chip">
-                  桌面 Z <strong>{{ calib.surface_z_mm != null ? `${calib.surface_z_mm} mm` : '--' }}</strong>
-                </span>
-                <span class="metric-chip">
-                  拟合误差 <strong>{{ calib.mean_error_mm != null ? `${calib.mean_error_mm} mm` : '--' }}</strong>
-                </span>
-                <span v-if="calib.check_error_mm != null" class="metric-chip">
-                  P0 检验 <strong>{{ calib.check_error_mm }} mm</strong>
-                </span>
-                <span class="metric-chip">
-                  扫描位 <strong>{{ calib.scan_ticks ? '已记录' : '未记录' }}</strong>
-                </span>
-              </div>
-            </div>
-            <div class="summary-actions">
-              <input
-                ref="handeyeImportInput"
-                type="file"
-                accept=".json,application/json"
-                class="hidden-file-input"
-                @change="onHandeyeImportFileChange"
-              >
-              <a-button
-                size="small"
-                :loading="busy === 'import'"
-                @click="triggerHandeyeImport"
-              >
-                <template #icon><UploadOutlined /></template>
-                导入
-              </a-button>
-              <a-button
-                size="small"
-                type="primary"
-                ghost
-                :loading="busy === 'export'"
-                @click="exportHandeye"
-              >
-                <template #icon><DownloadOutlined /></template>
-                导出
-              </a-button>
-            </div>
-          </section>
-
-          <a-card :bordered="false" size="small" class="step-card">
+          <a-card v-if="!isHandeyeLocked" :bordered="false" size="small" class="step-card">
             <a-steps
               :current="handeyeStep"
               size="small"
@@ -152,8 +123,112 @@
             </a-steps>
           </a-card>
 
+          <!-- 标定结束锁定只读视图（不可回看/点击流程） -->
+          <div v-if="isHandeyeLocked" class="calib-layout">
+            <section class="canvas-col">
+              <a-card :bordered="false" size="small" class="panel-card">
+                <template #title>
+                  <span class="card-title">{{ showLive || !hasSnapshot ? '腕部实时画面' : '标定底图（只读）' }}</span>
+                </template>
+                <template v-if="hasSnapshot" #extra>
+                  <a-radio-group
+                    :value="showLive ? 'live' : 'snapshot'"
+                    size="small"
+                    @change="(e: any) => { showLive = e.target.value === 'live' }"
+                  >
+                    <a-radio-button value="live">实时</a-radio-button>
+                    <a-radio-button value="snapshot">底图</a-radio-button>
+                  </a-radio-group>
+                </template>
+
+                <div v-if="showLive || !hasSnapshot" class="stage-wrap">
+                  <img
+                    v-if="liveStreamUrl"
+                    :src="liveStreamUrl"
+                    alt="腕部相机实时画面"
+                    class="stage-img"
+                  >
+                  <div v-else class="stage-empty">未配置腕部相机</div>
+                </div>
+                <div v-else class="stage-wrap">
+                  <img
+                    :src="snapshotUrl"
+                    alt="手眼标定图"
+                    class="stage-img"
+                    draggable="false"
+                  >
+                  <svg
+                    class="overlay-svg"
+                    :viewBox="`0 0 ${calib.image_width || 640} ${calib.image_height || 480}`"
+                    preserveAspectRatio="xMidYMid meet"
+                  >
+                    <polygon
+                      v-if="quadPolygonPoints"
+                      :points="quadPolygonPoints"
+                      fill="rgba(22, 119, 255, 0.06)"
+                      stroke="#1677ff"
+                      stroke-width="1.5"
+                      stroke-dasharray="5 4"
+                    />
+                    <g v-for="pid in POINT_IDS" :key="pid">
+                      <template v-if="calib.points[pid]?.u != null && calib.points[pid]?.v != null">
+                        <circle
+                          :cx="calib.points[pid].u!"
+                          :cy="calib.points[pid].v!"
+                          r="6"
+                          fill="none"
+                          :stroke="pid === 'P0' ? '#16a34a' : '#1677ff'"
+                          stroke-width="1.8"
+                        />
+                        <text
+                          :x="calib.points[pid].u! + 9"
+                          :y="calib.points[pid].v! - 7"
+                          :fill="pid === 'P0' ? '#16a34a' : '#1677ff'"
+                          font-size="13"
+                          font-weight="700"
+                          stroke="#ffffff"
+                          stroke-width="3"
+                          paint-order="stroke"
+                        >{{ pid }}</text>
+                      </template>
+                    </g>
+                  </svg>
+                </div>
+              </a-card>
+            </section>
+
+            <aside class="control-col">
+              <a-card :bordered="false" size="small" class="panel-card">
+                <template #title>
+                  <div class="head-row">
+                    <span class="card-title">手眼标定已完成</span>
+                    <span class="done-badge">已生效</span>
+                  </div>
+                </template>
+                <template v-if="calib.updated_at" #extra>
+                  <span class="live-tcp">{{ calib.updated_at }}</span>
+                </template>
+
+                <div class="result-grid two">
+                  <div class="res-box">
+                    <span class="res-k">桌面高度 Z</span>
+                    <span class="res-v">{{ calib.surface_z_mm ?? '--' }} mm</span>
+                  </div>
+                  <div class="res-box">
+                    <span class="res-k">标定精度</span>
+                    <span class="res-v good">{{ calib.mean_error_mm != null ? `${calib.mean_error_mm} mm` : '--' }}</span>
+                  </div>
+                </div>
+
+                <div class="locked-note">
+                  标定已结束并锁定生效；如需重新标定，请点击左下角「清空标定」。
+                </div>
+              </a-card>
+            </aside>
+          </div>
+
           <!-- 第 1 步：扫描位与拍图 -->
-          <div v-if="handeyeStep === 0" class="calib-layout">
+          <div v-else-if="handeyeStep === 0" class="calib-layout">
             <section class="canvas-col">
               <a-card :bordered="false" size="small" class="panel-card">
                 <template #title>
@@ -178,7 +253,7 @@
                     class="stage-img"
                   >
                   <div v-else class="stage-empty">
-                    未配置腕部相机，请先前往 <RouterLink to="/camera">相机</RouterLink> 页面选择设备
+                    未配置腕部相机，请先前往 <RouterLink to="/settings?tab=camera">设置 → 腕部相机</RouterLink> 选择设备
                   </div>
                 </div>
                 <div v-else class="stage-wrap">
@@ -645,7 +720,7 @@
                     <span class="res-v">{{ calib.mean_error_mm ?? '--' }} mm</span>
                   </div>
                   <div class="res-box">
-                    <span class="res-k">P0 检验误差</span>
+                    <span class="res-k">P0 检验</span>
                     <span class="res-v" :class="{ good: (calib.check_error_mm ?? 99) < 3.5 }">
                       {{ calib.check_error_mm != null ? `${calib.check_error_mm} mm` : '未录 P0' }}
                     </span>
@@ -654,30 +729,6 @@
 
                 <div v-if="hasOffsetCorrection" class="offset-summary">
                   已补偿残差：ΔX={{ calib.offset_dx_mm }} · ΔY={{ calib.offset_dy_mm }} · ΔZ={{ calib.offset_dz_mm }} mm
-                </div>
-
-                <div v-if="!hasSnapshot && calib.calibrated" class="import-hint">
-                  已载入历史/导入手眼标定参数：可直接点击下方「飞往 P0 验收」，或回第 1 步重拍底图。
-                </div>
-
-                <div v-if="recordedPointsCount > 0" class="points-digest">
-                  <div class="digest-title">标定点明细 ({{ recordedPointsCount }}/5)</div>
-                  <div v-for="pid in POINT_IDS" :key="pid" class="digest-row">
-                    <span class="digest-id">
-                      <span class="pt-dot" :style="{ background: pid === 'P0' ? '#16a34a' : '#1677ff' }" />
-                      {{ pid }}
-                    </span>
-                    <span class="digest-uv">
-                      {{ calib.points[pid]?.u != null ? `${Math.round(calib.points[pid].u!)},${Math.round(calib.points[pid].v!)}` : '--' }}
-                    </span>
-                    <span class="digest-xy">
-                      {{
-                        calib.points[pid]?.x_mm != null
-                          ? `(${calib.points[pid].x_mm}, ${calib.points[pid].y_mm}, ${calib.points[pid].z_mm})`
-                          : '--'
-                      }}
-                    </span>
-                  </div>
                 </div>
 
                 <div class="btn-row verify-actions">
@@ -699,8 +750,17 @@
                 </div>
 
                 <div class="wizard-footer">
-                  <a-button @click="goHandeyeStep(2)">上一步：修改采点</a-button>
-                  <a-button @click="goHandeyeStep(0)">重新拍图</a-button>
+                  <a-space :size="8">
+                    <a-button @click="goHandeyeStep(2)">上一步：修改采点</a-button>
+                    <a-button @click="goHandeyeStep(0)">重新拍图</a-button>
+                  </a-space>
+                  <a-button
+                    type="primary"
+                    :loading="busy === 'finalize'"
+                    @click="finalizeHandeye"
+                  >
+                    完成并锁定标定
+                  </a-button>
                 </div>
               </a-card>
             </aside>
@@ -714,7 +774,6 @@
           @status-change="onEndEffectorStatusChange"
           @go-handeye="switchToHandeye"
         />
-      </div>
     </div>
   </main>
 </template>
@@ -767,19 +826,15 @@ const POINT_HINTS: Record<PointId, string> = {
 
 const route = useRoute()
 const router = useRouter()
-const { message } = AntApp.useApp()
+const { message, modal } = AntApp.useApp()
 const { setTeachModeLocal } = useTeachMode()
 
 const activeTab = ref<CalibTab>(route.query.tab === 'end-effector' ? 'end-effector' : 'handeye')
 const eePanelRef = ref<InstanceType<typeof EndEffectorCalibPanel> | null>(null)
 const handeyeImportInput = ref<HTMLInputElement | null>(null)
-const eeStatus = reactive({ connected: false, calibrated: false })
-const eeSummary = reactive({
-  calibrated: false,
-  openTick: 2850,
-  closeTick: 1450,
-  tipZ: -98.1,
-})
+const eeHeaderImportInput = ref<HTMLInputElement | null>(null)
+const eeBusy = ref<string | null>(null)
+const eeStatus = reactive({ connected: false, calibrated: false, finalized: false })
 
 const handeyeStep = ref(0)
 const showLive = ref(true)
@@ -798,6 +853,7 @@ let pollTimer: number | null = null
 
 const calib = reactive<CalibrationStateResponse['calibration']>({
   calibrated: false,
+  finalized: false,
   scan_ticks: null,
   image_width: 640,
   image_height: 480,
@@ -877,6 +933,18 @@ const recordedPointsCount = computed(() =>
   }).length,
 )
 
+const isHandeyeLocked = computed(() => Boolean(calib.finalized && calib.calibrated))
+
+const hasExistingHandeyeData = computed(() =>
+  Boolean(
+    calib.calibrated
+    || calib.finalized
+    || calib.scan_ticks
+    || recordedPointsCount.value > 0
+    || calib.homography,
+  ),
+)
+
 const quadPolygonPoints = computed(() => {
   const order: PointId[] = ['P1', 'P2', 'P4', 'P3']
   const pts = order.map((pid) => calib.points[pid])
@@ -894,6 +962,7 @@ function handeyeStepStatus(idx: number): 'finish' | 'process' | 'wait' {
 }
 
 function goHandeyeStep(step: number): void {
+  if (isHandeyeLocked.value) return
   const target = Math.max(0, Math.min(3, step))
   if (target === 1 && !hasSnapshot.value) {
     message.warning('请先拍摄标定图')
@@ -932,16 +1001,28 @@ function switchToHandeye(): void {
 function onEndEffectorStatusChange(payload: {
   connected: boolean
   calibrated: boolean
-  open_tick?: number
-  close_tick?: number
-  tip_z_mm?: number
+  finalized?: boolean
 }): void {
   eeStatus.connected = payload.connected
   eeStatus.calibrated = payload.calibrated
-  eeSummary.calibrated = payload.calibrated
-  if (payload.open_tick != null) eeSummary.openTick = payload.open_tick
-  if (payload.close_tick != null) eeSummary.closeTick = payload.close_tick
-  if (payload.tip_z_mm != null) eeSummary.tipZ = payload.tip_z_mm
+  eeStatus.finalized = Boolean(payload.finalized && payload.calibrated)
+}
+
+function triggerEeImportFromHeader(): void {
+  eePanelRef.value?.triggerImport(eeHeaderImportInput.value)
+}
+
+async function onEeHeaderImportFileChange(ev: Event): Promise<void> {
+  await eePanelRef.value?.handleImportFileChange(ev)
+}
+
+async function exportEeFromHeader(): Promise<void> {
+  eeBusy.value = 'export'
+  try {
+    await eePanelRef.value?.exportEndEffector()
+  } finally {
+    eeBusy.value = null
+  }
 }
 
 function downloadJsonFile(filename: string, data: unknown): void {
@@ -980,25 +1061,22 @@ async function exportHandeye(): Promise<void> {
 }
 
 function triggerHandeyeImport(): void {
-  handeyeImportInput.value?.click()
+  modal.confirm({
+    title: '导入手眼标定配置',
+    content: hasExistingHandeyeData.value
+      ? '请选择从本系统导出的手眼标定 .json 文件；检测到当前已有标定数据，选定文件后将进行覆盖二次确认。'
+      : '请选择从本系统导出的手眼标定 .json 文件进行恢复。',
+    okText: '选择 JSON 文件',
+    cancelText: '取消',
+    onOk: () => {
+      handeyeImportInput.value?.click()
+    },
+  })
 }
 
-async function onHandeyeImportFileChange(ev: Event): Promise<void> {
-  const input = ev.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (!file) return
-
+async function applyHandeyeImport(parsed: unknown): Promise<void> {
   busy.value = 'import'
   try {
-    const text = await file.text()
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(text)
-    } catch {
-      message.error('所选文件不是合法的 JSON 格式')
-      return
-    }
     const res = await api<{ calibration: CalibrationStateResponse['calibration'] }>(
       '/api/calibration/import',
       'POST',
@@ -1022,6 +1100,36 @@ async function onHandeyeImportFileChange(ev: Event): Promise<void> {
   } finally {
     busy.value = null
   }
+}
+
+async function onHandeyeImportFileChange(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+
+  let parsed: unknown
+  try {
+    const text = await file.text()
+    parsed = JSON.parse(text)
+  } catch {
+    message.error('所选文件不是合法的 JSON 格式')
+    return
+  }
+
+  if (hasExistingHandeyeData.value) {
+    modal.confirm({
+      title: '确认覆盖已有手眼标定数据？',
+      content: `当前已存在手眼标定记录（桌面 Z = ${calib.surface_z_mm ?? '--'} mm），确认使用「${file.name}」覆盖现有结果吗？`,
+      okText: '确认覆盖',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: () => applyHandeyeImport(parsed),
+    })
+    return
+  }
+
+  await applyHandeyeImport(parsed)
 }
 
 function resetEndEffector(): void {
@@ -1232,6 +1340,21 @@ async function refineOffset(u: number, v: number): Promise<void> {
   }
 }
 
+async function finalizeHandeye(): Promise<void> {
+  busy.value = 'finalize'
+  try {
+    const res = await api<{ calibration: CalibrationStateResponse['calibration'] }>('/api/calibration/finalize', 'POST')
+    Object.assign(calib, res.calibration)
+    verifyPin.value = null
+    showLive.value = !hasSnapshot.value
+    message.success('手眼标定已完成并锁定生效')
+  } catch (err) {
+    message.error(errorMessage(err))
+  } finally {
+    busy.value = null
+  }
+}
+
 async function resetAll(): Promise<void> {
   busy.value = 'reset'
   try {
@@ -1257,9 +1380,7 @@ onMounted(async () => {
         onEndEffectorStatusChange({
           connected: Boolean(res.robot?.connected),
           calibrated: Boolean(res.calibration.calibrated),
-          open_tick: res.calibration.open_tick,
-          close_tick: res.calibration.close_tick,
-          tip_z_mm: res.calibration.tip_z_mm,
+          finalized: Boolean(res.calibration.finalized),
         })
       }
     })
@@ -1295,219 +1416,223 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.calib-shell {
-  max-width: 1400px;
-}
-
-.calib-shell-layout {
+/* 全屏无卡片分栏工作区：左侧轻灰导航栏 + 右侧纯白画布 */
+.calib-workspace {
   display: grid;
-  grid-template-columns: 204px minmax(0, 1fr);
-  gap: 16px;
-  align-items: start;
+  grid-template-columns: 236px minmax(0, 1fr);
+  min-height: calc(100vh - 58px);
+  background: #ffffff;
 }
 
 .calib-sidebar {
   position: sticky;
-  top: 72px;
-  padding: 10px;
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  background: var(--surface);
-  box-shadow: var(--shadow-surface);
+  top: 58px;
+  align-self: start;
+  height: calc(100vh - 58px);
+  padding: 20px 12px;
+  background: #f8f9fb;
+  border-right: 1px solid rgba(15, 23, 42, 0.065);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 3px;
 }
 
-.sidebar-group-label {
-  padding: 2px 6px 4px;
-  font-size: 11px;
+.rail-label {
+  padding: 0 10px 8px;
+  font-size: 11.5px;
   font-weight: 600;
-  color: var(--text-tertiary);
-  letter-spacing: 0.04em;
+  color: #94a3b8;
+  letter-spacing: 0.03em;
 }
 
 .sidebar-nav-item {
-  position: relative;
   width: 100%;
   text-align: left;
-  border: 1px solid transparent;
+  border: none;
   background: transparent;
-  padding: 10px 12px;
-  border-radius: 12px;
+  padding: 9px 10px;
+  border-radius: 9px;
   cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
-}
-
-.sidebar-nav-item:hover {
-  background: rgba(22, 119, 255, 0.05);
-}
-
-.sidebar-nav-item:active {
-  transform: scale(0.98);
-}
-
-.sidebar-nav-item.active {
-  background: linear-gradient(135deg, #eef5ff 0%, #e8f1ff 100%);
-  border-color: rgba(22, 119, 255, 0.22);
-}
-
-.nav-item-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
+  transition: background-color 0.14s ease, box-shadow 0.14s ease;
 }
+
+.sidebar-nav-item:hover {
+  background: rgba(15, 23, 42, 0.045);
+}
+
+.sidebar-nav-item.active {
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+.nav-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.nav-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #cbd5e1;
+}
+
+.nav-dot.ok { background: #10b981; }
+.nav-dot.warn { background: #f59e0b; }
 
 .nav-item-title {
   font-size: 13.5px;
-  font-weight: 600;
-  color: var(--text);
+  font-weight: 500;
+  color: #334155;
 }
 
 .sidebar-nav-item.active .nav-item-title {
-  color: var(--primary);
-}
-
-.status-tag {
-  font-size: 10.5px;
   font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 999px;
+  color: #0f172a;
 }
 
-.status-tag.ok {
-  background: #dcfce7;
-  color: #15803d;
-}
-
-.status-tag.idle {
-  background: var(--surface-muted);
-  color: var(--text-tertiary);
-}
-
-.nav-item-sub {
+.status-text {
   font-size: 11px;
-  color: var(--text-tertiary);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.35;
+  color: #94a3b8;
+}
+
+.status-text.ok { color: #059669; }
+.status-text.warn { color: #d97706; }
+
+.sidebar-footer {
+  margin-top: auto;
+  padding-top: 14px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sidebar-io-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.sidebar-action-btn {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 8px;
+  background: #ffffff;
+  color: #334155;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.sidebar-action-btn:hover:not(:disabled) {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #0f172a;
+}
+
+.sidebar-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sidebar-action-btn.danger {
+  background: transparent;
+  border-color: transparent;
+  color: #dc2626;
+}
+
+.sidebar-action-btn.danger:hover:not(:disabled) {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.18);
+  color: #b91c1c;
 }
 
 .calib-shell-content {
   min-width: 0;
+  padding: 28px 40px 44px;
+  background: #ffffff;
+}
+
+/* 彻底剥离 ant-card 边框与阴影，改为纯白平面排版 */
+.calib-shell-content :deep(.ant-card) {
+  background: transparent !important;
+  border: none !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+.calib-shell-content :deep(.ant-card-head) {
+  padding: 0 0 12px !important;
+  min-height: auto !important;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06) !important;
+}
+
+.calib-shell-content :deep(.ant-card-head-title) {
+  padding: 0 !important;
+}
+
+.calib-shell-content :deep(.ant-card-extra) {
+  padding: 0 !important;
+}
+
+.calib-shell-content :deep(.ant-card-body) {
+  padding: 16px 0 0 !important;
+}
+
+.done-badge {
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #ecfdf5;
+  color: #059669;
+}
+
+.result-grid.two {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .calib-page {
+  max-width: 1120px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 20px;
 }
 
-.summary-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 12px 16px;
-  border-radius: 16px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow-surface);
-}
-
-.summary-left {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
-.summary-title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.summary-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.summary-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 9px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 600;
-}
-
-.summary-badge.ok {
-  background: #dcfce7;
-  color: #15803d;
-}
-
-.summary-badge.idle {
-  background: var(--surface-muted);
-  color: var(--text-secondary);
-}
-
-.badge-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-}
-
-.summary-time {
-  font-size: 11.5px;
-  color: var(--text-tertiary);
-  font-variant-numeric: tabular-nums;
-}
-
-.summary-chips {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.metric-chip {
-  font-size: 12px;
-  color: var(--text-secondary);
-  background: var(--surface-muted);
-  border: 1px solid var(--border);
-  padding: 2px 9px;
-  border-radius: 8px;
-  font-variant-numeric: tabular-nums;
-}
-
-.metric-chip strong {
-  color: var(--text);
-  font-weight: 600;
-  margin-left: 3px;
-}
-
-.summary-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
+.locked-note {
+  margin-top: 16px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  background: #f8f9fb;
+  font-size: 12.5px;
+  color: #475569;
+  line-height: 1.55;
 }
 
 .hidden-file-input {
   display: none;
 }
 
+.step-card {
+  padding-bottom: 18px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06) !important;
+}
+
 .step-card :deep(.ant-card-body) {
-  padding: 12px 16px;
+  padding: 0 !important;
 }
 
 .clickable-steps :deep(.ant-steps-item) {
@@ -1516,15 +1641,15 @@ onBeforeUnmount(() => {
 
 .calib-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 400px;
-  gap: 16px;
+  grid-template-columns: minmax(0, 1fr) 380px;
+  gap: 32px;
   align-items: start;
 }
 
 .control-col {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 
 .head-row {
@@ -1535,14 +1660,15 @@ onBeforeUnmount(() => {
 }
 
 .card-title {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
-  color: var(--text);
+  color: #0f172a;
+  letter-spacing: -0.01em;
 }
 
 .live-tcp {
-  font-size: 11px;
-  color: var(--text-tertiary);
+  font-size: 11.5px;
+  color: #94a3b8;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1551,7 +1677,7 @@ onBeforeUnmount(() => {
   color: #dc2626;
   background: #fef2f2;
   padding: 2px 8px;
-  border-radius: 6px;
+  border-radius: 999px;
 }
 
 .stage-wrap {
@@ -1559,7 +1685,7 @@ onBeforeUnmount(() => {
   width: 100%;
   aspect-ratio: 4 / 3;
   background: #0f172a;
-  border-radius: 8px;
+  border-radius: 12px;
   overflow: hidden;
   display: flex;
   align-items: center;
@@ -1601,10 +1727,10 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  gap: 12px;
+  padding: 13px 14px;
+  border-radius: 10px;
+  background: #f8f9fb;
 }
 
 .action-meta {
@@ -1612,14 +1738,14 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 2px;
   font-size: 13px;
+  color: #0f172a;
 }
 
 .verify-bar {
-  margin-top: 10px;
-  padding: 8px 12px;
-  border-radius: 8px;
-  background: #f5f3ff;
-  border: 1px solid #ddd6fe;
+  margin-top: 12px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: #f8f9fb;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1629,7 +1755,7 @@ onBeforeUnmount(() => {
 }
 
 .verify-coord {
-  color: var(--text);
+  color: #0f172a;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1640,13 +1766,13 @@ onBeforeUnmount(() => {
 }
 
 .verify-actions {
-  margin-top: 14px;
+  margin-top: 16px;
 }
 
 .point-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .point-row {
@@ -1654,20 +1780,20 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 9px 11px;
-  border: 1px solid var(--border);
+  padding: 10px 12px;
+  border: 1px solid transparent;
   border-radius: 10px;
-  background: var(--surface);
+  background: #f8f9fb;
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
 .point-row.picking {
-  border-color: #ef4444;
+  border-color: rgba(239, 68, 68, 0.35);
   background: #fef2f2;
 }
 
 .point-row.recorded {
-  background: #f8fafc;
+  background: #f8f9fb;
 }
 
 .pt-id {
@@ -1678,14 +1804,14 @@ onBeforeUnmount(() => {
 }
 
 .pt-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
 }
 
 .pt-hint {
   font-size: 11px;
-  color: var(--text-tertiary);
+  color: #94a3b8;
 }
 
 .pt-vals {
@@ -1694,119 +1820,60 @@ onBeforeUnmount(() => {
   gap: 2px;
   flex: 1;
   font-size: 12px;
-  color: var(--text-tertiary);
+  color: #94a3b8;
   font-variant-numeric: tabular-nums;
 }
 
 .pt-val.ok {
-  color: var(--text);
+  color: #0f172a;
   font-weight: 500;
 }
 
 .result-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
+  gap: 10px;
 }
 
 .res-box {
-  padding: 10px 8px;
-  border-radius: 8px;
-  background: var(--surface-muted);
-  border: 1px solid var(--border);
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #f8f9fb;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
 .res-k {
-  font-size: 11px;
-  color: var(--text-tertiary);
+  font-size: 11.5px;
+  color: #64748b;
 }
 
 .res-v {
-  font-size: 13px;
-  font-weight: 700;
+  font-size: 15px;
+  font-weight: 600;
+  color: #0f172a;
   font-variant-numeric: tabular-nums;
 }
 
 .res-v.good {
-  color: #16a34a;
+  color: #059669;
 }
 
 .offset-summary {
   margin-top: 10px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: #eff6ff;
-  border: 1px solid rgba(22, 119, 255, 0.16);
-  font-size: 12px;
-  color: #1d4ed8;
-  font-variant-numeric: tabular-nums;
-}
-
-.import-hint {
-  margin-top: 10px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: #f8fafc;
-  border: 1px dashed rgba(15, 23, 42, 0.14);
-  font-size: 12px;
-  color: var(--text-secondary);
-  line-height: 1.45;
-}
-
-.points-digest {
-  margin-top: 12px;
-  padding: 10px;
+  padding: 8px 12px;
   border-radius: 10px;
-  background: var(--surface-muted);
-  border: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.digest-title {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  margin-bottom: 2px;
-}
-
-.digest-row {
-  display: grid;
-  grid-template-columns: 44px 72px minmax(0, 1fr);
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
+  background: #f0f9ff;
+  font-size: 12px;
+  color: #0369a1;
   font-variant-numeric: tabular-nums;
-}
-
-.digest-id {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.digest-uv {
-  color: var(--text-secondary);
-}
-
-.digest-xy {
-  color: var(--text-tertiary);
-  text-align: right;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .wizard-footer {
-  margin-top: 16px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1819,14 +1886,42 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 1080px) {
-  .calib-shell-layout {
+  .calib-workspace {
     grid-template-columns: 1fr;
   }
   .calib-sidebar {
     position: static;
+    height: auto;
+    border-right: none;
+    border-bottom: 1px solid rgba(15, 23, 42, 0.065);
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    padding: 12px 16px;
+  }
+  .sidebar-footer {
+    margin-top: 0;
+    margin-left: auto;
+    padding-top: 0;
+    border-top: none;
+    flex-direction: row;
+    align-items: center;
+  }
+  .sidebar-io-row {
+    display: flex;
+  }
+  .sidebar-action-btn {
+    width: auto;
+  }
+  .rail-label {
+    display: none;
+  }
+  .calib-shell-content {
+    padding: 20px 16px 32px;
   }
   .calib-layout {
     grid-template-columns: 1fr;
+    gap: 24px;
   }
 }
 </style>

@@ -1,7 +1,7 @@
 <template>
   <header class="app-header">
     <RouterLink to="/" class="brand">
-      <RobotLogo :size="30" />
+      <RobotLogo :size="32" />
       <span class="brand-text">
         <strong>SO-101</strong>
         <span class="brand-subtitle">具身视觉控制台</span>
@@ -14,19 +14,20 @@
         :key="tab.to"
         :to="tab.to"
         class="app-tab"
-        :class="{ active: route.path === tab.to, pulsing: pressedTab === tab.to }"
-        @click="onTabPress(tab.to)"
+        :class="{ active: isTabActive(tab.to) }"
       >
-        <svg class="tab-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <path
-            :d="tab.icon"
-            stroke="currentColor"
-            stroke-width="1.45"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </svg>
-        <span class="tab-label">{{ tab.label }}</span>
+        <span class="tab-inner">
+          <svg class="tab-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path
+              :d="tab.icon"
+              stroke="currentColor"
+              stroke-width="1.45"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span class="tab-label">{{ tab.label }}</span>
+        </span>
         <span class="tab-indicator" />
       </RouterLink>
     </nav>
@@ -39,21 +40,17 @@
         </span>
       </a-tooltip>
 
-      <a-tooltip v-if="healthAlertText" :title="healthAlertText">
+      <a-tooltip v-if="healthAlertText && !busOffline" :title="healthAlertText">
         <span class="health-pill" :class="healthLevel">
           {{ healthLevel === 'critical' ? '硬件告警' : '预警' }}
         </span>
       </a-tooltip>
 
-      <div v-if="$slots.default" class="slot-actions">
-        <slot />
-      </div>
-
       <button
         type="button"
         class="hdr-btn teach-btn"
         :class="{ active: teachMode }"
-        :disabled="!armConnected || togglingTeachMode"
+        :disabled="!effectiveConnected || togglingTeachMode"
         @click="onToggleTeachMode"
       >
         {{ teachMode ? '退出示教' : '示教模式' }}
@@ -78,6 +75,8 @@ import { App as AntApp, Tooltip as ATooltip } from 'ant-design-vue'
 import { useRoute } from 'vue-router'
 import { api, errorMessage } from '../api'
 import { useTeachMode } from '../composables/useTeachMode'
+import { isServoCommError } from '../servoError'
+import type { ServoState } from '../types'
 import RobotLogo from './RobotLogo.vue'
 
 interface NavTab {
@@ -89,7 +88,6 @@ interface NavTab {
 const NAV_TABS: NavTab[] = [
   { to: '/', label: '主页', icon: 'M2.5 7.5 8 3l5.5 4.5M4 6.8V13h3.2V9.8h1.6V13H12V6.8' },
   { to: '/agent', label: '智能体', icon: 'M8 2.2v1.6M4.2 6h7.6a1.4 1.4 0 0 1 1.4 1.4v3.4a1.4 1.4 0 0 1-1.4 1.4H4.2a1.4 1.4 0 0 1-1.4-1.4V7.4A1.4 1.4 0 0 1 4.2 6Zm2.2 3h.01M9.6 9h.01' },
-  { to: '/camera', label: '相机', icon: 'M2.6 5.6a1.3 1.3 0 0 1 1.3-1.3h1.5l.9-1.2h3.4l.9 1.2h1.5a1.3 1.3 0 0 1 1.3 1.3v5.8a1.3 1.3 0 0 1-1.3 1.3H3.9a1.3 1.3 0 0 1-1.3-1.3V5.6ZM8 10.4a1.9 1.9 0 1 0 0-3.8 1.9 1.9 0 0 0 0 3.8Z' },
   { to: '/calibration', label: '标定', icon: 'M8 2.2v2.1M8 11.7v2.1M2.2 8h2.1M11.7 8h2.1M8 10.6a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2Z' },
   { to: '/settings', label: '设置', icon: 'M8 10.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4Zm5.2-2.2-1.1-.6a4.4 4.4 0 0 0-.4-1l.4-1.2-1.2-1.2-1.2.4a4.4 4.4 0 0 0-1-.4L8 2.8 7.4 3.9a4.4 4.4 0 0 0-1 .4l-1.2-.4L4 5.1l.4 1.2a4.4 4.4 0 0 0-.4 1L2.8 8l1.1.6c.1.35.24.68.4 1l-.4 1.2L5.1 12l1.2-.4c.32.16.65.3 1 .4L8 13.2l.6-1.1c.35-.1.68-.24 1-.4l1.2.4 1.2-1.2-.4-1.2c.16-.32.3-.65.4-1l1.2-.7Z' },
 ]
@@ -104,6 +102,7 @@ interface StatusHealth {
 
 interface GlobalStatusResp {
   connected: boolean
+  servos?: Record<string, ServoState>
   health?: StatusHealth
 }
 
@@ -125,19 +124,19 @@ const props = withDefaults(defineProps<{
 })
 
 const liveConnected = ref(false)
+const busOffline = ref(false)
 const agentRunning = ref(false)
 const agentDryRun = ref(false)
 const healthLevel = ref<'ok' | 'warn' | 'critical'>('ok')
 const healthAlertText = ref('')
 const healthTelemetry = ref('')
 const stopping = ref(false)
-const pressedTab = ref<string | null>(null)
 let pollTimer: ReturnType<typeof setInterval> | null = null
-let pressTimer: ReturnType<typeof setTimeout> | null = null
 
-const effectiveConnected = computed(() => props.connected || armConnected.value || liveConnected.value)
+const effectiveConnected = computed(() => !busOffline.value && (props.connected || armConnected.value || liveConnected.value))
 
 const statusPillText = computed(() => {
+  if (busOffline.value) return '连接中断'
   if (agentRunning.value) {
     return agentDryRun.value ? '干跑运行中' : '真机运行中'
   }
@@ -145,11 +144,13 @@ const statusPillText = computed(() => {
 })
 
 const statusPillClass = computed(() => {
+  if (busOffline.value) return 'is-offline'
   if (agentRunning.value) return agentDryRun.value ? 'is-dry' : 'is-running'
   return effectiveConnected.value ? 'is-online' : 'is-offline'
 })
 
 const statusTooltip = computed(() => {
+  if (busOffline.value) return '串口通信中断，请检查 USB 线或供电'
   const parts: string[] = []
   if (props.statusText) parts.push(props.statusText)
   if (healthTelemetry.value) parts.push(healthTelemetry.value)
@@ -157,12 +158,8 @@ const statusTooltip = computed(() => {
   return parts.join(' · ') || statusPillText.value
 })
 
-function onTabPress(to: string): void {
-  pressedTab.value = to
-  if (pressTimer !== null) clearTimeout(pressTimer)
-  pressTimer = setTimeout(() => {
-    pressedTab.value = null
-  }, 280)
+function isTabActive(to: string): boolean {
+  return route.path === to
 }
 
 async function pollGlobalSafetyState(): Promise<void> {
@@ -172,6 +169,12 @@ async function pollGlobalSafetyState(): Promise<void> {
       api<AgentRunStatusResp>('/api/agent/run/status').catch(() => ({} as AgentRunStatusResp)),
     ])
     liveConnected.value = Boolean(st.connected)
+    const servoEntries = Object.values(st.servos || {})
+    const allLost =
+      Boolean(st.connected) &&
+      servoEntries.length > 0 &&
+      servoEntries.every((s) => s.position == null && isServoCommError(s.error))
+    busOffline.value = allLost
     agentRunning.value = Boolean(ag.running)
     agentDryRun.value = Boolean(ag.dry_run)
     const h = st.health
@@ -227,10 +230,6 @@ onUnmounted(() => {
     clearInterval(pollTimer)
     pollTimer = null
   }
-  if (pressTimer !== null) {
-    clearTimeout(pressTimer)
-    pressTimer = null
-  }
 })
 </script>
 
@@ -239,20 +238,20 @@ onUnmounted(() => {
   position: sticky;
   top: 0;
   z-index: 30;
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  justify-content: space-between;
   gap: 16px;
   height: 58px;
-  padding: 0 20px;
-  background: rgba(255, 255, 255, 0.88);
-  backdrop-filter: blur(14px) saturate(1.4);
-  -webkit-backdrop-filter: blur(14px) saturate(1.4);
-  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
+  padding: 0 22px;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(16px) saturate(1.5);
+  -webkit-backdrop-filter: blur(16px) saturate(1.5);
+  border-bottom: 1px solid rgba(15, 23, 42, 0.065);
 }
 
 .brand {
+  justify-self: start;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -292,15 +291,13 @@ onUnmounted(() => {
   letter-spacing: 0.03em;
 }
 
-/* 顶部胶囊分段标签栏 */
+/* 顶部极简齐底导航栏（三栏网格锁死居中，切换页面绝不抖动） */
 .app-tabs {
+  justify-self: center;
   display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 4px;
-  border-radius: 12px;
-  background: #f1f4f9;
-  border: 1px solid rgba(15, 23, 42, 0.05);
+  align-items: stretch;
+  gap: 4px;
+  height: 100%;
   min-width: 0;
   overflow-x: auto;
   scrollbar-width: none;
@@ -314,70 +311,53 @@ onUnmounted(() => {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 13px;
-  border-radius: 9px;
-  color: #525d6d;
+  height: 100%;
+  padding: 0 2px;
+  color: #64748b;
   font-family: var(--font-sans);
   font-size: 13.5px;
   font-weight: 500;
-  letter-spacing: 0.025em;
+  letter-spacing: 0.01em;
   text-decoration: none;
   white-space: nowrap;
   flex-shrink: 0;
   user-select: none;
-  overflow: hidden;
-  transition: color 0.18s ease,
-    background-color 0.2s cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 0.2s cubic-bezier(0.22, 1, 0.36, 1),
-    transform 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: color 0.16s ease;
 }
 
-.app-tab::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: radial-gradient(circle at center, rgba(22, 119, 255, 0.22) 0%, transparent 70%);
-  opacity: 0;
-  transform: scale(0.45);
-  pointer-events: none;
-  transition: opacity 0.26s ease, transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.app-tab.pulsing::after {
-  opacity: 1;
-  transform: scale(1.15);
+.tab-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  transition: background-color 0.16s ease, color 0.16s ease;
 }
 
 .app-tab:hover {
-  color: #141923;
-  background: rgba(255, 255, 255, 0.65);
-  transform: translateY(-0.5px);
+  color: #0f172a;
 }
 
-.app-tab:active {
-  transform: scale(0.95);
+.app-tab:hover .tab-inner {
+  background: rgba(15, 23, 42, 0.045);
 }
 
 .app-tab.active {
-  background: #ffffff;
-  color: #1668dc;
+  color: #0f172a;
   font-weight: 600;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.10), 0 1px 1px rgba(15, 23, 42, 0.04);
 }
 
-.app-tab.active:hover {
-  transform: none;
+.app-tab.active:hover .tab-inner {
+  background: transparent;
 }
 
 .tab-icon {
   width: 14px;
   height: 14px;
   flex-shrink: 0;
-  opacity: 0.72;
-  transition: opacity 0.18s ease, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  opacity: 0.65;
+  transition: opacity 0.16s ease;
 }
 
 .app-tab:hover .tab-icon,
@@ -385,30 +365,27 @@ onUnmounted(() => {
   opacity: 1;
 }
 
-.app-tab.active .tab-icon {
-  transform: scale(1.06);
-}
-
 .tab-indicator {
   position: absolute;
-  left: 50%;
-  bottom: 2px;
-  width: 16px;
-  height: 2.5px;
-  border-radius: 99px;
-  background: #1677ff;
-  transform: translateX(-50%) scaleX(0);
+  left: 12px;
+  right: 12px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: #0f172a;
+  transform: scaleX(0);
   opacity: 0;
-  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease;
 }
 
 .app-tab.active .tab-indicator {
-  transform: translateX(-50%) scaleX(1);
+  transform: scaleX(1);
   opacity: 1;
 }
 
 /* 右侧精简操作区 */
 .header-right {
+  justify-self: end;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -602,7 +579,8 @@ onUnmounted(() => {
 
 @media (max-width: 1024px) {
   .brand-subtitle { display: none; }
-  .app-tab { padding: 0 10px; font-size: 13px; }
+  .app-tab { font-size: 13px; }
+  .tab-inner { padding: 0 9px; }
 }
 
 @media (max-width: 768px) {

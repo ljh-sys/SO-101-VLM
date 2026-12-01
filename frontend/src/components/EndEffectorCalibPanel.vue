@@ -1,62 +1,6 @@
 <template>
   <div class="ee-wizard">
-    <section class="summary-bar">
-      <div class="summary-left">
-        <div class="summary-title-row">
-          <span class="summary-title">末端标定结果</span>
-          <span class="summary-badge" :class="calib.calibrated ? 'ok' : 'idle'">
-            <span class="badge-dot" />
-            {{ eeStatusLabel }}
-          </span>
-          <span v-if="calib.updated_at" class="summary-time">
-            更新于 {{ calib.updated_at }}
-          </span>
-        </div>
-        <div class="summary-chips">
-          <span class="metric-chip">
-            夹爪行程 <strong>{{ calib.close_tick }} ~ {{ calib.open_tick }}</strong>
-          </span>
-          <span class="metric-chip">
-            持物区间 <strong>{{ calib.hold_min_tick }} ~ {{ calib.hold_max_tick }}</strong>
-          </span>
-          <span class="metric-chip">
-            TCP <strong>({{ calib.tip_x_mm.toFixed(1) }}, {{ calib.tip_y_mm.toFixed(1) }}, {{ calib.tip_z_mm.toFixed(1) }}) mm</strong>
-          </span>
-          <span v-if="calib.tcp_fit_error_mm != null" class="metric-chip">
-            拟合误差 <strong>{{ calib.tcp_fit_error_mm }} mm</strong>
-          </span>
-        </div>
-      </div>
-      <div class="summary-actions">
-        <input
-          ref="eeImportInput"
-          type="file"
-          accept=".json,application/json"
-          class="hidden-file-input"
-          @change="onEeImportFileChange"
-        >
-        <a-button
-          size="small"
-          :loading="busy === 'import'"
-          @click="triggerEeImport"
-        >
-          <template #icon><UploadOutlined /></template>
-          导入
-        </a-button>
-        <a-button
-          size="small"
-          type="primary"
-          ghost
-          :loading="busy === 'export'"
-          @click="exportEndEffector"
-        >
-          <template #icon><DownloadOutlined /></template>
-          导出
-        </a-button>
-      </div>
-    </section>
-
-    <a-card :bordered="false" size="small" class="step-card">
+    <a-card v-if="!isEeLocked" :bordered="false" size="small" class="step-card">
       <a-steps :current="activeStep" size="small" class="clickable-steps" @change="onStepChange">
         <a-step title="夹爪行程标定" :status="stepStatus(0)" />
         <a-step title="多姿态定点采点" :status="stepStatus(1)" />
@@ -64,8 +8,60 @@
       </a-steps>
     </a-card>
 
+    <!-- 标定结束锁定只读视图（不可回看/点击流程） -->
+    <a-card v-if="isEeLocked" :bordered="false" size="small" class="panel-card">
+      <template #title>
+        <div class="head-row">
+          <span class="card-title">末端标定已完成</span>
+          <span class="done-badge">已生效</span>
+          <span v-if="calib.updated_at" class="live-meta">{{ calib.updated_at }}</span>
+        </div>
+      </template>
+      <template #extra>
+        <span class="hold-pill" :class="{ active: robot.gripper_holding }">
+          {{ robot.connected ? (robot.gripper_holding ? '已夹持' : '未夹持') : '未连接' }}
+        </span>
+      </template>
+
+      <div class="gauge-wrap">
+        <div class="gauge-track">
+          <div
+            class="gauge-hold-band"
+            :style="{ left: `${holdBandLeftPct}%`, width: `${holdBandWidthPct}%` }"
+          />
+          <div
+            v-if="robot.gripper_tick != null"
+            class="gauge-pointer"
+            :style="{ left: `${livePointerPct}%` }"
+          />
+        </div>
+        <div class="gauge-labels">
+          <span>空闭 {{ calib.close_tick }} tick</span>
+          <span class="gauge-hold-text">持物区间 {{ calib.hold_min_tick }} ~ {{ calib.hold_max_tick }} tick</span>
+          <span>张开 {{ calib.open_tick }} tick</span>
+        </div>
+      </div>
+
+      <div class="result-grid two">
+        <div class="res-box">
+          <span class="res-k">指尖长度 |Z|</span>
+          <span class="res-v">{{ Math.abs(calib.tip_z_mm).toFixed(1) }} mm</span>
+        </div>
+        <div class="res-box">
+          <span class="res-k">TCP 拟合误差</span>
+          <span class="res-v good">
+            {{ calib.tcp_fit_error_mm != null ? `${calib.tcp_fit_error_mm} mm` : '已锁定' }}
+          </span>
+        </div>
+      </div>
+
+      <div class="locked-note">
+        标定已结束并锁定生效；如需重新标定，请点击左下角「恢复默认」。
+      </div>
+    </a-card>
+
     <!-- 第 1 步：夹爪行程与持物阈值 -->
-    <a-card v-if="activeStep === 0" :bordered="false" size="small" class="panel-card">
+    <a-card v-else-if="activeStep === 0" :bordered="false" size="small" class="panel-card">
       <template #title>
         <div class="head-row">
           <span class="card-title">夹爪行程与持物阈值</span>
@@ -363,14 +359,10 @@
         </div>
       </template>
 
-      <div class="result-grid">
+      <div class="result-grid three">
         <div class="res-box">
           <span class="res-k">指尖长度 |Z|</span>
           <span class="res-v">{{ Math.abs(calib.tip_z_mm).toFixed(1) }} mm</span>
-        </div>
-        <div class="res-box">
-          <span class="res-k">径向偏心 XY</span>
-          <span class="res-v">{{ radialEccentricityMm }} mm</span>
         </div>
         <div class="res-box">
           <span class="res-k">定点拟合残差</span>
@@ -381,21 +373,6 @@
         <div class="res-box">
           <span class="res-k">夹爪持物区间</span>
           <span class="res-v">{{ calib.hold_min_tick }} ~ {{ calib.hold_max_tick }} tick</span>
-        </div>
-      </div>
-
-      <div class="result-grid three">
-        <div class="res-box">
-          <span class="res-k">指尖偏心 ΔX</span>
-          <span class="res-v">{{ calib.tip_x_mm.toFixed(2) }} mm</span>
-        </div>
-        <div class="res-box">
-          <span class="res-k">指尖偏心 ΔY</span>
-          <span class="res-v">{{ calib.tip_y_mm.toFixed(2) }} mm</span>
-        </div>
-        <div class="res-box">
-          <span class="res-k">指尖长度 Z</span>
-          <span class="res-v">{{ calib.tip_z_mm.toFixed(2) }} mm</span>
         </div>
       </div>
 
@@ -434,7 +411,9 @@
             恢复原厂指尖 ({{ defaults.tip_z_mm }}mm)
           </a-button>
         </a-space>
-        <a-button type="primary" @click="emit('go-handeye')">完成，前往手眼标定</a-button>
+        <a-button type="primary" :loading="busy === 'finalize'" @click="finalizeEndEffector">
+          完成并锁定标定
+        </a-button>
       </div>
     </a-card>
   </div>
@@ -456,11 +435,9 @@ import {
 import {
   ArrowsAltOutlined,
   DeleteOutlined,
-  DownloadOutlined,
   EyeOutlined,
   PushpinOutlined,
   ShrinkOutlined,
-  UploadOutlined,
 } from '@ant-design/icons-vue'
 import RobotViewer from './RobotViewer.vue'
 import { api, errorMessage } from '../api'
@@ -496,17 +473,13 @@ const emit = defineEmits<{
   (e: 'status-change', payload: {
     connected: boolean
     calibrated: boolean
-    open_tick: number
-    close_tick: number
-    tip_z_mm: number
+    finalized?: boolean
   }): void
-  (e: 'go-handeye'): void
 }>()
 
-const { message } = AntApp.useApp()
+const { message, modal } = AntApp.useApp()
 const { setTeachModeLocal } = useTeachMode()
 
-const eeImportInput = ref<HTMLInputElement | null>(null)
 const showManualGripper = ref(false)
 const showManualTcp = ref(false)
 const activeStep = ref(0)
@@ -522,6 +495,7 @@ let animRaf = 0
 
 const calib = reactive<EndEffectorCalibrationData>({
   calibrated: false,
+  finalized: false,
   gripper_calibrated: false,
   tcp_calibrated: false,
   open_tick: 2850,
@@ -564,16 +538,17 @@ const recordedSampleCount = computed(() =>
   TCP_SLOTS.filter((slot) => Boolean(calib.tcp_samples[slot])).length,
 )
 
-const radialEccentricityMm = computed(() =>
-  Math.hypot(calib.tip_x_mm, calib.tip_y_mm).toFixed(1),
-)
+const isEeLocked = computed(() => Boolean(calib.finalized && calib.calibrated))
 
-const eeStatusLabel = computed(() => {
-  if (calib.gripper_calibrated && calib.tcp_calibrated) return '完整标定'
-  if (calib.gripper_calibrated) return '夹爪已标'
-  if (calib.tcp_calibrated) return 'TCP已标'
-  return calib.calibrated ? '已生效' : '出厂默认'
-})
+const hasExistingEeData = computed(() =>
+  Boolean(
+    calib.calibrated
+    || calib.finalized
+    || calib.gripper_calibrated
+    || calib.tcp_calibrated
+    || recordedSampleCount.value > 0,
+  ),
+)
 
 const viewerTicks = computed(() =>
   previewMode.value === 'demo' ? demoAnimTicks.value : robot.ticks,
@@ -592,6 +567,7 @@ function stepStatus(idx: number): 'finish' | 'process' | 'wait' {
 }
 
 function goStep(step: number): void {
+  if (isEeLocked.value) return
   activeStep.value = Math.max(0, Math.min(2, step))
 }
 
@@ -674,9 +650,7 @@ async function fetchState(forceSyncForm = false): Promise<void> {
     emit('status-change', {
       connected: res.robot.connected,
       calibrated: res.calibration.calibrated,
-      open_tick: res.calibration.open_tick,
-      close_tick: res.calibration.close_tick,
-      tip_z_mm: res.calibration.tip_z_mm,
+      finalized: Boolean(res.calibration.finalized),
     })
   } catch {
     // 静默忽略轮询抖动
@@ -864,26 +838,23 @@ async function exportEndEffector(): Promise<void> {
   }
 }
 
-function triggerEeImport(): void {
-  eeImportInput.value?.click()
+function triggerImport(inputEl?: HTMLInputElement | null): void {
+  modal.confirm({
+    title: '导入末端标定配置',
+    content: hasExistingEeData.value
+      ? '请选择从本系统导出的末端标定 .json 文件；检测到当前已有标定数据，选定文件后将进行覆盖二次确认。'
+      : '请选择从本系统导出的末端标定 .json 文件进行恢复。',
+    okText: '选择 JSON 文件',
+    cancelText: '取消',
+    onOk: () => {
+      inputEl?.click()
+    },
+  })
 }
 
-async function onEeImportFileChange(ev: Event): Promise<void> {
-  const input = ev.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (!file) return
-
+async function applyEeImport(parsed: unknown): Promise<void> {
   busy.value = 'import'
   try {
-    const text = await file.text()
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(text)
-    } catch {
-      message.error('所选文件不是合法的 JSON 格式')
-      return
-    }
     const res = await api<{
       calibration: EndEffectorCalibrationData
       robot: EndEffectorStateResponse['robot']
@@ -895,9 +866,7 @@ async function onEeImportFileChange(ev: Event): Promise<void> {
     emit('status-change', {
       connected: res.robot.connected,
       calibrated: res.calibration.calibrated,
-      open_tick: res.calibration.open_tick,
-      close_tick: res.calibration.close_tick,
-      tip_z_mm: res.calibration.tip_z_mm,
+      finalized: Boolean(res.calibration.finalized),
     })
     if (res.calibration.tcp_calibrated) {
       activeStep.value = 2
@@ -907,6 +876,58 @@ async function onEeImportFileChange(ev: Event): Promise<void> {
     message.success(
       `末端标定导入成功（行程 ${res.calibration.close_tick}~${res.calibration.open_tick}，TCP Z=${res.calibration.tip_z_mm}mm）`,
     )
+  } catch (err) {
+    message.error(errorMessage(err))
+  } finally {
+    busy.value = null
+  }
+}
+
+async function handleImportFileChange(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+
+  let parsed: unknown
+  try {
+    const text = await file.text()
+    parsed = JSON.parse(text)
+  } catch {
+    message.error('所选文件不是合法的 JSON 格式')
+    return
+  }
+
+  if (hasExistingEeData.value) {
+    modal.confirm({
+      title: '确认覆盖已有末端标定数据？',
+      content: `当前已存在末端标定记录（行程 ${calib.close_tick}~${calib.open_tick}，TCP Z=${calib.tip_z_mm}mm），确认使用「${file.name}」覆盖现有结果吗？`,
+      okText: '确认覆盖',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: () => applyEeImport(parsed),
+    })
+    return
+  }
+
+  await applyEeImport(parsed)
+}
+
+async function finalizeEndEffector(): Promise<void> {
+  busy.value = 'finalize'
+  try {
+    const res = await api<{
+      calibration: EndEffectorCalibrationData
+      robot: EndEffectorStateResponse['robot']
+    }>('/api/calibration/end-effector/finalize', 'POST')
+    Object.assign(calib, res.calibration)
+    Object.assign(robot, res.robot)
+    emit('status-change', {
+      connected: res.robot.connected,
+      calibrated: res.calibration.calibrated,
+      finalized: Boolean(res.calibration.finalized),
+    })
+    message.success('末端标定已完成并锁定生效')
   } catch (err) {
     message.error(errorMessage(err))
   } finally {
@@ -926,6 +947,11 @@ async function resetAll(): Promise<void> {
     formDirty.value = false
     activeStep.value = 0
     activeDemoSlot.value = 'T1'
+    emit('status-change', {
+      connected: robot.connected,
+      calibrated: res.calibration.calibrated,
+      finalized: Boolean(res.calibration.finalized),
+    })
     message.success('已恢复末端默认参数')
   } catch (err) {
     message.error(errorMessage(err))
@@ -934,7 +960,7 @@ async function resetAll(): Promise<void> {
   }
 }
 
-defineExpose({ resetAll })
+defineExpose({ resetAll, exportEndEffector, triggerImport, handleImportFileChange })
 
 onMounted(async () => {
   void api<{ calibration?: unknown }>('/api/settings/arm_view_calibration')
@@ -973,123 +999,46 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .ee-wizard {
+  max-width: 1040px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 20px;
 }
 
-.summary-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 12px 16px;
-  border-radius: 16px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow-surface);
-}
-
-.summary-left {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
-.summary-title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.summary-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.summary-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 9px;
+.done-badge {
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 8px;
   border-radius: 999px;
-  font-size: 11.5px;
-  font-weight: 600;
+  background: #ecfdf5;
+  color: #059669;
 }
 
-.summary-badge.ok {
-  background: #dcfce7;
-  color: #15803d;
+.result-grid.two {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
-.summary-badge.idle {
-  background: var(--surface-muted);
-  color: var(--text-secondary);
-}
-
-.badge-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-}
-
-.summary-time {
-  font-size: 11.5px;
-  color: var(--text-tertiary);
-  font-variant-numeric: tabular-nums;
-}
-
-.summary-chips {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.metric-chip {
-  font-size: 12px;
-  color: var(--text-secondary);
-  background: var(--surface-muted);
-  border: 1px solid var(--border);
-  padding: 2px 9px;
-  border-radius: 8px;
-  font-variant-numeric: tabular-nums;
-}
-
-.metric-chip strong {
-  color: var(--text);
-  font-weight: 600;
-  margin-left: 3px;
-}
-
-.summary-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.hidden-file-input {
-  display: none;
+.locked-note {
+  margin-top: 16px;
+  padding: 11px 14px;
+  border-radius: 10px;
+  background: #f8f9fb;
+  font-size: 12.5px;
+  color: #475569;
+  line-height: 1.55;
 }
 
 .manual-toggle-row {
-  margin-top: 10px;
+  margin-top: 12px;
   display: flex;
   justify-content: flex-end;
 }
 
 .manual-box {
-  margin-top: 6px;
-  padding: 12px;
-  border-radius: 12px;
-  background: var(--surface-muted);
-  border: 1px solid var(--border);
+  margin-top: 8px;
+  padding: 14px;
+  border-radius: 10px;
+  background: #f8f9fb;
 }
 
 .manual-box .num-grid {
@@ -1097,13 +1046,18 @@ onBeforeUnmount(() => {
 }
 
 .manual-box-actions {
-  margin-top: 10px;
+  margin-top: 12px;
   display: flex;
   justify-content: flex-end;
 }
 
+.step-card {
+  padding-bottom: 18px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06) !important;
+}
+
 .step-card :deep(.ant-card-body) {
-  padding: 12px 16px;
+  padding: 0 !important;
 }
 
 .clickable-steps :deep(.ant-steps-item) {
@@ -1112,8 +1066,8 @@ onBeforeUnmount(() => {
 
 .tcp-step-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1.25fr) minmax(340px, 0.95fr);
-  gap: 16px;
+  grid-template-columns: minmax(0, 1.2fr) minmax(340px, 1fr);
+  gap: 32px;
   align-items: start;
 }
 
@@ -1125,40 +1079,41 @@ onBeforeUnmount(() => {
 }
 
 .card-title {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
-  color: var(--text);
+  color: #0f172a;
+  letter-spacing: -0.01em;
 }
 
 .live-meta {
-  font-size: 11px;
-  color: var(--text-tertiary);
+  font-size: 11.5px;
+  color: #94a3b8;
   font-variant-numeric: tabular-nums;
 }
 
 .hold-pill {
-  font-size: 12px;
-  font-weight: 600;
-  padding: 2px 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 9px;
   border-radius: 999px;
-  background: var(--surface-muted);
-  color: var(--text-secondary);
+  background: #f1f5f9;
+  color: #64748b;
 }
 
 .hold-pill.active {
-  background: #dcfce7;
-  color: #15803d;
+  background: #ecfdf5;
+  color: #059669;
 }
 
 .gauge-wrap {
-  margin-bottom: 16px;
+  margin-bottom: 20px;
 }
 
 .gauge-track {
   position: relative;
-  height: 14px;
+  height: 12px;
   border-radius: 999px;
-  background: #e2e8f0;
+  background: #eef2f6;
   overflow: visible;
 }
 
@@ -1167,18 +1122,17 @@ onBeforeUnmount(() => {
   top: 0;
   bottom: 0;
   border-radius: 999px;
-  background: rgba(22, 163, 74, 0.28);
-  border: 1px solid rgba(22, 163, 74, 0.55);
+  background: rgba(16, 185, 129, 0.28);
 }
 
 .gauge-pointer {
   position: absolute;
   top: -3px;
   width: 6px;
-  height: 20px;
+  height: 18px;
   margin-left: -3px;
   border-radius: 3px;
-  background: #1677ff;
+  background: #0f172a;
   box-shadow: 0 0 0 2px #ffffff;
   transition: left 0.12s linear;
 }
@@ -1186,14 +1140,14 @@ onBeforeUnmount(() => {
 .gauge-labels {
   display: flex;
   justify-content: space-between;
-  margin-top: 6px;
+  margin-top: 7px;
   font-size: 12px;
-  color: var(--text-tertiary);
+  color: #94a3b8;
   font-variant-numeric: tabular-nums;
 }
 
 .gauge-hold-text {
-  color: #15803d;
+  color: #059669;
   font-weight: 500;
 }
 
@@ -1207,7 +1161,7 @@ onBeforeUnmount(() => {
 .btn-divider {
   width: 1px;
   height: 18px;
-  background: var(--border);
+  background: rgba(15, 23, 42, 0.08);
   margin: 0 4px;
 }
 
@@ -1230,7 +1184,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 4px;
   font-size: 12px;
-  color: var(--text-secondary);
+  color: #64748b;
 }
 
 .num-input {
@@ -1238,7 +1192,7 @@ onBeforeUnmount(() => {
 }
 
 .demo-stage-bar {
-  margin-bottom: 10px;
+  margin-bottom: 12px;
 }
 
 .demo-stage-bar :deep(.ant-radio-group) {
@@ -1257,21 +1211,20 @@ onBeforeUnmount(() => {
   position: relative;
   width: 100%;
   height: 360px;
-  border-radius: 10px;
+  border-radius: 12px;
   overflow: hidden;
-  border: 1px solid var(--border);
-  background: #eef1f6;
+  background: #f1f4f9;
 }
 
 .flow-section {
-  margin-top: 18px;
+  margin-top: 20px;
 }
 
 .flow-sec-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
   flex-wrap: wrap;
 }
 
@@ -1282,13 +1235,13 @@ onBeforeUnmount(() => {
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
-  color: #1d4ed8;
-  background: #eff6ff;
+  color: #0f172a;
+  background: #eef2f6;
 }
 
 .flow-badge.neutral {
-  color: #475569;
-  background: #e2e8f0;
+  color: #64748b;
+  background: #f1f5f9;
 }
 
 .flow-sec-title {
@@ -1309,10 +1262,9 @@ onBeforeUnmount(() => {
 }
 
 .capture-card {
-  padding: 12px 14px;
-  border-radius: 12px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  background: #f8fafc;
+  padding: 14px 15px;
+  border-radius: 10px;
+  background: #f8f9fb;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1332,9 +1284,9 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   font-size: 11px;
-  font-weight: 700;
-  color: #1d4ed8;
-  background: #dbeafe;
+  font-weight: 600;
+  color: #0f172a;
+  background: #e2e8f0;
   flex-shrink: 0;
 }
 
@@ -1376,10 +1328,9 @@ onBeforeUnmount(() => {
 
 .verify-strip {
   margin-top: 14px;
-  padding: 11px 14px;
-  border-radius: 12px;
-  background: #f8fafc;
-  border: 1px dashed rgba(15, 23, 42, 0.12);
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #f8f9fb;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1402,11 +1353,11 @@ onBeforeUnmount(() => {
 
 .flow-guide {
   margin-bottom: 12px;
-  padding: 8px 12px;
-  border-radius: 8px;
-  background: #f8fafc;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8f9fb;
   color: #475569;
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.5;
 }
 
@@ -1419,7 +1370,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   padding: 5px 10px;
-  border-radius: 6px;
+  border-radius: 8px;
   background: rgba(15, 23, 42, 0.78);
   backdrop-filter: blur(4px);
   color: #f8fafc;
@@ -1438,7 +1389,7 @@ onBeforeUnmount(() => {
 .sample-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .sample-row {
@@ -1446,9 +1397,9 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 9px 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8f9fb;
 }
 
 .sample-id {
@@ -1460,31 +1411,31 @@ onBeforeUnmount(() => {
 }
 
 .sample-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: #cbd5e1;
 }
 
 .sample-dot.ok {
-  background: #1677ff;
+  background: #10b981;
 }
 
 .sample-hint {
   font-size: 11px;
-  color: var(--text-tertiary);
+  color: #94a3b8;
 }
 
 .sample-vals {
   flex: 1;
-  font-size: 11px;
-  color: var(--text-tertiary);
+  font-size: 11.5px;
+  color: #94a3b8;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
 }
 
 .sample-val.ok {
-  color: var(--text);
+  color: #0f172a;
   font-weight: 500;
 }
 
@@ -1500,34 +1451,34 @@ onBeforeUnmount(() => {
 }
 
 .res-box {
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--surface-muted);
-  border: 1px solid var(--border);
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #f8f9fb;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
 .res-k {
-  font-size: 11px;
-  color: var(--text-tertiary);
+  font-size: 11.5px;
+  color: #64748b;
 }
 
 .res-v {
   font-size: 15px;
-  font-weight: 700;
+  font-weight: 600;
+  color: #0f172a;
   font-variant-numeric: tabular-nums;
 }
 
 .res-v.good {
-  color: #16a34a;
+  color: #059669;
 }
 
 .wizard-footer {
-  margin-top: 18px;
+  margin-top: 20px;
   padding-top: 14px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
   display: flex;
   align-items: center;
   justify-content: space-between;

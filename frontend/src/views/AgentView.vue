@@ -1,279 +1,332 @@
 <template>
-  <AppHeader :connected="connected" :status-text="connected ? '串口已连接' : '未连接'">
-    <a-button size="small" :disabled="!connected || busy" :loading="resetting" @click="safeResetArm">
-      安全归位
-    </a-button>
-  </AppHeader>
+  <AppHeader :connected="connected" :status-text="connected ? '串口已连接' : '未连接'" />
 
-  <main class="page agent-page">
-    <div class="agent-layout">
-      <!-- 左栏（吸顶硬件工作坞）：腕部实时画面 + 末端遥测与点动 -->
-      <aside class="left-col">
-        <section class="surface vision-surface">
-          <CameraPanel :index="1" title="腕部相机" compact />
-        </section>
+  <main class="agent-workspace">
+    <!-- 左侧无卡片边栏：腕部视野 + 最近记录 -->
+    <aside class="sidebar-rail">
+      <div class="rail-vision">
+        <CameraPanel :index="1" title="腕部相机" compact />
+      </div>
 
-        <section class="surface telemetry-surface">
-          <header class="surface-head">
-            <span class="surface-title">末端状态</span>
-            <div class="head-right">
-              <span class="gripper-pill" :class="{ holding }">
-                {{ holding ? '持物' : `开度 ${Math.round(gripperPct)}%` }}
-              </span>
-              <a-button
-                size="small"
-                type="text"
-                shape="circle"
-                class="icon-action"
-                aria-label="手动微调开关"
-                :class="{ active: showManualJog }"
-                @click="showManualJog = !showManualJog"
-              >
-                <template #icon><ControlOutlined /></template>
-              </a-button>
-            </div>
-          </header>
+      <div class="rail-divider" />
 
-          <div class="metric-strip">
-            <div class="metric-cell">
-              <span class="metric-k">X</span>
-              <span class="metric-v">{{ cartesian.x }}<small>mm</small></span>
-            </div>
-            <div class="metric-cell">
-              <span class="metric-k">Y</span>
-              <span class="metric-v">{{ cartesian.y }}<small>mm</small></span>
-            </div>
-            <div class="metric-cell">
-              <span class="metric-k">Z</span>
-              <span class="metric-v">{{ cartesian.z }}<small>mm</small></span>
-            </div>
-            <div class="metric-cell">
-              <span class="metric-k">Pitch</span>
-              <span class="metric-v">{{ posePitch }}<small>°</small></span>
-            </div>
-          </div>
-
-          <ManualJogDrawer
-            v-if="showManualJog"
-            :disabled="!connected"
-            :busy="busy"
-            :active-action="jogAction"
-            :execute-action="manualMove"
-          />
-        </section>
-      </aside>
-
-      <!-- 右栏：指令台 + 执行轨迹 + 历史记录 -->
-      <section class="right-col">
-        <!-- 指令下发台 -->
-        <section class="surface composer-surface">
-          <div class="composer-meta">
-            <div class="meta-pills">
-              <RouterLink to="/calibration" class="meta-pill" :class="handeyeCalibrated ? 'ok' : 'warn'">
-                <span class="pill-dot" />
-                <template v-if="handeyeCalibrated">
-                  已标定 · Z {{ handeyeSurfaceZ }}mm
-                </template>
-                <template v-else>未手眼标定</template>
-              </RouterLink>
-
-              <RouterLink to="/settings?tab=llm" class="meta-pill" :class="llmReady ? 'neutral' : 'warn'">
-                <span class="pill-dot" />
-                {{ llmReady ? (llmModel || '模型就绪') : '未配置模型' }}
-              </RouterLink>
-            </div>
-
-            <label class="sim-switch">
-              <span>试跑</span>
-              <a-switch v-model:checked="dryRun" size="small" :disabled="loopRunning" />
-            </label>
-          </div>
-
-          <div class="composer-input-row">
-            <a-textarea
-              v-model:value="instruction"
-              :auto-size="{ minRows: 2, maxRows: 4 }"
-              :bordered="false"
-              :disabled="loopRunning"
-              placeholder="输入视觉抓取指令，例如：把桌上的小球放到杯子里（Ctrl + Enter 执行）"
-              class="composer-textarea"
-              @keydown.ctrl.enter.prevent="onHotkeyRun"
-              @keydown.meta.enter.prevent="onHotkeyRun"
-            />
-            <div class="composer-cta">
-              <a-button v-if="loopRunning" danger type="primary" shape="circle" size="large" aria-label="急停中断当前任务" @click="emergencyStop">
-                <template #icon><PauseOutlined /></template>
-              </a-button>
-              <a-button
-                v-else
-                type="primary"
-                shape="circle"
-                size="large"
-                class="run-btn"
-                aria-label="开始执行"
-                :disabled="!instruction.trim() || !llmReady || (!connected && !dryRun)"
-                @click="startClosedLoop"
-              >
-                <template #icon><ThunderboltFilled /></template>
-              </a-button>
-            </div>
-          </div>
-        </section>
-
-        <!-- 执行轨迹流 -->
-        <section v-if="displayedStatus.status !== 'idle'" class="surface stream-surface">
-          <header class="stream-head">
-            <div class="stream-title-group">
-              <span class="surface-title">{{ historyView ? '历史回放' : '执行轨迹' }}</span>
-              <span class="status-chip" :class="displayedStatus.status">
-                <span class="chip-dot" />
-                {{ statusLabel(displayedStatus.status) }}
-              </span>
-              <span v-if="displayedStatus.dry_run" class="mode-chip">仿真</span>
-            </div>
-
-            <div class="stream-stats">
-              <span>{{ displayedStatus.step_count }} 步</span>
-              <template v-if="!historyView">
-                <span class="stat-sep">·</span>
-                <span>运动 {{ displayedStatus.motion_s }}s</span>
-                <span class="stat-sep">·</span>
-                <span>总计 {{ displayedStatus.elapsed_s }}s</span>
-              </template>
-              <a-button v-if="historyView" size="small" type="text" shape="circle" aria-label="返回实时视图" @click="historyView = null">
-                <template #icon><CloseOutlined /></template>
-              </a-button>
-            </div>
-          </header>
-
-          <div
-            v-if="displayedStatus.summary || displayedStatus.error"
-            class="summary-banner"
-            :class="displayedStatus.status"
-          >
-            {{ displayedStatus.summary || displayedStatus.error }}
-          </div>
-
-          <div v-if="displayedStatus.steps.length === 0 && displayedStatus.running" class="waiting-step">
-            正在采集腕部实拍画面并等待大模型首轮决策...
-          </div>
-
-          <div v-else class="step-stream">
-            <article
-              v-for="s in displayedStatus.steps"
-              :key="s.step"
-              class="step-item"
-              :class="{ 'is-failed': Boolean(failureBadge(s)) }"
+      <div class="rail-history">
+        <header class="rail-history-head">
+          <span class="rail-label">最近记录</span>
+          <div class="rail-head-actions">
+            <button
+              v-if="displayedTurn && !loopRunning"
+              type="button"
+              class="rail-icon-btn"
+              aria-label="新对话"
+              @click="startNewChat"
             >
-              <div class="step-rail">
-                <span class="step-index" :class="stepDotClass(s)">
-                  {{ String(s.step).padStart(2, '0') }}
-                </span>
-                <span class="rail-line" />
+              <PlusOutlined />
+            </button>
+            <button
+              type="button"
+              class="rail-icon-btn"
+              aria-label="刷新记录"
+              @click="loadSessions"
+            >
+              <ReloadOutlined />
+            </button>
+          </div>
+        </header>
+
+        <div v-if="sessions.length" class="session-list">
+          <button
+            v-for="item in sessions"
+            :key="item.id"
+            type="button"
+            class="session-row"
+            :class="{ active: activeSessionId === item.id }"
+            @click="openHistorySession(item.id)"
+          >
+            <div class="session-main">
+              <span class="session-dot" :class="item.status" />
+              <span class="session-inst">{{ item.instruction }}</span>
+            </div>
+            <div class="session-sub">
+              <span>{{ formatSessionTime(item.started_at) }}</span>
+              <span>{{ item.total_steps }} 步</span>
+            </div>
+          </button>
+        </div>
+
+        <div v-else class="history-empty">
+          暂无历史记录
+        </div>
+      </div>
+    </aside>
+
+    <!-- 右侧纯净无卡片对话画布 -->
+    <section class="chat-canvas">
+      <header class="chat-header">
+        <div class="header-left">
+          <RouterLink
+            to="/settings?tab=llm"
+            class="model-link"
+            :class="{ warn: !llmReady }"
+          >
+            <span v-if="!llmReady" class="warn-dot" />
+            <span>{{ llmReady ? (llmModel || '视觉模型') : '未配置模型' }}</span>
+          </RouterLink>
+
+          <RouterLink
+            v-if="handeyeLoaded && !handeyeCalibrated"
+            to="/calibration"
+            class="calib-warn-link"
+          >
+            未完成手眼标定
+          </RouterLink>
+        </div>
+
+        <div class="header-right">
+          <template v-if="historyView">
+            <span class="replay-tag">历史回放</span>
+            <button v-if="loopRunning" type="button" class="text-action-btn" @click="exitHistoryView">
+              <RollbackOutlined />
+              <span>返回运行中任务</span>
+            </button>
+            <button v-else type="button" class="text-action-btn" @click="startNewChat">
+              <PlusOutlined />
+              <span>新对话</span>
+            </button>
+          </template>
+          <button
+            v-else-if="liveTurn && !loopRunning"
+            type="button"
+            class="text-action-btn"
+            @click="startNewChat"
+          >
+            <PlusOutlined />
+            <span>新对话</span>
+          </button>
+
+          <button
+            type="button"
+            class="text-action-btn"
+            :disabled="!connected || loopRunning || resetting"
+            @click="safeResetArm"
+          >
+            <HomeOutlined />
+            <span>{{ resetting ? '归位中...' : '安全归位' }}</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- 可滚动对话流（每个对话仅执行单次任务） -->
+      <div ref="chatThreadEl" class="chat-scroll">
+        <div class="chat-inner" :class="{ empty: !displayedTurn }">
+          <div v-if="!displayedTurn" class="chat-welcome">
+            <h1 class="welcome-title">想让机械臂做什么？</h1>
+            <div class="quick-prompts">
+              <button
+                v-for="prompt in QUICK_PROMPTS"
+                :key="prompt"
+                type="button"
+                class="prompt-chip"
+                @click="fillPrompt(prompt)"
+              >
+                {{ prompt }}
+              </button>
+            </div>
+          </div>
+
+          <div v-else class="turn-list">
+            <section class="chat-turn">
+              <!-- 用户消息 -->
+              <div class="msg-user">
+                <div class="user-bubble">{{ displayedTurn.instruction }}</div>
               </div>
 
-              <div class="step-content">
-                <div class="step-top">
-                  <div class="step-ident">
-                    <span class="step-action">{{ toolTitle(s.tool) }}</span>
-                    <span class="step-tool-code">{{ s.tool }}</span>
-                    <span v-if="s.holding" class="badge ok">已夹住</span>
-                    <span v-if="s.result && s.result.placed" class="badge placed">已放置</span>
-                    <a-tooltip v-if="failureBadge(s)" :title="failureBadge(s)!.tip">
-                      <span class="badge err">{{ failureBadge(s)!.label }}</span>
-                    </a-tooltip>
-                    <span v-if="mismatchVal(s.result) > 5" class="badge warn">
-                      偏差 {{ mismatchVal(s.result) }}mm
+              <!-- 智能体回复与执行流程（无卡片外框，直接铺在纯白画布） -->
+              <div class="msg-assistant">
+                <div class="assistant-mark" :class="{ running: displayedTurn.running }">
+                  <RobotOutlined />
+                </div>
+
+                <div class="assistant-content">
+                  <div class="assistant-meta">
+                    <span class="assistant-name">SO-101</span>
+                    <span class="status-pill" :class="displayedTurn.status">
+                      <span class="status-dot" />
+                      {{ statusLabel(displayedTurn.status) }}
+                    </span>
+                    <span class="meta-stats">
+                      {{ displayedTurn.step_count }} 步<template v-if="!historyView && displayedTurn.elapsed_s > 0"> · {{ displayedTurn.elapsed_s }}s</template>
                     </span>
                   </div>
 
-                  <div class="step-timing">
-                    <span>{{ formatLatency(s.latency_ms) }}</span>
-                    <template v-if="s.move_s !== undefined">
-                      <span class="stat-sep">/</span>
-                      <span>{{ s.move_s }}s</span>
-                    </template>
-                    <button
-                      v-if="formatArgs(s.args)"
-                      type="button"
-                      class="args-btn"
-                      aria-label="展开或收起调用参数"
-                      :class="{ open: expandedArgs[s.step] }"
-                      @click="toggleArgs(s.step)"
+                  <div v-if="displayedTurn.steps.length === 0 && displayedTurn.running" class="thinking-row">
+                    <span class="thinking-dots"><i /><i /><i /></span>
+                    <span>正在观察桌面画面并规划动作...</span>
+                  </div>
+
+                  <div v-if="displayedTurn.steps.length > 0" class="step-stream">
+                    <article
+                      v-for="s in displayedTurn.steps"
+                      :key="`${displayedTurn.key}-${s.step}`"
+                      class="step-item"
+                      :class="{ 'is-failed': Boolean(failureBadge(s)) }"
                     >
-                      <CodeOutlined />
-                    </button>
+                      <div class="step-rail">
+                        <span class="step-index" :class="stepDotClass(s)">
+                          {{ String(s.step).padStart(2, '0') }}
+                        </span>
+                        <span class="rail-line" />
+                      </div>
+
+                      <div class="step-body">
+                        <div class="step-top">
+                          <div class="step-ident">
+                            <span class="step-action">{{ toolTitle(s.tool) }}</span>
+                            <span v-if="s.holding" class="badge ok">已夹住</span>
+                            <span v-if="s.result && s.result.placed" class="badge placed">已放置</span>
+                            <span v-if="failureBadge(s)" class="badge err">{{ failureBadge(s)!.label }}</span>
+                            <span v-if="mismatchVal(s.result) > 5" class="badge warn">
+                              偏差 {{ mismatchVal(s.result) }}mm
+                            </span>
+                          </div>
+
+                          <div class="step-timing">
+                            <span>{{ formatLatency(s.latency_ms) }}</span>
+                            <template v-if="s.move_s !== undefined">
+                              <span class="sep">/</span>
+                              <span>{{ s.move_s }}s</span>
+                            </template>
+                            <button
+                              v-if="formatArgs(s.args) || s.tool"
+                              type="button"
+                              class="args-btn"
+                              aria-label="展开或收起调用参数"
+                              :class="{ open: isArgsOpen(displayedTurn.key, s.step) }"
+                              @click="toggleArgs(displayedTurn.key, s.step)"
+                            >
+                              <CodeOutlined />
+                            </button>
+                          </div>
+                        </div>
+
+                        <p v-if="stepReason(s)" class="step-reason" :class="{ expanded: isThoughtExpanded(displayedTurn.key, s.step) }">
+                          {{ stepReason(s) }}
+                        </p>
+                        <button
+                          v-if="thoughtNeedsToggle(stepReason(s))"
+                          type="button"
+                          class="text-toggle"
+                          @click="toggleThought(displayedTurn.key, s.step)"
+                        >
+                          {{ isThoughtExpanded(displayedTurn.key, s.step) ? '收起' : '展开全文' }}
+                        </button>
+
+                        <code v-if="isArgsOpen(displayedTurn.key, s.step)" class="args-drawer">
+                          {{ s.tool }}({{ formatArgs(s.args) }})
+                        </code>
+
+                        <div v-if="stepFailureDetail(s)" class="step-error-box">
+                          {{ stepFailureDetail(s) }}
+                        </div>
+
+                        <div class="step-foot">
+                          <span>({{ s.xyz.x }}, {{ s.xyz.y }}, {{ s.xyz.z }}) mm</span>
+                          <template v-if="stepGripperPct(s) !== null">
+                            <span class="sep">·</span>
+                            <span>开度 {{ stepGripperPct(s) }}%</span>
+                          </template>
+                        </div>
+                      </div>
+
+                      <div v-if="s.image_url" class="step-media">
+                        <img
+                          :src="s.image_url"
+                          class="step-thumb"
+                          alt="腕部画面"
+                          @click="previewImageUrl = s.image_url"
+                        >
+                      </div>
+                    </article>
+                  </div>
+
+                  <div
+                    v-if="displayedTurn.summary || displayedTurn.error"
+                    class="turn-summary"
+                    :class="displayedTurn.status"
+                  >
+                    {{ displayedTurn.summary || displayedTurn.error }}
                   </div>
                 </div>
-
-                <p class="step-reason" :class="{ expanded: expandedThoughts[s.step] }">
-                  {{ stepReason(s) }}
-                </p>
-                <button
-                  v-if="thoughtNeedsToggle(stepReason(s))"
-                  type="button"
-                  class="text-toggle"
-                  @click="toggleThought(s.step)"
-                >
-                  {{ expandedThoughts[s.step] ? '收起' : '全文' }}
-                </button>
-
-                <code v-if="expandedArgs[s.step] && formatArgs(s.args)" class="args-drawer">
-                  {{ formatArgs(s.args) }}
-                </code>
-
-                <div v-if="stepFailureDetail(s)" class="step-error-box">
-                  {{ stepFailureDetail(s) }}
-                </div>
-
-                <div class="step-foot">
-                  <span>({{ s.xyz.x }}, {{ s.xyz.y }}, {{ s.xyz.z }}) mm</span>
-                  <template v-if="stepGripperPct(s) !== null">
-                    <span class="stat-sep">·</span>
-                    <span>开度 {{ stepGripperPct(s) }}%</span>
-                  </template>
-                </div>
               </div>
-
-              <div v-if="s.image_url" class="step-media">
-                <img
-                  :src="s.image_url"
-                  class="step-thumb"
-                  alt="腕部画面"
-                  title="点击放大查看"
-                  @click="previewImageUrl = s.image_url"
-                >
-              </div>
-            </article>
+            </section>
           </div>
-        </section>
+        </div>
+      </div>
 
-        <!-- 最近运行记录 -->
-        <section v-if="sessions.length" class="surface history-surface">
-          <header class="surface-head">
-            <span class="surface-title">最近记录</span>
-            <a-button size="small" type="text" shape="circle" class="icon-action" aria-label="刷新记录" @click="loadSessions">
-              <template #icon><ReloadOutlined /></template>
-            </a-button>
-          </header>
+      <!-- 底部输入区：仅在新对话空态可输入；已发送/回放后不可连续对话 -->
+      <footer class="chat-composer-wrap">
+        <div class="chat-composer-inner">
+          <template v-if="!displayedTurn">
+            <div class="composer-pill">
+              <a-textarea
+                ref="composerInputRef"
+                v-model:value="instruction"
+                :auto-size="{ minRows: 1, maxRows: 5 }"
+                :bordered="false"
+                placeholder="给机械臂下达指令，例如：把桌上的小球放到杯子里"
+                class="composer-textarea"
+                @keydown="onComposerKeydown"
+              />
 
-          <div class="session-list">
-            <div
-              v-for="item in sessions"
-              :key="item.id"
-              class="session-row"
-              :class="{ active: historyView?.session_id === item.id }"
-              @click="openHistorySession(item.id)"
-            >
-              <span class="session-dot" :class="item.status" />
-              <span class="session-inst" :title="item.instruction">{{ item.instruction }}</span>
-              <span class="session-meta">{{ item.total_steps }} 步</span>
-              <span class="session-time">{{ item.started_at }}</span>
+              <button
+                type="button"
+                class="composer-btn send"
+                aria-label="发送指令"
+                :disabled="!canSend"
+                @click="startClosedLoop"
+              >
+                <ArrowUpOutlined />
+              </button>
             </div>
+
+            <div class="composer-caption" :class="{ warn: Boolean(composerWarn) }">
+              {{ composerWarn || 'Enter 发送 · Shift + Enter 换行 · 每次对话仅执行单个任务' }}
+            </div>
+          </template>
+
+          <div v-else class="single-task-bar">
+            <template v-if="!historyView && loopRunning">
+              <span class="single-task-hint">
+                <span class="live-pulse-dot" />
+                任务正在执行中，结束后可开启新对话
+              </span>
+              <button type="button" class="bar-action-btn danger" @click="emergencyStop">
+                <PauseOutlined />
+                <span>急停中断</span>
+              </button>
+            </template>
+
+            <template v-else-if="historyView && loopRunning">
+              <span class="single-task-hint">当前为历史任务回放</span>
+              <button type="button" class="bar-action-btn" @click="exitHistoryView">
+                <RollbackOutlined />
+                <span>返回运行中任务</span>
+              </button>
+            </template>
+
+            <template v-else>
+              <span class="single-task-hint">
+                {{ historyView ? '当前为历史任务回放，不支持继续对话' : '本次任务已结束，请开启新对话下达下一条指令' }}
+              </span>
+              <button type="button" class="bar-action-btn primary" @click="startNewChat">
+                <PlusOutlined />
+                <span>开启新对话</span>
+              </button>
+            </template>
           </div>
-        </section>
-      </section>
-    </div>
+        </div>
+      </footer>
+    </section>
 
     <a-modal
       v-model:open="previewOpen"
@@ -288,26 +341,24 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   App as AntApp,
-  Button as AButton,
   Modal as AModal,
-  Switch as ASwitch,
   Textarea as ATextarea,
-  Tooltip as ATooltip,
 } from 'ant-design-vue'
 import {
-  CloseOutlined,
+  ArrowUpOutlined,
   CodeOutlined,
-  ControlOutlined,
+  HomeOutlined,
   PauseOutlined,
+  PlusOutlined,
   ReloadOutlined,
-  ThunderboltFilled,
+  RobotOutlined,
+  RollbackOutlined,
 } from '@ant-design/icons-vue'
 import AppHeader from '../components/AppHeader.vue'
 import CameraPanel from '../components/CameraPanel.vue'
-import ManualJogDrawer from '../components/ManualJogDrawer.vue'
 import { api, errorMessage } from '../api'
 import type {
   AgentLoopStep,
@@ -315,33 +366,43 @@ import type {
   AgentSessionDetailResponse,
   AgentSessionRecord,
   AgentSessionsResponse,
-  AgentStateResponse,
   LlmConfigResponse,
-  ManualCommandResponse,
   StatusResponse,
 } from '../types'
+
+interface AgentTurn {
+  key: string
+  sessionId: string | null
+  instruction: string
+  running: boolean
+  status: AgentRunStatusResponse['status']
+  step_count: number
+  motion_s: number
+  elapsed_s: number
+  summary: string
+  error: string
+  steps: AgentLoopStep[]
+}
+
+const QUICK_PROMPTS = [
+  '把桌上的小球放到杯子里',
+  '把桌上的小球拿起来',
+  '识别桌面物体并归位',
+]
 
 const { message } = AntApp.useApp()
 
 const connected = ref(false)
 const llmModel = ref('')
 const llmReady = ref(false)
-
-const cartesian = ref({ x: 0, y: 0, z: 0 })
-const posePitch = ref(90)
-const gripperOpen = ref(true)
-const gripperPct = ref(100)
-const holding = ref(false)
-
-const showManualJog = ref(false)
-const jogAction = ref<string | null>(null)
-const resetting = ref(false)
-
-const instruction = ref('')
-const dryRun = ref(false)
+const handeyeLoaded = ref(false)
 const handeyeCalibrated = ref(false)
-const handeyeSurfaceZ = ref<number | null>(null)
 
+const resetting = ref(false)
+const instruction = ref('')
+
+const chatThreadEl = ref<HTMLElement | null>(null)
+const composerInputRef = ref<{ focus?: () => void } | null>(null)
 const previewImageUrl = ref<string | null>(null)
 const previewOpen = computed({
   get: () => Boolean(previewImageUrl.value),
@@ -350,20 +411,34 @@ const previewOpen = computed({
   },
 })
 
-const expandedThoughts = ref<Record<number, boolean>>({})
-const expandedArgs = ref<Record<number, boolean>>({})
+const expandedThoughts = ref<Record<string, boolean>>({})
+const expandedArgs = ref<Record<string, boolean>>({})
 
-function toggleThought(step: number): void {
-  expandedThoughts.value[step] = !expandedThoughts.value[step]
+function stepKey(turnKey: string, step: number): string {
+  return `${turnKey}::${step}`
 }
 
-function toggleArgs(step: number): void {
-  expandedArgs.value[step] = !expandedArgs.value[step]
+function isThoughtExpanded(turnKey: string, step: number): boolean {
+  return Boolean(expandedThoughts.value[stepKey(turnKey, step)])
+}
+
+function toggleThought(turnKey: string, step: number): void {
+  const k = stepKey(turnKey, step)
+  expandedThoughts.value[k] = !expandedThoughts.value[k]
+}
+
+function isArgsOpen(turnKey: string, step: number): boolean {
+  return Boolean(expandedArgs.value[stepKey(turnKey, step)])
+}
+
+function toggleArgs(turnKey: string, step: number): void {
+  const k = stepKey(turnKey, step)
+  expandedArgs.value[k] = !expandedArgs.value[k]
 }
 
 function thoughtNeedsToggle(text: string | undefined): boolean {
   if (!text) return false
-  return text.length > 76 || text.includes('\n')
+  return text.length > 84 || text.includes('\n')
 }
 
 const runStatus = ref<AgentRunStatusResponse>({
@@ -381,12 +456,60 @@ const runStatus = ref<AgentRunStatusResponse>({
   steps: [],
 })
 
+const liveTurn = ref<AgentTurn | null>(null)
+const clearedRunSignature = ref<string | null>(null)
 const historyView = ref<AgentRunStatusResponse | null>(null)
-const displayedStatus = computed(() => historyView.value ?? runStatus.value)
 const sessions = ref<AgentSessionRecord[]>([])
 
 const loopRunning = computed(() => runStatus.value.running)
-const busy = computed(() => loopRunning.value || jogAction.value !== null || resetting.value)
+const canSend = computed(() =>
+  !displayedTurn.value && !loopRunning.value && Boolean(instruction.value.trim()) && llmReady.value && connected.value,
+)
+
+const composerWarn = computed(() => {
+  if (!llmReady.value) return '请先在设置页配置视觉模型'
+  if (!connected.value) return '机械臂未连接，连接串口后即可发送指令'
+  return ''
+})
+
+function turnFromStatus(res: AgentRunStatusResponse, key: string): AgentTurn {
+  return {
+    key,
+    sessionId: res.session_id,
+    instruction: res.instruction,
+    running: res.running,
+    status: res.status,
+    step_count: res.step_count,
+    motion_s: res.motion_s,
+    elapsed_s: res.elapsed_s,
+    summary: res.summary,
+    error: res.error,
+    steps: res.steps || [],
+  }
+}
+
+const displayedTurn = computed<AgentTurn | null>(() => {
+  if (historyView.value) {
+    return turnFromStatus(historyView.value, `history-${historyView.value.session_id || '0'}`)
+  }
+  return liveTurn.value
+})
+
+const activeSessionId = computed(() => {
+  if (historyView.value?.session_id) return historyView.value.session_id
+  return liveTurn.value?.sessionId ?? null
+})
+
+function runSignature(res: AgentRunStatusResponse): string {
+  return `${res.session_id || 'pending'}::${res.instruction}`
+}
+
+async function scrollThreadToBottom(): Promise<void> {
+  await nextTick()
+  const el = chatThreadEl.value
+  if (!el) return
+  el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+}
 
 const TOOL_TITLES: Record<string, string> = {
   hover_pixel: '悬停对准',
@@ -411,9 +534,9 @@ function toolTitle(tool: string): string {
 function statusLabel(status: string): string {
   switch (status) {
     case 'running':
-      return '运行中'
+      return '执行中'
     case 'success':
-      return '成功'
+      return '已完成'
     case 'aborted':
       return '已急停'
     case 'failed':
@@ -423,6 +546,11 @@ function statusLabel(status: string): string {
     default:
       return '空闲'
   }
+}
+
+function formatSessionTime(raw: string): string {
+  if (!raw) return ''
+  return raw.length >= 16 ? raw.slice(5, 16) : raw
 }
 
 function formatLatency(ms: number): string {
@@ -450,21 +578,16 @@ function stepGripperPct(step: AgentLoopStep): number | null {
   return null
 }
 
-interface FailureBadgeInfo {
-  label: string
-  tip: string
-}
-
-const FAILURE_TAG_MAP: Record<string, FailureBadgeInfo> = {
-  empty_grasp: { label: '空夹未抓到', tip: '下探闭爪后未检测到物体持物信号' },
-  slip_after_lift: { label: '抬升滑落', tip: '抓取抬升后二次复核发现物体滑落' },
-  blocked: { label: '运动受阻', tip: '舵机到达超时或遇到物理阻挡' },
-  unreachable: { label: 'IK不可达', tip: '目标坐标超出机械臂运动学可达范围' },
-  timeout: { label: '动作超时', tip: '舵机或夹爪执行超时' },
-  guardrail: { label: '护栏拦截', tip: '后端物理安全或防遮挡护栏拦截了该调用' },
-  ungraspable: { label: '超夹持极限', tip: '目标尺寸超过夹爪最大张开宽度 (105mm)' },
-  verify_rejected: { label: '验收未通过', tip: '完成条件校验未满足（如未持物或未放置）' },
-  error: { label: '执行异常', tip: '工具执行返回错误或未输出有效工具调用' },
+const FAILURE_TAG_MAP: Record<string, { label: string }> = {
+  empty_grasp: { label: '空夹未抓到' },
+  slip_after_lift: { label: '抬升滑落' },
+  blocked: { label: '运动受阻' },
+  unreachable: { label: 'IK不可达' },
+  timeout: { label: '动作超时' },
+  guardrail: { label: '护栏拦截' },
+  ungraspable: { label: '超夹持极限' },
+  verify_rejected: { label: '验收未通过' },
+  error: { label: '执行异常' },
 }
 
 function failureTagOf(step: AgentLoopStep): string {
@@ -489,9 +612,9 @@ function failureTagOf(step: AgentLoopStep): string {
   return ''
 }
 
-function failureBadge(step: AgentLoopStep): FailureBadgeInfo | null {
+function failureBadge(step: AgentLoopStep): { label: string } | null {
   const tag = failureTagOf(step)
-  return tag ? FAILURE_TAG_MAP[tag] || { label: tag, tip: tag } : null
+  return tag ? FAILURE_TAG_MAP[tag] || { label: tag } : null
 }
 
 function stepDotClass(step: AgentLoopStep): string {
@@ -510,7 +633,6 @@ function stepReason(step: AgentLoopStep): string {
 }
 
 function stepFailureDetail(step: AgentLoopStep): string {
-  // 仅在确实发生失败/拦截时显示错误说明，避免把正常成功的 reason（如“已稳稳夹起”）误染红
   const hasFailure = Boolean(failureTagOf(step)) || step.result?.ok === false
   if (!hasFailure) return ''
   const err = step.result?.error || step.result?.reason
@@ -522,11 +644,12 @@ let unmounted = false
 
 async function loadHandeyeStatus(): Promise<void> {
   try {
-    const res = await api<{ calibration: { calibrated: boolean; surface_z_mm: number | null } }>('/api/calibration/state')
+    const res = await api<{ calibration: { calibrated: boolean } }>('/api/calibration/state')
     handeyeCalibrated.value = !!res.calibration?.calibrated
-    handeyeSurfaceZ.value = res.calibration?.surface_z_mm ?? null
   } catch {
     handeyeCalibrated.value = false
+  } finally {
+    handeyeLoaded.value = true
   }
 }
 
@@ -546,6 +669,50 @@ async function loadSessions(): Promise<void> {
     sessions.value = res.sessions || []
   } catch {
     // 静默处理
+  }
+}
+
+function syncLoopIntoTurn(loopData: AgentRunStatusResponse): void {
+  if (loopData.status === 'idle' || !loopData.instruction) return
+
+  const sig = runSignature(loopData)
+  if (clearedRunSignature.value === sig && !loopData.running) {
+    return
+  }
+
+  const prev = liveTurn.value
+  const sameTurn =
+    prev !== null &&
+    (
+      (loopData.session_id !== null && prev.sessionId === loopData.session_id) ||
+      (prev.sessionId === null && (prev.running || prev.instruction === loopData.instruction))
+    )
+
+  if (sameTurn && prev) {
+    const prevSteps = prev.steps.length
+    const prevStatus = prev.status
+    liveTurn.value = {
+      ...prev,
+      sessionId: loopData.session_id ?? prev.sessionId,
+      running: loopData.running,
+      status: loopData.status,
+      step_count: loopData.step_count,
+      motion_s: loopData.motion_s,
+      elapsed_s: loopData.elapsed_s,
+      summary: loopData.summary,
+      error: loopData.error,
+      steps: loopData.steps || [],
+    }
+    if (!historyView.value && ((loopData.steps?.length || 0) > prevSteps || prevStatus !== loopData.status)) {
+      void scrollThreadToBottom()
+    }
+    return
+  }
+
+  clearedRunSignature.value = null
+  liveTurn.value = turnFromStatus(loopData, `turn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`)
+  if (!historyView.value) {
+    void scrollThreadToBottom()
   }
 }
 
@@ -586,34 +753,60 @@ async function openHistorySession(sessionId: string): Promise<void> {
       error: '',
       steps,
     }
+    await nextTick()
+    chatThreadEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
   } catch (err) {
     message.error(`加载历史会话失败: ${errorMessage(err)}`)
   }
 }
 
+function exitHistoryView(): void {
+  historyView.value = null
+  void scrollThreadToBottom()
+}
+
+function startNewChat(): void {
+  if (loopRunning.value) return
+  if (runStatus.value.status !== 'idle' && runStatus.value.instruction) {
+    clearedRunSignature.value = runSignature(runStatus.value)
+  }
+  liveTurn.value = null
+  historyView.value = null
+  instruction.value = ''
+  void nextTick(() => {
+    composerInputRef.value?.focus?.()
+  })
+}
+
+function fillPrompt(prompt: string): void {
+  if (displayedTurn.value) return
+  instruction.value = prompt
+  composerInputRef.value?.focus?.()
+}
+
 async function fetchState(): Promise<void> {
-  if (jogAction.value || resetting.value) return
+  if (resetting.value) return
   try {
     const wasRunning = loopRunning.value
     const statusData = await api<StatusResponse>('/api/status')
     connected.value = statusData.connected
 
-    if (connected.value) {
-      const stateData = await api<AgentStateResponse>('/api/agent/state')
-      cartesian.value = stateData.cartesian
-      gripperOpen.value = stateData.gripper_open
-      holding.value = Boolean(stateData.holding)
-      if (stateData.pose) {
-        posePitch.value = stateData.pose.pitch_deg
-        gripperPct.value = stateData.pose.gripper_pct
-      }
-    }
-
     const loopData = await api<AgentRunStatusResponse>('/api/agent/run/status')
     if (loopData.status !== 'idle' || runStatus.value.status === 'running') {
       runStatus.value = loopData
+      syncLoopIntoTurn(loopData)
     }
-    if (wasRunning && !loopData.running) {
+    const staleSession =
+      Boolean(loopData.session_id) &&
+      sessions.value.some(
+        (s) =>
+          s.id === loopData.session_id &&
+          (s.status !== loopData.status || s.total_steps !== loopData.step_count),
+      )
+    const missingActiveSession =
+      Boolean(loopData.session_id) &&
+      !sessions.value.some((s) => s.id === loopData.session_id)
+    if ((wasRunning && !loopData.running) || staleSession || missingActiveSession) {
       void loadSessions()
     }
   } catch {
@@ -630,25 +823,57 @@ function scheduleNextPoll(): void {
   }, delayMs)
 }
 
-function onHotkeyRun(): void {
-  if (loopRunning.value || !instruction.value.trim() || !llmReady.value || (!connected.value && !dryRun.value)) return
-  void startClosedLoop()
+function onComposerKeydown(e: KeyboardEvent): void {
+  if (e.isComposing || e.keyCode === 229) return
+  if (e.key === 'Enter' && (!e.shiftKey || e.ctrlKey || e.metaKey)) {
+    e.preventDefault()
+    if (!loopRunning.value && canSend.value) {
+      void startClosedLoop()
+    }
+  }
 }
 
 async function startClosedLoop(): Promise<void> {
-  if (loopRunning.value) return
+  const cmd = instruction.value.trim()
+  if (displayedTurn.value || loopRunning.value || !cmd || !canSend.value) return
+
   historyView.value = null
+  clearedRunSignature.value = null
+  instruction.value = ''
+
+  const pendingTurn: AgentTurn = {
+    key: `turn-${Date.now()}`,
+    sessionId: null,
+    instruction: cmd,
+    running: true,
+    status: 'running',
+    step_count: 0,
+    motion_s: 0,
+    elapsed_s: 0,
+    summary: '',
+    error: '',
+    steps: [],
+  }
+  liveTurn.value = pendingTurn
+  void scrollThreadToBottom()
+
   try {
     await api('/api/agent/run', 'POST', {
-      instruction: instruction.value.trim(),
+      instruction: cmd,
       max_motion_s: 45,
-      dry_run: dryRun.value,
+      dry_run: false,
       camera_view: 'wrist_eye_in_hand',
     })
-    message.success(dryRun.value ? '已启动仿真闭环' : '已启动闭环任务')
     await fetchState()
   } catch (err) {
-    message.error(`启动失败: ${errorMessage(err)}`)
+    const errText = errorMessage(err)
+    liveTurn.value = {
+      ...pendingTurn,
+      running: false,
+      status: 'error',
+      error: `启动失败: ${errText}`,
+    }
+    message.error(`启动失败: ${errText}`)
   }
 }
 
@@ -661,30 +886,6 @@ async function safeResetArm(): Promise<void> {
     message.error(`安全归位失败: ${errorMessage(err)}`)
   } finally {
     resetting.value = false
-    await fetchState()
-  }
-}
-
-async function manualMove(action: string, stepMm = 15, silent = false): Promise<boolean> {
-  if (busy.value) return false
-  jogAction.value = action
-  try {
-    const val = action.includes('爪') ? 0 : stepMm
-    const res = await api<ManualCommandResponse>('/api/agent/manual_command', 'POST', {
-      action,
-      value_mm: val,
-    })
-    if (!silent) message.success(res.description)
-    cartesian.value = res.after
-    if (res.holding !== undefined) holding.value = res.holding
-    if (action.includes('张爪') || action.includes('松爪')) gripperOpen.value = true
-    if (action.includes('闭爪') || action.includes('抓爪')) gripperOpen.value = false
-    return true
-  } catch (err) {
-    message.error(`执行失败: ${errorMessage(err)}`)
-    return false
-  } finally {
-    jogAction.value = null
     await fetchState()
   }
 }
@@ -712,396 +913,497 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.agent-page {
-  max-width: 1340px;
-}
-
-.agent-layout {
+/* 全屏无卡片工作区：左侧轻灰边栏 + 右侧纯白对话画布 */
+.agent-workspace {
   display: grid;
-  grid-template-columns: 380px minmax(0, 1fr);
-  gap: 20px;
-  align-items: start;
-}
-
-.left-col {
-  position: sticky;
-  top: 74px;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.right-col {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  min-width: 0;
-}
-
-/* 统一高级感容器表面（无嵌套双边框） */
-.surface {
+  grid-template-columns: 332px minmax(0, 1fr);
+  height: calc(100vh - 58px);
   background: #ffffff;
-  border: 1px solid rgba(15, 23, 42, 0.065);
-  border-radius: 16px;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 6px 20px rgba(15, 23, 42, 0.025);
+  overflow: hidden;
 }
 
-.vision-surface {
-  padding: 14px;
-}
-
-.vision-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 10px;
-}
-
-.vision-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13.5px;
-  font-weight: 600;
-  color: #0f172a;
-}
-
-.live-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #10b981;
-}
-
-/* 末端遥测区 */
-.telemetry-surface {
-  padding: 14px 16px;
-}
-
-.surface-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.surface-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: #0f172a;
-  letter-spacing: -0.01em;
-}
-
-.head-right {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.gripper-pill {
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 500;
-  color: #475569;
-  background: #f1f5f9;
-  font-variant-numeric: tabular-nums;
-}
-
-.gripper-pill.holding {
-  color: #059669;
-  background: #d1fae5;
-}
-
-.icon-action {
-  color: #64748b;
-}
-
-.icon-action:hover,
-.icon-action.active {
-  color: #1677ff;
-  background: rgba(22, 119, 255, 0.08);
-}
-
-.metric-strip {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid rgba(15, 23, 42, 0.055);
-}
-
-.metric-cell {
+/* 左侧边栏（腕部画面 + 最近记录） */
+.sidebar-rail {
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  position: relative;
+  min-height: 0;
+  background: #f8f9fb;
+  border-right: 1px solid rgba(15, 23, 42, 0.065);
 }
 
-.metric-cell + .metric-cell::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 4px;
-  bottom: 4px;
-  width: 1px;
-  background: rgba(15, 23, 42, 0.06);
-}
-
-.metric-k {
-  font-size: 11px;
-  font-weight: 500;
-  color: #94a3b8;
-}
-
-.metric-v {
-  font-size: 14.5px;
-  font-weight: 600;
-  color: #0f172a;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -0.02em;
-}
-
-.metric-v small {
-  font-size: 10.5px;
-  font-weight: 400;
-  color: #94a3b8;
-  margin-left: 1px;
-}
-
-/* 顶部极简指令台 */
-.composer-surface {
-  padding: 14px 16px 14px;
-}
-
-.composer-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 10px;
-  flex-wrap: wrap;
-}
-
-.meta-pills {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.meta-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 500;
-  text-decoration: none;
-  transition: background-color 0.15s, color 0.15s;
-}
-
-.meta-pill .pill-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-}
-
-.meta-pill.ok {
-  color: #047857;
-  background: #ecfdf5;
-}
-
-.meta-pill.ok .pill-dot {
-  background: #10b981;
-}
-
-.meta-pill.neutral {
-  color: #334155;
-  background: #f1f5f9;
-}
-
-.meta-pill.neutral .pill-dot {
-  background: #64748b;
-}
-
-.meta-pill.warn {
-  color: #b45309;
-  background: #fffbeb;
-}
-
-.meta-pill.warn .pill-dot {
-  background: #f59e0b;
-}
-
-.meta-pill:hover {
-  filter: brightness(0.96);
-}
-
-.sim-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12px;
-  color: #64748b;
-  cursor: pointer;
-  user-select: none;
-}
-
-.composer-input-row {
-  display: flex;
-  align-items: flex-end;
-  gap: 12px;
-  padding: 10px 12px 10px 14px;
-  border-radius: 12px;
-  background: #f8fafc;
-  border: 1px solid rgba(15, 23, 42, 0.07);
-  transition: border-color 0.18s, background-color 0.18s, box-shadow 0.18s;
-}
-
-.composer-input-row:focus-within {
-  background: #ffffff;
-  border-color: rgba(22, 119, 255, 0.45);
-  box-shadow: 0 0 0 3px rgba(22, 119, 255, 0.08);
-}
-
-.composer-textarea {
-  flex: 1;
-  padding: 0 !important;
-  font-size: 14px;
-  line-height: 1.55;
-  color: #0f172a;
-  background: transparent !important;
-  resize: none;
-}
-
-.composer-cta {
+.rail-vision {
+  padding: 18px 18px 16px;
   flex-shrink: 0;
 }
 
-.run-btn {
-  box-shadow: 0 4px 12px rgba(22, 119, 255, 0.28);
+.rail-divider {
+  height: 1px;
+  margin: 0 18px;
+  background: rgba(15, 23, 42, 0.06);
+  flex-shrink: 0;
 }
 
-/* 执行轨迹流 */
-.stream-surface {
-  padding: 16px 18px;
+.rail-history {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
-.stream-head {
+.rail-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px 8px;
+  flex-shrink: 0;
+}
+
+.rail-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #64748b;
+  letter-spacing: 0.02em;
+}
+
+.rail-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.rail-icon-btn {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: #94a3b8;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-size: 13px;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.rail-icon-btn:hover {
+  color: #0f172a;
+  background: rgba(15, 23, 42, 0.055);
+}
+
+.session-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 10px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(15, 23, 42, 0.12) transparent;
+}
+
+.session-list::-webkit-scrollbar {
+  width: 4px;
+}
+
+.session-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.session-list::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.12);
+  border-radius: 999px;
+}
+
+.session-row {
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-radius: 9px;
+  padding: 9px 10px;
+  background: transparent;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: background-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.session-row:hover {
+  background: rgba(15, 23, 42, 0.045);
+}
+
+.session-row.active {
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+.session-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.session-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #cbd5e1;
+}
+
+.session-dot.success { background: #10b981; }
+.session-dot.running { background: #2563eb; }
+.session-dot.aborted { background: #f59e0b; }
+.session-dot.failed,
+.session-dot.error { background: #ef4444; }
+
+.session-inst {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: #1e293b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 14px;
+  font-size: 11px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+
+.history-empty {
+  padding: 28px 18px;
+  font-size: 12.5px;
+  color: #94a3b8;
+}
+
+/* 右侧纯白对话画布 */
+.chat-canvas {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: #ffffff;
+}
+
+.chat-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 14px;
+  padding: 14px 28px 6px;
+  flex-shrink: 0;
 }
 
-.stream-title-group {
+.header-left,
+.header-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
 
-.status-chip {
+.model-link {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 9px;
-  border-radius: 999px;
-  font-size: 11.5px;
+  gap: 6px;
+  padding: 4px 10px;
+  margin-left: -10px;
+  border-radius: 8px;
+  font-size: 13.5px;
   font-weight: 600;
+  color: #334155;
+  text-decoration: none;
+  letter-spacing: -0.01em;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 
-.status-chip .chip-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
+.model-link:hover {
+  background: #f1f5f9;
+  color: #0f172a;
 }
 
-.status-chip.success {
-  color: #047857;
-  background: #ecfdf5;
-}
-.status-chip.success .chip-dot { background: #10b981; }
-
-.status-chip.running {
-  color: #1d4ed8;
-  background: #eff6ff;
-}
-.status-chip.running .chip-dot { background: #3b82f6; }
-
-.status-chip.aborted {
+.model-link.warn {
   color: #b45309;
   background: #fffbeb;
 }
-.status-chip.aborted .chip-dot { background: #f59e0b; }
 
-.status-chip.failed,
-.status-chip.error {
-  color: #b91c1c;
-  background: #fef2f2;
+.warn-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #f59e0b;
 }
-.status-chip.failed .chip-dot,
-.status-chip.error .chip-dot { background: #ef4444; }
 
-.mode-chip {
-  padding: 2px 7px;
+.calib-warn-link {
+  font-size: 12px;
+  font-weight: 500;
+  color: #b45309;
+  padding: 3px 9px;
   border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  color: #6d28d9;
-  background: #f5f3ff;
+  background: #fffbeb;
+  text-decoration: none;
 }
 
-.stream-stats {
+.calib-warn-link:hover {
+  background: #fef3c7;
+}
+
+.replay-tag {
+  font-size: 12px;
+  font-weight: 500;
+  color: #64748b;
+}
+
+.text-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #475569;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.text-action-btn:hover:not(:disabled) {
+  background: #f1f5f9;
+  color: #0f172a;
+}
+
+.text-action-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* 可滚动消息区 */
+.chat-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scroll-behavior: smooth;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(15, 23, 42, 0.1) transparent;
+}
+
+.chat-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.chat-scroll::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.1);
+  border-radius: 999px;
+}
+
+.chat-inner {
+  max-width: 760px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 16px 28px 36px;
+}
+
+.chat-inner.empty {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+/* 极简欢迎态 */
+.chat-welcome {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding-bottom: 40px;
+}
+
+.welcome-title {
+  margin: 0 0 22px;
+  font-family: var(--font-display);
+  font-size: 27px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: #0f172a;
+}
+
+.quick-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+}
+
+.prompt-chip {
+  padding: 8px 15px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  background: #ffffff;
+  font-size: 13px;
+  color: #475569;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.prompt-chip:hover {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.22);
+  color: #0f172a;
+}
+
+/* 对话回合列表 */
+.turn-list {
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+}
+
+.chat-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.msg-user {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.user-bubble {
+  max-width: 76%;
+  padding: 11px 17px;
+  border-radius: 20px 20px 6px 20px;
+  background: #f3f4f6;
+  color: #0f172a;
+  font-size: 14.5px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.msg-assistant {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+}
+
+.assistant-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  background: #ffffff;
+  color: #0f172a;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.assistant-mark.running {
+  border-color: rgba(22, 119, 255, 0.35);
+  color: #1677ff;
+  box-shadow: 0 0 0 4px rgba(22, 119, 255, 0.08);
+}
+
+.assistant-content {
+  flex: 1;
+  min-width: 0;
+}
+
+.assistant-meta {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 9px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.assistant-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 12px;
+  font-weight: 500;
   color: #64748b;
+}
+
+.status-pill .status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #94a3b8;
+}
+
+.status-pill.success { color: #059669; }
+.status-pill.success .status-dot { background: #10b981; }
+.status-pill.running { color: #1677ff; }
+.status-pill.running .status-dot { background: #1677ff; }
+.status-pill.aborted { color: #d97706; }
+.status-pill.aborted .status-dot { background: #f59e0b; }
+.status-pill.failed,
+.status-pill.error { color: #dc2626; }
+.status-pill.failed .status-dot,
+.status-pill.error .status-dot { background: #ef4444; }
+
+.meta-stats {
+  font-size: 12px;
+  color: #94a3b8;
   font-variant-numeric: tabular-nums;
 }
 
-.stat-sep {
-  color: #cbd5e1;
+.thinking-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0;
+  font-size: 13.5px;
+  color: #64748b;
 }
 
-.summary-banner {
-  margin-bottom: 16px;
-  padding: 10px 14px;
-  border-radius: 10px;
-  font-size: 13px;
-  line-height: 1.55;
-  color: #334155;
-  background: #f8fafc;
+.thinking-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
-.summary-banner.success {
-  color: #065f46;
-  background: #f0fdf4;
+.thinking-dots i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #64748b;
+  animation: pulseDot 1.2s infinite ease-in-out;
 }
 
-.summary-banner.failed,
-.summary-banner.error {
-  color: #991b1b;
-  background: #fef2f2;
+.thinking-dots i:nth-child(2) { animation-delay: 0.2s; }
+.thinking-dots i:nth-child(3) { animation-delay: 0.4s; }
+
+@keyframes pulseDot {
+  0%, 80%, 100% { opacity: 0.22; transform: scale(0.85); }
+  40% { opacity: 1; transform: scale(1); }
 }
 
-.summary-banner.aborted {
-  color: #92400e;
-  background: #fffbeb;
-}
-
-.waiting-step {
-  padding: 28px 16px;
-  text-align: center;
-  font-size: 13px;
-  color: #94a3b8;
-}
-
-/* 干净无嵌套框的轨迹行 */
+/* 无卡片时间线流程 */
 .step-stream {
   display: flex;
   flex-direction: column;
@@ -1109,15 +1411,9 @@ onBeforeUnmount(() => {
 
 .step-item {
   display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) auto;
+  grid-template-columns: 24px minmax(0, 1fr) auto;
   gap: 14px;
-  padding: 12px 10px;
-  border-radius: 12px;
-  transition: background-color 0.15s ease;
-}
-
-.step-item:hover {
-  background: #f8fafc;
+  padding: 8px 0;
 }
 
 .step-rail {
@@ -1127,37 +1423,37 @@ onBeforeUnmount(() => {
 }
 
 .step-index {
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   border-radius: 50%;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 11px;
-  font-weight: 700;
+  font-size: 10.5px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
-  color: #475569;
+  color: #64748b;
   background: #f1f5f9;
 }
 
 .step-index.ok {
   color: #047857;
-  background: #d1fae5;
+  background: #ecfdf5;
 }
 
 .step-index.done {
-  color: #1d4ed8;
-  background: #dbeafe;
+  color: #0f172a;
+  background: #e2e8f0;
 }
 
 .step-index.err {
   color: #b91c1c;
-  background: #fee2e2;
+  background: #fef2f2;
 }
 
 .rail-line {
-  width: 1.5px;
+  width: 1px;
   flex: 1;
   min-height: 18px;
   margin-top: 6px;
@@ -1168,16 +1464,17 @@ onBeforeUnmount(() => {
   display: none;
 }
 
-.step-content {
+.step-body {
   min-width: 0;
+  padding-bottom: 6px;
 }
 
 .step-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 5px;
+  gap: 8px;
+  margin-bottom: 4px;
   flex-wrap: wrap;
 }
 
@@ -1194,49 +1491,29 @@ onBeforeUnmount(() => {
   color: #0f172a;
 }
 
-.step-tool-code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11.5px;
-  color: #64748b;
-  background: #f1f5f9;
-  padding: 1px 6px;
-  border-radius: 5px;
-}
-
 .badge {
   padding: 1px 7px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
-.badge.ok {
-  color: #047857;
-  background: #d1fae5;
-}
-
-.badge.placed {
-  color: #0369a1;
-  background: #e0f2fe;
-}
-
-.badge.warn {
-  color: #b45309;
-  background: #fef3c7;
-}
-
-.badge.err {
-  color: #b91c1c;
-  background: #fee2e2;
-}
+.badge.ok { color: #047857; background: #ecfdf5; }
+.badge.placed { color: #0369a1; background: #f0f9ff; }
+.badge.warn { color: #b45309; background: #fffbeb; }
+.badge.err { color: #b91c1c; background: #fef2f2; }
 
 .step-timing {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   font-size: 11.5px;
   color: #94a3b8;
   font-variant-numeric: tabular-nums;
+}
+
+.sep {
+  color: #cbd5e1;
 }
 
 .args-btn {
@@ -1251,19 +1528,19 @@ onBeforeUnmount(() => {
   background: transparent;
   color: #94a3b8;
   cursor: pointer;
-  transition: color 0.15s, background-color 0.15s;
+  transition: color 0.15s ease, background-color 0.15s ease;
 }
 
 .args-btn:hover,
 .args-btn.open {
   color: #0f172a;
-  background: rgba(15, 23, 42, 0.06);
+  background: #f1f5f9;
 }
 
 .step-reason {
   margin: 0;
   font-size: 13.5px;
-  line-height: 1.55;
+  line-height: 1.6;
   color: #334155;
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -1283,28 +1560,32 @@ onBeforeUnmount(() => {
   border: none;
   background: transparent;
   font-size: 11.5px;
-  color: #1677ff;
+  color: #64748b;
   cursor: pointer;
+}
+
+.text-toggle:hover {
+  color: #0f172a;
 }
 
 .args-drawer {
   display: block;
   margin-top: 6px;
-  padding: 6px 9px;
+  padding: 7px 10px;
   border-radius: 8px;
-  background: #f1f5f9;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: #f8fafc;
+  font-family: var(--font-mono);
   font-size: 11.5px;
-  color: #334155;
+  color: #475569;
   word-break: break-word;
 }
 
 .step-error-box {
   margin-top: 6px;
-  padding: 6px 10px;
+  padding: 7px 10px;
   border-radius: 8px;
-  font-size: 12px;
-  line-height: 1.45;
+  font-size: 12.5px;
+  line-height: 1.5;
   color: #b91c1c;
   background: #fef2f2;
   word-break: break-word;
@@ -1314,92 +1595,223 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: 6px;
+  margin-top: 5px;
   font-size: 11.5px;
   color: #94a3b8;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
 .step-media {
-  align-self: center;
+  align-self: flex-start;
+  padding-top: 2px;
 }
 
 .step-thumb {
-  width: 88px;
-  height: 66px;
+  width: 82px;
+  height: 62px;
   object-fit: cover;
-  border-radius: 10px;
+  border-radius: 8px;
   display: block;
   cursor: zoom-in;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
-  transition: transform 0.16s ease, box-shadow 0.16s ease;
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  transition: transform 0.16s ease, opacity 0.16s ease;
 }
 
 .step-thumb:hover {
-  transform: scale(1.04);
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.16);
+  transform: scale(1.03);
 }
 
-/* 历史记录精简列表 */
-.history-surface {
-  padding: 14px 18px;
+.turn-summary {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  font-size: 14px;
+  line-height: 1.65;
+  color: #0f172a;
 }
 
-.session-list {
+.turn-summary.failed,
+.turn-summary.error {
+  border-top: none;
+  padding: 10px 12px;
+  border-radius: 10px;
+  color: #991b1b;
+  background: #fef2f2;
+}
+
+.turn-summary.aborted {
+  border-top: none;
+  padding: 10px 12px;
+  border-radius: 10px;
+  color: #92400e;
+  background: #fffbeb;
+}
+
+/* 底部悬浮胶囊输入栏 */
+.chat-composer-wrap {
+  flex-shrink: 0;
+  padding: 6px 28px 18px;
+  background: linear-gradient(to top, #ffffff 78%, rgba(255, 255, 255, 0));
+}
+
+.chat-composer-inner {
+  max-width: 760px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.composer-pill {
   display: flex;
-  flex-direction: column;
-  margin-top: 8px;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 9px 10px 9px 18px;
+  border-radius: 24px;
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  box-shadow: 0 2px 14px rgba(15, 23, 42, 0.045);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
 }
 
-.session-row {
+.composer-pill:focus-within {
+  border-color: rgba(15, 23, 42, 0.28);
+  box-shadow: 0 4px 20px rgba(15, 23, 42, 0.08);
+}
+
+.composer-textarea {
+  flex: 1;
+  padding: 4px 0 !important;
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: #0f172a;
+  background: transparent !important;
+  resize: none;
+}
+
+.composer-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 15px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, transform 0.12s ease, opacity 0.15s ease;
+}
+
+.composer-btn:not(:disabled):active {
+  transform: scale(0.94);
+}
+
+.composer-btn.send {
+  background: #0f172a;
+  color: #ffffff;
+}
+
+.composer-btn.send:hover:not(:disabled) {
+  background: #1e293b;
+}
+
+.composer-btn.send:disabled {
+  background: #e2e8f0;
+  color: #94a3b8;
+  cursor: not-allowed;
+}
+
+.composer-btn.stop {
+  background: #ef4444;
+  color: #ffffff;
+}
+
+.composer-btn.stop:hover {
+  background: #dc2626;
+}
+
+.composer-caption {
+  margin-top: 7px;
+  text-align: center;
+  font-size: 11.5px;
+  color: #94a3b8;
+}
+
+.composer-caption.warn {
+  color: #b45309;
+}
+
+/* 单任务对话结束/运行中底部状态栏（禁止连续对话） */
+.single-task-bar {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 9px 10px;
-  border-radius: 9px;
-  cursor: pointer;
-  transition: background-color 0.14s ease;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 14px 10px 18px;
+  border-radius: 999px;
+  background: #f8f9fb;
+  border: 1px solid rgba(15, 23, 42, 0.075);
 }
 
-.session-row:hover {
-  background: #f8fafc;
+.single-task-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: #64748b;
 }
 
-.session-row.active {
-  background: #eff6ff;
-}
-
-.session-dot {
+.live-pulse-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  flex-shrink: 0;
-  background: #cbd5e1;
+  background: #1677ff;
+  box-shadow: 0 0 0 3px rgba(22, 119, 255, 0.16);
 }
 
-.session-dot.success { background: #10b981; }
-.session-dot.running { background: #3b82f6; }
-.session-dot.aborted { background: #f59e0b; }
-.session-dot.failed,
-.session-dot.error { background: #ef4444; }
-
-.session-inst {
-  flex: 1;
-  min-width: 0;
-  font-size: 13px;
-  color: #1e293b;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.bar-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
 }
 
-.session-meta,
-.session-time {
-  font-size: 11.5px;
-  color: #94a3b8;
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
+.bar-action-btn:hover {
+  background: #f1f5f9;
+}
+
+.bar-action-btn:active {
+  transform: scale(0.97);
+}
+
+.bar-action-btn.primary {
+  border-color: #0f172a;
+  background: #0f172a;
+  color: #ffffff;
+}
+
+.bar-action-btn.primary:hover {
+  background: #1e293b;
+}
+
+.bar-action-btn.danger {
+  border-color: #ef4444;
+  background: #ef4444;
+  color: #ffffff;
+}
+
+.bar-action-btn.danger:hover {
+  background: #dc2626;
 }
 
 .preview-full {
@@ -1409,11 +1821,27 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 1024px) {
-  .agent-layout {
+  .agent-workspace {
     grid-template-columns: 1fr;
+    height: auto;
+    min-height: calc(100vh - 58px);
+    overflow: visible;
   }
-  .left-col {
-    position: static;
+  .sidebar-rail {
+    border-right: none;
+    border-bottom: 1px solid rgba(15, 23, 42, 0.065);
+  }
+  .session-list {
+    max-height: 220px;
+  }
+  .chat-canvas {
+    min-height: 540px;
+  }
+  .chat-header,
+  .chat-inner,
+  .chat-composer-wrap {
+    padding-left: 16px;
+    padding-right: 16px;
   }
 }
 </style>

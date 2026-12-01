@@ -1,186 +1,207 @@
 <template>
   <AppHeader :connected="connected" :status-text="statusText" />
 
-  <main class="page settings-page">
-    <div class="settings-layout">
-      <aside class="settings-sidebar">
-        <a-menu
-          mode="inline"
-          :selected-keys="[activeSection]"
-          :items="SECTION_ITEMS"
-          @click="onMenuClick"
-        />
-      </aside>
+  <main class="settings-workspace">
+    <aside class="settings-sidebar">
+      <div class="rail-label">系统设置</div>
+      <button
+        v-for="item in SECTION_ITEMS"
+        :key="item.key"
+        type="button"
+        class="rail-nav-item"
+        :class="{ active: activeSection === item.key }"
+        @click="selectSection(item.key)"
+      >
+        <span>{{ item.label }}</span>
+      </button>
+    </aside>
 
-      <section class="settings-content">
+    <section class="settings-canvas">
+      <div class="settings-inner">
         <template v-if="activeSection === 'serial'">
-          <a-card :bordered="false" class="settings-card">
-            <template #title>
-              <span class="card-title">机械臂串口</span>
-            </template>
+          <header class="section-header">
+            <div class="section-title-group">
+              <h1 class="section-title">机械臂串口</h1>
+              <span class="conn-indicator" :class="{ on: connected }">
+                <span class="conn-dot" />
+                {{ connected ? '已连接' : '未连接' }}
+              </span>
+            </div>
+          </header>
 
-            <a-form layout="vertical">
-              <div class="serial-grid">
-                <a-form-item label="串口设备">
-                  <a-select
-                    v-model:value="serialPort"
-                    :options="portOptions"
-                    :loading="loadingPorts"
-                    placeholder="选择串口"
-                    @dropdown-visible-change="refreshPorts"
-                  />
-                </a-form-item>
-                <a-form-item label="波特率">
-                  <a-select v-model:value="serialBaud" :options="BAUD_OPTIONS" />
-                </a-form-item>
+          <div class="setting-rows">
+            <div class="setting-row">
+              <div class="setting-row-info">
+                <div class="setting-row-label">串口设备</div>
+                <div class="setting-row-desc">选择连接 SO-101 机械臂总线的 USB 串口</div>
               </div>
+              <div class="setting-row-control">
+                <a-select
+                  v-model:value="serialPort"
+                  :options="portOptions"
+                  :loading="loadingPorts"
+                  placeholder="选择串口"
+                  class="setting-select"
+                  @dropdown-visible-change="refreshPorts"
+                />
+                <a-button class="icon-btn" aria-label="刷新串口列表" :loading="loadingPorts" @click="refreshPorts">
+                  <template #icon><SyncOutlined /></template>
+                </a-button>
+              </div>
+            </div>
 
-              <div class="actions">
+            <div class="setting-row">
+              <div class="setting-row-info">
+                <div class="setting-row-label">通信波特率</div>
+                <div class="setting-row-desc">飞特 STS 舵机默认通信速率为 1000000</div>
+              </div>
+              <div class="setting-row-control">
+                <a-select
+                  v-model:value="serialBaud"
+                  :options="BAUD_OPTIONS"
+                  class="setting-select"
+                />
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-row-info">
+                <div class="setting-row-label">连接控制</div>
+                <div class="setting-row-desc">
+                  {{ connected ? `已建立串口连接${serialPort ? ` (${serialPort})` : ''}` : '点击右侧按钮建立与机械臂的实时通信' }}
+                </div>
+              </div>
+              <div class="setting-row-control">
+                <a-button v-if="connected" @click="disconnectSerial">
+                  <template #icon><DisconnectOutlined /></template>
+                  断开连接
+                </a-button>
                 <a-button type="primary" :loading="connecting" @click="connectSerial">
                   <template #icon><LinkOutlined /></template>
-                  连接
-                </a-button>
-                <a-button :disabled="!connected" class="icon-btn" aria-label="断开串口连接" @click="disconnectSerial">
-                  <template #icon><DisconnectOutlined /></template>
+                  {{ connected ? '重新连接' : '连接串口' }}
                 </a-button>
               </div>
-            </a-form>
-          </a-card>
+            </div>
+          </div>
+        </template>
+
+        <template v-else-if="activeSection === 'camera'">
+          <CameraPanel :index="1" title="腕部相机" />
         </template>
 
         <template v-else>
-          <section class="llm-surface">
-            <header class="llm-header">
-              <div class="llm-header-left">
-                <h2 class="llm-title">大模型接入</h2>
-                <span class="llm-count">{{ profiles.length }}</span>
-              </div>
-              <a-button type="primary" shape="circle" class="add-btn" aria-label="添加模型配置" @click="openCreateModal">
-                <template #icon><PlusOutlined /></template>
-              </a-button>
-            </header>
-
-            <div v-if="loadingProfiles && !profiles.length" class="empty-state">加载中...</div>
-
-            <div v-else-if="!profiles.length" class="empty-state">
-              <p>暂未配置大模型</p>
-              <a-button type="primary" shape="circle" size="large" aria-label="添加模型配置" @click="openCreateModal">
-                <template #icon><PlusOutlined /></template>
-              </a-button>
+          <header class="section-header">
+            <div class="section-title-group">
+              <h1 class="section-title">大模型接入</h1>
             </div>
+            <button type="button" class="primary-pill-btn" @click="openCreateModal">
+              <PlusOutlined />
+              <span>添加模型</span>
+            </button>
+          </header>
 
-            <div v-else class="llm-list">
-              <div
-                v-for="item in profiles"
-                :key="item.id"
-                class="llm-row"
-                :class="{ active: item.is_active }"
-              >
-                <span
-                  class="active-dot"
-                  :class="{ on: item.is_active }"
-                  :title="item.is_active ? '当前使用' : '未启用'"
-                />
+          <div v-if="loadingProfiles && !profiles.length" class="empty-state">加载中...</div>
 
-                <div class="llm-row-main">
-                  <div class="llm-row-head">
-                    <strong class="llm-name" :title="item.name">{{ item.name }}</strong>
-                    <span class="provider-chip">{{ providerLabel(item.provider) }}</span>
-                    <a-tooltip v-if="!item.api_key_set" title="未配置 API Key">
-                      <span class="warn-chip">!</span>
-                    </a-tooltip>
-                    <a-tooltip
-                      v-if="profileTestResults[item.id]"
-                      :title="
-                        profileTestResults[item.id].ok
-                          ? `多模态连通正常 · ${profileTestResults[item.id].latency_ms}ms · ${profileTestResults[item.id].reply || 'OK'}`
-                          : profileTestResults[item.id].error || '连通失败'
-                      "
-                    >
-                      <span
-                        class="probe-chip"
-                        :class="profileTestResults[item.id].ok ? 'ok' : 'fail'"
-                      >
-                        {{
-                          profileTestResults[item.id].ok
-                            ? `${profileTestResults[item.id].latency_ms}ms`
-                            : '×'
-                        }}
-                      </span>
-                    </a-tooltip>
-                  </div>
+          <div v-else-if="!profiles.length" class="empty-state">
+            <p>暂未配置视觉大模型</p>
+            <button type="button" class="primary-pill-btn" @click="openCreateModal">
+              <PlusOutlined />
+              <span>添加模型</span>
+            </button>
+          </div>
 
-                  <div class="llm-row-sub">
-                    <span class="mono-item">{{ item.model }}</span>
-                    <span class="sub-dot">·</span>
-                    <a-tooltip :title="`POST ${resolveEndpoint(item.base_url, item.model)}`">
-                      <span class="host-item">{{ formatHost(item.base_url) }}</span>
-                    </a-tooltip>
-                    <template v-if="item.api_key_set">
-                      <span class="sub-dot">·</span>
-                      <span class="key-item">{{ item.api_key_masked }}</span>
-                    </template>
-                  </div>
+          <div v-else class="llm-list">
+            <div
+              v-for="item in profiles"
+              :key="item.id"
+              class="llm-row"
+              :class="{ active: item.is_active }"
+            >
+              <span class="active-dot" :class="{ on: item.is_active }" />
+
+              <div class="llm-row-main">
+                <div class="llm-row-head">
+                  <strong class="llm-name">{{ item.name }}</strong>
+                  <span class="provider-chip">{{ providerLabel(item.provider) }}</span>
+                  <span v-if="item.is_active" class="active-chip">当前使用</span>
+                  <span v-if="!item.api_key_set" class="warn-chip">未填 Key</span>
+                  <span
+                    v-if="profileTestResults[item.id]"
+                    class="probe-chip"
+                    :class="profileTestResults[item.id].ok ? 'ok' : 'fail'"
+                  >
+                    {{
+                      profileTestResults[item.id].ok
+                        ? `${profileTestResults[item.id].latency_ms}ms`
+                        : '连通失败'
+                    }}
+                  </span>
                 </div>
 
-                <div class="llm-row-actions">
-                  <a-button
-                    type="text"
-                    shape="circle"
-                    size="small"
-                    class="action-icon-btn"
-                    aria-label="测试多模态连通性"
-                    :loading="testingProfileId === item.id"
-                    @click="testSavedProfile(item)"
-                  >
-                    <template #icon><ApiOutlined /></template>
-                  </a-button>
-
-                  <a-button
-                    type="text"
-                    shape="circle"
-                    size="small"
-                    class="action-icon-btn"
-                    aria-label="设为当前使用"
-                    :class="{ 'is-active-icon': item.is_active }"
-                    :disabled="item.is_active"
-                    :loading="activatingId === item.id"
-                    @click="activateProfile(item.id)"
-                  >
-                    <template #icon>
-                      <CheckCircleFilled v-if="item.is_active" />
-                      <CheckCircleOutlined v-else />
-                    </template>
-                  </a-button>
-
-                  <a-button
-                    type="text"
-                    shape="circle"
-                    size="small"
-                    class="action-icon-btn"
-                    aria-label="编辑"
-                    @click="openEditModal(item)"
-                  >
-                    <template #icon><EditOutlined /></template>
-                  </a-button>
-
-                  <a-button
-                    type="text"
-                    shape="circle"
-                    size="small"
-                    class="action-icon-btn danger-hover"
-                    aria-label="删除"
-                    @click="confirmDeleteProfile(item)"
-                  >
-                    <template #icon><DeleteOutlined /></template>
-                  </a-button>
+                <div class="llm-row-sub">
+                  <span class="mono-item">{{ item.model }}</span>
+                  <span class="sub-dot">·</span>
+                  <span class="host-item">{{ formatHost(item.base_url) }}</span>
                 </div>
               </div>
+
+              <div class="llm-row-actions">
+                <a-button
+                  type="text"
+                  shape="circle"
+                  size="small"
+                  class="action-icon-btn"
+                  aria-label="测试多模态连通性"
+                  :loading="testingProfileId === item.id"
+                  @click="testSavedProfile(item)"
+                >
+                  <template #icon><ApiOutlined /></template>
+                </a-button>
+
+                <a-button
+                  type="text"
+                  shape="circle"
+                  size="small"
+                  class="action-icon-btn"
+                  aria-label="设为当前使用"
+                  :class="{ 'is-active-icon': item.is_active }"
+                  :disabled="item.is_active"
+                  :loading="activatingId === item.id"
+                  @click="activateProfile(item.id)"
+                >
+                  <template #icon>
+                    <CheckCircleFilled v-if="item.is_active" />
+                    <CheckCircleOutlined v-else />
+                  </template>
+                </a-button>
+
+                <a-button
+                  type="text"
+                  shape="circle"
+                  size="small"
+                  class="action-icon-btn"
+                  aria-label="编辑"
+                  @click="openEditModal(item)"
+                >
+                  <template #icon><EditOutlined /></template>
+                </a-button>
+
+                <a-button
+                  type="text"
+                  shape="circle"
+                  size="small"
+                  class="action-icon-btn danger-hover"
+                  aria-label="删除"
+                  @click="confirmDeleteProfile(item)"
+                >
+                  <template #icon><DeleteOutlined /></template>
+                </a-button>
+              </div>
             </div>
-          </section>
+          </div>
         </template>
-      </section>
-    </div>
+      </div>
+    </section>
 
     <a-modal
       v-model:open="modalOpen"
@@ -270,24 +291,20 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import type { MenuProps } from 'ant-design-vue'
 import {
   Alert as AAlert,
   App as AntApp,
   AutoComplete as AAutoComplete,
   Button as AButton,
-  Card as ACard,
   Checkbox as ACheckbox,
   Form as AForm,
   FormItem as AFormItem,
   Input as AInput,
   InputPassword as AInputPassword,
-  Menu as AMenu,
   Modal as AModal,
   Select as ASelect,
-  Tooltip as ATooltip,
 } from 'ant-design-vue'
 import {
   ApiOutlined,
@@ -301,6 +318,7 @@ import {
   SyncOutlined,
 } from '@ant-design/icons-vue'
 import AppHeader from '../components/AppHeader.vue'
+import CameraPanel from '../components/CameraPanel.vue'
 import { api, errorMessage } from '../api'
 import type {
   ConnectResponse,
@@ -359,16 +377,31 @@ const { message, modal } = AntApp.useApp()
 const route = useRoute()
 const router = useRouter()
 
-const SECTION_ITEMS: MenuProps['items'] = [
+const SECTION_ITEMS = [
   { key: 'serial', label: '机械臂串口' },
+  { key: 'camera', label: '腕部相机' },
   { key: 'llm', label: '大模型接入' },
-]
+] as const
 
-const activeSection = ref(route.query.tab === 'llm' ? 'llm' : 'serial')
+type SectionKey = (typeof SECTION_ITEMS)[number]['key']
 
-const onMenuClick: MenuProps['onClick'] = ({ key }) => {
-  activeSection.value = String(key)
-  void router.replace({ query: { ...route.query, tab: String(key) } })
+function normalizeSection(tab: unknown): SectionKey {
+  if (tab === 'camera' || tab === 'llm' || tab === 'serial') return tab
+  return 'serial'
+}
+
+const activeSection = ref<SectionKey>(normalizeSection(route.query.tab))
+
+watch(
+  () => route.query.tab,
+  (tab) => {
+    activeSection.value = normalizeSection(tab)
+  },
+)
+
+function selectSection(key: SectionKey): void {
+  activeSection.value = key
+  void router.replace({ query: { ...route.query, tab: key } })
 }
 
 // 串口配置
@@ -519,23 +552,6 @@ function formatHost(rawBaseUrl: string): string {
   } catch {
     return raw.replace(/^https?:\/\//i, '').split('/')[0] || raw
   }
-}
-
-function resolveEndpoint(rawBaseUrl: string, modelName: string): string {
-  const rawBase = (rawBaseUrl || 'https://api.openai.com/v1').trim().replace(/\/+$/, '')
-  const model = (modelName || '').trim().toLowerCase()
-  const useResponses =
-    rawBase.toLowerCase().endsWith('/responses') ||
-    (!rawBase.toLowerCase().endsWith('/chat/completions') && (model.startsWith('gpt-6') || model.includes('astra')))
-  if (useResponses) {
-    if (rawBase.toLowerCase().endsWith('/responses')) return rawBase
-    const base = rawBase.toLowerCase().endsWith('/chat/completions')
-      ? rawBase.slice(0, -'/chat/completions'.length)
-      : rawBase
-    return base.endsWith('/v1') ? `${base}/responses` : `${base}/v1/responses`
-  }
-  if (rawBase.toLowerCase().endsWith('/chat/completions')) return rawBase
-  return rawBase.endsWith('/v1') ? `${rawBase}/chat/completions` : `${rawBase}/v1/chat/completions`
 }
 
 async function loadProfiles(): Promise<void> {
@@ -752,106 +768,209 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.settings-page { max-width: 1020px; }
-
-.settings-layout {
+/* 全屏无卡片分栏工作区：左侧轻灰导航栏 + 右侧纯白画布 */
+.settings-workspace {
   display: grid;
-  grid-template-columns: 176px minmax(0, 1fr);
-  gap: 20px;
-  align-items: start;
+  grid-template-columns: 236px minmax(0, 1fr);
+  min-height: calc(100vh - 58px);
+  background: #ffffff;
 }
 
 .settings-sidebar {
   position: sticky;
-  top: 76px;
-  padding: 6px;
-  border: 1px solid rgba(15, 23, 42, 0.07);
-  border-radius: 12px;
-  background: var(--surface, #ffffff);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  top: 58px;
+  align-self: start;
+  height: calc(100vh - 58px);
+  padding: 20px 12px;
+  background: #f8f9fb;
+  border-right: 1px solid rgba(15, 23, 42, 0.065);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
 
-.settings-sidebar :deep(.ant-menu) {
-  border-inline-end: none;
+.rail-label {
+  padding: 0 10px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #94a3b8;
+  letter-spacing: 0.03em;
+}
+
+.rail-nav-item {
+  width: 100%;
+  text-align: left;
+  border: none;
   background: transparent;
+  padding: 9px 12px;
+  border-radius: 9px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: #334155;
+  cursor: pointer;
+  transition: background-color 0.14s ease, box-shadow 0.14s ease, color 0.14s ease;
 }
 
-.settings-content { min-width: 0; }
-
-.serial-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 170px;
-  gap: 0 16px;
+.rail-nav-item:hover {
+  background: rgba(15, 23, 42, 0.045);
+  color: #0f172a;
 }
 
-.settings-card {
-  border: 1px solid rgba(15, 23, 42, 0.07);
-  border-radius: 14px;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+.rail-nav-item.active {
+  background: #ffffff;
+  color: #0f172a;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
 }
 
-.card-title { font-weight: 600; }
-
-/* 极简大模型接入面板 */
-.llm-surface {
-  background: var(--surface, #ffffff);
-  border: 1px solid rgba(15, 23, 42, 0.07);
-  border-radius: 14px;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
-  overflow: hidden;
+.settings-canvas {
+  min-width: 0;
+  padding: 34px 48px 52px;
+  background: #ffffff;
 }
 
-.llm-header {
+.settings-inner {
+  max-width: 920px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.section-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 18px;
-  border-bottom: 1px solid rgba(15, 23, 42, 0.06);
+  gap: 12px;
+  padding-bottom: 16px;
+  margin-bottom: 22px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.065);
 }
 
-.llm-header-left {
+.section-title-group {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
 
-.llm-title {
+.section-title {
   margin: 0;
-  font-size: 15px;
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 600;
+  color: #0f172a;
+  letter-spacing: -0.015em;
+}
+
+.conn-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.conn-indicator.on {
+  color: #059669;
+}
+
+.conn-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #cbd5e1;
+}
+
+.conn-indicator.on .conn-dot {
+  background: #10b981;
+}
+
+.primary-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border: none;
+  border-radius: 999px;
+  background: #0f172a;
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, transform 0.12s ease;
+}
+
+.primary-pill-btn:hover {
+  background: #1e293b;
+}
+
+.primary-pill-btn:active {
+  transform: scale(0.97);
+}
+
+.setting-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 20px 0;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.055);
+}
+
+.setting-row:first-child {
+  padding-top: 6px;
+}
+
+.setting-row:last-child {
+  border-bottom: none;
+}
+
+.setting-row-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.setting-row-label {
+  font-size: 14px;
   font-weight: 600;
   color: #0f172a;
 }
 
-.llm-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 20px;
-  height: 20px;
-  padding: 0 6px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
+.setting-row-desc {
+  font-size: 12.5px;
   color: #64748b;
-  background: #f1f5f9;
+  line-height: 1.5;
 }
 
-.add-btn {
-  box-shadow: 0 2px 6px rgba(22, 119, 255, 0.25);
+.setting-row-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.setting-select {
+  width: 280px;
 }
 
 .empty-state {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 12px;
-  padding: 40px 16px;
+  gap: 14px;
+  padding: 48px 16px;
   color: #94a3b8;
-  font-size: 13px;
+  font-size: 13.5px;
 }
 
 .empty-state p { margin: 0; }
 
+/* 无卡片分割线列表 */
 .llm-list {
   display: flex;
   flex-direction: column;
@@ -861,9 +980,11 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 14px;
-  padding: 13px 18px;
-  border-bottom: 1px solid rgba(15, 23, 42, 0.05);
-  transition: background-color 0.16s ease;
+  padding: 14px 10px;
+  margin: 0 -10px;
+  border-radius: 10px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.055);
+  transition: background-color 0.15s ease;
 }
 
 .llm-row:last-child {
@@ -871,16 +992,12 @@ onBeforeUnmount(() => {
 }
 
 .llm-row:hover {
-  background: #f8fafc;
-}
-
-.llm-row.active {
-  background: linear-gradient(90deg, rgba(22, 119, 255, 0.055), rgba(22, 119, 255, 0.01));
+  background: #f8f9fb;
 }
 
 .active-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   flex-shrink: 0;
   background: #cbd5e1;
@@ -889,7 +1006,7 @@ onBeforeUnmount(() => {
 
 .active-dot.on {
   background: #10b981;
-  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18);
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16);
 }
 
 .llm-row-main {
@@ -900,8 +1017,9 @@ onBeforeUnmount(() => {
 .llm-row-head {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   min-width: 0;
+  flex-wrap: wrap;
 }
 
 .llm-name {
@@ -915,52 +1033,58 @@ onBeforeUnmount(() => {
 
 .provider-chip {
   flex-shrink: 0;
-  padding: 1px 7px;
+  padding: 1px 8px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 500;
-  color: #475569;
+  color: #64748b;
   background: #f1f5f9;
 }
 
-.warn-chip {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  font-size: 11px;
-  font-weight: 700;
-  color: #d97706;
-  background: #fef3c7;
+.active-chip {
   flex-shrink: 0;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #059669;
+  background: #ecfdf5;
+}
+
+.warn-chip {
+  flex-shrink: 0;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #b45309;
+  background: #fffbeb;
 }
 
 .probe-chip {
   flex-shrink: 0;
-  padding: 1px 6px;
+  padding: 1px 8px;
   border-radius: 999px;
   font-size: 11px;
-  font-family: ui-monospace, monospace;
-  font-weight: 600;
+  font-family: var(--font-mono);
+  font-weight: 500;
 }
 
 .probe-chip.ok {
   color: #059669;
-  background: #d1fae5;
+  background: #ecfdf5;
 }
 
 .probe-chip.fail {
   color: #dc2626;
-  background: #fee2e2;
+  background: #fef2f2;
 }
 
 .llm-row-sub {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: 3px;
+  margin-top: 4px;
   font-size: 12px;
   color: #64748b;
   overflow: hidden;
@@ -969,15 +1093,14 @@ onBeforeUnmount(() => {
 }
 
 .mono-item {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  color: #334155;
+  font-family: var(--font-mono);
+  color: #475569;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.host-item,
-.key-item {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+.host-item {
+  font-family: var(--font-mono);
   font-size: 11.5px;
   color: #94a3b8;
 }
@@ -1056,18 +1179,43 @@ onBeforeUnmount(() => {
 .actions {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-top: 4px;
+  gap: 10px;
+  margin-top: 6px;
 }
 
 @media (max-width: 900px) {
-  .settings-layout { grid-template-columns: 1fr; }
-  .settings-sidebar { position: static; }
-  .serial-grid { grid-template-columns: 1fr; }
+  .settings-workspace {
+    grid-template-columns: 1fr;
+  }
+  .settings-sidebar {
+    position: static;
+    height: auto;
+    border-right: none;
+    border-bottom: 1px solid rgba(15, 23, 42, 0.065);
+    flex-direction: row;
+    padding: 12px 16px;
+  }
+  .rail-label {
+    display: none;
+  }
+  .settings-canvas {
+    padding: 20px 16px 32px;
+  }
+  .setting-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+  .setting-row-control {
+    justify-content: flex-start;
+  }
+  .setting-select {
+    width: 100%;
+    flex: 1;
+  }
 }
 
 @media (max-width: 640px) {
   .form-grid { grid-template-columns: 1fr; }
-  .key-item { display: none; }
 }
 </style>

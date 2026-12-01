@@ -11,11 +11,7 @@ const routes: RouteRecordRaw[] = [
     meta: { title: 'SO-101 智能体控制' },
   },
 
-  {
-    path: '/camera',
-    component: () => import('./views/CameraView.vue'),
-    meta: { title: 'SO-101 相机' },
-  },
+  { path: '/camera', redirect: { path: '/settings', query: { tab: 'camera' } } },
   {
     path: '/calibration',
     component: () => import('./views/CalibrationView.vue'),

@@ -299,6 +299,7 @@ export interface CalibrationStateResponse {
   ok: boolean
   calibration: {
     calibrated: boolean
+    finalized?: boolean
     scan_ticks: Record<string, number> | null
     image_width: number
     image_height: number
@@ -334,6 +335,7 @@ export interface EndEffectorTcpSample {
 
 export interface EndEffectorCalibrationData {
   calibrated: boolean
+  finalized?: boolean
   gripper_calibrated: boolean
   tcp_calibrated: boolean
   open_tick: number

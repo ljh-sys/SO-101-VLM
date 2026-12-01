@@ -4,6 +4,7 @@
       <div class="camera-panel-title">
         <span class="cam-live-dot" :class="{ active: mode === 'server' && hasFrame }" />
         <span>{{ title }}</span>
+        <span v-if="!compact && resolutionText" class="cam-res-hint">{{ resolutionText }}</span>
       </div>
       <div class="camera-panel-actions">
         <template v-if="!compact">
@@ -54,12 +55,6 @@
     </div>
 
     <div v-if="error" class="camera-error">{{ error }}</div>
-
-    <div v-if="!compact" class="meta-row">
-      <span class="meta-chip">{{ resolutionText || '--' }}</span>
-      <span class="meta-chip">{{ sourceLabel }}</span>
-      <span class="meta-chip device" :title="deviceLabel">{{ deviceLabel || '--' }}</span>
-    </div>
   </section>
 </template>
 
@@ -122,15 +117,10 @@ let painting = false
 let pendingJpeg: Uint8Array | null = null
 let unmounted = false
 
-const sourceLabel = computed(() => (mode.value === 'server' ? '服务端相机' : '--'))
 const deviceOptions = computed(() => devices.value.map((item) => ({
   label: `${item.name} (${item.device})`,
   value: item.device,
 })))
-const deviceLabel = computed(() => {
-  const item = devices.value.find((entry) => entry.device === selectedDevice.value)
-  return item ? `${item.name} (${item.device})` : selectedDevice.value || ''
-})
 
 function cameraConfig(data: SettingsResponse): { device: string; resolution: string; rotation: number } {
   return props.index === 1
@@ -509,15 +499,15 @@ onBeforeUnmount(() => {
 .camera-panel {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
   width: 100%;
   min-width: 0;
   overflow: hidden;
-  padding: 16px 18px;
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  background: var(--surface);
-  box-shadow: var(--shadow-surface);
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
 .camera-panel-head {
@@ -525,7 +515,9 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06);
 }
 
 .camera-panel-title {
@@ -573,11 +565,11 @@ onBeforeUnmount(() => {
 .camera-stage {
   position: relative;
   width: 100%;
-  max-height: calc(100vh - 210px);
+  max-height: calc(100vh - 170px);
   margin: 0 auto;
   aspect-ratio: 4 / 3;
   overflow: hidden;
-  border-radius: 12px;
+  border-radius: 14px;
   background: #0f172a;
 }
 
@@ -619,32 +611,12 @@ onBeforeUnmount(() => {
   font-size: 12px;
 }
 
-.meta-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.meta-chip {
-  padding: 3px 9px;
-  border-radius: 999px;
-  background: #f1f5f9;
-  color: #475569;
-  font-size: 11.5px;
+.cam-res-hint {
+  font-size: 12px;
+  font-weight: 400;
+  color: #94a3b8;
   font-family: var(--font-mono);
-  flex-shrink: 0;
-}
-
-.meta-chip.device {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  margin-left: 2px;
 }
 
 .camera-panel.compact {
@@ -658,6 +630,7 @@ onBeforeUnmount(() => {
 
 .camera-panel.compact .camera-panel-head {
   padding: 0 2px;
+  border-bottom: none;
 }
 
 .camera-panel.compact .camera-panel-title {

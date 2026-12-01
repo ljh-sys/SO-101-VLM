@@ -105,7 +105,7 @@
             <div class="joint-meta">
               <span>{{ row.temp === null ? '—' : `${row.temp} °C` }}</span>
               <span>{{ row.voltage === null ? '—' : `${row.voltage.toFixed(1)} V` }}</span>
-              <a-tooltip v-if="row.error" :title="describeServoError(row.error)">
+              <a-tooltip v-if="row.error && !isBusOffline" :title="describeServoError(row.error)">
                 <a-tag color="error" class="compact-tag">故障</a-tag>
               </a-tooltip>
             </div>
@@ -126,17 +126,17 @@
         />
       </div>
 
-      <!-- 顶部轻量状态条（仅异常 / 未连接 / 示教开启时出现） -->
-      <div v-if="servoErrors.length || !connected || teachMode" class="hud-top-banners">
-        <div v-if="servoErrors.length" class="top-pill danger">
-          <span>舵机异常：{{ servoErrors.join('；') }}</span>
+      <!-- 顶部轻量状态条（断线时安静收敛为单条提示，不再刷屏） -->
+      <div v-if="!connected || isBusOffline || servoErrors.length || teachMode" class="hud-top-banners">
+        <div v-if="!connected || isBusOffline" class="top-pill info">
+          <span>{{ isBusOffline ? '串口通信已断开，请检查 USB 线或供电' : '机械臂未连接' }}</span>
+          <a-button size="small" type="link" @click="goSettings">串口设置</a-button>
+        </div>
+        <div v-else-if="servoErrors.length" class="top-pill danger">
+          <span class="pill-msg">{{ faultBannerText }}</span>
           <a-button size="small" danger type="primary" :disabled="!connected" @click="recoverFaulted">
             恢复
           </a-button>
-        </div>
-        <div v-else-if="!connected" class="top-pill info">
-          <span>机械臂未连接</span>
-          <a-button size="small" type="link" @click="goSettings">串口设置</a-button>
         </div>
         <div v-else-if="teachMode" class="top-pill success">
           <span>示教模式已开启 · 可手掰机械臂后点右侧「+」记录</span>
@@ -495,7 +495,7 @@ import {
   normalizeArmViewCalibration,
 } from '../armCalibration'
 import type { ArmViewCalibration } from '../armCalibration'
-import { describeServoError } from '../servoError'
+import { describeServoError, isServoCommError } from '../servoError'
 import { CENTER, JOINT_LABELS, JOINT_SHORT_LABELS, POSITION_RANGE } from '../joints'
 import type {
   ActionRecord,
@@ -623,9 +623,25 @@ const liveTicks = computed<Record<string, number>>(() => {
 const displayTicks = computed(() => (freeze.value ? previewTicks.value : stableTicks.value))
 const canRecord = computed(() => connected.value && Object.keys(liveTicks.value).length > 0)
 
-const servoErrors = computed(() => Object.entries(servos.value)
-  .filter(([, servo]) => servo.error)
-  .map(([sid, servo]) => `ID ${sid}:${describeServoError(servo.error)}`))
+const erroredServos = computed(() =>
+  Object.entries(servos.value).filter(([, servo]) => Boolean(servo.error)),
+)
+
+const isBusOffline = computed(() => {
+  if (!connected.value || !erroredServos.value.length) return false
+  const allComm = erroredServos.value.every(([, servo]) => isServoCommError(servo.error))
+  return allComm && Object.keys(liveTicks.value).length === 0
+})
+
+const servoErrors = computed(() =>
+  erroredServos.value.map(([sid, servo]) => `J${sid} ${describeServoError(servo.error)}`),
+)
+
+const faultBannerText = computed(() => {
+  if (!servoErrors.value.length) return ''
+  if (servoErrors.value.length === 1) return servoErrors.value[0]
+  return `${servoErrors.value[0]} 等 ${servoErrors.value.length} 个关节异常`
+})
 
 const jointRows = computed(() => JOINT_IDS.map((sid) => {
   const servo = servos.value[String(sid)]
@@ -1475,6 +1491,7 @@ onBeforeUnmount(() => {
   top: 14px;
   left: 50%;
   transform: translateX(-50%);
+  max-width: calc(100% - 32px);
   z-index: 7;
   pointer-events: auto;
 }
@@ -1483,12 +1500,19 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  max-width: 100%;
   padding: 5px 12px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 500;
   backdrop-filter: blur(10px);
   box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+  white-space: nowrap;
+}
+
+.pill-msg {
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 

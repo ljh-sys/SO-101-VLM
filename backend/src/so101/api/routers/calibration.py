@@ -38,6 +38,7 @@ _captured_ts: float = 0.0
 def _default_calib() -> dict[str, Any]:
     return {
         "calibrated": False,
+        "finalized": False,
         "scan_ticks": None,
         "image_width": 640,
         "image_height": 480,
@@ -67,9 +68,23 @@ def _load_calib() -> dict[str, Any]:
                     for pid in POINT_IDS:
                         if isinstance(pts.get(pid), dict):
                             data["points"][pid].update(pts[pid])
+                # 兼容历史库数据：旧数据已有 calibrated=True 但无 finalized 字段时视为已完成锁定
+                if "finalized" not in parsed and data["calibrated"]:
+                    data["finalized"] = True
+                data["finalized"] = bool(data["finalized"]) and bool(data["calibrated"])
         except Exception:
             pass
     return data
+
+
+def _require_handeye_unlocked(calib: dict[str, Any]) -> None:
+    if calib.get("finalized"):
+        raise HTTPException(status_code=409, detail="手眼标定已锁定完成，如需修改请先清空标定")
+
+
+def _require_ee_unlocked(calib: dict[str, Any]) -> None:
+    if calib.get("finalized"):
+        raise HTTPException(status_code=409, detail="末端标定已锁定完成，如需修改请先恢复默认")
 
 
 def _save_calib(data: dict[str, Any]) -> None:
@@ -137,6 +152,7 @@ def save_scan_pose() -> dict[str, Any]:
         raise HTTPException(status_code=409, detail="未读取到完整 6 轴舵机位置，请先连接串口")
     with _lock:
         calib = _load_calib()
+        _require_handeye_unlocked(calib)
         calib["scan_ticks"] = {str(k): int(v) for k, v in ticks.items()}
         _save_calib(calib)
     return {"ok": True, "scan_ticks": calib["scan_ticks"], "pose": kinematics.fk_ticks(ticks)}
@@ -185,10 +201,11 @@ def capture_calibration_image() -> dict[str, Any]:
         pass
 
     with _lock:
+        calib = _load_calib()
+        _require_handeye_unlocked(calib)
         _captured_jpeg = jpg
         _captured_size = (width, height)
         _captured_ts = time.time()
-        calib = _load_calib()
         calib["image_width"] = width
         calib["image_height"] = height
         _save_calib(calib)
@@ -215,6 +232,7 @@ def get_calibration_snapshot() -> Response:
 def record_point_pixel(req: PointPixelRequest) -> dict[str, Any]:
     with _lock:
         calib = _load_calib()
+        _require_handeye_unlocked(calib)
         pt = calib["points"][req.point_id]
         pt["u"] = round(float(req.u), 2)
         pt["v"] = round(float(req.v), 2)
@@ -230,6 +248,7 @@ def record_point_robot(req: PointRobotRequest) -> dict[str, Any]:
     pose = kinematics.fk_ticks(ticks)
     with _lock:
         calib = _load_calib()
+        _require_handeye_unlocked(calib)
         pt = calib["points"][req.point_id]
         pt["x_mm"] = round(float(pose["x_mm"]), 2)
         pt["y_mm"] = round(float(pose["y_mm"]), 2)
@@ -242,6 +261,7 @@ def record_point_robot(req: PointRobotRequest) -> dict[str, Any]:
 def solve_calibration() -> dict[str, Any]:
     with _lock:
         calib = _load_calib()
+        _require_handeye_unlocked(calib)
         uvs: list[list[float]] = []
         xys: list[list[float]] = []
         zs: list[float] = []
@@ -299,6 +319,7 @@ def solve_calibration() -> dict[str, Any]:
         calib["mean_error_mm"] = eval_res["mean_error_mm"]
         calib["check_error_mm"] = check_err
         calib["calibrated"] = True
+        calib["finalized"] = False
         _save_calib(calib)
 
     return {
@@ -424,6 +445,7 @@ def refine_calibration_offset(req: RefineOffsetRequest) -> dict[str, Any]:
     pose = kinematics.fk_ticks(ticks)
     with _lock:
         calib = _load_calib()
+        _require_handeye_unlocked(calib)
         if not calib.get("calibrated") or not calib.get("homography"):
             raise HTTPException(status_code=400, detail="请先完成基础标定解算")
         pred_x, pred_y = pixel_to_robot_xy(calib["homography"], req.u, req.v)
@@ -456,6 +478,18 @@ def refine_calibration_offset(req: RefineOffsetRequest) -> dict[str, Any]:
         "delta": {"dx_mm": dx, "dy_mm": dy, "dz_mm": dz},
         "calibration": calib,
     }
+
+
+@router.post("/finalize")
+def finalize_handeye_calibration() -> dict[str, Any]:
+    """锁定已完成并验收通过的手眼标定结果，防止误触回退修改。"""
+    with _lock:
+        calib = _load_calib()
+        if not calib.get("calibrated") or not calib.get("homography"):
+            raise HTTPException(status_code=400, detail="请先完成手眼标定解算后再锁定完成")
+        calib["finalized"] = True
+        _save_calib(calib)
+    return {"ok": True, "calibration": calib}
 
 
 @router.post("/reset")
@@ -616,6 +650,10 @@ def _sanitize_imported_handeye(payload: Any) -> dict[str, Any]:
     if wants_calibrated and valid_h is None:
         raise HTTPException(status_code=400, detail="导入的手眼标定缺少有效的单应性矩阵 (homography) 或 P1~P4 对应点")
     calib["calibrated"] = bool(wants_calibrated and valid_h is not None)
+    if calib["calibrated"]:
+        calib["finalized"] = bool(src.get("finalized", True))
+    else:
+        calib["finalized"] = False
     return calib
 
 
@@ -708,6 +746,7 @@ def record_end_effector_gripper(req: EndEffectorRecordGripperRequest) -> dict[st
 
     with _lock:
         calib = kinematics.get_end_effector_calib()
+        _require_ee_unlocked(calib)
         if req.kind == "open":
             calib["open_tick"] = int(g_tick)
         elif req.kind == "close":
@@ -763,6 +802,7 @@ def record_end_effector_gripper(req: EndEffectorRecordGripperRequest) -> dict[st
 def save_end_effector_params(req: EndEffectorSaveRequest) -> dict[str, Any]:
     with _lock:
         calib = kinematics.get_end_effector_calib()
+        _require_ee_unlocked(calib)
         gripper_touched = False
         tcp_touched = False
         for k in ("open_tick", "close_tick", "hold_min_tick", "hold_max_tick", "relief_ticks"):
@@ -807,6 +847,7 @@ def record_end_effector_tcp_sample(req: EndEffectorTcpRecordRequest) -> dict[str
     pose = kinematics.fk_ticks(ticks)
     with _lock:
         calib = kinematics.get_end_effector_calib()
+        _require_ee_unlocked(calib)
         calib["tcp_samples"][req.slot] = {
             "ticks": {str(sid): int(ticks[sid]) for sid in range(1, 6)},
             "pitch_deg": pose["pitch_deg"],
@@ -823,6 +864,7 @@ def record_end_effector_tcp_sample(req: EndEffectorTcpRecordRequest) -> dict[str
 def solve_end_effector_tcp() -> dict[str, Any]:
     with _lock:
         calib = kinematics.get_end_effector_calib()
+        _require_ee_unlocked(calib)
         samples = calib.get("tcp_samples") or {}
         wrist_tfs: list[list[list[float]]] = []
         for slot in kinematics.TCP_SLOTS:
@@ -855,6 +897,7 @@ def solve_end_effector_tcp() -> dict[str, Any]:
         calib["tcp_fit_error_mm"] = mean_err
         calib["tcp_calibrated"] = True
         calib["calibrated"] = True
+        calib["finalized"] = False
         saved = kinematics.save_end_effector_calib(calib)
 
     return {
@@ -871,10 +914,24 @@ def solve_end_effector_tcp() -> dict[str, Any]:
 def clear_end_effector_tcp_samples() -> dict[str, Any]:
     with _lock:
         calib = kinematics.get_end_effector_calib()
+        _require_ee_unlocked(calib)
         calib["tcp_samples"] = {slot: None for slot in kinematics.TCP_SLOTS}
         calib["tcp_fit_error_mm"] = None
         saved = kinematics.save_end_effector_calib(calib)
     return {"ok": True, "calibration": saved}
+
+
+@router.post("/end-effector/finalize")
+def finalize_end_effector_calibration() -> dict[str, Any]:
+    """锁定已完成并确认通过的末端标定结果，防止误触修改或回退流程。"""
+    with _lock:
+        calib = kinematics.get_end_effector_calib()
+        if not (calib.get("calibrated") or calib.get("gripper_calibrated") or calib.get("tcp_calibrated")):
+            raise HTTPException(status_code=400, detail="请先完成末端标定后再锁定完成")
+        calib["calibrated"] = True
+        calib["finalized"] = True
+        saved = kinematics.save_end_effector_calib(calib)
+    return {"ok": True, "calibration": saved, "robot": _live_ee_robot_info()}
 
 
 @router.post("/end-effector/reset")
@@ -931,8 +988,13 @@ def import_end_effector_calibration(payload: dict[str, Any] = Body(...)) -> dict
         if tk in src and _finite_float_or_none(src.get(tk), lo, hi) is None:
             raise HTTPException(status_code=400, detail=f"导入的 {tk} 超出合理物理范围 [{lo}, {hi}] mm")
 
+    clean_in = dict(src)
+    if clean_in.get("calibrated", True):
+        clean_in["calibrated"] = True
+        clean_in["finalized"] = bool(clean_in.get("finalized", True))
+
     with _lock:
-        saved = kinematics.save_end_effector_calib(src)
+        saved = kinematics.save_end_effector_calib(clean_in)
         stroke_health = kinematics.check_gripper_stroke_health(int(saved["open_tick"]), int(saved["close_tick"]))
     return {
         "ok": True,

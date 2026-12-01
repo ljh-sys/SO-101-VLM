@@ -35,6 +35,7 @@ _tip_tf_cache: list[list[float]] | None = None
 def default_end_effector_calib() -> dict[str, Any]:
     return {
         "calibrated": False,
+        "finalized": False,
         "gripper_calibrated": False,
         "tcp_calibrated": False,
         "open_tick": int(GRIPPER_OPEN),
@@ -100,6 +101,11 @@ def _sanitize_calib(raw_dict: dict[str, Any] | None) -> dict[str, Any]:
     data["calibrated"] = bool(
         raw_dict.get("calibrated", data["gripper_calibrated"] or data["tcp_calibrated"])
     )
+    if "finalized" in raw_dict:
+        data["finalized"] = bool(raw_dict["finalized"]) and data["calibrated"]
+    else:
+        # 兼容历史持久化或旧版导出文件：双项标定均完成且无显式未完成标记时视为已锁定
+        data["finalized"] = bool(data["calibrated"] and data["gripper_calibrated"] and data["tcp_calibrated"])
 
     samples_in = raw_dict.get("tcp_samples")
     samples_out: dict[str, Any] = {slot: None for slot in TCP_SLOTS}

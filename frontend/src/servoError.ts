@@ -12,6 +12,11 @@ export function describeServoStatusBits(bits: number): string {
   return labels.length ? labels.join('、') : `未知状态码 0x${bits.toString(16).toUpperCase().padStart(2, '0')}`
 }
 
+export function isServoCommError(raw: string | null | undefined): boolean {
+  if (!raw) return false
+  return /serial I\/O error|no response/i.test(raw)
+}
+
 export function describeServoError(raw: string | null | undefined): string {
   if (!raw) return ''
   const match = /status error 0x([0-9a-f]{2})/i.exec(raw)

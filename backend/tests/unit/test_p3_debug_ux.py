@@ -158,11 +158,24 @@ def test_handeye_and_end_effector_calibration_export_import_roundtrip(monkeypatc
     res_hi = cal_router.import_handeye_calibration(handeye_payload)
     assert res_hi["ok"] is True
     assert res_hi["calibration"]["calibrated"] is True
+    assert res_hi["calibration"]["finalized"] is True
     assert res_hi["calibration"]["homography"] is not None
     assert res_hi["calibration"]["surface_z_mm"] is not None
     exported_h = cal_router.export_handeye_calibration()
     assert exported_h["schema"] == "so101.handeye_calibration.v1"
     assert exported_h["calibration"]["points"]["P1"]["x_mm"] == 210.0
+
+    # 已锁定手眼标定不允许直接修改点位或重新解算，必须 reset 后解锁
+    with pytest.raises(HTTPException):
+        cal_router.record_point_pixel(cal_router.PointPixelRequest(point_id="P1", u=100, v=100))
+    with pytest.raises(HTTPException):
+        cal_router.solve_calibration()
+    cal_router.reset_calibration()
+    handeye_payload["calibration"]["finalized"] = False
+    res_hi_open = cal_router.import_handeye_calibration(handeye_payload)
+    assert res_hi_open["calibration"]["finalized"] is False
+    res_fin_h = cal_router.finalize_handeye_calibration()
+    assert res_fin_h["calibration"]["finalized"] is True
 
     # 错传末端文件到手眼接口时应给出清晰中文提示
     with pytest.raises(HTTPException):
@@ -189,10 +202,20 @@ def test_handeye_and_end_effector_calibration_export_import_roundtrip(monkeypatc
     assert res_ei["ok"] is True
     assert res_ei["calibration"]["open_tick"] == 3060
     assert res_ei["calibration"]["tip_z_mm"] == -97.5
+    assert res_ei["calibration"]["finalized"] is True
     assert kinematics.gripper_open_tick() == 3060
     exported_e = cal_router.export_end_effector_calibration()
     assert exported_e["schema"] == "so101.end_effector_calibration.v1"
     assert exported_e["calibration"]["tip_x_mm"] == -6.5
+
+    # 已锁定末端标定不允许直接修改参数，必须 reset 解锁后方可编辑及重新锁定
+    with pytest.raises(HTTPException):
+        cal_router.save_end_effector_params(cal_router.EndEffectorSaveRequest(tip_z_mm=-95.0))
+    cal_router.reset_end_effector()
+    res_save = cal_router.save_end_effector_params(cal_router.EndEffectorSaveRequest(tip_z_mm=-96.0))
+    assert res_save["calibration"]["finalized"] is False
+    res_fin_e = cal_router.finalize_end_effector_calibration()
+    assert res_fin_e["calibration"]["finalized"] is True
 
     # 非法行程（差值过小）与错传手眼配置均应报错
     with pytest.raises(HTTPException):

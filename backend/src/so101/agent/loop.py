@@ -369,6 +369,10 @@ def run_closed_loop(
                         dry_arm.move_to_ticks(scan_target)
                         at_scan_pose = True
 
+        is_place_task = bool(re.search(r"放|入杯|进杯|丢|置|盘|盒|碗|place|drop|put|into", spec.instruction, re.IGNORECASE))
+        is_pick_only = bool(re.search(r"抓|拿|夹|拾取|pick|grab|grasp", spec.instruction, re.IGNORECASE)) and not is_place_task
+        wants_home = bool(re.search(r"初始|归位|回位|复位|原位|home|reset", spec.instruction, re.IGNORECASE))
+
         ctx = SessionContext(
             spec=spec,
             bus=bus,
@@ -385,7 +389,7 @@ def run_closed_loop(
             at_scan_pose=at_scan_pose,
             close_commanded=init_holding,
             last_holding=init_holding,
-            ever_held=init_holding,
+            ever_held=init_holding and not is_pick_only,
             held_object_width_mm=kinematics.estimate_jaw_opening_mm(init_g_tick) if init_holding else None,
             has_initial_empty_scan=bool(at_scan_pose and not init_holding),
             abort_event=abort_event,
@@ -407,8 +411,6 @@ def run_closed_loop(
             ),
         )
         loop_guard = LoopGuard()
-        is_place_task = bool(re.search(r"放|入杯|进杯|丢|置|盘|盒|碗|place|drop|put|into", spec.instruction, re.IGNORECASE))
-        wants_home = bool(re.search(r"初始|归位|回位|复位|原位|home|reset", spec.instruction, re.IGNORECASE))
 
         system_prompt = build_system_prompt(
             spec.instruction,
