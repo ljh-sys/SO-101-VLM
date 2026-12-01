@@ -129,11 +129,18 @@ def build_observation(
         if holding_est
         else ""
     )
+    pitch_now = float(curr_pose.get("pitch_deg", 90.0))
+    tilt_note = (
+        f"当前悬停倾角 pitch={pitch_now:.0f}° 略前倾，正下方物体在画面中自然偏下（v≈520..660 均属已对准），切勿对照 v=500 盲目 backward；"
+        if pitch_now < 85.0
+        else ""
+    )
     view_mode_desc = (
-        "标定扫描位（可直接读取任意物体/目的地网格坐标 u,v 调用 hover_pixel / pick_pixel / place_pixel）"
+        "标定扫描位（已就位，无需重复调用 scan_tabletop；直接读取物体/目的地网格坐标 u,v 调用 hover_pixel / place_pixel）"
         if at_scan_pose
         else (
-            "正上方悬停俯拍（①前后方向必须复核：扫描位对有高度物体和边缘区域有前向视差，先看物体中心相对绿色水平线 v=500 及爪尖前后是否偏下/偏上，若偏下请先 move_relative('backward', 12..25) 对齐；②左右方向已做单动爪退让补偿，切勿为了对齐 u=500 盲目左右移，只要左右落在两片黑色爪尖开口跨度内且前后已对齐，即调用 descend_and_pick）"
+            f"正上方悬停俯拍（hover_pixel 已内置 3D 视差与单动爪补偿，默认直接调用 descend_and_pick！{tilt_note}"
+            "普通/宽大物体只要落在两片黑色爪尖开口跨度内且定爪未压顶，直接下抓不要微调；仅圆球等易滚/高精度目标明显偏出两爪或定爪将砸顶时，才最多微调 1 次后立刻下抓）"
             if hover_overhead
             else "非扫描位视角（如需重新从全局读取像素坐标，先调用 scan_tabletop）"
         )

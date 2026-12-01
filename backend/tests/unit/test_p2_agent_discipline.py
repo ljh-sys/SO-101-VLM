@@ -68,13 +68,14 @@ def test_format_retry_recovers_in_place_without_burning_step(monkeypatch):
     assert res["tool_name"] == "hover_pixel" and res["tool_args"]["u"] == 500
 
 
-def test_graspability_rejects_width_over_105mm():
+def test_large_estimated_width_clamped_instead_of_rejected():
     res = validate_tool_call("hover_pixel", {"u": 500, "v": 500, "object_width_mm": 130})
-    assert res.ok is False and res.ungraspable is True
-    assert "105mm" in res.error
+    assert res.ok is True and res.ungraspable is False
+    assert res.sanitized_args["object_width_mm"] == 90.0
 
     ok_res = validate_tool_call("hover_pixel", {"u": 500, "v": 500, "object_width_mm": 63})
     assert ok_res.ok is True and ok_res.ungraspable is False
+    assert ok_res.sanitized_args["object_width_mm"] == 63.0
 
 
 def test_loop_guard_retry_cap_3_and_stuck_detection():
@@ -133,12 +134,12 @@ def test_dry_run_arm_full_pick_and_place_regression():
     assert out_blk.get("guardrail_blocked") is True
     assert out_blk.get("failure_tag") == "guardrail"
 
-    # 2. 超宽物体 (>105mm) -> 被可抓性预判直接拒绝并打上 ungraspable 标签
+    # 2. 估算偏宽物体（如软包纸巾 120mm）不再硬拒绝，而是安全夹紧宽度后放行悬停
     out_wide, _, _, _, _ = dispatch_tool_call(
         ctx, "hover_pixel", {"u": 300, "v": 400, "object_width_mm": 120}, ctx.read_ticks_now()
     )
-    assert out_wide.get("ungraspable") is True
-    assert out_wide.get("failure_tag") == "ungraspable"
+    assert out_wide["ok"] is True
+    assert out_wide.get("ungraspable") is not True
 
     # 3. 完整闭环：hover_pixel -> descend_and_pick -> place_pixel -> done(success=True)
     out_h, _, _, _, _ = dispatch_tool_call(

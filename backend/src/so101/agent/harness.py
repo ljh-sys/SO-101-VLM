@@ -210,15 +210,8 @@ def validate_tool_call(
             if err:
                 return ValidationResult(ok=False, error=err)
             assert ow_val is not None
-            if ow_val > MAX_GRASPABLE_WIDTH_MM:
-                return ValidationResult(
-                    ok=False,
-                    ungraspable=True,
-                    error=(
-                        f"可抓性拒绝：目标估算宽度 {ow_val:.0f}mm 超过 SO-101 夹爪最大行程 {MAX_GRASPABLE_WIDTH_MM:.0f}mm，"
-                        "物理上无法夹取，请直接调用 done(success=false) 礼貌回复用户。"
-                    ),
-                )
+            if ow_val > 90.0:
+                warnings.append(f"估算夹持宽度 {ow_val:.0f}mm 已按夹爪可用跨度收敛至 90.0mm")
             args["object_width_mm"] = round(max(4.0, min(90.0, ow_val)), 1)
         if args.get("place_height_mm") is not None:
             ph_val, err = _to_float(args["place_height_mm"], "place_height_mm")
@@ -348,15 +341,8 @@ def validate_tool_call(
             if err:
                 return ValidationResult(ok=False, error=err)
             assert ow_val is not None
-            if ow_val > MAX_GRASPABLE_WIDTH_MM:
-                return ValidationResult(
-                    ok=False,
-                    ungraspable=True,
-                    error=(
-                        f"可抓性拒绝：目标估算宽度 {ow_val:.0f}mm 超过 SO-101 夹爪最大行程 {MAX_GRASPABLE_WIDTH_MM:.0f}mm，"
-                        "物理上无法夹取，请直接调用 done(success=false) 礼貌回复用户。"
-                    ),
-                )
+            if ow_val > 90.0:
+                warnings.append(f"估算夹持宽度 {ow_val:.0f}mm 已按夹爪可用跨度收敛至 90.0mm")
             args["object_width_mm"] = round(max(4.0, min(90.0, ow_val)), 1)
         if args.get("roll_deg") is not None:
             roll, err = _to_float(args["roll_deg"], "roll_deg")
@@ -402,15 +388,8 @@ def validate_tool_call(
             if err:
                 return ValidationResult(ok=False, error=err)
             assert ow_val is not None
-            if ow_val > MAX_GRASPABLE_WIDTH_MM:
-                return ValidationResult(
-                    ok=False,
-                    ungraspable=True,
-                    error=(
-                        f"可抓性拒绝：目标估算宽度 {ow_val:.0f}mm 超过 SO-101 夹爪最大行程 {MAX_GRASPABLE_WIDTH_MM:.0f}mm，"
-                        "物理上无法夹取，请直接调用 done(success=false) 礼貌回复用户。"
-                    ),
-                )
+            if ow_val > 90.0:
+                warnings.append(f"估算夹持宽度 {ow_val:.0f}mm 已按夹爪可用跨度收敛至 90.0mm")
             args["object_width_mm"] = round(max(4.0, min(90.0, ow_val)), 1)
         if args.get("place_height_mm") is not None:
             ph_val, err = _to_float(args["place_height_mm"], "place_height_mm")
@@ -464,6 +443,8 @@ class LoopGuard:
         self._last_tcp: tuple[float, float, float] | None = None
         self.grasp_failures: int = 0
         self.stuck_count: int = 0
+        self.hover_adjust_count: int = 0
+        self._in_hover_align: bool = False
         self.abort_reason: str = ""
 
     def record(
@@ -479,6 +460,20 @@ class LoopGuard:
     ) -> str:
         self._history.append((tool_name, dict(args), blocked, unreachable))
         alerts: list[str] = []
+
+        # 0. 悬停后微调次数软约束：圆球等难抓物品保留最多 1 次精准纠偏，随后督促直接下抓，避免连续微调耗时
+        if tool_name == "hover_pixel":
+            self._in_hover_align = not holding
+            self.hover_adjust_count = 0
+        elif tool_name in self._GRASP_TOOLS or tool_name in ("scan_tabletop", "place_pixel", "place_here", "done") or holding or placed:
+            self._in_hover_align = False
+            self.hover_adjust_count = 0
+        elif self._in_hover_align and tool_name == "move_relative" and not holding:
+            self.hover_adjust_count += 1
+            if self.hover_adjust_count >= 1:
+                alerts.append(
+                    "【悬停纠偏已到位】悬停后已完成微调纠偏，下一步请直接调用 `descend_and_pick(object_height_mm=...)` 下探抓取，不要继续重复微调！"
+                )
 
         # 0a. 抓取重试上限检测（连续 3 次抓取失败即触发卡点上报）
         if holding or placed:

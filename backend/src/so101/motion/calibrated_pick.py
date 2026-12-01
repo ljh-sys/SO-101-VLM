@@ -299,7 +299,6 @@ def execute_descend_and_pick(
         }
 
     total_s = 0.0
-    blocked = False
 
     # 1. 若夹爪尚未全张开才先张开，避免悬停已张开时重复串行等待
     if abs(ticks.get(6, 0) - kinematics.gripper_open_tick()) > 50:
@@ -308,13 +307,12 @@ def execute_descend_and_pick(
         ticks = motion.read_arm_ticks(bus, ticks)
 
     # 2. 笛卡尔直线分段垂直下探到抓取深度（温和下探防碰滚，下探后立即闭爪）
-    ticks, dt, aborted, blk, _ = _move_cartesian_linear(
+    ticks, dt, aborted, blk_descend, _ = _move_cartesian_linear(
         bus, ticks,
         tx=px, ty=py, tz=grasp_z,
         pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=False, abort=abort, timeout_s=5.0, settle_after_s=0.0, max_speed_rad_s=1.55,
     )
     total_s += dt
-    blocked = blocked or blk
     if aborted:
         return {"ok": False, "aborted": True, "holding": False, "achieved": kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
 
@@ -327,14 +325,13 @@ def execute_descend_and_pick(
     ticks = motion.read_arm_ticks(bus, ticks)
 
     # 4. 笛卡尔直线分段垂直抬升（若未抓到也安全抬回悬停高度，防止低空拖碰）
-    ticks, dt, aborted, blk, _ = _move_cartesian_linear(
+    ticks, dt, aborted, blk_lift, _ = _move_cartesian_linear(
         bus, ticks,
         tx=px, ty=py, tz=lift_z,
         pitch_deg=lift_pitch, roll_deg=use_roll, keep_grip=holding_pre_lift, abort=abort, timeout_s=5.0,
         settle_after_s=settle_after_lift_s,
     )
     total_s += dt
-    blocked = blocked or blk
 
     # 5. 抬起后二次持物复核：复用抬升尾段静置（零静置接力时仅微停 60ms），复读 6 号舵机拦截抬升滑落
     slipped_after_lift = False
@@ -352,6 +349,9 @@ def execute_descend_and_pick(
             logger.warning("抬起后二次持物复核失败：tick=%s，判定抬升滑落", post_lift_tick)
 
     achieved = kinematics.fk_ticks(ticks)
+    # 若已稳稳夹起且抬升至安全净空（抬起后二次复核通过），下探接触软物时的瞬时载荷告警不再视为失败阻挡
+    lifted_clear = float(achieved.get("z_mm", 0.0)) >= grasp_z + 25.0
+    blocked = False if (holding and lifted_clear and not aborted) else bool(blk_descend or blk_lift)
     if holding:
         reason = "已稳稳夹起物体并垂直抬升（抬起后二次复核通过）"
     elif slipped_after_lift:
@@ -362,6 +362,7 @@ def execute_descend_and_pick(
         "ok": holding and not aborted,
         "aborted": aborted,
         "blocked": blocked,
+        "descent_contact": bool(blk_descend),
         "holding": holding,
         "holding_pre_lift": holding_pre_lift,
         "slipped_after_lift": slipped_after_lift,

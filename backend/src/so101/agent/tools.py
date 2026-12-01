@@ -10,7 +10,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "name": "scan_tabletop",
             "description": (
                 "Move the arm to the calibrated high scan pose to get a clear full-tabletop view with the 0..1000 coordinate grid. "
-                "Always call this first (or after a missed grasp) before reading pixel coordinates (u, v) for hover_pixel / pick_pixel / place_pixel."
+                "Only call this when NOT at scan pose (at_scan_pose=false) or after a missed grasp; when the current frame is already at scan pose (at_scan_pose=true), skip scan_tabletop and call hover_pixel / pick_pixel directly."
             ),
             "parameters": {
                 "type": "object",
@@ -38,7 +38,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     "v": {"type": "number", "description": "Vertical coordinate in [0..1000] of the object's TRUE center from the scan-pose grid image."},
                     "object_width_mm": {
                         "type": "number",
-                        "description": "Estimated grasp width of the object between the two jaws in mm based on its visual size. Used for automatic SO-101 single-moving-jaw centering.",
+                        "description": "Estimated grasp width of the object between the two jaws in mm (for rectangular/soft objects like tissue packs, estimate the narrower graspable side). Used for automatic SO-101 single-moving-jaw centering.",
                     },
                     "object_height_mm": {
                         "type": "number",

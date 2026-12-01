@@ -77,6 +77,16 @@ class TestLoopGuard(unittest.TestCase):
         alert = guard.record("move_to", {"x_mm": 210, "y_mm": 0, "z_mm": 50}, unreachable=True)
         self.assertIn("连续受限", alert)
 
+    def test_hover_adjust_soft_cap_prompts_direct_pick(self) -> None:
+        guard = LoopGuard()
+        self.assertEqual(guard.record("hover_pixel", {"u": 220, "v": 300}), "")
+        alert = guard.record("move_relative", {"direction": "backward", "distance_mm": 15})
+        self.assertIn("悬停纠偏已到位", alert)
+        self.assertIn("descend_and_pick", alert)
+        # 下探抓取后计数清零
+        self.assertEqual(guard.record("descend_and_pick", {"object_height_mm": 45}, holding=True), "")
+        self.assertEqual(guard.hover_adjust_count, 0)
+
 
 class TestVerifierAndPrompt(unittest.TestCase):
     def test_verify_done_allows_calibrated_pick_and_place(self) -> None:
@@ -121,6 +131,60 @@ class TestVerifierAndPrompt(unittest.TestCase):
         self.assertIn("-5.1 mm", prompt)
         self.assertIn("90.2 mm", prompt)
         self.assertIn("scan_tabletop", prompt)
+        self.assertIn("默认直接调用", prompt)
+        self.assertIn("最多 1 次", prompt)
+        scan_tool = next(t for t in AGENT_TOOLS if t["function"]["name"] == "scan_tabletop")
+        self.assertNotIn("Always call this first", scan_tool["function"]["description"])
+
+    def test_descend_and_pick_clears_transient_descent_blocked_after_verified_lift(self) -> None:
+        from so101.motion import calibrated_pick
+
+        hover_ticks = {1: 2048, 2: 1900, 3: 2200, 4: 2800, 5: 2048, 6: kinematics.gripper_open_tick()}
+        hold_tick = int(round(sum(kinematics.gripper_hold_range()) / 2.0))
+        lifted_ticks = dict(hover_ticks)
+        lifted_ticks[6] = hold_tick
+
+        move_calls = {"n": 0}
+
+        def _fake_move_linear(*_args, **_kwargs):
+            move_calls["n"] += 1
+            if move_calls["n"] == 1:
+                # 下探触碰软物体出现瞬时 blocked=True
+                return dict(hover_ticks), 0.5, False, True, {}
+            # 抬升阶段顺畅无阻挡
+            return dict(lifted_ticks), 0.6, False, False, {}
+
+        with (
+            patch.object(calibrated_pick, "preflight_cartesian_waypoints", return_value=(True, "", [])),
+            patch.object(calibrated_pick, "_move_cartesian_linear", side_effect=_fake_move_linear),
+            patch.object(
+                calibrated_pick.motion,
+                "execute_gripper",
+                return_value={"elapsed_s": 0.3, "holding": True, "gripper_tick": hold_tick, "aborted": False},
+            ),
+            patch.object(calibrated_pick.motion, "read_arm_ticks", return_value=dict(lifted_ticks)),
+            patch.object(
+                calibrated_pick.kinematics,
+                "fk_ticks",
+                side_effect=[
+                    {"x_mm": 250.0, "y_mm": 120.0, "z_mm": 85.0, "pitch_deg": 80.0, "roll_deg": -90.0},
+                    {"x_mm": 250.0, "y_mm": 120.0, "z_mm": 78.0, "pitch_deg": 80.0, "roll_deg": -90.0},
+                ],
+            ),
+            patch.object(calibrated_pick.kinematics, "is_gripper_holding", return_value=True),
+        ):
+            res = calibrated_pick.execute_descend_and_pick(
+                bus=object(),  # type: ignore[arg-type]
+                curr_ticks=hover_ticks,
+                surface_z_mm=-5.0,
+                object_height_mm=45.0,
+                settle_after_lift_s=0.0,
+            )
+
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["holding"])
+        self.assertTrue(res["descent_contact"])
+        self.assertFalse(res["blocked"])
 
 
 class TestResponsesApiAdapter(unittest.TestCase):
