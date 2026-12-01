@@ -51,28 +51,17 @@ SO-101 VLM 把腕部相机、机械臂和视觉语言模型接入同一个浏览
 
 ## 🎬 任务演示
 
-<a name="act-tennis-pick"></a>
-
-### 🎾 ACT 闭环抓取网球
-
-SO-101 伸向桌上的网球，合拢夹爪，将球提离桌面。每次推理时，本地 ACT（Action Chunking Transformer）策略根据腕部 RGB 图像、五个关节的实测角度和夹爪开度，预测接下来 50 步的动作。这次运行每执行最多 25 步就重新观察，再预测下一段动作。[策略执行代码](./backend/src/so101/policy/runner.py)
-
-| [观看 8.5 秒真机录像](./docs/media/act-tennis-pick.mp4?raw=1) | [查看策略页原图](./docs/media/act-tennis-pick-console.png) |
-|:---:|:---:|
-| <a href="./docs/media/act-tennis-pick.mp4?raw=1"><img src="./docs/media/act-tennis-pick.webp" width="480" alt="夹爪靠近桌上的黄色网球，合拢并把球提起。"></a> | <a href="./docs/media/act-tennis-pick-console.png"><img src="./docs/media/act-tennis-pick-console.png" width="560" alt="策略页显示腕部相机中的网球位于两指之间，本次执行 216 步，状态为已完成。"></a> |
-
-- **训练与验证。** `tennis_pick_act` 使用 50 条轨迹训练。在独立的 10 条验证轨迹上，第 30,000 步的检查点取得最低归一化动作 L1 误差 **0.1280**。
-- **本次真机结果。** 控制台记录总耗时 **10.0 秒**，共推理 **9 个动作块**、执行 **216 步**，CPU 平均每块推理 **78 毫秒**。控制器检测到夹爪稳定持球并抬离桌面后，结束运行。
+### 🤖 大模型直接驱动的真机任务
 
 <a name="cover-object-demo"></a>
 
-### 🫙 用杯子盖住桌面物体 · 千问 3.8 Flash
+#### 🫙 用杯子盖住桌面物体 · 千问 3.8 Flash
 
 机械臂夹起倒扣的杯子，移到白色物体上方，放下杯子将物体盖住，再松爪撤离。下方动图节选了 `qwen3.8-flash` 执行这次任务时的拿杯和落杯动作。 [观看完整录像（57 秒）](./docs/media/qwen3.8-flash-cover-object.mp4?raw=1)
 
 <a href="./docs/media/qwen3.8-flash-cover-object.mp4?raw=1"><img src="./docs/media/qwen3.8-flash-cover-object.webp" width="512" alt="SO-101 夹起倒扣的红杯，再将杯子放到白色物体上方把它盖住。"></a>
 
-### 🥤 把小球放进杯子
+#### 🥤 把小球放进杯子
 
 SO-101 从桌面夹起黄色小球，移到红色杯子上方，松开夹爪让球落入杯中。下方动图截取了从抓取到松爪的片段。[观看完整录像（51 秒）](./docs/media/so101-ball-in-cup.mp4?raw=1)
 
@@ -91,7 +80,7 @@ SO-101 从桌面夹起黄色小球，移到红色杯子上方，松开夹爪让�
 
 </details>
 
-### 🎾 桌面网球抓取
+#### 🎾 桌面网球抓取
 
 两段实拍记录了 SO-101 在不同模型控制下夹住网球、将球提离桌面的过程。点击动图可查看完整录像。`deepseek-flash` 的录像还拍到了智能体的执行记录，可以对照工具调用和随后的真机动作。
 
@@ -99,6 +88,21 @@ SO-101 从桌面夹起黄色小球，移到红色杯子上方，松开夹爪让�
 |---|:---:|---|
 | `gpt-6.2-astra` | <a href="./docs/media/so101-tennis-ball.mp4?raw=1"><img src="./docs/media/so101-tennis-ball.webp" width="300" alt="gpt-6.2-astra 控制 SO-101 夹住网球并将球提离桌面"></a> | [观看 · 21 秒](./docs/media/so101-tennis-ball.mp4?raw=1) |
 | `deepseek-flash` | <a href="./docs/media/tennis-ball-deepseek-flash.mp4?raw=1"><img src="./docs/media/tennis-ball-deepseek-flash.webp" width="300" alt="deepseek-flash 控制 SO-101 夹住网球并将球提离桌面"></a> | [观看 · 23 秒](./docs/media/tennis-ball-deepseek-flash.mp4?raw=1) |
+
+<a name="act-tennis-pick"></a>
+
+### 🎾 用大模型抓取示范训练 ACT，实现真机闭环抓球
+
+**ACT 的训练数据来自我们自己的框架。** 采集时，视觉语言模型通过这套框架驱动 SO-101 在桌面上抓取网球。每次抓取，框架把腕部画面与同期的关节角度、夹爪开度配成一条示范轨迹。下面的录像展示了用这些轨迹训练出的 ACT 策略在真机上完成同一任务。[示范轨迹采集代码](./backend/src/so101/dataset/recorder.py)
+
+部署时，本地 ACT（Action Chunking Transformer）根据腕部画面、实测关节角和夹爪开度预测接下来 50 步的动作。这次运行每执行最多 25 步，就重新观察并预测下一段动作。[策略执行代码](./backend/src/so101/policy/runner.py)
+
+| [观看 8.5 秒真机录像](./docs/media/act-tennis-pick.mp4?raw=1) | [查看策略页原图](./docs/media/act-tennis-pick-console.png) |
+|:---:|:---:|
+| <a href="./docs/media/act-tennis-pick.mp4?raw=1"><img src="./docs/media/act-tennis-pick.webp" width="480" alt="夹爪靠近桌上的黄色网球，合拢并把球提起。"></a> | <a href="./docs/media/act-tennis-pick-console.png"><img src="./docs/media/act-tennis-pick-console.png" width="560" alt="策略页显示腕部相机中的网球位于两指之间，本次执行 216 步，状态为已完成。"></a> |
+
+- **训练与验证。** `tennis_pick_act` 使用 50 条轨迹训练。在独立的 10 条验证轨迹上，第 30,000 步的检查点取得最低归一化动作 L1 误差 **0.1280**。
+- **本次真机结果。** 控制台记录总耗时 **10.0 秒**，共推理 **9 个动作块**、执行 **216 步**，CPU 平均每块推理 **78 毫秒**。控制器检测到夹爪稳定持球并抬离桌面后，结束运行。
 
 <a name="快速开始"></a>
 

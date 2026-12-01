@@ -51,28 +51,17 @@ The hardware-free integration test demonstrates recovery. A scripted model reque
 
 ## 🎬 Task demos
 
-<a name="act-tennis-pick"></a>
-
-### 🎾 Closed-loop tennis ball pickup with ACT
-
-The SO-101 reaches for the tennis ball, closes its gripper and lifts the ball off the table. At each inference, the local Action Chunking Transformer (ACT) uses the wrist RGB image, five measured joint angles and the gripper opening to predict 50 action steps. In this run, the arm executed up to 25 steps before sampling the scene and predicting again. [Policy runner](./backend/src/so101/policy/runner.py)
-
-| [Watch the 8.5-second recording](./docs/media/act-tennis-pick.mp4?raw=1) | [Open the policy console screenshot](./docs/media/act-tennis-pick-console.png) |
-|:---:|:---:|
-| <a href="./docs/media/act-tennis-pick.mp4?raw=1"><img src="./docs/media/act-tennis-pick.webp" width="480" alt="The gripper approaches the yellow tennis ball on the table, closes around it and lifts it."></a> | <a href="./docs/media/act-tennis-pick-console.png"><img src="./docs/media/act-tennis-pick-console.png" width="560" alt="The policy console shows the ball between the gripper fingers and reports a completed run of 216 steps."></a> |
-
-- **Training and validation.** The `tennis_pick_act` policy trained on 50 trajectories. Its best checkpoint at step 30,000 reached a normalized action L1 error of **0.1280** on 10 held-out trajectories.
-- **This hardware run.** The console recorded **10.0 s** from start to finish, with **9 action chunks** and **216 executed steps**. CPU inference averaged **78 ms per chunk**. The run ended when the controller detected a steady grasp above the table.
+### 🤖 Tasks driven by vision-language models
 
 <a name="cover-object-demo"></a>
 
-### 🫙 Cover an object with a cup · Qwen 3.8 Flash
+#### 🫙 Cover an object with a cup · Qwen 3.8 Flash
 
 The SO-101 grips an upside-down cup, moves it over the small white object and lowers it to cover the object. The gripper opens and withdraws, leaving the cup on the table. The preview shows the pickup and placement from the `qwen3.8-flash` run. [Watch the full 57-second recording](./docs/media/qwen3.8-flash-cover-object.mp4?raw=1)
 
 <a href="./docs/media/qwen3.8-flash-cover-object.mp4?raw=1"><img src="./docs/media/qwen3.8-flash-cover-object.webp" width="512" alt="The SO-101 lifts an inverted red cup and sets it down over the white object."></a>
 
-### 🥤 Place a ball in a cup
+#### 🥤 Place a ball in a cup
 
 The SO-101 picks up the yellow ball, carries it over the red cup and opens its gripper to drop the ball inside. The preview shows the final grasp and release. [Watch the full 51-second recording](./docs/media/so101-ball-in-cup.mp4?raw=1).
 
@@ -91,7 +80,7 @@ The SO-101 picks up the yellow ball, carries it over the red cup and opens its g
 
 </details>
 
-### 🎾 Tennis ball pickup
+#### 🎾 Tennis ball pickup
 
 Two recordings of the physical SO-101 grasping a tennis ball and lifting it clear of the table. Select a preview to open the full recording. The `deepseek-flash` recording also shows the agent’s execution log.
 
@@ -99,6 +88,21 @@ Two recordings of the physical SO-101 grasping a tennis ball and lifting it clea
 |---|:---:|---|
 | `gpt-6.2-astra` | <a href="./docs/media/so101-tennis-ball.mp4?raw=1"><img src="./docs/media/so101-tennis-ball.webp" width="300" alt="SO-101 grasping and lifting the tennis ball with gpt-6.2-astra"></a> | [Watch · 0:21](./docs/media/so101-tennis-ball.mp4?raw=1) |
 | `deepseek-flash` | <a href="./docs/media/tennis-ball-deepseek-flash.mp4?raw=1"><img src="./docs/media/tennis-ball-deepseek-flash.webp" width="300" alt="SO-101 grasping and lifting the tennis ball with deepseek-flash"></a> | [Watch · 0:23](./docs/media/tennis-ball-deepseek-flash.mp4?raw=1) |
+
+<a name="act-tennis-pick"></a>
+
+### 🎾 Training ACT on VLM demonstrations to pick up a tennis ball
+
+**We trained ACT on tennis ball pickups that our VLM agent performed on the physical SO-101.** As the agent guided the arm through each grasp, the framework paired wrist-camera frames with measured joint positions and gripper opening to build the demonstration trajectories. The video below shows the trained policy performing the same task on the arm. [Demonstration recorder](./backend/src/so101/dataset/recorder.py)
+
+During deployment, the local Action Chunking Transformer (ACT) predicts 50 action steps from the wrist image and measured arm and gripper state. In this run it executed up to 25 steps, then observed the scene again before predicting the next chunk. [Policy runner](./backend/src/so101/policy/runner.py)
+
+| [Watch the 8.5-second recording](./docs/media/act-tennis-pick.mp4?raw=1) | [Open the policy console screenshot](./docs/media/act-tennis-pick-console.png) |
+|:---:|:---:|
+| <a href="./docs/media/act-tennis-pick.mp4?raw=1"><img src="./docs/media/act-tennis-pick.webp" width="480" alt="The gripper approaches the yellow tennis ball on the table, closes around it and lifts it."></a> | <a href="./docs/media/act-tennis-pick-console.png"><img src="./docs/media/act-tennis-pick-console.png" width="560" alt="The policy console shows the ball between the gripper fingers and reports a completed run of 216 steps."></a> |
+
+- **Training and validation.** The `tennis_pick_act` policy trained on 50 trajectories. Its best checkpoint at step 30,000 reached a normalized action L1 error of **0.1280** on 10 held-out trajectories.
+- **This hardware run.** The console recorded **10.0 s** from start to finish, with **9 action chunks** and **216 executed steps**. CPU inference averaged **78 ms per chunk**. The run ended when the controller detected a steady grasp above the table.
 
 <a name="quick-start"></a>
 
