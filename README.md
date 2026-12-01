@@ -2,7 +2,7 @@
 
 <p align="center"><strong>Vision-language control for the SO-101 robot arm</strong></p>
 <p align="center">
-  <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a><br>
+  <strong>English</strong> · <a href="./README.zh-CN.md">Simplified Chinese</a><br>
   <a href="#task-demos">Task demos</a> · <a href="#quick-start">Quick start</a> · <a href="#console-guide">Console guide</a> · <a href="#documentation">Technical documentation</a>
 </p>
 
@@ -12,7 +12,7 @@ Connect a physical SO-101 to teach a motion by hand or give the arm a grasping t
   <a href="./docs/media/so101-console-home-light.png"><img src="./docs/media/so101-console-home-light.png" width="1100" alt="Connected SO-101 home screen showing tool pose and six joint readings on the left, the 3D arm in the center, and one home pose in the teaching sequence on the right."></a>
 </p>
 
-On Home, the 3D arm sits beside live joint angles, temperatures and voltages for J1–J6. The upper-left panel shows the tool pose and gripper ticks. To record a motion, enter teach mode (示教模式), guide the arm to a pose and select **＋** in the sequence on the right. Leave teach mode to set the speed, interval and repeat count and play back the sequence.
+On Home, the 3D arm sits beside live joint angles, temperatures and voltages for J1–J6. The upper-left panel shows the tool pose and gripper ticks. To record a motion, select **Teach Mode**, guide the arm to a pose and select the **+** button in the sequence on the right. Leave teach mode to set the speed, interval and repeat count and play back the sequence.
 
 ## Task demos
 
@@ -50,7 +50,7 @@ npm --prefix frontend run build
 .venv/bin/python -m uvicorn so101.main:app --host 127.0.0.1 --port 8000
 ```
 
-**3. Connect the arm.** Open `http://127.0.0.1:8000`. In **Settings → 机械臂串口**, select the serial port and click **连接** (Connect). On **Home**, look for the green **真机已连接** badge and readings for all six joints. For visual grasping, select the color feed under **Settings → 腕部相机**, then add and activate a model profile under **Settings → 大模型接入**.
+**3. Connect the arm.** Open `http://127.0.0.1:8000`. In **Settings → Arm Serial Port**, select the serial port and click **Connect**. On **Home**, look for the green **Robot Connected** badge and readings for all six joints. For visual grasping, select the color feed under **Settings → Wrist Camera**, then add and activate a model profile under **Settings → Model Connections**.
 
 <details>
 <summary>Background service and frontend development</summary>
@@ -81,7 +81,7 @@ Hand–eye calibration pairs image points P1–P4 with tabletop coordinates and 
 
 ### Settings · `/settings`
 
-Use **机械臂串口** to connect the arm and **腕部相机** to select the camera, resolution and rotation. For an Intel RealSense D405, choose the color interface marked **[RGB]**. Under **大模型接入**, save model profiles, test image-input connectivity and select the profile the agent should use. The active profile has a green **当前使用** label.
+Use **Arm Serial Port** to connect the arm and **Wrist Camera** to select the camera, resolution and rotation. For an Intel RealSense D405, choose the color interface marked **[RGB]**. Under **Model Connections**, save model profiles, test image-input connectivity and select the profile the agent should use. The active profile has a green **In Use** label.
 
 <p align="center">
   <a href="./docs/media/so101-console-settings.png"><img src="./docs/media/so101-console-settings.png" width="1100" alt="Model profiles in Settings with Qwen Flash marked active. Serial and wrist-camera settings are available in the left sidebar."></a>
@@ -91,12 +91,12 @@ Use **机械臂串口** to connect the arm and **腕部相机** to select the ca
 
 The SO-101 has five positioning joints and one actuated gripper. The backend drives six Feetech STS3215 servos over a 1 Mbps serial bus. For live vision on Linux, connect a UVC camera and install GStreamer with `gst-launch-1.0`.
 
-Before the first playback, record a home pose with sufficient clearance, clear the workspace and start at low speed. The emergency stop (急停) is in the upper-right corner.
+Before the first playback, record a home pose with sufficient clearance, clear the workspace and start at low speed. The **Emergency Stop** button is in the upper-right corner.
 
 ## Documentation
 
 The Vue 3 and TypeScript frontend talks to FastAPI over REST and WebSocket. Three.js displays joint poses, and SQLite stores taught motions, settings and agent sessions in `backend/database/teach.db`.
 
-- [System architecture (Chinese)](./docs/系统架构与核心技术文档.md) covers kinematics, servo control, camera streaming and the VLM tool loop.
-- [Product and API reference (Chinese)](./docs/产品设计与接口文档.md) describes the console workflows, data model and API endpoints.
+- [System architecture (Chinese)](./docs/%E7%B3%BB%E7%BB%9F%E6%9E%B6%E6%9E%84%E4%B8%8E%E6%A0%B8%E5%BF%83%E6%8A%80%E6%9C%AF%E6%96%87%E6%A1%A3.md) covers kinematics, servo control, camera streaming and the VLM tool loop.
+- [Product and API reference (Chinese)](./docs/%E4%BA%A7%E5%93%81%E8%AE%BE%E8%AE%A1%E4%B8%8E%E6%8E%A5%E5%8F%A3%E6%96%87%E6%A1%A3.md) describes the console workflows, data model and API endpoints.
 - [Project license](./LICENSE) is MulanPSL-2.0.
