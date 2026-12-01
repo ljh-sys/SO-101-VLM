@@ -51,6 +51,19 @@ The hardware-free integration test demonstrates recovery. A scripted model reque
 
 ## 🎬 Task demos
 
+<a name="act-tennis-pick"></a>
+
+### 🎾 Closed-loop tennis ball pickup with ACT
+
+The SO-101 reaches for the tennis ball, closes its gripper and lifts the ball off the table. At each inference, the local Action Chunking Transformer (ACT) uses the wrist RGB image, five measured joint angles and the gripper opening to predict 50 action steps. In this run, the arm executed up to 25 steps before sampling the scene and predicting again. [Policy runner](./backend/src/so101/policy/runner.py)
+
+| [Watch the 8.5-second recording](./docs/media/act-tennis-pick.mp4?raw=1) | [Open the policy console screenshot](./docs/media/act-tennis-pick-console.png) |
+|:---:|:---:|
+| <a href="./docs/media/act-tennis-pick.mp4?raw=1"><img src="./docs/media/act-tennis-pick.webp" width="480" alt="The gripper approaches the yellow tennis ball on the table, closes around it and lifts it."></a> | <a href="./docs/media/act-tennis-pick-console.png"><img src="./docs/media/act-tennis-pick-console.png" width="560" alt="The policy console shows the ball between the gripper fingers and reports a completed run of 216 steps."></a> |
+
+- **Training and validation.** The `tennis_pick_act` policy trained on 50 trajectories. Its best checkpoint at step 30,000 reached a normalized action L1 error of **0.1280** on 10 held-out trajectories.
+- **This hardware run.** The console recorded **10.0 s** from start to finish, with **9 action chunks** and **216 executed steps**. CPU inference averaged **78 ms per chunk**. The run ended when the controller detected a steady grasp above the table.
+
 <a name="cover-object-demo"></a>
 
 ### 🫙 Cover an object with a cup · Qwen 3.8 Flash

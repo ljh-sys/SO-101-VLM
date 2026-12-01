@@ -51,6 +51,19 @@ SO-101 VLM 把腕部相机、机械臂和视觉语言模型接入同一个浏览
 
 ## 🎬 任务演示
 
+<a name="act-tennis-pick"></a>
+
+### 🎾 ACT 闭环抓取网球
+
+SO-101 伸向桌上的网球，合拢夹爪，将球提离桌面。每次推理时，本地 ACT（Action Chunking Transformer）策略根据腕部 RGB 图像、五个关节的实测角度和夹爪开度，预测接下来 50 步的动作。这次运行每执行最多 25 步就重新观察，再预测下一段动作。[策略执行代码](./backend/src/so101/policy/runner.py)
+
+| [观看 8.5 秒真机录像](./docs/media/act-tennis-pick.mp4?raw=1) | [查看策略页原图](./docs/media/act-tennis-pick-console.png) |
+|:---:|:---:|
+| <a href="./docs/media/act-tennis-pick.mp4?raw=1"><img src="./docs/media/act-tennis-pick.webp" width="480" alt="夹爪靠近桌上的黄色网球，合拢并把球提起。"></a> | <a href="./docs/media/act-tennis-pick-console.png"><img src="./docs/media/act-tennis-pick-console.png" width="560" alt="策略页显示腕部相机中的网球位于两指之间，本次执行 216 步，状态为已完成。"></a> |
+
+- **训练与验证。** `tennis_pick_act` 使用 50 条轨迹训练。在独立的 10 条验证轨迹上，第 30,000 步的检查点取得最低归一化动作 L1 误差 **0.1280**。
+- **本次真机结果。** 控制台记录总耗时 **10.0 秒**，共推理 **9 个动作块**、执行 **216 步**，CPU 平均每块推理 **78 毫秒**。控制器检测到夹爪稳定持球并抬离桌面后，结束运行。
+
 <a name="cover-object-demo"></a>
 
 ### 🫙 用杯子盖住桌面物体 · 千问 3.8 Flash
