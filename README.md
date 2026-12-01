@@ -27,20 +27,11 @@ SO-101 VLM connects a wrist camera, a physical arm and a vision-language model i
 
 ## 🧩 Framework overview
 
-A language task runs on two timescales. The model reads a fresh wrist image and joint measurements, then requests one tool. The local controller runs the motion and reports the achieved pose and gripper state for the next decision. In teaching mode, the same arm can replay a saved sequence of poses.
+<p align="center">
+  <a href="./docs/media/framework-overview-en.webp"><img src="./docs/media/framework-overview-en.webp" width="1100" alt="Control loop from wrist observations through the VLM and agent harness to servo motion. Measured pose and gripper opening feed the next observation. A second path replays taught poses."></a>
+</p>
 
-```mermaid
-flowchart TD
-    O["Fresh wrist image, joint readings and recent steps"] --> M["VLM proposes one tool call"]
-    M --> H{"Harness checks arguments and task state"}
-    H -->|Motion allowed| C["Calibrated target, IK and servo trajectory"]
-    C -->|Actual pose and gripper opening| O
-    H -->|Action rejected| R["Return the reason for the next decision"]
-    R --> O
-    H -->|Completion requested| V{"Does the recorded evidence support success?"}
-    V -->|Yes| F["Finish the task"]
-    V -->|No| R
-```
+Wrist images and joint readings guide each tool call. The harness checks the request. After an approved motion, the controller returns the measured result for the next decision. In teach mode, the arm can also replay a saved pose sequence.
 
 <details>
 <summary>🔍 Inside the agent harness</summary>
@@ -59,6 +50,14 @@ The hardware-free integration test demonstrates recovery. A scripted model reque
 <a name="task-demos"></a>
 
 ## 🎬 Task demos
+
+<a name="cover-object-demo"></a>
+
+### 🫙 Cover an object with a cup · Qwen 3.8 Flash
+
+The SO-101 grips an upside-down cup, moves it over the small white object and lowers it to cover the object. The gripper opens and withdraws, leaving the cup on the table. The preview shows the pickup and placement from the `qwen3.8-flash` run. [Watch the full 57-second recording](./docs/media/qwen3.8-flash-cover-object.mp4?raw=1)
+
+<a href="./docs/media/qwen3.8-flash-cover-object.mp4?raw=1"><img src="./docs/media/qwen3.8-flash-cover-object.webp" width="512" alt="The SO-101 lifts an inverted red cup and sets it down over the white object."></a>
 
 ### 🥤 Place a ball in a cup
 

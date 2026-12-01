@@ -27,20 +27,11 @@ SO-101 VLM 把腕部相机、机械臂和视觉语言模型接入同一个浏览
 
 ## 🧩 框架概览
 
-自然语言任务在两个时间尺度上运行。模型根据腕部新画面和关节读数选择一次工具调用。本地控制器把这次调用展开为一段运动，读取舵机反馈，并把实际到达的位置和夹爪状态交回下一轮。在示教回放模式下，同一台机械臂按保存的位姿序列运动。
+<p align="center">
+  <a href="./docs/media/framework-overview-zh.webp"><img src="./docs/media/framework-overview-zh.webp" width="1100" alt="腕部观测经过视觉语言模型和 Agent harness 转成真机动作，实测位姿和夹爪开度回到下一轮观测。下方另示手动示教和位姿回放路径。"></a>
+</p>
 
-```mermaid
-flowchart TD
-    O["腕部新画面、关节读数和最近步骤"] --> M["VLM 提出一次工具调用"]
-    M --> H{"Harness 检查参数与任务状态"}
-    H -->|允许运动| C["标定目标、逆运动学与舵机轨迹"]
-    C -->|实测位姿与夹爪开度| O
-    H -->|动作被拒绝| R["把原因交给下一轮决策"]
-    R --> O
-    H -->|请求结束| V{"记录的证据支持成功吗？"}
-    V -->|支持| F["结束任务"]
-    V -->|不足| R
-```
+每一轮，模型根据腕部画面和关节读数选择工具。Agent harness 校验请求，运动控制器执行获准的动作，再把实测结果交回下一轮。切换到示教模式，也可以直接回放已保存的位姿序列。
 
 <details>
 <summary>🔍 展开看 Agent harness 每一步检查什么</summary>
@@ -59,6 +50,14 @@ flowchart TD
 <a name="任务演示"></a>
 
 ## 🎬 任务演示
+
+<a name="cover-object-demo"></a>
+
+### 🫙 用杯子盖住桌面物体 · 千问 3.8 Flash
+
+机械臂夹起倒扣的杯子，移到白色物体上方，放下杯子将物体盖住，再松爪撤离。下方动图节选了 `qwen3.8-flash` 执行这次任务时的拿杯和落杯动作。 [观看完整录像（57 秒）](./docs/media/qwen3.8-flash-cover-object.mp4?raw=1)
+
+<a href="./docs/media/qwen3.8-flash-cover-object.mp4?raw=1"><img src="./docs/media/qwen3.8-flash-cover-object.webp" width="512" alt="SO-101 夹起倒扣的红杯，再将杯子放到白色物体上方把它盖住。"></a>
 
 ### 🥤 把小球放进杯子
 
