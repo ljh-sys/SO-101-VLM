@@ -195,6 +195,7 @@ class CameraLockControlsRequest(BaseModel):
     exposure_absolute: int | None = None
     lock_af: bool = True
     focus_absolute: int | None = None
+    capture_current: bool = False
 
 
 @router.get("/api/camera/controls")
@@ -217,8 +218,18 @@ def update_camera_controls(req: CameraLockControlsRequest) -> dict[str, Any]:
     dev = req.device or camera_hub.get_default_camera_params(1)[0]
     if dev:
         _check_camera_device(dev)
-    cfg = save_camera_lock_config(req.model_dump(exclude={"device"}))
-    apply_res = apply_v4l2_locks(dev, cfg) if dev else {"enabled": cfg["enabled"], "applied": {}, "skipped": []}
+    updates = req.model_dump(exclude={"device", "capture_current"})
+    if dev and req.enabled:
+        probed = probe_v4l2_controls(dev)
+        for key in ("exposure_absolute", "white_balance_temperature", "focus_absolute"):
+            if (req.capture_current or updates.get(key) is None) and key in probed:
+                updates[key] = int(probed[key]["value"])
+    cfg = save_camera_lock_config(updates)
+    apply_res = (
+        apply_v4l2_locks(dev, cfg, restore_auto=True)
+        if dev
+        else {"enabled": cfg["enabled"], "applied": {}, "skipped": []}
+    )
     return {
         "ok": True,
         "device": dev,

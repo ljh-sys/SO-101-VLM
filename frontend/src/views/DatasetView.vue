@@ -115,18 +115,22 @@
               <span class="meta-sep">·</span>
               <span>单腕部相机</span>
               <span class="meta-sep">·</span>
-              <RouterLink
-                v-if="!cameraLock.enabled"
-                to="/settings?tab=camera"
-                class="meta-lock warn"
+              <a-tooltip
+                :title="
+                  cameraLock.enabled
+                    ? '已锁定腕部相机曝光/白平衡，点击前往设置调整'
+                    : '未锁定腕部相机曝光/白平衡，光线变化时画面可能明暗波动，点击前往设置锁定'
+                "
               >
-                <span class="lock-dot warn" />
-                <span>曝光未锁定</span>
-              </RouterLink>
-              <span v-else class="meta-lock ok">
-                <span class="lock-dot ok" />
-                <span>曝光已锁</span>
-              </span>
+                <RouterLink
+                  to="/settings?tab=camera"
+                  class="meta-lock"
+                  :class="cameraLock.enabled ? 'ok' : 'warn'"
+                >
+                  <span class="lock-dot" :class="cameraLock.enabled ? 'ok' : 'warn'" />
+                  <span>{{ cameraLock.enabled ? '曝光已锁' : '曝光未锁定' }}</span>
+                </RouterLink>
+              </a-tooltip>
             </div>
           </div>
 
@@ -1292,6 +1296,10 @@ onUnmounted(() => {
 
 .meta-lock.ok {
   color: #059669;
+}
+
+.meta-lock.ok:hover {
+  text-decoration: underline;
 }
 
 .lock-dot {

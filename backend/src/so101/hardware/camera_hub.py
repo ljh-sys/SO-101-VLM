@@ -122,22 +122,28 @@ def probe_v4l2_controls(device: str) -> dict[str, dict[str, Any]]:
     return result
 
 
-def apply_v4l2_locks(device: str, lock_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+def apply_v4l2_locks(
+    device: str,
+    lock_cfg: dict[str, Any] | None = None,
+    *,
+    restore_auto: bool = False,
+) -> dict[str, Any]:
     """按配置通过 V4L2 ioctl 锁定/解锁 AF/AE/AWB，不支持的控制项静默跳过。"""
     cfg = lock_cfg if lock_cfg is not None else load_camera_lock_config()
     canon = _canonical_device(device)
     applied: dict[str, int] = {}
     skipped: list[str] = []
-    if not cfg.get("enabled"):
+    enabled = bool(cfg.get("enabled"))
+    if not enabled and not restore_auto:
         return {"enabled": False, "applied": applied, "skipped": skipped}
     supported = probe_v4l2_controls(canon)
     if not supported:
-        return {"enabled": True, "applied": applied, "skipped": list(_V4L2_LOCK_CONTROLS.keys())}
+        return {"enabled": enabled, "applied": applied, "skipped": list(_V4L2_LOCK_CONTROLS.keys())}
 
     try:
         fd = os.open(canon, os.O_RDWR | os.O_NONBLOCK)
     except OSError:
-        return {"enabled": True, "applied": applied, "skipped": list(_V4L2_LOCK_CONTROLS.keys())}
+        return {"enabled": enabled, "applied": applied, "skipped": list(_V4L2_LOCK_CONTROLS.keys())}
 
     def _set_ctrl(name: str, val: int) -> bool:
         if name not in supported:
@@ -155,28 +161,50 @@ def apply_v4l2_locks(device: str, lock_cfg: dict[str, Any] | None = None) -> dic
             skipped.append(name)
             return False
 
+    def _restore_exposure_auto() -> None:
+        if "exposure_auto" not in supported:
+            return
+        # V4L2_EXPOSURE_APERTURE_PRIORITY = 3（大多数 UVC/RealSense 默认自动曝光）
+        if not _set_ctrl("exposure_auto", 3):
+            default_val = int(supported["exposure_auto"].get("default", 3))
+            if default_val != 3:
+                _set_ctrl("exposure_auto", default_val)
+
     try:
-        if cfg.get("lock_awb"):
-            _set_ctrl("auto_white_balance", 0)
-            wb = cfg.get("white_balance_temperature")
-            if wb is not None:
-                _set_ctrl("white_balance_temperature", int(wb))
-        if cfg.get("lock_ae"):
-            # V4L2_EXPOSURE_MANUAL = 1
-            _set_ctrl("exposure_auto", 1)
-            exp = cfg.get("exposure_absolute")
-            if exp is not None:
-                _set_ctrl("exposure_absolute", int(exp))
-        if cfg.get("lock_af"):
-            _set_ctrl("focus_auto", 0)
-            foc = cfg.get("focus_absolute")
-            if foc is not None:
-                _set_ctrl("focus_absolute", int(foc))
+        if not enabled:
+            _set_ctrl("auto_white_balance", 1)
+            _restore_exposure_auto()
+            _set_ctrl("focus_auto", 1)
+        else:
+            if cfg.get("lock_awb"):
+                _set_ctrl("auto_white_balance", 0)
+                wb = cfg.get("white_balance_temperature")
+                if wb is not None:
+                    _set_ctrl("white_balance_temperature", int(wb))
+            elif restore_auto:
+                _set_ctrl("auto_white_balance", 1)
+
+            if cfg.get("lock_ae"):
+                # V4L2_EXPOSURE_MANUAL = 1
+                _set_ctrl("exposure_auto", 1)
+                exp = cfg.get("exposure_absolute")
+                if exp is not None:
+                    _set_ctrl("exposure_absolute", int(exp))
+            elif restore_auto:
+                _restore_exposure_auto()
+
+            if cfg.get("lock_af"):
+                _set_ctrl("focus_auto", 0)
+                foc = cfg.get("focus_absolute")
+                if foc is not None:
+                    _set_ctrl("focus_absolute", int(foc))
+            elif restore_auto:
+                _set_ctrl("focus_auto", 1)
     finally:
         os.close(fd)
     if applied:
-        logger.info("相机 %s 已锁定 V4L2 参数: %s", canon, applied)
-    return {"enabled": True, "applied": applied, "skipped": skipped}
+        logger.info("相机 %s %s V4L2 参数: %s", canon, "已锁定" if enabled else "已恢复自动", applied)
+    return {"enabled": enabled, "applied": applied, "skipped": skipped}
 
 
 def _set_pdeathsig() -> None:

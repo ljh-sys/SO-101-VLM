@@ -79,6 +79,8 @@
     </div>
 
     <div v-if="error" class="camera-error">{{ error }}</div>
+
+    <CameraLockBar v-if="!compact && index === 1" :device="selectedDevice" />
   </section>
 </template>
 
@@ -89,6 +91,7 @@ import {
   Select as ASelect,
 } from 'ant-design-vue'
 import { CameraOutlined, CheckOutlined, ReloadOutlined, VideoCameraOutlined } from '@ant-design/icons-vue'
+import CameraLockBar from './CameraLockBar.vue'
 import { api, errorMessage } from '../api'
 import type { CameraDevice, CameraDevicesResponse, SettingsResponse } from '../types'
 
@@ -192,7 +195,7 @@ const stageStyle = computed(() => {
   const h = swap ? width : height
   return {
     aspectRatio: `${w} / ${h}`,
-    maxWidth: `min(100%, calc((100vh - 210px) * ${w} / ${h}))`,
+    maxWidth: `min(100%, calc((100vh - 280px) * ${w} / ${h}))`,
   }
 })
 
@@ -709,7 +712,7 @@ onBeforeUnmount(() => {
 .camera-stage {
   position: relative;
   width: 100%;
-  max-height: calc(100vh - 170px);
+  max-height: calc(100vh - 280px);
   margin: 0 auto;
   aspect-ratio: 4 / 3;
   overflow: hidden;
