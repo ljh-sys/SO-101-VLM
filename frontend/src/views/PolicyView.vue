@@ -12,7 +12,7 @@
 
       <div class="rail-models">
         <header class="rail-head">
-          <span class="rail-label">本地策略模型</span>
+          <span class="rail-label">策略模型</span>
           <a-tooltip title="刷新模型列表">
             <button type="button" class="rail-icon-btn" aria-label="刷新模型" @click="loadPolicies">
               <ReloadOutlined />
@@ -49,14 +49,16 @@
       </div>
     </aside>
 
-    <!-- 右侧纯净控制画布 -->
+    <!-- 右侧居中平衡画布 -->
     <section class="policy-canvas">
-      <template v-if="activeModel">
+      <div v-if="activeModel" class="canvas-inner">
+        <!-- 顶栏：模型身份与安全归位 -->
         <header class="canvas-header">
           <div class="header-identity">
             <div class="title-line">
               <h1 class="policy-title">{{ activeModel.id }}</h1>
-              <span class="type-badge">{{ activeModel.type.toUpperCase() }} · CPU 推理</span>
+              <span class="spec-pill">{{ activeModel.type.toUpperCase() }}</span>
+              <span class="spec-pill subtle">CPU 闭环</span>
             </div>
             <div class="meta-line">
               <span>{{ activeModel.vision_backbone }}</span>
@@ -65,7 +67,7 @@
                 {{ activeModel.image_shape[2] }}×{{ activeModel.image_shape[1] }}
               </span>
               <span class="meta-sep">·</span>
-              <span>动作块 {{ activeModel.chunk_size }} 步</span>
+              <span>{{ activeModel.chunk_size }} 步动作块</span>
               <span class="meta-sep">·</span>
               <span>{{ activeModel.size_mb }} MB</span>
             </div>
@@ -84,7 +86,7 @@
           </div>
         </header>
 
-        <!-- 核心指标与一键执行 -->
+        <!-- 核心执行区：指标 + 主按钮 -->
         <section class="hero-strip">
           <div class="kpi-row">
             <div class="kpi-item">
@@ -97,7 +99,7 @@
                 {{ runner.avg_infer_ms > 0 ? Math.round(runner.avg_infer_ms) : '—' }}
                 <span v-if="runner.avg_infer_ms > 0" class="kpi-sub">ms</span>
               </span>
-              <span class="kpi-label">平均推理耗时</span>
+              <span class="kpi-label">推理耗时</span>
             </div>
             <div class="kpi-sep" />
             <div class="kpi-item">
@@ -105,7 +107,7 @@
                 {{ runner.elapsed_s > 0 ? runner.elapsed_s.toFixed(1) : '0.0' }}
                 <span class="kpi-sub">s</span>
               </span>
-              <span class="kpi-label">本次耗时</span>
+              <span class="kpi-label">本次时长</span>
             </div>
             <div class="kpi-sep" />
             <div class="kpi-item">
@@ -141,58 +143,62 @@
           </div>
         </section>
 
-        <!-- 极简参数栏 -->
-        <section class="rules-bar">
-          <a-tooltip title="启动前先平滑移动到标定扫描位并张开夹爪，与训练集第 0 帧分布严格对齐">
-            <label class="opt-toggle">
-              <a-switch size="small" v-model:checked="opts.auto_scan_start" :disabled="runner.running" />
-              <span>启动前归扫描位</span>
-            </label>
-          </a-tooltip>
+        <!-- 参数控制条（轻底面收口，层次清晰） -->
+        <section class="control-surface">
+          <div class="control-toggles">
+            <a-tooltip title="启动前先平滑移动到标定扫描位并张开夹爪，对齐训练集首帧分布">
+              <label class="opt-toggle">
+                <a-switch size="small" v-model:checked="opts.auto_scan_start" :disabled="runner.running" />
+                <span>启动前归扫描位</span>
+              </label>
+            </a-tooltip>
 
-          <a-tooltip title="检测到夹爪稳定夹持物体并抬离桌面后自动结束并泄压防过热">
-            <label class="opt-toggle">
-              <a-switch size="small" v-model:checked="opts.stop_on_hold" :disabled="runner.running" />
-              <span>抓稳自动收口</span>
-            </label>
-          </a-tooltip>
-
-          <div class="param-group">
-            <span class="param-label">重规划周期</span>
-            <div class="seg-group">
-              <button
-                v-for="n in [15, 25, 40]"
-                :key="n"
-                type="button"
-                class="seg-btn"
-                :class="{ active: opts.n_action_steps === n }"
-                :disabled="runner.running"
-                @click="opts.n_action_steps = n"
-              >
-                {{ n }} 步
-              </button>
-            </div>
+            <a-tooltip title="检测到夹爪稳定夹持物体并抬离桌面后自动结束并泄压防过热">
+              <label class="opt-toggle">
+                <a-switch size="small" v-model:checked="opts.stop_on_hold" :disabled="runner.running" />
+                <span>抓稳自动收口</span>
+              </label>
+            </a-tooltip>
           </div>
 
-          <div class="param-group">
-            <span class="param-label">速度上限</span>
-            <div class="seg-group">
-              <button
-                v-for="s in [0.6, 0.85, 1.0]"
-                :key="s"
-                type="button"
-                class="seg-btn"
-                :class="{ active: opts.speed_scale === s }"
-                :disabled="runner.running"
-                @click="opts.speed_scale = s"
-              >
-                {{ Math.round(s * 100) }}%
-              </button>
+          <div class="control-segments">
+            <div class="param-group">
+              <span class="param-label">重规划</span>
+              <div class="seg-group">
+                <button
+                  v-for="n in [15, 25, 40]"
+                  :key="n"
+                  type="button"
+                  class="seg-btn"
+                  :class="{ active: opts.n_action_steps === n }"
+                  :disabled="runner.running"
+                  @click="opts.n_action_steps = n"
+                >
+                  {{ n }} 步
+                </button>
+              </div>
+            </div>
+
+            <div class="param-group">
+              <span class="param-label">速度</span>
+              <div class="seg-group">
+                <button
+                  v-for="s in [0.6, 0.85, 1.0]"
+                  :key="s"
+                  type="button"
+                  class="seg-btn"
+                  :class="{ active: opts.speed_scale === s }"
+                  :disabled="runner.running"
+                  @click="opts.speed_scale = s"
+                >
+                  {{ Math.round(s * 100) }}%
+                </button>
+              </div>
             </div>
           </div>
         </section>
 
-        <!-- 实时运行反馈条 -->
+        <!-- 实时状态条 -->
         <section v-if="runner.phase !== 'idle'" class="status-strip" :class="statusClass">
           <div class="status-strip-main">
             <span class="phase-dot" :class="runner.phase" />
@@ -204,41 +210,55 @@
           </span>
         </section>
 
-        <!-- 6 轴实时观测 vs ACT 动作输出 -->
+        <!-- 6 轴实时策略动作与实测对比 -->
         <section class="telemetry-section">
           <header class="section-head">
-            <h2>实时 6 轴状态与策略动作</h2>
-            <span class="section-sub">J1~J5 单位：度 (°) · 夹爪：开度 (%)</span>
+            <h2>6 轴动作输出</h2>
+            <span class="section-sub">上方为策略目标 · 下方为当前实测</span>
           </header>
 
-          <div class="joint-grid">
+          <div class="joint-strip">
             <div v-for="(label, idx) in JOINT_LABELS" :key="label" class="joint-cell">
               <span class="joint-name">{{ label }}</span>
-              <div class="joint-vals">
-                <span class="val-main">
-                  {{ runner.last_action.length === 6 ? runner.last_action[idx].toFixed(1) : '—' }}
-                  <span class="val-unit">{{ idx === 5 ? '%' : '°' }}</span>
-                </span>
-                <span class="val-state">
-                  实测 {{ runner.last_state.length === 6 ? runner.last_state[idx].toFixed(1) : '—' }}{{ idx === 5 ? '%' : '°' }}
-                </span>
+              <span class="val-main">
+                {{ runner.last_action.length === 6 ? runner.last_action[idx].toFixed(1) : '—' }}
+                <span class="val-unit">{{ idx === 5 ? '%' : '°' }}</span>
+              </span>
+              <span class="val-state">
+                实测 {{ runner.last_state.length === 6 ? runner.last_state[idx].toFixed(1) : '—' }}{{ idx === 5 ? '%' : '°' }}
+              </span>
+              <div v-if="idx === 5" class="grip-bar-track">
+                <div
+                  class="grip-bar-fill"
+                  :style="{ width: `${Math.max(0, Math.min(100, runner.last_state[5] ?? 0))}%` }"
+                />
               </div>
             </div>
           </div>
         </section>
 
-        <!-- 模型说明 -->
+        <!-- 精简模型摘要 + 可折叠完整说明 -->
         <section v-if="activeModel.readme" class="readme-section">
-          <header class="section-head">
-            <h2>模型说明</h2>
-          </header>
-          <pre class="readme-body">{{ activeModel.readme }}</pre>
+          <div class="readme-summary-bar">
+            <div class="readme-summary-text">
+              <span class="readme-kicker">模型说明</span>
+              <span class="readme-brief">{{ readmeBrief }}</span>
+            </div>
+            <button
+              type="button"
+              class="text-toggle-btn"
+              @click="readmeExpanded = !readmeExpanded"
+            >
+              <span>{{ readmeExpanded ? '收起详情' : '展开详情' }}</span>
+            </button>
+          </div>
+          <pre v-if="readmeExpanded" class="readme-body">{{ activeModel.readme }}</pre>
         </section>
-      </template>
+      </div>
 
       <div v-else class="empty-workspace">
         <h2>ACT 策略部署</h2>
-        <p>请将训练好的 LeRobot ACT 模型目录放入 <code>backend/models/</code> 后刷新。</p>
+        <p>请将训练好的 LeRobot ACT 模型放入 <code>backend/models/</code> 后刷新。</p>
       </div>
     </section>
   </main>
@@ -267,6 +287,7 @@ const models = ref<PolicyModelInfo[]>([])
 const activeModelId = ref<string | null>(null)
 const starting = ref(false)
 const resetting = ref(false)
+const readmeExpanded = ref(false)
 
 const opts = reactive({
   auto_scan_start: true,
@@ -299,6 +320,15 @@ let prevRunning = false
 
 const activeModel = computed(() => models.value.find((m) => m.id === activeModelId.value) || null)
 
+const readmeBrief = computed(() => {
+  const txt = activeModel.value?.readme || ''
+  if (!txt) return ''
+  const lines = txt.split('\n').map((l) => l.trim()).filter(Boolean)
+  // 优先展示含验证集误差或任务说明的关键行
+  const metricLine = lines.find((l) => l.includes('平均绝对误差') || l.includes('验证') || l.includes('L1'))
+  return metricLine || lines[1] || lines[0] || ''
+})
+
 const statusClass = computed(() => {
   const p = runner.value.phase
   if (p === 'loading' || p === 'moving_scan' || p === 'running') return 'running'
@@ -315,7 +345,7 @@ const phaseLabel = computed(() => {
     running: '30Hz 闭环运行',
     success: '已完成',
     stopped: '已停止',
-    timeout: '已到时停机',
+    timeout: '到时停机',
     error: '异常',
   }
   return map[runner.value.phase] || runner.value.phase
@@ -422,28 +452,31 @@ onUnmounted(() => {
 <style scoped>
 .policy-workspace {
   display: grid;
-  grid-template-columns: 272px minmax(0, 1fr);
-  height: calc(100vh - 56px);
+  grid-template-columns: var(--sidebar-rail-width, 288px) minmax(0, 1fr);
+  height: calc(100vh - var(--header-height, 58px));
   overflow: hidden;
-  background: var(--bg, #ffffff);
+  background: #ffffff;
 }
 
 .sidebar-rail {
   display: flex;
   flex-direction: column;
-  border-right: 1px solid var(--border, #e5e7eb);
-  background: #fafafa;
+  min-height: 0;
+  border-right: 1px solid var(--sidebar-rail-border, rgba(15, 23, 42, 0.065));
+  background: var(--sidebar-rail-bg, #f8f9fb);
   overflow: hidden;
 }
 
 .rail-vision {
-  padding: 12px 14px 10px;
+  padding: 14px 16px 12px;
+  flex-shrink: 0;
 }
 
 .rail-divider {
   height: 1px;
-  background: var(--border, #e5e7eb);
-  margin: 0 14px;
+  background: var(--sidebar-rail-border, rgba(15, 23, 42, 0.065));
+  margin: 0 16px;
+  flex-shrink: 0;
 }
 
 .rail-models {
@@ -451,7 +484,7 @@ onUnmounted(() => {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 12px 10px;
+  padding: 12px 10px 8px;
   overflow: hidden;
 }
 
@@ -463,10 +496,10 @@ onUnmounted(() => {
 }
 
 .rail-label {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   color: #64748b;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
 }
 
 .rail-icon-btn {
@@ -556,22 +589,29 @@ onUnmounted(() => {
   color: #94a3b8;
 }
 
+/* 右侧居中画布 */
 .policy-canvas {
-  display: flex;
-  flex-direction: column;
   min-width: 0;
   height: 100%;
   overflow-y: auto;
-  padding: 0 32px 36px;
+  padding: 0 36px 40px;
+}
+
+.canvas-inner {
+  max-width: 960px;
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
 }
 
 .canvas-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 20px 0 16px;
-  border-bottom: 1px solid var(--border, #e5e7eb);
+  padding: 24px 0 18px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
 }
 
 .header-identity {
@@ -583,24 +623,29 @@ onUnmounted(() => {
 .title-line {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .policy-title {
   margin: 0;
-  font-size: 20px;
+  font-size: 21px;
   font-weight: 650;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.02em;
   color: #0f172a;
 }
 
-.type-badge {
-  padding: 2px 8px;
-  border-radius: 99px;
+.spec-pill {
+  padding: 2px 7px;
+  border-radius: 6px;
   font-size: 11px;
   font-weight: 600;
+  background: #0f172a;
+  color: #ffffff;
+}
+
+.spec-pill.subtle {
   background: #f1f5f9;
-  color: #334155;
+  color: #475569;
 }
 
 .meta-line {
@@ -618,54 +663,62 @@ onUnmounted(() => {
 .ghost-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 10px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: #64748b;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 8px;
+  background: #ffffff;
+  color: #334155;
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s, transform 0.12s;
 }
 
 .ghost-btn:hover:not(:disabled) {
-  background: rgba(15, 23, 42, 0.05);
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.22);
   color: #0f172a;
 }
 
+.ghost-btn:not(:disabled):active {
+  transform: scale(0.97);
+}
+
 .ghost-btn:disabled {
-  opacity: 0.45;
+  opacity: 0.42;
   cursor: not-allowed;
 }
 
+/* 核心执行带 */
 .hero-strip {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 24px;
-  padding: 22px 0 20px;
+  padding: 24px 0 22px;
 }
 
 .kpi-row {
   display: flex;
   align-items: center;
-  gap: 24px;
+  gap: 26px;
 }
 
 .kpi-item {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
 .kpi-value {
-  font-size: 20px;
+  font-size: 22px;
   font-weight: 650;
   color: #0f172a;
   font-variant-numeric: tabular-nums;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
 }
 
 .kpi-value.held {
@@ -686,8 +739,8 @@ onUnmounted(() => {
 
 .kpi-sep {
   width: 1px;
-  height: 28px;
-  background: #e5e7eb;
+  height: 30px;
+  background: rgba(15, 23, 42, 0.08);
 }
 
 .cta-btn {
@@ -702,7 +755,7 @@ onUnmounted(() => {
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.15s, transform 0.1s, box-shadow 0.15s;
+  transition: background 0.15s, transform 0.12s, box-shadow 0.15s;
 }
 
 .cta-btn.start {
@@ -714,28 +767,49 @@ onUnmounted(() => {
 .cta-btn.start:hover:not(:disabled) {
   background: #1e293b;
   transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.22);
 }
 
 .cta-btn.stop {
   background: #dc2626;
   color: #ffffff;
+  box-shadow: 0 2px 6px rgba(220, 38, 38, 0.22);
+}
+
+.cta-btn.stop:hover {
+  background: #b91c1c;
+}
+
+.cta-btn:not(:disabled):active {
+  transform: scale(0.97);
 }
 
 .cta-btn:disabled {
-  opacity: 0.42;
+  opacity: 0.4;
   cursor: not-allowed;
   box-shadow: none;
   transform: none;
 }
 
-.rules-bar {
+/* 参数控制条 */
+.control-surface {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 12px 16px;
+  border-radius: 11px;
+  background: #f8fafc;
+  border: 1px solid rgba(15, 23, 42, 0.065);
+}
+
+.control-toggles,
+.control-segments {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 20px;
-  padding: 12px 0 14px;
-  border-top: 1px solid #f1f5f9;
-  border-bottom: 1px solid var(--border, #e5e7eb);
+  gap: 18px;
 }
 
 .opt-toggle {
@@ -743,8 +817,10 @@ onUnmounted(() => {
   align-items: center;
   gap: 8px;
   font-size: 12.5px;
-  color: #475569;
+  font-weight: 500;
+  color: #334155;
   cursor: pointer;
+  user-select: none;
 }
 
 .param-group {
@@ -762,19 +838,20 @@ onUnmounted(() => {
   display: inline-flex;
   padding: 2px;
   border-radius: 7px;
-  background: #f1f5f9;
+  background: rgba(15, 23, 42, 0.055);
   gap: 2px;
 }
 
 .seg-btn {
   border: none;
   background: transparent;
-  padding: 3px 9px;
+  padding: 3px 10px;
   border-radius: 5px;
   font-size: 12px;
   font-weight: 500;
   color: #64748b;
   cursor: pointer;
+  transition: background 0.14s, color 0.14s, box-shadow 0.14s;
 }
 
 .seg-btn.active {
@@ -784,15 +861,16 @@ onUnmounted(() => {
 }
 
 .seg-btn:disabled {
-  opacity: 0.5;
+  opacity: 0.48;
   cursor: not-allowed;
 }
 
+/* 实时反馈条 */
 .status-strip {
   margin-top: 14px;
-  padding: 11px 14px;
-  border-radius: 9px;
-  border: 1px solid #e5e7eb;
+  padding: 11px 15px;
+  border-radius: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
   background: #f8fafc;
   display: flex;
   align-items: center;
@@ -823,8 +901,8 @@ onUnmounted(() => {
 }
 
 .phase-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: #94a3b8;
   flex-shrink: 0;
@@ -865,9 +943,9 @@ onUnmounted(() => {
   color: #475569;
 }
 
-.telemetry-section,
-.readme-section {
-  margin-top: 22px;
+/* 6 轴遥测带 */
+.telemetry-section {
+  margin-top: 26px;
 }
 
 .section-head {
@@ -889,39 +967,39 @@ onUnmounted(() => {
   color: #94a3b8;
 }
 
-.joint-grid {
+.joint-strip {
   display: grid;
   grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 11px;
+  overflow: hidden;
+  background: #ffffff;
 }
 
 .joint-cell {
-  padding: 12px 12px 10px;
-  border-radius: 9px;
-  border: 1px solid #e5e7eb;
-  background: #fafafa;
+  padding: 14px 14px 12px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
+  border-right: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.joint-cell:last-child {
+  border-right: none;
 }
 
 .joint-name {
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 500;
   color: #64748b;
 }
 
-.joint-vals {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
 .val-main {
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 650;
   color: #0f172a;
   font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
 }
 
 .val-unit {
@@ -937,12 +1015,80 @@ onUnmounted(() => {
   font-variant-numeric: tabular-nums;
 }
 
+.grip-bar-track {
+  margin-top: 2px;
+  height: 3px;
+  border-radius: 99px;
+  background: rgba(15, 23, 42, 0.08);
+  overflow: hidden;
+}
+
+.grip-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: #0f172a;
+  transition: width 0.15s ease;
+}
+
+/* 可折叠模型说明 */
+.readme-section {
+  margin-top: 22px;
+  border-top: 1px solid rgba(15, 23, 42, 0.07);
+  padding-top: 16px;
+}
+
+.readme-summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.readme-summary-text {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.readme-kicker {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.readme-brief {
+  font-size: 12.5px;
+  color: #475569;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.text-toggle-btn {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #64748b;
+  cursor: pointer;
+}
+
+.text-toggle-btn:hover {
+  background: rgba(15, 23, 42, 0.05);
+  color: #0f172a;
+}
+
 .readme-body {
-  margin: 0;
+  margin: 12px 0 0;
   padding: 14px 16px;
-  border-radius: 9px;
-  border: 1px solid #e5e7eb;
-  background: #fafafa;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid rgba(15, 23, 42, 0.06);
   font-family: inherit;
   font-size: 12.5px;
   line-height: 1.7;
@@ -951,7 +1097,7 @@ onUnmounted(() => {
 }
 
 .empty-workspace {
-  margin: 80px auto 0;
+  margin: 96px auto 0;
   text-align: center;
   color: #64748b;
 }

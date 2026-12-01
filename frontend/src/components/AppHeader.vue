@@ -1,11 +1,7 @@
 <template>
   <header class="app-header">
-    <RouterLink to="/" class="brand">
-      <RobotLogo :size="32" />
-      <span class="brand-text">
-        <strong>SO-101</strong>
-        <span class="brand-subtitle">具身视觉控制台</span>
-      </span>
+    <RouterLink to="/" class="brand" title="SO-101 VLM 具身视觉控制台" aria-label="SO-101 VLM 具身视觉控制台">
+      <RobotLogo :size="34" />
     </RouterLink>
 
     <nav class="app-tabs" aria-label="主导航">
@@ -580,6 +576,7 @@ onUnmounted(() => {
 }
 
 @media (max-width: 1024px) {
+  .brand :deep(.robot-logo) { height: 28px !important; }
   .brand-subtitle { display: none; }
   .app-tab { font-size: 13px; }
   .tab-inner { padding: 0 9px; }
@@ -587,6 +584,7 @@ onUnmounted(() => {
 
 @media (max-width: 768px) {
   .app-header { gap: 8px; padding: 0 12px; }
+  .brand :deep(.robot-logo) { height: 24px !important; }
   .tab-icon { display: none; }
   .status-pill-text { display: none; }
   .status-pill { padding: 0 8px; }

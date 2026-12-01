@@ -14,16 +14,37 @@
 import { App as AApp, ConfigProvider as AConfigProvider } from 'ant-design-vue'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
 
-const messageConfig = { duration: 1 }
+const messageConfig = { duration: 1.5 }
 
 const theme = {
   token: {
-    colorPrimary: '#1677ff',
-    colorBgLayout: '#f4f6fa',
-    colorText: '#141923',
-    colorTextSecondary: '#5b6472',
-    borderRadius: 10,
+    colorPrimary: '#0f172a',
+    colorPrimaryHover: '#1e293b',
+    colorPrimaryActive: '#020617',
+    colorLink: '#0f172a',
+    colorLinkHover: '#334155',
+    colorBgLayout: '#f6f7f9',
+    colorText: '#0f172a',
+    colorTextSecondary: '#475569',
+    colorBorder: 'rgba(15, 23, 42, 0.12)',
+    borderRadius: 8,
+    borderRadiusSM: 7,
     fontFamily: '"HarmonyOS Sans SC", "MiSans", "PingFang SC", "Segoe UI Variable Text", "Segoe UI", "Noto Sans CJK SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif',
+  },
+  components: {
+    Button: {
+      fontWeight: 500,
+      primaryShadow: '0 1px 2px rgba(15, 23, 42, 0.14)',
+      defaultShadow: 'none',
+      defaultBorderColor: 'rgba(15, 23, 42, 0.12)',
+      defaultHoverBorderColor: 'rgba(15, 23, 42, 0.24)',
+      defaultHoverColor: '#0f172a',
+      defaultHoverBg: '#f8fafc',
+    },
+    Switch: {
+      colorPrimary: '#0f172a',
+      colorPrimaryHover: '#1e293b',
+    },
   },
 }
 </script>

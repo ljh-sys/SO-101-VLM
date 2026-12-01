@@ -93,10 +93,10 @@
       </footer>
     </aside>
 
-    <!-- 右侧主工作区 -->
+    <!-- 右侧纯净无卡片数采流水线 -->
     <section class="dataset-canvas">
-      <template v-if="activeDataset">
-        <!-- 顶栏：标题、精简规格与操作 -->
+      <div v-if="activeDataset" class="canvas-inner">
+        <!-- 顶部信息栏 -->
         <header class="canvas-header">
           <div class="header-identity">
             <div class="title-line">
@@ -213,36 +213,38 @@
           </div>
         </section>
 
-        <!-- 极简规则栏 -->
-        <section class="rules-bar">
-          <a-tooltip :title="`仅收录一次成功、步数 ≤ ${activeDataset.max_clean_steps} 且无空夹/碰撞的干净轨迹`">
-            <label class="opt-toggle">
-              <a-switch
-                size="small"
-                :checked="activeDataset.only_clean_success"
-                :disabled="isCollecting"
-                @change="onToggleOption('only_clean_success', Boolean($event))"
-              />
-              <span>仅收干净轨迹（≤{{ activeDataset.max_clean_steps }} 步）</span>
-            </label>
-          </a-tooltip>
+        <!-- 极简规则控制条（与策略页统一轻底面控件条） -->
+        <section class="control-surface">
+          <div class="control-toggles">
+            <a-tooltip :title="`仅收录一次成功、步数 ≤ ${activeDataset.max_clean_steps} 且无空夹/碰撞的干净轨迹`">
+              <label class="opt-toggle">
+                <a-switch
+                  size="small"
+                  :checked="activeDataset.only_clean_success"
+                  :disabled="isCollecting"
+                  @change="onToggleOption('only_clean_success', Boolean($event))"
+                />
+                <span>仅收干净轨迹（≤{{ activeDataset.max_clean_steps }} 步）</span>
+              </label>
+            </a-tooltip>
 
-          <a-tooltip title="每条结束后自动回到扫描高位，方便直接摆放下一个物体">
-            <label class="opt-toggle">
-              <a-switch
-                size="small"
-                :checked="activeDataset.auto_return_scan"
-                :disabled="isCollecting"
-                @change="onToggleOption('auto_return_scan', Boolean($event))"
-              />
-              <span>采完自动回扫描位</span>
-            </label>
-          </a-tooltip>
+            <a-tooltip title="每条结束后自动回到扫描高位，方便直接摆放下一个物体">
+              <label class="opt-toggle">
+                <a-switch
+                  size="small"
+                  :checked="activeDataset.auto_return_scan"
+                  :disabled="isCollecting"
+                  @change="onToggleOption('auto_return_scan', Boolean($event))"
+                />
+                <span>采完自动回扫描位</span>
+              </label>
+            </a-tooltip>
+          </div>
 
           <a-tooltip :title="activeDataset.path">
             <button type="button" class="path-copy-btn" @click="copyDatasetPath">
               <CopyOutlined />
-              <span>复制数据目录</span>
+              <span>复制目录</span>
             </button>
           </a-tooltip>
         </section>
@@ -323,7 +325,7 @@
               <h2>已收录轨迹</h2>
               <span class="count-chip">{{ activeDataset.episodes.length }}</span>
             </div>
-            <span class="episodes-hint">仅保留成功且通过审核的 Episode，点击回看可连续翻阅</span>
+            <span class="episodes-hint">点击编号或回看可连续翻阅</span>
           </header>
 
           <div v-if="activeDataset.episodes.length" class="episodes-table">
@@ -409,7 +411,7 @@
             </p>
           </div>
         </section>
-      </template>
+      </div>
 
       <!-- 无数据集空态 -->
       <div v-else class="empty-workspace">
@@ -992,8 +994,8 @@ onUnmounted(() => {
 <style scoped>
 .dataset-workspace {
   display: grid;
-  grid-template-columns: 272px minmax(0, 1fr);
-  height: calc(100vh - 56px);
+  grid-template-columns: var(--sidebar-rail-width, 288px) minmax(0, 1fr);
+  height: calc(100vh - var(--header-height, 58px));
   overflow: hidden;
   background: var(--bg, #ffffff);
 }
@@ -1002,19 +1004,22 @@ onUnmounted(() => {
 .sidebar-rail {
   display: flex;
   flex-direction: column;
-  border-right: 1px solid var(--border, #e5e7eb);
-  background: #fafafa;
+  min-height: 0;
+  border-right: 1px solid var(--sidebar-rail-border, rgba(15, 23, 42, 0.065));
+  background: var(--sidebar-rail-bg, #f8f9fb);
   overflow: hidden;
 }
 
 .rail-vision {
-  padding: 12px 14px 10px;
+  padding: 14px 16px 12px;
+  flex-shrink: 0;
 }
 
 .rail-divider {
   height: 1px;
-  background: var(--border, #e5e7eb);
-  margin: 0 14px;
+  background: var(--sidebar-rail-border, rgba(15, 23, 42, 0.065));
+  margin: 0 16px;
+  flex-shrink: 0;
 }
 
 .rail-datasets {
@@ -1034,10 +1039,10 @@ onUnmounted(() => {
 }
 
 .rail-label {
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
-  color: var(--text-muted, #64748b);
-  letter-spacing: 0.04em;
+  color: #64748b;
+  letter-spacing: 0.02em;
 }
 
 .rail-head-actions {
@@ -1199,23 +1204,29 @@ onUnmounted(() => {
   cursor: not-allowed;
 }
 
-/* 右侧画布 */
+/* 右侧居中画布（与策略页统一 960px 版心） */
 .dataset-canvas {
-  display: flex;
-  flex-direction: column;
   min-width: 0;
   height: 100%;
   overflow-y: auto;
-  padding: 0 32px 36px;
+  padding: 0 36px 40px;
+}
+
+.canvas-inner {
+  max-width: 960px;
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
 }
 
 .canvas-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 20px 0 16px;
-  border-bottom: 1px solid var(--border, #e5e7eb);
+  padding: 24px 0 18px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
 }
 
 .header-identity {
@@ -1228,14 +1239,14 @@ onUnmounted(() => {
 .title-line {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .ds-title {
   margin: 0;
-  font-size: 20px;
+  font-size: 21px;
   font-weight: 650;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.02em;
   color: #0f172a;
 }
 
@@ -1243,7 +1254,7 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
-  border-radius: 99px;
+  border-radius: 6px;
   font-size: 11px;
   font-weight: 600;
   background: #ecfdf5;
@@ -1300,38 +1311,44 @@ onUnmounted(() => {
 .header-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
 .ghost-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 10px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: #64748b;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 8px;
+  background: #ffffff;
+  color: #334155;
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: background 0.15s, color 0.15s;
+  transition: background 0.15s, border-color 0.15s, color 0.15s, transform 0.12s;
 }
 
 .ghost-btn:hover:not(:disabled) {
-  background: rgba(15, 23, 42, 0.05);
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.22);
   color: #0f172a;
 }
 
 .ghost-btn.danger:hover:not(:disabled) {
   background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.3);
   color: #dc2626;
 }
 
+.ghost-btn:not(:disabled):active {
+  transform: scale(0.97);
+}
+
 .ghost-btn:disabled {
-  opacity: 0.45;
+  opacity: 0.42;
   cursor: not-allowed;
 }
 
@@ -1341,20 +1358,20 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 24px;
-  padding: 20px 0 18px;
+  padding: 24px 0 22px;
 }
 
 .hero-left {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
   min-width: 0;
   flex: 1;
 }
 
 .task-pill-row {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 10px;
 }
 
@@ -1362,10 +1379,10 @@ onUnmounted(() => {
   flex-shrink: 0;
   font-size: 11px;
   font-weight: 600;
-  color: #64748b;
+  color: #475569;
   background: #f1f5f9;
-  padding: 2px 7px;
-  border-radius: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
 }
 
 .task-text {
@@ -1379,21 +1396,21 @@ onUnmounted(() => {
 .kpi-row {
   display: flex;
   align-items: center;
-  gap: 22px;
+  gap: 26px;
 }
 
 .kpi-item {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
 }
 
 .kpi-value {
-  font-size: 19px;
+  font-size: 22px;
   font-weight: 650;
   color: #0f172a;
   font-variant-numeric: tabular-nums;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.025em;
   line-height: 1.15;
 }
 
@@ -1411,8 +1428,8 @@ onUnmounted(() => {
 
 .kpi-sep {
   width: 1px;
-  height: 26px;
-  background: #e5e7eb;
+  height: 30px;
+  background: rgba(15, 23, 42, 0.08);
 }
 
 .hero-right {
@@ -1463,15 +1480,24 @@ onUnmounted(() => {
   transform: none;
 }
 
-/* 极简规则栏 */
-.rules-bar {
+/* 轻底面规则控制条（与策略页统一） */
+.control-surface {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 12px 16px;
+  border-radius: 11px;
+  background: #f8fafc;
+  border: 1px solid rgba(15, 23, 42, 0.065);
+}
+
+.control-toggles {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 20px;
-  padding: 11px 0 14px;
-  border-top: 1px solid #f1f5f9;
-  border-bottom: 1px solid var(--border, #e5e7eb);
 }
 
 .opt-toggle {
@@ -1479,29 +1505,31 @@ onUnmounted(() => {
   align-items: center;
   gap: 8px;
   font-size: 12.5px;
-  color: #475569;
+  font-weight: 500;
+  color: #334155;
   cursor: pointer;
   user-select: none;
 }
 
 .path-copy-btn {
-  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
-  color: #94a3b8;
+  color: #64748b;
   font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
-  padding: 3px 6px;
+  padding: 4px 8px;
   border-radius: 6px;
-  transition: color 0.15s, background 0.15s;
+  transition: color 0.15s, background 0.15s, border-color 0.15s;
 }
 
 .path-copy-btn:hover {
   color: #0f172a;
-  background: #f1f5f9;
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.08);
 }
 
 /* 状态条 */
@@ -1649,7 +1677,7 @@ onUnmounted(() => {
 
 /* 轨迹列表 */
 .episodes-section {
-  margin-top: 20px;
+  margin-top: 26px;
   flex: 1;
 }
 
@@ -1695,34 +1723,39 @@ onUnmounted(() => {
 }
 
 .episodes-table {
-  border-top: 1px solid var(--border, #e5e7eb);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 11px;
+  overflow: hidden;
+  background: #ffffff;
 }
 
 .ep-row {
   display: grid;
-  grid-template-columns: 72px 136px 64px 104px minmax(140px, 1fr) 168px;
+  grid-template-columns: 68px 132px 60px 100px minmax(140px, 1fr) 160px;
   align-items: center;
   gap: 12px;
-  padding: 9px 8px;
-  border-bottom: 1px solid #f1f5f9;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.055);
   font-size: 13px;
+}
+
+.ep-row:last-child {
+  border-bottom: none;
 }
 
 .ep-header {
   position: sticky;
   top: 0;
   z-index: 2;
-  background: rgba(255, 255, 255, 0.94);
-  backdrop-filter: blur(6px);
+  background: #fafafa;
   font-size: 11.5px;
   font-weight: 600;
-  color: #94a3b8;
-  border-bottom: 1px solid var(--border, #e5e7eb);
-  padding: 8px;
+  color: #64748b;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.075);
+  padding: 9px 14px;
 }
 
 .ep-body-row {
-  border-radius: 7px;
   transition: background 0.12s;
 }
 

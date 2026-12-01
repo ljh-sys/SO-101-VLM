@@ -31,23 +31,36 @@
             :options="ROTATION_OPTIONS"
             @change="onRotationChange"
           />
-          <a-button
-            size="small"
-            type="primary"
+          <button
+            type="button"
             class="save-cam-btn"
+            :class="{ dirty: hasUnsavedChanges, saved: !hasUnsavedChanges && Boolean(selectedDevice) }"
             :disabled="!selectedDevice || saving"
-            :loading="saving"
             @click="onSaveClick"
           >
-            {{ hasUnsavedChanges ? '保存' : '已保存' }}
-          </a-button>
-          <a-button size="small" shape="circle" aria-label="拍照保存" :disabled="mode !== 'server'" :loading="snapping" @click="takeSnapshot">
-            <template #icon><CameraOutlined /></template>
-          </a-button>
+            <CheckOutlined v-if="!hasUnsavedChanges && selectedDevice && !saving" class="save-check-icon" />
+            <span>{{ saving ? '保存中...' : (hasUnsavedChanges ? '保存' : '已保存') }}</span>
+          </button>
+          <button
+            type="button"
+            class="cam-icon-btn"
+            title="拍照保存"
+            aria-label="拍照保存"
+            :disabled="mode !== 'server' || snapping"
+            @click="takeSnapshot"
+          >
+            <CameraOutlined />
+          </button>
         </template>
-        <a-button size="small" type="text" shape="circle" aria-label="刷新画面" @click="reload">
-          <template #icon><ReloadOutlined /></template>
-        </a-button>
+        <button
+          type="button"
+          class="cam-icon-btn"
+          title="刷新画面"
+          aria-label="刷新画面"
+          @click="reload"
+        >
+          <ReloadOutlined />
+        </button>
       </div>
     </header>
 
@@ -73,10 +86,9 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   App as AntApp,
-  Button as AButton,
   Select as ASelect,
 } from 'ant-design-vue'
-import { CameraOutlined, ReloadOutlined, VideoCameraOutlined } from '@ant-design/icons-vue'
+import { CameraOutlined, CheckOutlined, ReloadOutlined, VideoCameraOutlined } from '@ant-design/icons-vue'
 import { api, errorMessage } from '../api'
 import type { CameraDevice, CameraDevicesResponse, SettingsResponse } from '../types'
 
@@ -616,6 +628,83 @@ onBeforeUnmount(() => {
 .device-select { width: 240px; }
 .resolution-select { width: 156px; }
 .rotation-select { width: 86px; }
+
+.save-cam-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: #ffffff;
+  color: #475569;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
+}
+
+.save-cam-btn.dirty {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
+}
+
+.save-cam-btn.dirty:hover:not(:disabled) {
+  background: #1e293b;
+  border-color: #1e293b;
+}
+
+.save-cam-btn.saved {
+  background: #f0fdf4;
+  border-color: rgba(16, 185, 129, 0.28);
+  color: #047857;
+}
+
+.save-cam-btn.saved:hover:not(:disabled) {
+  background: #dcfce7;
+}
+
+.save-cam-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.save-cam-btn:not(:disabled):active,
+.cam-icon-btn:not(:disabled):active {
+  transform: scale(0.96);
+}
+
+.save-check-icon {
+  font-size: 11px;
+}
+
+.cam-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #64748b;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+}
+
+.cam-icon-btn:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.05);
+  color: #0f172a;
+}
+
+.cam-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
 
 .camera-stage {
   position: relative;

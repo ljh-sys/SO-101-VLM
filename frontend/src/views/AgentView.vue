@@ -924,8 +924,8 @@ onBeforeUnmount(() => {
 /* 全屏无卡片工作区：左侧轻灰边栏 + 右侧纯白对话画布 */
 .agent-workspace {
   display: grid;
-  grid-template-columns: 332px minmax(0, 1fr);
-  height: calc(100vh - 58px);
+  grid-template-columns: var(--sidebar-rail-width, 288px) minmax(0, 1fr);
+  height: calc(100vh - var(--header-height, 58px));
   background: #ffffff;
   overflow: hidden;
 }
@@ -935,19 +935,20 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: #f8f9fb;
-  border-right: 1px solid rgba(15, 23, 42, 0.065);
+  background: var(--sidebar-rail-bg, #f8f9fb);
+  border-right: 1px solid var(--sidebar-rail-border, rgba(15, 23, 42, 0.065));
+  overflow: hidden;
 }
 
 .rail-vision {
-  padding: 18px 18px 16px;
+  padding: 14px 16px 12px;
   flex-shrink: 0;
 }
 
 .rail-divider {
   height: 1px;
-  margin: 0 18px;
-  background: rgba(15, 23, 42, 0.06);
+  margin: 0 16px;
+  background: var(--sidebar-rail-border, rgba(15, 23, 42, 0.065));
   flex-shrink: 0;
 }
 
@@ -962,7 +963,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 18px 8px;
+  padding: 12px 16px 8px;
   flex-shrink: 0;
 }
 
