@@ -29,6 +29,7 @@ class AgentRunState:
             "summary": "",
             "error": "",
             "steps": [],
+            "plan": [],
         }
 
     def begin(
@@ -65,8 +66,13 @@ class AgentRunState:
                     "summary": "",
                     "error": "",
                     "steps": [],
+                    "plan": [],
                 }
             )
+
+    def set_plan(self, plan: list[dict[str, Any]]) -> None:
+        with self.lock:
+            self.data["plan"] = copy.deepcopy(plan)
 
     def append_step(
         self, session_id: str, step_record: dict[str, Any], images: dict[str, bytes] | None = None

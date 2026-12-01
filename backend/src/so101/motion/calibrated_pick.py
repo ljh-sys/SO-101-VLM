@@ -23,8 +23,11 @@ def _clamp_xy(x_mm: float, y_mm: float) -> tuple[float, float]:
 def _compute_grasp_z(local_surface_z: float, object_height_mm: float) -> float:
     """根据局部桌面高度与物体估算高度计算安全抓取深度（落于物体下半部/腰部且不猛撞桌面）。"""
     h = max(4.0, min(140.0, float(object_height_mm)))
-    # 扁平物体（如 10~18mm 电池/橡皮）抓在桌面以上 5~8mm；较高物体抓在中下部 42% 高度，最高不超过 +45mm
-    offset = max(5.0, min(45.0, h * 0.42))
+    # 细长/扁平物体（如 6~12mm 笔/尺子/薄卡）贴桌捏起（+2.5~4.2mm）；常规与较高物体抓在中下部 42% 高度，最高不超过 +45mm
+    if h <= 12.0:
+        offset = max(2.5, h * 0.35)
+    else:
+        offset = max(5.0, min(45.0, h * 0.42))
     return max(kinematics.Z_FLOOR_MM, min(kinematics.Z_MAX_MM, round(local_surface_z + offset, 1)))
 
 
@@ -152,6 +155,19 @@ def _move_cartesian_linear(
     return dict(mr.achieved_ticks), mr.elapsed_s, mr.aborted, mr.blocked, round(last_err, 1)
 
 
+def compute_fixed_jaw_clearance_mm(object_width_mm: float, open_span_mm: float) -> float:
+    """按物体宽度与夹爪全张开跨度动态计算左侧定爪安全退让间隙。
+
+    - 窄/细长物体（10~35mm，如笔、细长工具）在 ~105mm 开口内余量充裕，留足 16~20mm 间隙，
+      避免标定外推误差或舵机跟踪滞后导致左侧定爪竖直砸顶；
+    - 宽物体/网球（>=60mm）仍保持 7mm 紧凑退让，防止动爪扫距过大碰滚圆球。
+    """
+    w = max(0.0, float(object_width_mm))
+    desired = max(7.0, min(20.0, 26.0 - w * 0.32))
+    max_safe = max(4.0, (float(open_span_mm) - w - 16.0) * 0.40)
+    return round(min(desired, max_safe), 1)
+
+
 def execute_hover_xy(
     bus: ServoBus,
     curr_ticks: dict[int, int],
@@ -175,12 +191,9 @@ def execute_hover_xy(
     clearance = max(min_hover_clearance, min(170.0, float(hover_clearance_mm)))
     hover_z = min(kinematics.Z_MAX_MM, local_z + clearance)
 
-    # SO-101 单动爪防砸顶补偿：3D 视差已消除右侧外漂，给左侧定爪留 7mm 适中安全间隙
-    # （同时受限于实测全张开跨度减去物体宽度后的可用余量，确保右侧动爪也有 >=12mm 间隙），
-    # 下降时定爪避开物体顶部不砸偏，且不过度左偏导致远端空夹
+    # SO-101 单动爪防砸顶补偿：按物体宽度动态分配左侧定爪安全间隙（窄物 16~20mm，宽物/球 7mm）
     open_span_mm = kinematics.estimate_jaw_opening_mm(kinematics.gripper_open_tick())
-    max_safe_clear = max(4.0, (open_span_mm - float(object_width_mm) - 12.0) * 0.45)
-    fixed_jaw_clear = min(7.0, max_safe_clear)
+    fixed_jaw_clear = compute_fixed_jaw_clearance_mm(object_width_mm, open_span_mm)
     tx, ty, jaw_shift = kinematics.compensate_single_jaw_xy(
         obj_x,
         obj_y,
@@ -262,13 +275,19 @@ def execute_descend_and_pick(
     roll_deg: float | None = None,
     lift_clearance_mm: float = 95.0,
     settle_after_lift_s: float = 0.14,
+    target_xy_mm: tuple[float, float] | None = None,
     abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """保持当前悬停 (x, y) 不变：张爪 → 纯垂直下探到物体抓高 → 闭爪检测持物 → 垂直抬升。"""
+    """保持当前悬停 (x, y)（或补偿悬停微欠程目标点）：张爪 → 纯垂直下探到物体抓高 → 闭爪检测持物 → 垂直抬升。"""
     abort = abort_fn or (lambda: False)
     ticks = dict(curr_ticks)
     curr_pose = kinematics.fk_ticks(ticks)
     px, py = _clamp_xy(curr_pose["x_mm"], curr_pose["y_mm"])
+    if target_xy_mm is not None:
+        tx_cand, ty_cand = _clamp_xy(target_xy_mm[0], target_xy_mm[1])
+        # 仅补偿悬停到位后的小幅舵机欠程（<=12mm），防止丢失定爪退让安全间隙
+        if math.hypot(tx_cand - px, ty_cand - py) <= 12.0:
+            px, py = tx_cand, ty_cand
     use_roll = float(roll_deg) if roll_deg is not None else float(curr_pose["roll_deg"])
     curr_pitch = float(curr_pose.get("pitch_deg", 90.0))
     # 保持下探与悬停俯仰平滑衔接（常规区保持 90°；外沿悬停倾角较大时温和过渡，避免 J2/J3/J4 大幅甩动撞桌或顶限位）
@@ -276,15 +295,34 @@ def execute_descend_and_pick(
     lift_pitch = max(72.0, min(descent_pitch, curr_pitch))
     local_z = eval_table_z(table_plane, px, py, surface_z_mm)
     grasp_z = _compute_grasp_z(local_z, object_height_mm)
-    lift_z = min(kinematics.Z_MAX_MM, max(curr_pose["z_mm"], local_z + lift_clearance_mm, grasp_z + 75.0))
-
-    ok_pre, err_pre, _ = preflight_cartesian_waypoints(
-        [
-            ("抓取深度", px, py, grasp_z, descent_pitch, use_roll),
-            ("抬升净空", px, py, lift_z, lift_pitch, use_roll),
-        ],
-        seed_ticks=ticks,
+    # 通用连续抬升净空模型：根据抓取点到物体底面的悬垂深度 (grasp_z - local_z) 与物体高度连续抬升，
+    # 自动适配扁平小件到高大容器，无固定物体阈值硬编码；边缘极限处自动回退至最高可达高度。
+    bottom_drop = max(0.0, grasp_z - local_z)
+    adaptive_lift_clear = max(
+        float(lift_clearance_mm),
+        bottom_drop + max(65.0, min(125.0, float(object_height_mm) * 0.85 + 40.0)),
     )
+    desired_lift_z = min(kinematics.Z_MAX_MM, max(curr_pose["z_mm"], local_z + adaptive_lift_clear, grasp_z + 75.0))
+    min_lift_z = min(kinematics.Z_MAX_MM, max(curr_pose["z_mm"], local_z + lift_clearance_mm, grasp_z + 75.0))
+    lift_z = min_lift_z
+    ok_pre, err_pre = False, ""
+    lift_candidates = [desired_lift_z]
+    if desired_lift_z > min_lift_z + 5.0:
+        lift_candidates.append(round((desired_lift_z + min_lift_z) * 0.5, 1))
+        lift_candidates.append(min_lift_z)
+    for lz_try in lift_candidates:
+        ok_try, err_try, _ = preflight_cartesian_waypoints(
+            [
+                ("抓取深度", px, py, grasp_z, descent_pitch, use_roll),
+                ("抬升净空", px, py, lz_try, lift_pitch, use_roll),
+            ],
+            seed_ticks=ticks,
+        )
+        if ok_try:
+            lift_z = lz_try
+            ok_pre, err_pre = True, ""
+            break
+        err_pre = err_try
     if not ok_pre:
         return {
             "ok": False,
@@ -408,12 +446,15 @@ def execute_pick_xy(
         return {**hover_res, "holding": False}
 
     ticks = motion.read_arm_ticks(bus, curr_ticks)
+    raw_tgt = hover_res.get("target_xy_mm")
+    hover_tgt_xy = (float(raw_tgt[0]), float(raw_tgt[1])) if isinstance(raw_tgt, (list, tuple)) and len(raw_tgt) == 2 else None
     pick_res = execute_descend_and_pick(
         bus, ticks,
         surface_z_mm=surface_z_mm,
         table_plane=table_plane,
         object_height_mm=object_height_mm,
         roll_deg=roll_deg,
+        target_xy_mm=hover_tgt_xy,
         abort_fn=abort_fn,
     )
     pick_res["elapsed_s"] = round(total_s + float(pick_res.get("elapsed_s", 0.0)), 2)
@@ -515,6 +556,7 @@ def execute_place_xy(
     table_plane: list[float] | None = None,
     place_height_mm: float = 35.0,
     held_width_mm: float | None = None,
+    held_height_mm: float | None = None,
     target_height_mm: float = 0.0,
     roll_deg: float | None = None,
     abort_fn: Callable[[], bool] | None = None,
@@ -553,11 +595,19 @@ def execute_place_xy(
         grip_center_up_mm=grip_center_up_mm,
     )
 
-    # 考虑被夹物体伸出指尖下方的有效长度（约 eff_held_w * 0.55，再加 28mm 越障安全净空），
-    # 防止平移跨区时被夹物体底部撞翻杯子或高容器；若远端极限高度不可达，自动阶梯降到最高可达安全高度
-    held_protrusion_mm = max(25.0, eff_held_w * 0.55)
+    # 通用连续越障净空模型：由被夹物体宽度与高度共同推导指尖下方的真实悬垂长度，
+    # 连续适配任意尺寸物体（薄件/圆球/高容器/堆叠块），不依赖特定物体硬编码；远端不可达时自动阶梯回退。
+    eff_held_h = float(held_height_mm) if (held_height_mm is not None and float(held_height_mm) > 0.0) else 0.0
+    held_protrusion_mm = max(15.0, eff_held_w * 0.50, eff_held_h * 0.58)
     min_clear_z = min(kinematics.Z_MAX_MM, max(curr_pose["z_mm"], local_z + 115.0, drop_z + 30.0))
-    desired_clear_z = min(kinematics.Z_MAX_MM, max(min_clear_z, drop_z + held_protrusion_mm + 28.0))
+    desired_clear_z = min(
+        kinematics.Z_MAX_MM,
+        max(
+            min_clear_z,
+            drop_z + held_protrusion_mm + 45.0,
+            local_z + held_protrusion_mm + max(80.0, eff_held_h * 0.90),
+        ),
+    )
     clear_z = min_clear_z
     ok_pre, err_pre = False, ""
     z_candidates = [desired_clear_z]
@@ -595,10 +645,31 @@ def execute_place_xy(
     total_s = 0.0
     blocked = False
 
-    # 1~2. 高空越障融合段：将“垂直抬升至 clear_z → 高位平移至杯口正上方 (dx, dy, clear_z)”合为一次连续轨迹，
-    # 在高空停稳到达正上方后再单独纯垂直下降，彻底杜绝 wp2→wp3 提前斜切拐角撞翻杯子
+    # 1~2. 高空越障段：
+    # 只要目标越障高度显著高于当前高度（> 20mm），先原地纯垂直爬升至 clear_z 再水平平移，
+    # 通用杜绝任何高物体或跨容器任务因斜切拐角导致的侧撞；若当前已在安全高度则直接单段平移。
+    need_vertical_lift_first = curr_pose["z_mm"] < (clear_z - 20.0)
+    if need_vertical_lift_first:
+        ticks, dt_up, ab_up, blk_up, _ = _move_cartesian_linear(
+            bus,
+            ticks,
+            tx=float(curr_pose["x_mm"]),
+            ty=float(curr_pose["y_mm"]),
+            tz=clear_z,
+            pitch_deg=82.0,
+            roll_deg=use_roll,
+            keep_grip=True,
+            abort=abort,
+            timeout_s=4.5,
+            settle_after_s=0.0,
+        )
+        total_s += dt_up
+        blocked = blocked or blk_up
+        if ab_up:
+            return {"ok": False, "aborted": True, "placed": False, "holding": True, "achieved": kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
+
     transit_targets: list[tuple[float, float, float, float]] = []
-    if curr_pose["z_mm"] < clear_z - 10.0:
+    if not need_vertical_lift_first and curr_pose["z_mm"] < clear_z - 10.0:
         transit_targets.append((float(curr_pose["x_mm"]), float(curr_pose["y_mm"]), clear_z, 82.0))
     transit_targets.append((dx, dy, clear_z, 82.0))
 

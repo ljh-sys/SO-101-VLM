@@ -677,6 +677,12 @@ class _StreamWorker:
         with self._lock:
             return self._frame_seq
 
+    def peek_latest(self) -> tuple[int, float, bytes | None]:
+        """非阻塞读取最新缓存帧 (seq, monotonic_ts, jpeg_bytes)，用于 30Hz 同步录制。"""
+        with self._lock:
+            self._last_demand_ts = time.monotonic()
+            return self._frame_seq, self._last_frame_ts, self._latest_jpeg
+
     def capture_fresh(
         self,
         min_seq: int = 0,
@@ -850,6 +856,30 @@ class CameraHub:
         dev, width, height, rotate = self.get_camera_params_for_device(device)
         worker = self.get_worker(dev, width, height, 30, rotate)
         return worker.capture_fresh(min_seq=after_seq, timeout_s=timeout_s, max_age_s=max_age_s)
+
+    def latest_jpeg(
+        self,
+        device: str | None = None,
+        *,
+        ensure_running: bool = False,
+        max_age_s: float = 1.5,
+    ) -> tuple[int, float, bytes | None]:
+        """非阻塞获取最新一帧 JPEG（已含设定旋转角），供 30Hz 数采录制器零冲突抽帧。"""
+        dev, width, height, rotate = self.get_camera_params_for_device(device)
+        if not dev:
+            return 0, 0.0, None
+        worker = self.get_active_worker(dev)
+        if worker is None:
+            if not ensure_running:
+                return 0, 0.0, None
+            worker = self.get_worker(dev, width, height, 30, rotate)
+            worker.ensure_started()
+        elif ensure_running:
+            worker.ensure_started()
+        seq, ts, jpg = worker.peek_latest()
+        if jpg is None or (ts > 0.0 and (time.monotonic() - ts) > max_age_s):
+            return seq, ts, None
+        return seq, ts, jpg
 
     async def aiter_mjpeg(
         self,

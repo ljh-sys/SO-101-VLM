@@ -186,6 +186,69 @@ class TestVerifierAndPrompt(unittest.TestCase):
         self.assertTrue(res["descent_contact"])
         self.assertFalse(res["blocked"])
 
+    def test_auto_perpendicular_roll_for_elongated_and_noop_for_round(self) -> None:
+        import math
+        from so101.motion.calibrated_pick import _compute_grasp_z
+
+        # 1. 短轴/近似方形物体（<20mm）不应无谓转腕
+        r_short, rotated_short, _ = kinematics.solve_perpendicular_roll_deg(220.0, 0.0, 90.0, 10.0, 8.0)
+        self.assertFalse(rotated_short)
+        self.assertEqual(r_short, -90.0)
+
+        # 2. 长轴沿 X 轴（正对默认 -90° 夹爪短边），无需转腕
+        r_x, rotated_x, _ = kinematics.solve_perpendicular_roll_deg(220.0, 0.0, 90.0, 100.0, 0.0)
+        self.assertFalse(rotated_x)
+        self.assertEqual(r_x, -90.0)
+
+        # 3. 任意桌面朝向（含左右偏置 J1 != 0），解出的 roll_deg 应让张合向量精确垂直于长轴
+        for tx, ty, dx, dy in [
+            (220.0, 0.0, 0.0, 100.0),      # 沿 Y 轴横放
+            (220.0, 0.0, 70.0, 70.0),      # 45° 斜放
+            (220.0, 95.0, 0.0, 100.0),     # 桌面左侧横放（带 J1 偏航）
+            (220.0, -95.0, 60.0, -80.0),   # 桌面右侧斜放（带 J1 偏航）
+        ]:
+            r_opt, rotated, axis_len = kinematics.solve_perpendicular_roll_deg(tx, ty, 90.0, dx, dy)
+            self.assertTrue(-135.0 <= r_opt <= 135.0)
+            self.assertGreater(axis_len, 80.0)
+            sol, _, _ = kinematics.solve_ik_flexible_pitch(tx, ty, 90.0, preferred_pitch_deg=90.0, roll_deg=r_opt)
+            self.assertIsNotNone(sol)
+            ex, ey, _ = kinematics.jaw_opening_dir_world(sol)  # type: ignore[arg-type]
+            norm_v = math.hypot(dx, dy)
+            dot = abs((ex * dx + ey * dy) / norm_v)
+            self.assertLess(dot, 0.06, f"非正交: tx={tx}, ty={ty}, axis=({dx},{dy}), roll={r_opt}, dot={dot:.3f}")
+            if abs(r_opt - (-90.0)) > 12.0:
+                self.assertTrue(rotated)
+
+        # 4. 悬停画面方向映射随腕部旋转同步更新
+        sol_m90, _, _ = kinematics.solve_ik_flexible_pitch(220.0, 0.0, 90.0, preferred_pitch_deg=90.0, roll_deg=-90.0)
+        dirs_m90 = kinematics.hover_image_directions(sol_m90)  # type: ignore[arg-type]
+        self.assertEqual(dirs_m90["up"], "forward")
+        self.assertEqual(dirs_m90["right"], "right")
+
+        sol_0, _, _ = kinematics.solve_ik_flexible_pitch(220.0, 0.0, 90.0, preferred_pitch_deg=90.0, roll_deg=0.0)
+        dirs_0 = kinematics.hover_image_directions(sol_0)  # type: ignore[arg-type]
+        self.assertEqual(dirs_0["up"], "left")
+        self.assertEqual(dirs_0["right"], "forward")
+
+        # 5. 细扁长物（如 8mm 笔）抓深贴桌，球体（60mm）不变
+        self.assertAlmostEqual(_compute_grasp_z(0.0, 8.0), 2.8, places=1)
+        self.assertAlmostEqual(_compute_grasp_z(0.0, 60.0), 25.2, places=1)
+
+    def test_narrow_object_dynamic_fixed_jaw_clearance_and_thin_hold_threshold(self) -> None:
+        from so101.kinematics.gripper import _sanitize_calib
+        from so101.motion.calibrated_pick import compute_fixed_jaw_clearance_mm
+
+        # 窄物体（15~25mm）左侧定爪留足 18~20mm 间隙，避免砸顶；网球（65mm）维持 7mm 不变
+        self.assertEqual(compute_fixed_jaw_clearance_mm(15.0, 105.0), 20.0)
+        self.assertEqual(compute_fixed_jaw_clearance_mm(25.0, 105.0), 18.0)
+        self.assertEqual(compute_fixed_jaw_clearance_mm(65.0, 105.0), 7.0)
+
+        # 4% 持物下限既高于实机空闭上限（1614），又能识别 1671 tick 的细长物体
+        san = _sanitize_calib({"open_tick": 3065, "close_tick": 1590})
+        self.assertEqual(san["hold_min_tick"], 1649)
+        self.assertGreater(san["hold_min_tick"], 1614)
+        self.assertLess(san["hold_min_tick"], 1671)
+
 
 class TestResponsesApiAdapter(unittest.TestCase):
     def test_routing_and_endpoint(self) -> None:
@@ -327,6 +390,96 @@ class TestClosedLoopDryRunHarness(unittest.TestCase):
             hm = state.data.get("harness_metrics") or {}
             self.assertEqual(hm.get("guardrail_blocks"), 1)
             self.assertEqual(hm.get("llm_calls"), 4)
+
+    def test_estop_half_open_empty_gripper_self_checks_and_avoids_deadlock(self) -> None:
+        """急停导致夹爪停在半开持物区间（如 tick=2079）但实际空爪时，启动闭合自检自动清除假 holding=true，避免护栏死锁。"""
+        from so101.agent.dispatch import SessionContext, dispatch_tool_call
+        from so101.agent.harness import HarnessMetrics
+        from so101.agent.sim import DryRunArm
+
+        # 1. 验证 dispatch.py 中 close_gripper 复核空爪能立即清除遗留的 close_commanded/last_holding
+        dry_arm = DryRunArm({1: 2048, 2: 1900, 3: 2200, 4: 2600, 5: 2048, 6: 2079})
+        ctx = SessionContext(
+            spec=AgentRunSpec(instruction="把小球拿起来", dry_run=True),
+            bus=None,
+            dry_arm=dry_arm,
+            init_ticks=dry_arm.snapshot_ticks(),
+            handeye_calib=None,
+            surface_z_mm=-5.0,
+            table_plane=None,
+            scan_ticks_map=None,
+            cruise_z=120.0,
+            grasp_z=13.0,
+            get_home_ticks=None,
+            metrics=HarnessMetrics(),
+            close_commanded=True,
+            last_holding=True,
+            ever_held=False,
+        )
+        # 闭合复核：DryRunArm 在空爪闭合时返回 holding=False
+        out_close, _, _, _, hold_now = dispatch_tool_call(ctx, "close_gripper", {"why": "复核空爪"}, dry_arm.snapshot_ticks())
+        self.assertFalse(hold_now)
+        self.assertFalse(ctx.last_holding)
+        self.assertFalse(ctx.close_commanded)
+
+        # 2. 验证真机路径启动时若 tick=2079 落在持物区间，自动调用 execute_gripper(open_gripper=False) 探爪；
+        #    空爪合到底 (~1612) -> holding=False -> 不再死锁
+        half_open_ticks = {1: 2048, 2: 1900, 3: 2200, 4: 2600, 5: 2048, 6: 2079}
+        probed: list[bool] = []
+
+        def fake_exec_gripper(bus, open_gripper=False, timeout_s=1.2, abort_fn=None):
+            probed.append(open_gripper)
+            return {"open": False, "holding": False, "gripper_tick": 1612, "gripper_pct": 1.5, "elapsed_s": 0.3}
+
+        scripted_calls = [
+            {
+                "tool_name": "done",
+                "tool_args": {"success": False, "summary": "probe-only"},
+                "thought": "stop",
+                "latency_ms": 10,
+                "has_native_tool_call": True,
+                "assistant_message": {"role": "assistant", "content": ""},
+                "tool_call_id": "c_stop",
+            }
+        ]
+        call_iter = iter(scripted_calls)
+        steps_recorded: list[dict] = []
+
+        def fake_append_step(sid, rec, imgs):
+            steps_recorded.append(rec)
+            with state.lock:
+                state.data["steps"].append(rec)
+                state.data["step_count"] = len(steps_recorded)
+
+        spec = AgentRunSpec(instruction="把小球拿起来", max_motion_s=30.0, dry_run=False)
+        state.abort_event.clear()
+        with state.lock:
+            state.data.update({"status": "running", "steps": [], "step_count": 0, "motion_s": 0.0, "summary": "", "error": None})
+
+        with (
+            patch("so101.agent.loop.settings_repo.get", side_effect=lambda k: "/dev/video4" if k == "camera_device" else "0"),
+            patch("so101.agent.loop.load_handeye_calibration", return_value=None),
+            patch("so101.agent.loop.execute_gripper", side_effect=fake_exec_gripper),
+            patch("so101.agent.loop.runtime.health_snapshot", return_value={"level": "ok", "alerts": []}),
+            patch("so101.agent.loop.camera_hub.current_seq", return_value=1),
+            patch("so101.agent.observe.capture_fresh_frame", return_value=b"\xff\xd8\xff\xd9"),
+            patch("so101.agent.loop.call_llm_step", side_effect=lambda *a, **k: next(call_iter)),
+            patch("so101.agent.loop.agent_repo.add_step"),
+            patch("so101.agent.loop.agent_repo.finish_session"),
+            patch("so101.agent.dispatch.read_arm_ticks", return_value={**half_open_ticks, 6: 1612}),
+        ):
+            run_closed_loop(
+                "test_estop_recover",
+                spec,
+                {"llm_model": "qwen", "llm_base_url": "http://x", "llm_api_key": "k"},
+                get_bus=lambda: object(),  # type: ignore[return-value]
+                get_ticks=lambda: dict(half_open_ticks),
+                append_step=fake_append_step,
+            )
+
+        self.assertEqual(probed, [False])
+        self.assertEqual(len(steps_recorded), 1)
+        self.assertFalse(steps_recorded[0]["holding"])
 
 
 if __name__ == "__main__":

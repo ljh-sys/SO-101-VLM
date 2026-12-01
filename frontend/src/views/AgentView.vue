@@ -159,6 +159,8 @@
                     </span>
                   </div>
 
+                  <AgentPlanBar v-if="displayedTurn.plan?.length" :steps="displayedTurn.plan" />
+
                   <div v-if="displayedTurn.steps.length === 0 && displayedTurn.running" class="thinking-row">
                     <span class="thinking-dots"><i /><i /><i /></span>
                     <span>正在观察桌面画面并规划动作...</span>
@@ -358,10 +360,12 @@ import {
   RollbackOutlined,
 } from '@ant-design/icons-vue'
 import AppHeader from '../components/AppHeader.vue'
+import AgentPlanBar from '../components/AgentPlanBar.vue'
 import CameraPanel from '../components/CameraPanel.vue'
 import { api, errorMessage } from '../api'
 import type {
   AgentLoopStep,
+  AgentPlanStep,
   AgentRunStatusResponse,
   AgentSessionDetailResponse,
   AgentSessionRecord,
@@ -382,6 +386,7 @@ interface AgentTurn {
   summary: string
   error: string
   steps: AgentLoopStep[]
+  plan?: AgentPlanStep[]
 }
 
 const QUICK_PROMPTS = [
@@ -485,6 +490,7 @@ function turnFromStatus(res: AgentRunStatusResponse, key: string): AgentTurn {
     summary: res.summary,
     error: res.error,
     steps: res.steps || [],
+    plan: res.plan || [],
   }
 }
 
@@ -523,6 +529,7 @@ const TOOL_TITLES: Record<string, string> = {
   open_gripper: '张开夹爪',
   close_gripper: '闭合夹爪',
   go_home: '安全归位',
+  task_planner: '任务规划',
   done: '任务收尾',
   no_tool: '未调用工具',
 }
@@ -702,6 +709,7 @@ function syncLoopIntoTurn(loopData: AgentRunStatusResponse): void {
       summary: loopData.summary,
       error: loopData.error,
       steps: loopData.steps || [],
+      plan: loopData.plan || [],
     }
     if (!historyView.value && ((loopData.steps?.length || 0) > prevSteps || prevStatus !== loopData.status)) {
       void scrollThreadToBottom()

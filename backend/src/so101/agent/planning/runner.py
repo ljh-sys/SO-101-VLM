@@ -1,0 +1,160 @@
+"""子任务执行状态机（SubtaskRunner）：上下文隔离、物理自动交接与阶段进度管理。"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from so101.agent.planning.models import SubtaskItem, TaskPlan
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class HandoverDecision:
+    advanced: bool
+    need_rescan: bool = False
+    reset_place_flags: bool = False
+    message: str = ""
+
+
+class SubtaskRunner:
+    """管理复杂任务拆解后的多阶段子任务状态流转；空计划时全部为无开销透传。"""
+
+    def __init__(self, root_instruction: str) -> None:
+        self.root_instruction = root_instruction
+        self._subtasks: list[SubtaskItem] = []
+        self._idx: int = 0
+
+    @property
+    def active(self) -> bool:
+        return len(self._subtasks) >= 2
+
+    @property
+    def current(self) -> SubtaskItem | None:
+        if not self.active or self._idx >= len(self._subtasks):
+            return None
+        return self._subtasks[self._idx]
+
+    @property
+    def has_next(self) -> bool:
+        return self.active and (self._idx + 1 < len(self._subtasks))
+
+    def activate(self, plan: TaskPlan) -> bool:
+        if not plan.used_planner or not plan.feasible or len(plan.subtasks) < 2:
+            return False
+        self._subtasks = list(plan.subtasks)
+        self._idx = 0
+        for i, item in enumerate(self._subtasks):
+            item.status = "running" if i == 0 else "pending"
+        return True
+
+    def ui_plan(self) -> list[dict[str, Any]]:
+        return [s.to_dict() for s in self._subtasks]
+
+    def current_instruction(self) -> str:
+        cur = self.current
+        return cur.instruction if cur is not None else self.root_instruction
+
+    def current_is_place_phase(self, default_is_place: bool) -> bool:
+        cur = self.current
+        if cur is None:
+            return default_is_place
+        return cur.goal_type in ("place", "cover", "move")
+
+    def build_subtask_prompt_note(self) -> str:
+        """生成给底层视觉控制器的精简阶段聚焦提示（简单任务返回空串）。"""
+        cur = self.current
+        if cur is None:
+            return ""
+        total = len(self._subtasks)
+        lines = [
+            f"【当前子任务 {cur.index}/{total}：{cur.title}（总目标：{self.root_instruction}）】",
+            f"- 本阶段 ONLY 专注完成：「{cur.instruction}」，完成后系统会自动切换下一阶段，无需在此步兼顾后续步骤。",
+        ]
+        if cur.goal_type == "cover":
+            if cur.place_height_hint_mm is not None:
+                lines.append(
+                    f"- **罩/盖投放提示**：调用 `place_pixel(u, v, place_height_mm={cur.place_height_hint_mm:.0f}, place_target_height_mm=0)` "
+                    "将手中开口朝下的容器精准移至被罩目标正上方后垂直释放，确保自然套住目标而不侧撞。"
+                )
+            else:
+                lines.append(
+                    "- **罩/盖投放提示**：调用 `place_pixel(u, v, place_height_mm=..., place_target_height_mm=0)`，"
+                    "`place_height_mm` 按「被罩目标高度 + 手持容器半高 - 10mm」动态估算，垂直释放自然套住目标。"
+                )
+        elif cur.goal_type in ("place", "move") and cur.place_height_hint_mm is not None:
+            lines.append(
+                f"- **建议放置高度**：`place_height_mm ≈ {cur.place_height_hint_mm:.0f} mm`。"
+            )
+        return "\n".join(lines)
+
+    def evaluate_handover(
+        self,
+        *,
+        tool_name: str,
+        tool_out: dict[str, Any],
+        holding_now: bool,
+        z_mm: float,
+        grasp_z: float,
+        blocked: bool,
+        placed_ok: bool,
+        is_done_called: bool,
+        done_ok: bool,
+    ) -> HandoverDecision:
+        """根据物理执行证据判断是否自动交接到下一个子任务。"""
+        cur = self.current
+        if cur is None or not self.has_next:
+            return HandoverDecision(advanced=False)
+
+        # 阶段为 pick：只要物理实测抓起并抬离安全净空，立即自动切入下一阶段（省掉一次多余 done 推理）
+        if cur.goal_type == "pick":
+            lifted_ok = holding_now and (z_mm >= grasp_z + 20.0) and not blocked
+            if lifted_ok or (is_done_called and done_ok and holding_now):
+                return self._advance(
+                    need_rescan=False,
+                    reset_place_flags=False,
+                    msg=f"子任务 {cur.index}「{cur.title}」已物理抓起，自动切入下一阶段",
+                )
+
+        # 阶段为 place / cover / move：完成释放且还有后续子任务（例如多物体第 2 个目标）
+        if cur.goal_type in ("place", "cover", "move"):
+            released_ok = (bool(tool_out.get("placed")) or (is_done_called and done_ok and placed_ok)) and not holding_now
+            if released_ok:
+                nxt = self._subtasks[self._idx + 1]
+                return self._advance(
+                    need_rescan=(nxt.goal_type == "pick"),
+                    reset_place_flags=True,
+                    msg=f"子任务 {cur.index}「{cur.title}」已放置释放，切入下一阶段「{nxt.title}」",
+                )
+
+        # 阶段为 home：安全归位完成
+        if cur.goal_type == "home" and tool_name == "go_home" and not blocked:
+            return self._advance(
+                need_rescan=False,
+                reset_place_flags=False,
+                msg=f"子任务 {cur.index}「{cur.title}」已完成",
+            )
+
+        return HandoverDecision(advanced=False)
+
+    def _advance(self, *, need_rescan: bool, reset_place_flags: bool, msg: str) -> HandoverDecision:
+        self._subtasks[self._idx].status = "done"
+        self._idx += 1
+        self._subtasks[self._idx].status = "running"
+        logger.info("SubtaskRunner 自动交接: %s", msg)
+        return HandoverDecision(
+            advanced=True,
+            need_rescan=need_rescan,
+            reset_place_flags=reset_place_flags,
+            message=msg,
+        )
+
+    def mark_finished(self, final_status: str) -> None:
+        if not self.active:
+            return
+        if final_status == "success":
+            for item in self._subtasks:
+                item.status = "done"
+        elif self._idx < len(self._subtasks):
+            self._subtasks[self._idx].status = "failed"

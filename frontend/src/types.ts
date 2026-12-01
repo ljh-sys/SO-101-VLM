@@ -221,6 +221,15 @@ export interface AgentLoopStep {
   image2_url?: string
 }
 
+export interface AgentPlanStep {
+  index: number
+  title: string
+  instruction: string
+  goal_type: 'pick' | 'place' | 'cover' | 'move' | 'home'
+  place_height_hint_mm?: number | null
+  status: 'pending' | 'running' | 'done' | 'failed'
+}
+
 export interface AgentRunStatusResponse {
   session_id: string | null
   running: boolean
@@ -234,6 +243,7 @@ export interface AgentRunStatusResponse {
   summary: string
   error: string
   steps: AgentLoopStep[]
+  plan?: AgentPlanStep[]
 }
 
 export interface AgentSessionRecord {
@@ -365,4 +375,89 @@ export interface EndEffectorStateResponse {
     gripper_load: number
     gripper_holding: boolean
   }
+}
+
+export interface DatasetEpisodeItem {
+  episode_index: number
+  length: number
+  duration_s: number
+  session_id: string
+  steps: number
+  summary: string
+  created_at: string
+  video_url: string
+}
+
+export interface DatasetSummary {
+  slug: string
+  name: string
+  task: string
+  fps: number
+  target_episodes: number
+  only_clean_success: boolean
+  auto_return_scan: boolean
+  max_clean_steps: number
+  total_episodes: number
+  total_frames: number
+  total_duration_s: number
+  created_at: string
+  updated_at: string
+  path: string
+  codebase_version: string
+}
+
+export interface DatasetDetail extends DatasetSummary {
+  episodes: DatasetEpisodeItem[]
+}
+
+export interface DatasetCollectorStatus {
+  active: boolean
+  slug: string | null
+  session_id: string | null
+  phase:
+    | 'idle'
+    | 'preparing_scan'
+    | 'waiting_vlm'
+    | 'recording_motion'
+    | 'auditing'
+    | 'returning_scan'
+    | 'committed'
+    | 'discarded'
+    | 'error'
+  detail: string
+  frame_count: number
+  fps: number
+  duration_s: number
+  last_outcome: string
+  last_reason: string
+  last_episode: {
+    episode_index: number
+    length: number
+    duration_s: number
+    video_url: string
+  } | null
+  replaying: boolean
+  replay_info: {
+    slug: string
+    episode_index: number
+    status: string
+    message: string
+  } | null
+}
+
+export interface CameraLockInfo {
+  enabled: boolean
+  lock_awb: boolean
+  lock_ae: boolean
+  lock_af: boolean
+}
+
+export interface DatasetValidateReport {
+  ok: boolean
+  slug: string
+  checked_episodes: number
+  checked_frames: number
+  issues: string[]
+  warnings: string[]
+  checked_at: string
 }

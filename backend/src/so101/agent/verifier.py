@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 _PICK_PATTERN = re.compile(r"抓|拿|夹|拾取|pick|grab|grasp", re.IGNORECASE)
-_PLACE_PATTERN = re.compile(r"放|入杯|进杯|丢|置|盘|盒|碗|place|drop|put|into", re.IGNORECASE)
+_PLACE_PATTERN = re.compile(r"放|入杯|进杯|丢|置|盘|盒|碗|盖|罩|扣|叠|堆|摞|移开|挪开|place|drop|put|into|cover|stack", re.IGNORECASE)
 _LIFT_CLEARANCE_MM = 20.0
 
 

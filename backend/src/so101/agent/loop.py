@@ -15,6 +15,7 @@ from so101 import kinematics
 from so101.agent.dispatch import SessionContext, dispatch_tool_call
 from so101.agent.harness import HarnessMetrics, LoopGuard, validate_tool_call
 from so101.agent.observe import build_observation
+from so101.agent.planning import SubtaskRunner, is_complex_instruction, plan_complex_task
 from so101.agent.prompts import build_system_prompt, prune_message_images
 from so101.agent.sim import DryRunArm
 from so101.agent.state import state
@@ -29,7 +30,7 @@ from so101.hardware.camera_hub import camera_hub
 from so101.hardware.runtime import runtime
 from so101.hardware.servo_bus import ServoBus
 from so101.integrations.llm import call_llm_step
-from so101.motion import safe_move_to_preset
+from so101.motion import execute_gripper, safe_move_to_preset
 from so101.repositories import agent_repo, settings_repo
 
 logger = logging.getLogger(__name__)
@@ -248,13 +249,15 @@ def _call_llm_with_format_retry(
 ) -> dict[str, Any]:
     """调用 VLM 决策；若出现无工具调用、JSON 解析失败或参数格式错误，不扣步数原地静默重试 1 次。"""
     ev = abort_event or state.abort_event
-    # 保证空间推理不被截断，同时用 25s 超时避免网关僵死
+    # 限制推理思考预算（1536 tokens）并调优读超时/重试（40s × 最多 1 次重试），防止推理模型陷入无休止思维链卡死 100s+
     llm_res = _call_llm_abortable(
         cfg,
         prune_message_images(messages, keep_last=keep_last_images, keep_first=keep_first_image),
         ev,
         max_tokens=2048,
-        timeout_s=25.0,
+        timeout_s=40.0,
+        max_retries=1,
+        thinking_budget=1536,
     )
     if ev.is_set():
         return llm_res
@@ -285,7 +288,9 @@ def _call_llm_with_format_retry(
             prune_message_images(nudge_msgs, keep_last=keep_last_images, keep_first=keep_first_image),
             ev,
             max_tokens=2048,
-            timeout_s=25.0,
+            timeout_s=40.0,
+            max_retries=1,
+            thinking_budget=1024,
         )
         if ev.is_set():
             return retry_res
@@ -305,6 +310,7 @@ def run_closed_loop(
     get_ticks: Callable[[], dict[int, int]],
     append_step: Callable[[str, dict[str, Any], dict[str, bytes] | None], None],
     get_home_ticks: Callable[[], dict[int, int]] | None = None,
+    recorder_hook: Any | None = None,
 ) -> None:
     cruise_z = kinematics.DEFAULT_CRUISE_Z
     grasp_z = kinematics.DEFAULT_GRASP_Z
@@ -313,6 +319,7 @@ def run_closed_loop(
     primary_camera = (settings_repo.get("camera_device") or "").strip()
     dry_arm: DryRunArm | None = None
     bus: ServoBus | None = None
+    scan_ticks_map: dict[int, int] | None = None
     abort_event = state.abort_event
     db_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent-db")
     final_status = "failed"
@@ -334,6 +341,24 @@ def run_closed_loop(
 
         init_g_tick = init_ticks.get(6, kinematics.gripper_open_tick())
         init_holding = kinematics.is_gripper_holding(init_g_tick)
+        # 急停冻结半开或上一次抓起后人工取走物体，都会让夹爪停在持物刻度区间内但实际空爪；
+        # 真机启动前执行一次温和闭合探爪（闭合动作绝不掉物）：若空爪会顺滑合到底部 (<hold_min) 彻底清除假持物死锁；
+        # 若爪内真有物体则会轻触回退泄压并物理确认 holding=True。
+        if init_holding and bus is not None and not spec.dry_run and not abort_event.is_set():
+            try:
+                chk = execute_gripper(bus, open_gripper=False, timeout_s=1.2, abort_fn=abort_event.is_set)
+                init_g_tick = int(chk.get("gripper_tick", init_g_tick))
+                init_ticks = dict(init_ticks)
+                init_ticks[6] = init_g_tick
+                init_holding = bool(chk.get("holding", False))
+                logger.info(
+                    "启动夹爪闭合自检完成: tick=%d -> holding=%s",
+                    init_g_tick,
+                    init_holding,
+                )
+            except Exception as exc:
+                logger.warning("启动夹爪闭合自检失败（按空爪处理）: %s", exc)
+                init_holding = False
 
         handeye_calib = load_handeye_calibration()
         handeye_reproj_alert = ""
@@ -369,7 +394,13 @@ def run_closed_loop(
                         dry_arm.move_to_ticks(scan_target)
                         at_scan_pose = True
 
-        is_place_task = bool(re.search(r"放|入杯|进杯|丢|置|盘|盒|碗|place|drop|put|into", spec.instruction, re.IGNORECASE))
+        is_place_task = bool(
+            re.search(
+                r"放|入杯|进杯|丢|置|盘|盒|碗|盖|罩|扣|叠|堆|摞|移开|挪开|place|drop|put|into|cover|stack",
+                spec.instruction,
+                re.IGNORECASE,
+            )
+        )
         is_pick_only = bool(re.search(r"抓|拿|夹|拾取|pick|grab|grasp", spec.instruction, re.IGNORECASE)) and not is_place_task
         wants_home = bool(re.search(r"初始|归位|回位|复位|原位|home|reset", spec.instruction, re.IGNORECASE))
 
@@ -412,16 +443,29 @@ def run_closed_loop(
         )
         loop_guard = LoopGuard()
 
-        system_prompt = build_system_prompt(
-            spec.instruction,
-            camera_view="wrist_eye_in_hand",
-            dry_run=spec.dry_run,
-            camera_rotation=primary_rotation,
-            cruise_z_mm=cruise_z,
-            grasp_z_mm=grasp_z,
-            handeye_calibrated=handeye_calib is not None,
-            surface_z_mm=surface_z_mm,
-        )
+        if recorder_hook is not None:
+            recorder_hook._read_ticks_fallback = ctx.read_ticks_now
+            recorder_hook.start()
+
+        subtask_runner = SubtaskRunner(spec.instruction)
+        needs_planner = is_complex_instruction(spec.instruction)
+        planner_checked = False
+        first_empty_scan_b64: str | None = None
+
+        def _make_system_prompt() -> str:
+            return build_system_prompt(
+                subtask_runner.current_instruction(),
+                camera_view="wrist_eye_in_hand",
+                dry_run=spec.dry_run,
+                camera_rotation=primary_rotation,
+                cruise_z_mm=cruise_z,
+                grasp_z_mm=grasp_z,
+                handeye_calibrated=handeye_calib is not None,
+                surface_z_mm=surface_z_mm,
+                subtask_note=subtask_runner.build_subtask_prompt_note(),
+            )
+
+        system_prompt = _make_system_prompt()
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
         step_idx = 0
@@ -429,6 +473,12 @@ def run_closed_loop(
         no_tool_strikes = 0
         done_rejects = 0
         last_motion_alert = handeye_reproj_alert
+        if init_holding and is_pick_only:
+            init_hold_note = (
+                f"【开机探爪提示】启动闭合自检确认夹爪内确实仍夹有物体（tick={init_g_tick}）。"
+                "若要重新抓取桌面目标，请先调用 `place_here(place_height_mm=30)` 稳妥放下当前物体后再抓。"
+            )
+            last_motion_alert = f"{last_motion_alert}\n{init_hold_note}".strip()
 
         while True:
             if abort_event.is_set():
@@ -458,9 +508,12 @@ def run_closed_loop(
                 # 各运动原语末尾已包含 0.22s 静置，无需再串行 sleep(0.18)；仅推进帧序确保取到动作完成后的新帧
                 last_seq_primary = max(last_seq_primary, camera_hub.current_seq(primary_camera))
 
+            active_instruction = subtask_runner.current_instruction()
+            active_is_place = subtask_runner.current_is_place_phase(is_place_task)
+
             obs = build_observation(
                 step_idx=step_idx,
-                instruction=spec.instruction,
+                instruction=active_instruction,
                 primary_camera=primary_camera,
                 last_seq_primary=last_seq_primary,
                 dry_run=spec.dry_run,
@@ -470,7 +523,7 @@ def run_closed_loop(
                 held_object_width_mm=ctx.held_object_width_mm,
                 surface_z_mm=ctx.surface_z_mm,
                 table_plane=ctx.table_plane,
-                is_place_task=is_place_task,
+                is_place_task=active_is_place,
                 placed_ok=ctx.placed_ok,
                 ever_held=ctx.ever_held,
                 wants_home=wants_home,
@@ -488,13 +541,62 @@ def run_closed_loop(
             if ctx.at_scan_pose and obs.raw_primary:
                 if not obs.holding_est:
                     ctx.scan_raw_primary = obs.raw_primary
+                    if first_empty_scan_b64 is None and obs.img_primary:
+                        first_empty_scan_b64 = base64.b64encode(obs.img_primary).decode("ascii")
                 elif ctx.scan_raw_primary is None:
                     ctx.scan_raw_primary = obs.raw_primary
+
+            # 仅对复杂指令（如盖/罩/堆叠/多阶段顺序任务）在首帧跑一次轻量高层拆解；简单任务严格零开销直通
+            if needs_planner and not planner_checked:
+                planner_checked = True
+                scan_b64 = base64.b64encode(obs.img_primary).decode("ascii")
+                plan = plan_complex_task(
+                    instruction=spec.instruction,
+                    scan_image_b64=scan_b64,
+                    cfg=cfg,
+                    abort_event=abort_event,
+                    llm_caller=lambda c, m, t, **kw: _call_llm_abortable(c, m, abort_event, tools=t, **kw),
+                )
+                if abort_event.is_set():
+                    final_status = "aborted"
+                    final_summary = "任务规划期间收到急停指令"
+                    break
+                if plan.used_planner and not plan.feasible:
+                    step_idx += 1
+                    infeasible_rec = {
+                        "step": step_idx,
+                        "tool": "task_planner",
+                        "args": {"feasible": False},
+                        "thought": plan.infeasible_reason,
+                        "result": {"ok": False, "feasible": False, "reason": plan.infeasible_reason},
+                        "failure_tag": "infeasible",
+                        "xyz": {"x": obs.curr_pose["x_mm"], "y": obs.curr_pose["y_mm"], "z": obs.curr_pose["z_mm"]},
+                        "holding": obs.holding_est,
+                        "blocked": False,
+                        "latency_ms": plan.latency_ms,
+                        "move_s": 0.0,
+                        "image_url": f"/api/agent/step_image/{session_id}/{step_idx}?camera=primary",
+                    }
+                    append_step(session_id, infeasible_rec, {"primary": obs.img_primary})
+                    final_status = "failed"
+                    final_summary = f"无法执行：{plan.infeasible_reason}"
+                    break
+                if subtask_runner.activate(plan):
+                    state.set_plan(subtask_runner.ui_plan())
+                    active_instruction = subtask_runner.current_instruction()
+                    active_is_place = subtask_runner.current_is_place_phase(is_place_task)
+                    messages[0] = {"role": "system", "content": _make_system_prompt()}
+                    if isinstance(obs.content, list) and obs.content and isinstance(obs.content[0], dict):
+                        obs.content[0] = {
+                            "type": "text",
+                            "text": f"{subtask_runner.build_subtask_prompt_note()}\n\n{obs.content[0].get('text', '')}",
+                        }
+
             last_motion_alert = ""
             messages.append({"role": "user", "content": obs.content})
 
             # 仅在持物且待放置时附带第 1 步空爪扫描原图；空爪悬停复核或已放完收尾时只需最新 1 张图，减少 50% 视觉 token 延迟
-            need_first_scan = bool(is_place_task and ctx.has_initial_empty_scan and obs.holding_est and not ctx.placed_ok)
+            need_first_scan = bool(active_is_place and ctx.has_initial_empty_scan and obs.holding_est and not ctx.placed_ok)
             llm_res = _call_llm_with_format_retry(
                 cfg,
                 messages,
@@ -547,7 +649,17 @@ def run_closed_loop(
 
             no_tool_strikes = 0
             ctx.metrics.record_llm(latency_ms)
-            tool_out, move_s, is_done, done_ok, holding_now = dispatch_tool_call(ctx, tool_name, tool_args, obs.curr_ticks)
+            if recorder_hook is not None:
+                recorder_hook.on_tool_start(tool_name)
+            try:
+                tool_out, move_s, is_done, done_ok, holding_now = dispatch_tool_call(
+                    ctx, tool_name, tool_args, obs.curr_ticks
+                )
+            finally:
+                if recorder_hook is not None:
+                    recorder_hook.on_tool_end(tool_name, 0.0)
+            if recorder_hook is not None and spec.dry_run and move_s > 0.0:
+                recorder_hook.on_tool_end(tool_name, move_s)
             ctx.metrics.record_tool(tool_name, move_s)
 
             after_pose = tool_out.get("achieved") or kinematics.fk_ticks(ctx.read_ticks_now())
@@ -643,6 +755,63 @@ def run_closed_loop(
 
             db_writer.submit(_persist_step)
 
+            # 复杂任务子阶段物理自动交接：当前子任务达成后清空冗余对话历史、切换到下一原子子指令
+            if subtask_runner.active and subtask_runner.has_next:
+                handover = subtask_runner.evaluate_handover(
+                    tool_name=tool_name,
+                    tool_out=tool_out,
+                    holding_now=holding_now,
+                    z_mm=tcp_tuple[2],
+                    grasp_z=ctx.grasp_z,
+                    blocked=blocked_flag,
+                    placed_ok=ctx.placed_ok,
+                    is_done_called=is_done,
+                    done_ok=done_ok,
+                )
+                if handover.advanced:
+                    state.set_plan(subtask_runner.ui_plan())
+                    done_rejects = 0
+                    last_motion_alert = ""
+                    if handover.reset_place_flags:
+                        ctx.placed_ok = False
+                        ctx.ever_held = False
+                        ctx.saved_place_uv = None
+                        loop_guard = LoopGuard()
+                        first_empty_scan_b64 = None
+                    if handover.need_rescan and ctx.scan_ticks_map is not None and not abort_event.is_set():
+                        cur_t = ctx.read_ticks_now()
+                        rescan_tgt = dict(ctx.scan_ticks_map)
+                        rescan_tgt[6] = cur_t.get(6, kinematics.gripper_open_tick())
+                        if bus is not None:
+                            _, mr_rs = safe_move_to_preset(bus, cur_t, rescan_tgt, abort_fn=abort_event.is_set)
+                            ctx.at_scan_pose = not mr_rs.aborted
+                        elif dry_arm is not None:
+                            dry_arm.move_to_ticks(rescan_tgt)
+                            ctx.at_scan_pose = True
+                        ctx.has_initial_empty_scan = bool(ctx.at_scan_pose and not holding_now)
+                    messages = [{"role": "system", "content": _make_system_prompt()}]
+                    if (
+                        first_empty_scan_b64
+                        and subtask_runner.current_is_place_phase(is_place_task)
+                        and not handover.reset_place_flags
+                    ):
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": "【初始空爪扫描位全景图（无遮挡，供当前放置/罩扣阶段直接读取目标中心坐标）】",
+                                    },
+                                    {
+                                        "type": "image_url",
+                                        "image_url": {"url": f"data:image/jpeg;base64,{first_empty_scan_b64}"},
+                                    },
+                                ],
+                            }
+                        )
+                    continue
+
             if is_done:
                 final_status = "success" if done_ok else "failed"
                 final_summary = str(tool_out.get("summary", ""))
@@ -686,6 +855,49 @@ def run_closed_loop(
         with state.lock:
             state.data["error"] = str(exc)
     finally:
+        if "subtask_runner" in locals() and subtask_runner.active:
+            subtask_runner.mark_finished(final_status)
+            state.set_plan(subtask_runner.ui_plan())
+        if recorder_hook is not None:
+            try:
+                with state.lock:
+                    recorded_steps = list(state.data.get("steps") or [])
+                rec_res = recorder_hook.finish(
+                    final_status=final_status,
+                    final_summary=final_summary,
+                    steps=recorded_steps,
+                )
+                # 采完后自动安全回扫描位（不打开夹爪防高空掉物），方便用户直接放下一个物体
+                if (
+                    getattr(recorder_hook, "auto_return_scan", False)
+                    and not spec.dry_run
+                    and not abort_event.is_set()
+                    and bus is not None
+                    and scan_ticks_map is not None
+                ):
+                    try:
+                        from so101.dataset.recorder import dataset_collector
+
+                        dataset_collector.set_returning_scan()
+                        cur_t = get_ticks()
+                        ret_target = dict(scan_ticks_map)
+                        ret_target[6] = cur_t.get(6, kinematics.gripper_open_tick())
+                        safe_move_to_preset(bus, cur_t, ret_target, abort_fn=abort_event.is_set)
+                    except Exception as ret_exc:
+                        logger.warning("数采后自动回扫描位失败（已忽略）: %s", ret_exc)
+                from so101.dataset.recorder import dataset_collector
+
+                dataset_collector.finish_session(rec_res)
+            except Exception as rec_exc:
+                logger.exception("数采录制收尾异常")
+                try:
+                    from so101.dataset.recorder import dataset_collector
+
+                    dataset_collector.finish_session(
+                        {"outcome": "error", "reason": f"数采收尾异常: {rec_exc}", "episode": None}
+                    )
+                except Exception:
+                    pass
         try:
             db_writer.shutdown(wait=True)
         except Exception:

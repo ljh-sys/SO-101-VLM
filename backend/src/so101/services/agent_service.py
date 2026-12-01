@@ -65,41 +65,42 @@ class AgentService:
             preset.update({int(k): int(v) for k, v in home["positions"].items()})
         return preset
 
-    def start(self, spec: AgentRunSpec) -> dict[str, Any]:
+    def start(self, spec: AgentRunSpec, *, recorder_hook: Any | None = None, session_id: str | None = None) -> dict[str, Any]:
         cfg = load_config()
         if not spec.dry_run:
             # 起线程前先确认串口与实时位置
             self._get_bus()
             self._current_ticks()
 
-        # 若上一轮已触发急停正在收尾，短暂等待工作线程释放锁，避免用户急停后立刻点开始误报 409
+        # 若上一轮已触发急停正在收尾，等待工作线程释放锁，避免用户急停后立刻点开始误报 409 或卡滞
         if state.running and state.abort_event.is_set():
-            state.wait_idle(1.5)
+            state.wait_idle(3.0)
 
         with state.lock:
             if state.running:
                 raise HTTPException(status_code=409, detail="智能体正在运行闭环任务中，请先停止或等待完成")
-            session_id = uuid.uuid4().hex[:12]
-            state.begin(session_id, spec.instruction, spec.dry_run, spec.max_motion_s)
+            sid = session_id or uuid.uuid4().hex[:12]
+            state.begin(sid, spec.instruction, spec.dry_run, spec.max_motion_s)
 
         try:
-            agent_repo.create_session(session_id, spec.instruction, cfg["llm_model"], dry_run=spec.dry_run)
+            agent_repo.create_session(sid, spec.instruction, cfg["llm_model"], dry_run=spec.dry_run)
             thread = threading.Thread(
                 target=run_closed_loop,
-                args=(session_id, spec, cfg),
+                args=(sid, spec, cfg),
                 kwargs={
                     "get_bus": self._get_bus,
                     "get_ticks": self._current_ticks,
                     "append_step": state.append_step,
                     "get_home_ticks": self._home_ticks,
+                    "recorder_hook": recorder_hook,
                 },
                 daemon=True,
             )
             thread.start()
         except Exception:
-            state.finish("error", "启动闭环线程失败", session_id=session_id)
+            state.finish("error", "启动闭环线程失败", session_id=sid)
             raise
-        return {"ok": True, "session_id": session_id}
+        return {"ok": True, "session_id": sid}
 
     def status(self) -> dict[str, Any]:
         return state.snapshot()

@@ -42,6 +42,11 @@ def execute_gripper(
         pass
 
     bus.set_goal(6, target_tick, ignore_status=True)
+    try:
+        from so101.hardware.runtime import runtime as _rt
+        _rt.note_live_motion({6: start_pos}, gripper_goal_tick=target_tick)
+    except Exception:
+        pass
 
     t0 = time.monotonic()
     hist: list[int] = []
@@ -60,6 +65,11 @@ def execute_gripper(
             if r.load is not None:
                 last_load = r.load
         except ServoError:
+            pass
+        try:
+            from so101.hardware.runtime import runtime as _rt
+            _rt.note_live_motion({6: last_pos}, gripper_goal_tick=target_tick)
+        except Exception:
             pass
         hist.append(last_pos)
         tol = 55 if open_gripper else 25
@@ -102,7 +112,11 @@ def execute_gripper(
                 relief_goal = min(close_tick, last_pos + relief)
             try:
                 bus.set_goal(6, relief_goal, ignore_status=True)
+                from so101.hardware.runtime import runtime as _rt
+                _rt.note_live_motion({6: last_pos}, gripper_goal_tick=relief_goal)
             except ServoError:
+                pass
+            except Exception:
                 pass
 
     return {

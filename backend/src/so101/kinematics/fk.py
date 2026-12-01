@@ -121,6 +121,36 @@ def jaw_opening_dir_world(ticks: dict[int, int]) -> tuple[float, float, float]:
     return (vx / norm, vy / norm, vz / norm)
 
 
+def _xy_vec_to_move_dir(vx: float, vy: float) -> str:
+    """将基座水平面方向向量转为可读的 move_relative 方向提示（支持 45° 对角组合）。"""
+    ax, ay = abs(vx), abs(vy)
+    if ax < 1e-6 and ay < 1e-6:
+        return "forward"
+    dx_name = "forward" if vx >= 0 else "backward"
+    dy_name = "left" if vy >= 0 else "right"
+    if ax >= ay * 1.8:
+        return dx_name
+    if ay >= ax * 1.8:
+        return dy_name
+    return f"{dx_name} + {dy_name}"
+
+
+def hover_image_directions(ticks: dict[int, int]) -> dict[str, str]:
+    """根据当前腕部姿态矩阵计算悬停俯拍画面四个方向（上/下/左/右）对应的基座 move_relative 方向。
+
+    在默认 180° 校正腕部相机下：画面右 (+u) 对应腕部 +X_w（动爪张开方向），画面上 (-v) 对应腕部 +Y_w。
+    """
+    T = fk_wrist_tf_ticks(ticks)
+    rx, ry = T[0][0], T[1][0]   # 画面偏右 (+u)
+    ux, uy = T[0][1], T[1][1]   # 画面偏上 (-v)
+    return {
+        "up": _xy_vec_to_move_dir(ux, uy),
+        "down": _xy_vec_to_move_dir(-ux, -uy),
+        "left": _xy_vec_to_move_dir(-rx, -ry),
+        "right": _xy_vec_to_move_dir(rx, ry),
+    }
+
+
 # SO-101 URDF moving_jaw_so101_v1 转轴至爪尖 (moving_jaw_sph_tip1 pos="-0.012 -0.078") 水平旋转臂长（mm）
 _MOVING_JAW_ARM_MM = math.hypot(12.0, 78.0)
 # SO-101 URDF wrist_cam 光心在 wrist_roll_follower 坐标系中的真实偏移（m）

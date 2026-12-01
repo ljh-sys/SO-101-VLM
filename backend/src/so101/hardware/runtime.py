@@ -112,6 +112,10 @@ class ArmRuntime:
         self._nominal_12v: bool | None = None
         self._poll_thread: threading.Thread | None = None
         self._poll_stop = threading.Event()
+        self._live_motion_ticks: dict[int, int] = {}
+        self._live_motion_ts: float = 0.0
+        self._live_gripper_goal: int | None = None
+        self._live_gripper_goal_ts: float = 0.0
 
     def bus(self) -> ServoBus:
         """返回已打开的串口，未连接时抛 409。"""
@@ -141,6 +145,47 @@ class ArmRuntime:
             if s.get("position") is not None:
                 ticks[int(sid_str)] = s["position"]
         return ticks
+
+    def note_live_motion(
+        self,
+        positions: dict[int, int] | None = None,
+        *,
+        gripper_goal_tick: int | None = None,
+    ) -> None:
+        """由轨迹/夹爪底层循环高频写入实时位置与夹爪目标，供 30Hz 数采录制器零冲突读取。"""
+        import time
+
+        now = time.monotonic()
+        with self.lock:
+            if positions:
+                for sid, pos in positions.items():
+                    if pos is not None:
+                        self._live_motion_ticks[int(sid)] = int(pos)
+                self._live_motion_ts = now
+            if gripper_goal_tick is not None:
+                self._live_gripper_goal = int(gripper_goal_tick)
+                self._live_gripper_goal_ts = now
+
+    def get_live_motion_snapshot(self) -> tuple[dict[int, int], int | None]:
+        """返回最新 6 轴位置与有效夹爪目标刻度（优先采用 0.25s 内的高频运动直采样）。"""
+        import time
+
+        now = time.monotonic()
+        with self.lock:
+            ticks: dict[int, int] = {}
+            for sid_str, s in self.state["servos"].items():
+                if s.get("position") is not None:
+                    ticks[int(sid_str)] = int(s["position"])
+            if self._live_motion_ticks and (now - self._live_motion_ts) <= 0.25:
+                ticks.update(self._live_motion_ticks)
+            g_goal: int | None = None
+            if self._live_gripper_goal is not None and (now - self._live_gripper_goal_ts) <= 5.0:
+                g_goal = self._live_gripper_goal
+            else:
+                s6 = self.state["servos"].get("6") or {}
+                if s6.get("goal") is not None:
+                    g_goal = int(s6["goal"])
+            return ticks, g_goal
 
     def save_persisted_settings(self, speed_percent: int | None = None) -> None:
         with self.lock:

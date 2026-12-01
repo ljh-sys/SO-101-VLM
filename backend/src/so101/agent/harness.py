@@ -152,7 +152,7 @@ def validate_tool_call(
             if err:
                 return ValidationResult(ok=False, error=err)
             assert roll is not None
-            args["roll_deg"] = max(-120.0, min(120.0, roll))
+            args["roll_deg"] = max(-135.0, min(135.0, roll))
         return ValidationResult(ok=True, sanitized_args=args, warnings=tuple(warnings))
 
     if tool_name == "move_relative":
@@ -224,7 +224,26 @@ def validate_tool_call(
             if err:
                 return ValidationResult(ok=False, error=err)
             assert roll is not None
-            args["roll_deg"] = round(max(-120.0, min(120.0, roll)), 1)
+            args["roll_deg"] = round(max(-135.0, min(135.0, roll)), 1)
+        axis_keys = ("axis_u1", "axis_v1", "axis_u2", "axis_v2")
+        if any(args.get(k) is not None for k in axis_keys):
+            if all(args.get(k) is not None for k in axis_keys):
+                parsed_axis: dict[str, float] = {}
+                valid_axis = True
+                for ak in axis_keys:
+                    av, err = _to_float(args[ak], ak)
+                    if err or av is None or not (0.0 <= av <= 1000.0):
+                        valid_axis = False
+                        break
+                    parsed_axis[ak] = round(av, 1)
+                if valid_axis:
+                    args.update(parsed_axis)
+                else:
+                    for ak in axis_keys:
+                        args.pop(ak, None)
+            else:
+                for ak in axis_keys:
+                    args.pop(ak, None)
         if args.get("place_height_mm") is not None:
             ph, err = _to_float(args["place_height_mm"], "place_height_mm")
             if err:
@@ -279,7 +298,26 @@ def validate_tool_call(
             if err:
                 return ValidationResult(ok=False, error=err)
             assert roll is not None
-            args["roll_deg"] = round(max(-120.0, min(120.0, roll)), 1)
+            args["roll_deg"] = round(max(-135.0, min(135.0, roll)), 1)
+        axis_keys = ("axis_u1", "axis_v1", "axis_u2", "axis_v2")
+        if any(args.get(k) is not None for k in axis_keys):
+            if all(args.get(k) is not None for k in axis_keys):
+                parsed_axis: dict[str, float] = {}
+                valid_axis = True
+                for ak in axis_keys:
+                    av, err = _to_float(args[ak], ak)
+                    if err or av is None or not (0.0 <= av <= 1000.0):
+                        valid_axis = False
+                        break
+                    parsed_axis[ak] = round(av, 1)
+                if valid_axis:
+                    args.update(parsed_axis)
+                else:
+                    for ak in axis_keys:
+                        args.pop(ak, None)
+            else:
+                for ak in axis_keys:
+                    args.pop(ak, None)
         if args.get("place_height_mm") is not None:
             ph, err = _to_float(args["place_height_mm"], "place_height_mm")
             if err:
@@ -349,7 +387,7 @@ def validate_tool_call(
             if err:
                 return ValidationResult(ok=False, error=err)
             assert roll is not None
-            args["roll_deg"] = max(-120.0, min(120.0, roll))
+            args["roll_deg"] = max(-135.0, min(135.0, roll))
         return ValidationResult(ok=True, sanitized_args=args)
 
     if tool_name == "pick_and_place_xy":
@@ -408,7 +446,7 @@ def validate_tool_call(
             if err:
                 return ValidationResult(ok=False, error=err)
             assert roll is not None
-            args["roll_deg"] = max(-120.0, min(120.0, roll))
+            args["roll_deg"] = max(-135.0, min(135.0, roll))
         return ValidationResult(ok=True, sanitized_args=args, warnings=tuple(warnings))
 
     if tool_name == "done":

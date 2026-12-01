@@ -32,6 +32,7 @@ pnpm-debug.log*
 run.pid
 settings.json.tmp
 backend/database/
+backend/datasets/
 *.db
 *.db-shm
 *.db-wal

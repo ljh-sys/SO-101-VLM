@@ -1,0 +1,1945 @@
+<template>
+  <AppHeader :connected="connected" :status-text="connected ? '串口已连接' : '未连接'" />
+
+  <main class="dataset-workspace">
+    <!-- 左侧极简边栏：腕部视野 + 数据集切换 + 质检导出 -->
+    <aside class="sidebar-rail">
+      <div class="rail-vision">
+        <CameraPanel :index="1" title="腕部相机" compact />
+      </div>
+
+      <div class="rail-divider" />
+
+      <div class="rail-datasets">
+        <header class="rail-head">
+          <span class="rail-label">数据集</span>
+          <div class="rail-head-actions">
+            <a-tooltip title="新建数据集">
+              <button
+                type="button"
+                class="rail-icon-btn"
+                aria-label="新建数据集"
+                @click="openCreateModal"
+              >
+                <PlusOutlined />
+              </button>
+            </a-tooltip>
+            <a-tooltip title="刷新">
+              <button
+                type="button"
+                class="rail-icon-btn"
+                aria-label="刷新列表"
+                @click="loadDatasets"
+              >
+                <ReloadOutlined />
+              </button>
+            </a-tooltip>
+          </div>
+        </header>
+
+        <div v-if="datasets.length" class="dataset-list">
+          <button
+            v-for="ds in datasets"
+            :key="ds.slug"
+            type="button"
+            class="dataset-row"
+            :class="{ active: activeSlug === ds.slug }"
+            @click="selectDataset(ds.slug)"
+          >
+            <div class="dataset-row-top">
+              <span class="dataset-name">{{ ds.name }}</span>
+              <span
+                class="dataset-count"
+                :class="{ complete: ds.total_episodes >= ds.target_episodes }"
+              >
+                {{ ds.total_episodes }}/{{ ds.target_episodes }}
+              </span>
+            </div>
+            <div class="dataset-task-preview">{{ ds.task }}</div>
+            <div class="dataset-progress-track">
+              <div
+                class="dataset-progress-fill"
+                :class="{ complete: ds.total_episodes >= ds.target_episodes }"
+                :style="{ width: `${Math.min(100, Math.round((ds.total_episodes / Math.max(1, ds.target_episodes)) * 100))}%` }"
+              />
+            </div>
+          </button>
+        </div>
+
+        <div v-else class="rail-empty">
+          暂无数据集，点击「+」新建
+        </div>
+      </div>
+
+      <footer v-if="activeDataset" class="rail-footer">
+        <button
+          type="button"
+          class="rail-footer-btn"
+          :disabled="validating || isCollecting"
+          @click="runValidate"
+        >
+          <SafetyCertificateOutlined />
+          <span>{{ validating ? '校验中...' : '数据质检' }}</span>
+        </button>
+        <button
+          type="button"
+          class="rail-footer-btn primary"
+          :disabled="activeDataset.total_episodes === 0 || isCollecting"
+          @click="downloadExport"
+        >
+          <DownloadOutlined />
+          <span>导出数据包</span>
+        </button>
+      </footer>
+    </aside>
+
+    <!-- 右侧主工作区 -->
+    <section class="dataset-canvas">
+      <template v-if="activeDataset">
+        <!-- 顶栏：标题、精简规格与操作 -->
+        <header class="canvas-header">
+          <div class="header-identity">
+            <div class="title-line">
+              <h1 class="ds-title">{{ activeDataset.name }}</h1>
+              <span
+                v-if="activeDataset.total_episodes >= activeDataset.target_episodes"
+                class="goal-badge"
+              >
+                已达标
+              </span>
+            </div>
+            <div class="meta-line">
+              <span>LeRobot {{ activeDataset.codebase_version }}</span>
+              <span class="meta-sep">·</span>
+              <span>{{ activeDataset.fps }} Hz</span>
+              <span class="meta-sep">·</span>
+              <span>单腕部相机</span>
+              <span class="meta-sep">·</span>
+              <RouterLink
+                v-if="!cameraLock.enabled"
+                to="/settings?tab=camera"
+                class="meta-lock warn"
+              >
+                <span class="lock-dot warn" />
+                <span>曝光未锁定</span>
+              </RouterLink>
+              <span v-else class="meta-lock ok">
+                <span class="lock-dot ok" />
+                <span>曝光已锁</span>
+              </span>
+            </div>
+          </div>
+
+          <div class="header-actions">
+            <button
+              type="button"
+              class="ghost-btn"
+              :disabled="isCollecting"
+              @click="openEditModal"
+            >
+              <EditOutlined />
+              <span>配置</span>
+            </button>
+            <a-popconfirm
+              title="确定彻底删除该数据集及全部视频与轨迹文件？"
+              ok-text="确认删除"
+              cancel-text="取消"
+              ok-type="danger"
+              @confirm="removeDataset"
+            >
+              <button
+                type="button"
+                class="ghost-btn danger"
+                :disabled="isCollecting"
+              >
+                <DeleteOutlined />
+                <span>删除</span>
+              </button>
+            </a-popconfirm>
+          </div>
+        </header>
+
+        <!-- 指令与核心操作区 -->
+        <section class="hero-strip">
+          <div class="hero-left">
+            <div class="task-pill-row">
+              <span class="task-tag">采集指令</span>
+              <p class="task-text">{{ activeDataset.task }}</p>
+            </div>
+
+            <div class="kpi-row">
+              <div class="kpi-item">
+                <span class="kpi-value">
+                  {{ activeDataset.total_episodes }}
+                  <span class="kpi-sub">/ {{ activeDataset.target_episodes }}</span>
+                </span>
+                <span class="kpi-label">已收录条数</span>
+              </div>
+              <div class="kpi-sep" />
+              <div class="kpi-item">
+                <span class="kpi-value">{{ activeDataset.total_frames.toLocaleString() }}</span>
+                <span class="kpi-label">总有效帧</span>
+              </div>
+              <div class="kpi-sep" />
+              <div class="kpi-item">
+                <span class="kpi-value">{{ activeDataset.total_duration_s }}<span class="kpi-sub">s</span></span>
+                <span class="kpi-label">有效运动时长</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="hero-right">
+            <a-tooltip :title="!connected && !isCollecting ? '请先在顶栏或主页连接机械臂串口' : ''">
+              <button
+                v-if="!isCollecting"
+                type="button"
+                class="cta-btn start"
+                :disabled="starting || collector.replaying || !connected"
+                @click="startCollectOne"
+              >
+                <PlayCircleOutlined />
+                <span>{{ starting ? '启动中...' : '采集下一条' }}</span>
+              </button>
+              <button
+                v-else
+                type="button"
+                class="cta-btn stop"
+                @click="stopCollect"
+              >
+                <StopOutlined />
+                <span>急停并丢弃</span>
+              </button>
+            </a-tooltip>
+          </div>
+        </section>
+
+        <!-- 极简规则栏 -->
+        <section class="rules-bar">
+          <a-tooltip :title="`仅收录一次成功、步数 ≤ ${activeDataset.max_clean_steps} 且无空夹/碰撞的干净轨迹`">
+            <label class="opt-toggle">
+              <a-switch
+                size="small"
+                :checked="activeDataset.only_clean_success"
+                :disabled="isCollecting"
+                @change="onToggleOption('only_clean_success', Boolean($event))"
+              />
+              <span>仅收干净轨迹（≤{{ activeDataset.max_clean_steps }} 步）</span>
+            </label>
+          </a-tooltip>
+
+          <a-tooltip title="每条结束后自动回到扫描高位，方便直接摆放下一个物体">
+            <label class="opt-toggle">
+              <a-switch
+                size="small"
+                :checked="activeDataset.auto_return_scan"
+                :disabled="isCollecting"
+                @change="onToggleOption('auto_return_scan', Boolean($event))"
+              />
+              <span>采完自动回扫描位</span>
+            </label>
+          </a-tooltip>
+
+          <a-tooltip :title="activeDataset.path">
+            <button type="button" class="path-copy-btn" @click="copyDatasetPath">
+              <CopyOutlined />
+              <span>复制数据目录</span>
+            </button>
+          </a-tooltip>
+        </section>
+
+        <!-- 实时录制 / 门禁反馈 -->
+        <section v-if="showStatusStrip" class="status-strip" :class="statusStripClass">
+          <div class="status-strip-main">
+            <span class="phase-dot" :class="collector.phase" />
+            <span class="phase-label">{{ phaseLabel }}</span>
+            <span class="status-detail">{{ statusMessage }}</span>
+          </div>
+          <div class="status-strip-metrics">
+            <span v-if="collector.active || collector.frame_count > 0" class="metric-mono">
+              {{ collector.frame_count }} 帧 · {{ collector.duration_s.toFixed(1) }}s
+            </span>
+            <span v-if="collector.active && agentStatus?.step_count" class="metric-mono">
+              第 {{ agentStatus.step_count }} 步
+            </span>
+            <button
+              v-if="collector.last_outcome === 'committed' && collector.last_episode && !collector.active"
+              type="button"
+              class="inline-link-btn"
+              @click="openVideoPreview(collector.last_episode.episode_index)"
+            >
+              回看刚录视频
+            </button>
+          </div>
+        </section>
+
+        <!-- 真机开环回放反馈 -->
+        <section
+          v-if="collector.replay_info"
+          class="status-strip"
+          :class="collector.replaying ? 'recording' : (collector.replay_info.status === 'done' ? 'committed' : 'discarded')"
+        >
+          <div class="status-strip-main">
+            <span class="phase-dot" :class="collector.replaying ? 'recording_motion' : 'committed'" />
+            <span class="phase-label">{{ collector.replaying ? '开环回放中' : '回放完成' }}</span>
+            <span class="status-detail">
+              #{{ String(collector.replay_info.episode_index).padStart(3, '0') }} · {{ collector.replay_info.message }}
+            </span>
+          </div>
+          <button
+            v-if="collector.replaying"
+            type="button"
+            class="inline-link-btn danger"
+            @click="stopCollect"
+          >
+            急停
+          </button>
+        </section>
+
+        <!-- 质检结果条 -->
+        <section
+          v-if="validateReport && validateReport.slug === activeDataset.slug"
+          class="validate-strip"
+          :class="validateReport.ok ? 'ok' : 'fail'"
+        >
+          <div class="validate-head">
+            <span>
+              <strong>{{ validateReport.ok ? '质检通过' : '发现异常' }}</strong>
+              · 已校验 {{ validateReport.checked_episodes }} 条 / {{ validateReport.checked_frames.toLocaleString() }} 帧
+            </span>
+            <button type="button" class="inline-link-btn" @click="validateReport = null">关闭</button>
+          </div>
+          <ul v-if="validateReport.issues.length" class="validate-list error">
+            <li v-for="(msg, i) in validateReport.issues" :key="`iss-${i}`">{{ msg }}</li>
+          </ul>
+          <ul v-if="validateReport.warnings.length" class="validate-list warn">
+            <li v-for="(msg, i) in validateReport.warnings" :key="`wrn-${i}`">{{ msg }}</li>
+          </ul>
+        </section>
+
+        <!-- 轨迹列表 -->
+        <section class="episodes-section">
+          <header class="episodes-head">
+            <div class="episodes-title-group">
+              <h2>已收录轨迹</h2>
+              <span class="count-chip">{{ activeDataset.episodes.length }}</span>
+            </div>
+            <span class="episodes-hint">仅保留成功且通过审核的 Episode，点击回看可连续翻阅</span>
+          </header>
+
+          <div v-if="activeDataset.episodes.length" class="episodes-table">
+            <div class="ep-row ep-header">
+              <span>编号</span>
+              <span>有效帧 / 时长</span>
+              <span>步数</span>
+              <span>时间</span>
+              <span>摘要</span>
+              <span class="ep-col-actions">操作</span>
+            </div>
+
+            <div
+              v-for="ep in reversedEpisodes"
+              :key="ep.episode_index"
+              class="ep-row ep-body-row"
+            >
+              <button
+                type="button"
+                class="ep-idx-btn"
+                title="点击回看视频"
+                @click="openVideoPreview(ep.episode_index)"
+              >
+                #{{ String(ep.episode_index).padStart(3, '0') }}
+              </button>
+              <span class="ep-mono">
+                <strong>{{ ep.length }}</strong>
+                <span class="ep-unit">帧 · {{ ep.duration_s.toFixed(1) }}s</span>
+              </span>
+              <span>
+                <span class="step-chip">{{ ep.steps }} 步</span>
+              </span>
+              <span class="ep-time" :title="ep.created_at">{{ formatShortTime(ep.created_at) }}</span>
+              <span class="ep-summary" :title="ep.summary">{{ ep.summary || '成功收录' }}</span>
+              <span class="ep-actions">
+                <button
+                  type="button"
+                  class="row-action"
+                  @click="openVideoPreview(ep.episode_index)"
+                >
+                  <VideoCameraOutlined />
+                  <span>回看</span>
+                </button>
+                <a-popconfirm
+                  title="确认在真机上以 30Hz 开环回放此条动作？请确认桌面与物体位置安全。"
+                  ok-text="开始回放"
+                  cancel-text="取消"
+                  @confirm="runOpenLoopReplay(ep.episode_index)"
+                >
+                  <button
+                    type="button"
+                    class="row-action"
+                    :disabled="isCollecting || collector.replaying || !connected"
+                  >
+                    <PlaySquareOutlined />
+                    <span>回放</span>
+                  </button>
+                </a-popconfirm>
+                <a-popconfirm
+                  title="删除后剩余编号将自动重排保持连续，确认删除？"
+                  ok-text="删除"
+                  cancel-text="取消"
+                  ok-type="danger"
+                  @confirm="removeEpisode(ep.episode_index)"
+                >
+                  <button
+                    type="button"
+                    class="row-action danger icon-only"
+                    aria-label="删除"
+                    :disabled="isCollecting || collector.replaying"
+                  >
+                    <DeleteOutlined />
+                  </button>
+                </a-popconfirm>
+              </span>
+            </div>
+          </div>
+
+          <div v-else class="episodes-empty">
+            <p class="empty-title">准备就绪，等待采集第一条轨迹</p>
+            <p class="empty-desc">
+              放好桌面目标后点击右上角「采集下一条」：系统将自动归扫描位、跳过思考停顿以 30Hz 录制运动帧，并仅收录成功的干净轨迹。
+            </p>
+          </div>
+        </section>
+      </template>
+
+      <!-- 无数据集空态 -->
+      <div v-else class="empty-workspace">
+        <h2>ACT 数据采集</h2>
+        <p>
+          利用智能体自动采集 30Hz 单腕部相机轨迹，自动过滤失败与停顿帧，直接产出标准 LeRobot v2.1 数据集。
+        </p>
+        <button type="button" class="cta-btn start" @click="openCreateModal">
+          <PlusOutlined />
+          <span>新建数据集</span>
+        </button>
+      </div>
+    </section>
+  </main>
+
+  <!-- 新建 / 编辑数据集弹窗 -->
+  <a-modal
+    v-model:open="modalOpen"
+    :title="modalMode === 'create' ? '新建数据集' : '编辑数据集配置'"
+    :confirm-loading="modalSaving"
+    ok-text="保存"
+    cancel-text="取消"
+    @ok="submitModal"
+  >
+    <a-form layout="vertical" class="ds-modal-form">
+      <a-form-item label="数据集名称" required>
+        <a-input v-model:value="form.name" placeholder="例如：抓取网球_ACT" />
+      </a-form-item>
+      <a-form-item label="固定采集指令（同时作为任务标注）" required>
+        <a-textarea
+          v-model:value="form.task"
+          :rows="2"
+          placeholder="例如：把小球拿起来"
+        />
+      </a-form-item>
+      <div class="modal-row-2">
+        <a-form-item label="目标条数">
+          <a-input-number v-model:value="form.target_episodes" :min="1" :max="10000" style="width: 100%" />
+        </a-form-item>
+        <a-form-item label="干净轨迹步数上限">
+          <a-input-number v-model:value="form.max_clean_steps" :min="2" :max="20" style="width: 100%" />
+        </a-form-item>
+      </div>
+      <div class="modal-switches">
+        <label class="opt-toggle">
+          <a-switch size="small" v-model:checked="form.only_clean_success" />
+          <span>仅收干净轨迹（自动过滤空夹、碰撞与重抓）</span>
+        </label>
+        <label class="opt-toggle">
+          <a-switch size="small" v-model:checked="form.auto_return_scan" />
+          <span>采完自动回扫描位</span>
+        </label>
+      </div>
+    </a-form>
+  </a-modal>
+
+  <!-- MP4 连续快速回看弹窗 -->
+  <a-modal
+    v-model:open="videoModalOpen"
+    :footer="null"
+    width="700px"
+    destroy-on-close
+  >
+    <template #title>
+      <div class="video-modal-title">
+        <span>Episode #{{ String(videoPreviewIndex).padStart(3, '0') }}</span>
+        <span v-if="previewEpisodeMeta" class="video-modal-meta">
+          {{ previewEpisodeMeta.length }} 帧 · {{ previewEpisodeMeta.duration_s.toFixed(1) }}s · {{ previewEpisodeMeta.steps }} 步
+        </span>
+      </div>
+    </template>
+
+    <div class="video-review-wrap">
+      <video
+        v-if="videoPreviewUrl"
+        :key="videoPreviewUrl"
+        :src="videoPreviewUrl"
+        controls
+        autoplay
+        playsinline
+        class="review-video"
+      />
+      <div class="video-review-footer">
+        <span class="video-review-tip">检查要点：无人手遮挡、无明显停顿、夹持稳固</span>
+        <div class="video-nav-btns">
+          <button
+            type="button"
+            class="nav-step-btn"
+            :disabled="!canPrevVideo"
+            @click="stepVideo(-1)"
+          >
+            <LeftOutlined />
+            <span>上一条</span>
+          </button>
+          <button
+            type="button"
+            class="nav-step-btn"
+            :disabled="!canNextVideo"
+            @click="stepVideo(1)"
+          >
+            <span>下一条</span>
+            <RightOutlined />
+          </button>
+        </div>
+      </div>
+    </div>
+  </a-modal>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import {
+  App as AntApp,
+  Form as AForm,
+  FormItem as AFormItem,
+  Input as AInput,
+  InputNumber as AInputNumber,
+  Modal as AModal,
+  Popconfirm as APopconfirm,
+  Switch as ASwitch,
+  Textarea as ATextarea,
+  Tooltip as ATooltip,
+} from 'ant-design-vue'
+import {
+  CopyOutlined,
+  DeleteOutlined,
+  DownloadOutlined,
+  EditOutlined,
+  LeftOutlined,
+  PlayCircleOutlined,
+  PlaySquareOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  RightOutlined,
+  SafetyCertificateOutlined,
+  StopOutlined,
+  VideoCameraOutlined,
+} from '@ant-design/icons-vue'
+import { api, errorMessage } from '../api'
+import AppHeader from '../components/AppHeader.vue'
+import CameraPanel from '../components/CameraPanel.vue'
+import type {
+  AgentRunStatusResponse,
+  CameraLockInfo,
+  DatasetCollectorStatus,
+  DatasetDetail,
+  DatasetSummary,
+  DatasetValidateReport,
+  StatusResponse,
+} from '../types'
+
+const { message } = AntApp.useApp()
+
+const connected = ref(false)
+const datasets = ref<DatasetSummary[]>([])
+const activeSlug = ref<string | null>(null)
+const activeDataset = ref<DatasetDetail | null>(null)
+const cameraLock = ref<CameraLockInfo>({ enabled: false, lock_awb: true, lock_ae: true, lock_af: true })
+const starting = ref(false)
+const validating = ref(false)
+const validateReport = ref<DatasetValidateReport | null>(null)
+const agentStatus = ref<AgentRunStatusResponse | null>(null)
+
+const collector = ref<DatasetCollectorStatus>({
+  active: false,
+  slug: null,
+  session_id: null,
+  phase: 'idle',
+  detail: '',
+  frame_count: 0,
+  fps: 30,
+  duration_s: 0,
+  last_outcome: '',
+  last_reason: '',
+  last_episode: null,
+  replaying: false,
+  replay_info: null,
+})
+
+const modalOpen = ref(false)
+const modalMode = ref<'create' | 'edit'>('create')
+const modalSaving = ref(false)
+const form = reactive({
+  name: '',
+  task: '',
+  target_episodes: 50,
+  only_clean_success: true,
+  auto_return_scan: true,
+  max_clean_steps: 8,
+})
+
+const videoModalOpen = ref(false)
+const videoPreviewIndex = ref(0)
+const videoPreviewUrl = ref('')
+
+let pollTimer: number | null = null
+let prevCollectorActive = false
+let prevReplaying = false
+
+const isCollecting = computed(() => Boolean(collector.value.active))
+
+const reversedEpisodes = computed(() => {
+  const eps = activeDataset.value?.episodes || []
+  return [...eps].reverse()
+})
+
+const previewEpisodeMeta = computed(() => {
+  return activeDataset.value?.episodes.find((e) => e.episode_index === videoPreviewIndex.value) || null
+})
+
+const canPrevVideo = computed(() => {
+  const eps = activeDataset.value?.episodes || []
+  return eps.some((e) => e.episode_index === videoPreviewIndex.value - 1)
+})
+
+const canNextVideo = computed(() => {
+  const eps = activeDataset.value?.episodes || []
+  return eps.some((e) => e.episode_index === videoPreviewIndex.value + 1)
+})
+
+const showStatusStrip = computed(() => {
+  if (collector.value.active) return true
+  if (collector.value.slug && collector.value.slug === activeSlug.value && collector.value.last_outcome) return true
+  return false
+})
+
+const statusStripClass = computed(() => {
+  const p = collector.value.phase
+  if (p === 'recording_motion' || p === 'preparing_scan' || p === 'waiting_vlm' || p === 'auditing' || p === 'returning_scan') {
+    return 'recording'
+  }
+  if (p === 'committed') return 'committed'
+  if (p === 'discarded' || p === 'error') return 'discarded'
+  return ''
+})
+
+const phaseLabel = computed(() => {
+  const map: Record<string, string> = {
+    idle: '待机',
+    preparing_scan: '归扫描位',
+    waiting_vlm: '规划中 · 暂停录帧',
+    recording_motion: '30Hz 录制中',
+    auditing: '质量审核',
+    returning_scan: '回扫描位',
+    committed: '已收录',
+    discarded: '已丢弃',
+    error: '异常',
+  }
+  return map[collector.value.phase] || collector.value.phase
+})
+
+const statusMessage = computed(() => {
+  if (collector.value.active) {
+    return collector.value.detail || '智能体执行中...'
+  }
+  return collector.value.last_reason || collector.value.detail || ''
+})
+
+function formatShortTime(ts: string): string {
+  if (!ts) return '—'
+  // "2026-12-01 15:28:33" -> "12-01 15:28"
+  const m = ts.match(/\d{4}-(\d{2}-\d{2})\s+(\d{2}:\d{2})/)
+  return m ? `${m[1]} ${m[2]}` : ts
+}
+
+async function copyDatasetPath() {
+  if (!activeDataset.value?.path) return
+  try {
+    await navigator.clipboard.writeText(activeDataset.value.path)
+    message.success('已复制数据集目录路径')
+  } catch {
+    message.info(activeDataset.value.path)
+  }
+}
+
+async function syncHardwareStatus() {
+  try {
+    const st = await api<StatusResponse>('/api/status')
+    connected.value = Boolean(st.connected)
+  } catch {
+    connected.value = false
+  }
+}
+
+async function loadDatasets() {
+  try {
+    const res = await api<{
+      ok: boolean
+      datasets: DatasetSummary[]
+      collector: DatasetCollectorStatus
+      camera_lock: CameraLockInfo
+    }>('/api/datasets')
+    datasets.value = res.datasets || []
+    collector.value = res.collector
+    if (res.camera_lock) cameraLock.value = res.camera_lock
+
+    if (activeSlug.value && datasets.value.some((d) => d.slug === activeSlug.value)) {
+      await loadDatasetDetail(activeSlug.value)
+    } else if (datasets.value.length > 0) {
+      await selectDataset(datasets.value[0].slug)
+    } else {
+      activeSlug.value = null
+      activeDataset.value = null
+    }
+  } catch (err) {
+    message.error(errorMessage(err))
+  }
+}
+
+async function loadDatasetDetail(slug: string) {
+  try {
+    const res = await api<{ ok: boolean; dataset: DatasetDetail; camera_lock: CameraLockInfo }>(
+      `/api/datasets/${encodeURIComponent(slug)}`
+    )
+    activeDataset.value = res.dataset
+    if (res.camera_lock) cameraLock.value = res.camera_lock
+  } catch (err) {
+    message.error(errorMessage(err))
+  }
+}
+
+async function selectDataset(slug: string) {
+  activeSlug.value = slug
+  validateReport.value = null
+  await loadDatasetDetail(slug)
+}
+
+function openCreateModal() {
+  modalMode.value = 'create'
+  form.name = ''
+  form.task = ''
+  form.target_episodes = 50
+  form.only_clean_success = true
+  form.auto_return_scan = true
+  form.max_clean_steps = 8
+  modalOpen.value = true
+}
+
+function openEditModal() {
+  if (!activeDataset.value) return
+  modalMode.value = 'edit'
+  form.name = activeDataset.value.name
+  form.task = activeDataset.value.task
+  form.target_episodes = activeDataset.value.target_episodes
+  form.only_clean_success = activeDataset.value.only_clean_success
+  form.auto_return_scan = activeDataset.value.auto_return_scan
+  form.max_clean_steps = activeDataset.value.max_clean_steps
+  modalOpen.value = true
+}
+
+async function submitModal() {
+  if (!form.name.trim() || !form.task.trim()) {
+    message.warning('请填写数据集名称与固定采集指令')
+    return
+  }
+  modalSaving.value = true
+  try {
+    if (modalMode.value === 'create') {
+      const res = await api<{ ok: boolean; dataset: DatasetDetail }>('/api/datasets', 'POST', {
+        name: form.name.trim(),
+        task: form.task.trim(),
+        target_episodes: form.target_episodes,
+        only_clean_success: form.only_clean_success,
+        auto_return_scan: form.auto_return_scan,
+        max_clean_steps: form.max_clean_steps,
+      })
+      modalOpen.value = false
+      message.success(`已创建数据集「${res.dataset.name}」`)
+      activeSlug.value = res.dataset.slug
+      await loadDatasets()
+    } else if (activeSlug.value) {
+      const res = await api<{ ok: boolean; dataset: DatasetDetail }>(
+        `/api/datasets/${encodeURIComponent(activeSlug.value)}`,
+        'PATCH',
+        {
+          name: form.name.trim(),
+          task: form.task.trim(),
+          target_episodes: form.target_episodes,
+          only_clean_success: form.only_clean_success,
+          auto_return_scan: form.auto_return_scan,
+          max_clean_steps: form.max_clean_steps,
+        }
+      )
+      activeDataset.value = res.dataset
+      modalOpen.value = false
+      message.success('配置已更新')
+      await loadDatasets()
+    }
+  } catch (err) {
+    message.error(errorMessage(err))
+  } finally {
+    modalSaving.value = false
+  }
+}
+
+async function onToggleOption(key: 'only_clean_success' | 'auto_return_scan', val: boolean) {
+  if (!activeSlug.value) return
+  try {
+    const res = await api<{ ok: boolean; dataset: DatasetDetail }>(
+      `/api/datasets/${encodeURIComponent(activeSlug.value)}`,
+      'PATCH',
+      { [key]: val }
+    )
+    activeDataset.value = res.dataset
+  } catch (err) {
+    message.error(errorMessage(err))
+  }
+}
+
+async function removeDataset() {
+  if (!activeSlug.value) return
+  try {
+    await api(`/api/datasets/${encodeURIComponent(activeSlug.value)}`, 'DELETE')
+    message.success('数据集已删除')
+    activeSlug.value = null
+    activeDataset.value = null
+    validateReport.value = null
+    await loadDatasets()
+  } catch (err) {
+    message.error(errorMessage(err))
+  }
+}
+
+async function startCollectOne() {
+  if (!activeSlug.value) return
+  starting.value = true
+  validateReport.value = null
+  try {
+    await api(`/api/datasets/${encodeURIComponent(activeSlug.value)}/collect/start`, 'POST', {
+      dry_run: false,
+      max_motion_s: 45,
+    })
+    prevCollectorActive = true
+    await pollCollectStatus()
+  } catch (err) {
+    message.error(errorMessage(err))
+  } finally {
+    starting.value = false
+  }
+}
+
+async function stopCollect() {
+  try {
+    await api('/api/datasets/collect/stop', 'POST')
+    message.warning('已下发急停中断信号')
+  } catch (err) {
+    message.error(errorMessage(err))
+  }
+}
+
+async function pollCollectStatus() {
+  try {
+    const res = await api<{
+      ok: boolean
+      collector: DatasetCollectorStatus
+      agent: AgentRunStatusResponse
+      camera_lock: CameraLockInfo
+    }>('/api/datasets/collect/status')
+    collector.value = res.collector
+    agentStatus.value = res.agent
+    if (res.camera_lock) cameraLock.value = res.camera_lock
+
+    if (prevCollectorActive && !res.collector.active) {
+      if (res.collector.last_outcome === 'committed') {
+        message.success(res.collector.last_reason || '新轨迹已收录')
+      } else if (res.collector.last_outcome === 'discarded') {
+        message.warning(res.collector.last_reason || '未达标，已自动丢弃')
+      }
+      await loadDatasets()
+    }
+    if (prevReplaying && !res.collector.replaying && res.collector.replay_info) {
+      if (res.collector.replay_info.status === 'done') {
+        message.success(res.collector.replay_info.message)
+      } else {
+        message.warning(res.collector.replay_info.message)
+      }
+    }
+    prevCollectorActive = Boolean(res.collector.active)
+    prevReplaying = Boolean(res.collector.replaying)
+  } catch {
+    // 忽略短暂轮询抖动
+  }
+}
+
+function openVideoPreview(episodeIndex: number) {
+  if (!activeSlug.value) return
+  videoPreviewIndex.value = episodeIndex
+  videoPreviewUrl.value = `/api/datasets/${encodeURIComponent(activeSlug.value)}/episodes/${episodeIndex}/video?t=${Date.now()}`
+  videoModalOpen.value = true
+}
+
+function stepVideo(delta: number) {
+  const next = videoPreviewIndex.value + delta
+  if (activeDataset.value?.episodes.some((e) => e.episode_index === next)) {
+    openVideoPreview(next)
+  }
+}
+
+async function removeEpisode(episodeIndex: number) {
+  if (!activeSlug.value) return
+  try {
+    const res = await api<{ ok: boolean; dataset: DatasetDetail }>(
+      `/api/datasets/${encodeURIComponent(activeSlug.value)}/episodes/${episodeIndex}`,
+      'DELETE'
+    )
+    activeDataset.value = res.dataset
+    message.success(`已删除 #${String(episodeIndex).padStart(3, '0')} 并完成重排`)
+    await loadDatasets()
+  } catch (err) {
+    message.error(errorMessage(err))
+  }
+}
+
+async function runOpenLoopReplay(episodeIndex: number) {
+  if (!activeSlug.value) return
+  try {
+    const res = await api<{ ok: boolean; message: string }>(
+      `/api/datasets/${encodeURIComponent(activeSlug.value)}/episodes/${episodeIndex}/replay`,
+      'POST'
+    )
+    prevReplaying = true
+    message.info(res.message)
+    await pollCollectStatus()
+  } catch (err) {
+    message.error(errorMessage(err))
+  }
+}
+
+async function runValidate() {
+  if (!activeSlug.value) return
+  validating.value = true
+  try {
+    const report = await api<DatasetValidateReport>(
+      `/api/datasets/${encodeURIComponent(activeSlug.value)}/validate`,
+      'POST'
+    )
+    validateReport.value = report
+    if (report.ok) {
+      message.success(`质检通过：${report.checked_episodes} 条 / ${report.checked_frames.toLocaleString()} 帧`)
+    } else {
+      message.error(`质检发现 ${report.issues.length} 个问题`)
+    }
+  } catch (err) {
+    message.error(errorMessage(err))
+  } finally {
+    validating.value = false
+  }
+}
+
+function downloadExport() {
+  if (!activeSlug.value) return
+  const url = `/api/datasets/${encodeURIComponent(activeSlug.value)}/export`
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${activeSlug.value}_lerobot_v2.1.tar.gz`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  message.success('正在打包下载 LeRobot v2.1 数据包')
+}
+
+onMounted(async () => {
+  await Promise.all([syncHardwareStatus(), loadDatasets()])
+  prevCollectorActive = Boolean(collector.value.active)
+  prevReplaying = Boolean(collector.value.replaying)
+  pollTimer = window.setInterval(() => {
+    void pollCollectStatus()
+    void syncHardwareStatus()
+  }, 800)
+})
+
+onUnmounted(() => {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer)
+    pollTimer = null
+  }
+})
+</script>
+
+<style scoped>
+.dataset-workspace {
+  display: grid;
+  grid-template-columns: 272px minmax(0, 1fr);
+  height: calc(100vh - 56px);
+  overflow: hidden;
+  background: var(--bg, #ffffff);
+}
+
+/* 左侧边栏 */
+.sidebar-rail {
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--border, #e5e7eb);
+  background: #fafafa;
+  overflow: hidden;
+}
+
+.rail-vision {
+  padding: 12px 14px 10px;
+}
+
+.rail-divider {
+  height: 1px;
+  background: var(--border, #e5e7eb);
+  margin: 0 14px;
+}
+
+.rail-datasets {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 10px 8px;
+  overflow: hidden;
+}
+
+.rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 6px 8px;
+}
+
+.rail-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted, #64748b);
+  letter-spacing: 0.04em;
+}
+
+.rail-head-actions {
+  display: flex;
+  gap: 2px;
+}
+
+.rail-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted, #64748b);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.rail-icon-btn:hover {
+  background: rgba(15, 23, 42, 0.06);
+  color: #0f172a;
+}
+
+.dataset-list {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dataset-row {
+  text-align: left;
+  width: 100%;
+  padding: 10px 11px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, box-shadow 0.15s;
+}
+
+.dataset-row:hover {
+  background: rgba(15, 23, 42, 0.035);
+}
+
+.dataset-row.active {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.1);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+}
+
+.dataset-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dataset-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dataset-count {
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: #64748b;
+  flex-shrink: 0;
+}
+
+.dataset-count.complete {
+  color: #059669;
+}
+
+.dataset-task-preview {
+  margin-top: 3px;
+  font-size: 12px;
+  color: #64748b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dataset-progress-track {
+  margin-top: 8px;
+  height: 3px;
+  border-radius: 99px;
+  background: rgba(15, 23, 42, 0.08);
+  overflow: hidden;
+}
+
+.dataset-progress-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: #0f172a;
+  transition: width 0.25s ease;
+}
+
+.dataset-progress-fill.complete {
+  background: #10b981;
+}
+
+.rail-empty {
+  padding: 28px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.rail-footer {
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--border, #e5e7eb);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.rail-footer-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 34px;
+  border-radius: 8px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.rail-footer-btn:hover:not(:disabled) {
+  background: #f1f5f9;
+}
+
+.rail-footer-btn.primary {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
+}
+
+.rail-footer-btn.primary:hover:not(:disabled) {
+  background: #1e293b;
+}
+
+.rail-footer-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 右侧画布 */
+.dataset-canvas {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: 100%;
+  overflow-y: auto;
+  padding: 0 32px 36px;
+}
+
+.canvas-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 20px 0 16px;
+  border-bottom: 1px solid var(--border, #e5e7eb);
+}
+
+.header-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.title-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ds-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: #0f172a;
+}
+
+.goal-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #ecfdf5;
+  color: #059669;
+}
+
+.meta-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+  color: #64748b;
+}
+
+.meta-sep {
+  color: #cbd5e1;
+}
+
+.meta-lock {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.meta-lock.warn {
+  color: #b45309;
+}
+
+.meta-lock.warn:hover {
+  text-decoration: underline;
+}
+
+.meta-lock.ok {
+  color: #059669;
+}
+
+.lock-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.lock-dot.warn {
+  background: #f59e0b;
+}
+
+.lock-dot.ok {
+  background: #10b981;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: #64748b;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.ghost-btn:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.05);
+  color: #0f172a;
+}
+
+.ghost-btn.danger:hover:not(:disabled) {
+  background: #fef2f2;
+  color: #dc2626;
+}
+
+.ghost-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 核心采集与指标带 */
+.hero-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 20px 0 18px;
+}
+
+.hero-left {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  flex: 1;
+}
+
+.task-pill-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.task-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+  background: #f1f5f9;
+  padding: 2px 7px;
+  border-radius: 5px;
+}
+
+.task-text {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 550;
+  color: #0f172a;
+  line-height: 1.45;
+}
+
+.kpi-row {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+}
+
+.kpi-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.kpi-value {
+  font-size: 19px;
+  font-weight: 650;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+
+.kpi-sub {
+  font-size: 13px;
+  font-weight: 500;
+  color: #94a3b8;
+  margin-left: 2px;
+}
+
+.kpi-label {
+  font-size: 11.5px;
+  color: #64748b;
+}
+
+.kpi-sep {
+  width: 1px;
+  height: 26px;
+  background: #e5e7eb;
+}
+
+.hero-right {
+  flex-shrink: 0;
+}
+
+.cta-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 42px;
+  padding: 0 22px;
+  border: none;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, transform 0.1s, box-shadow 0.15s;
+}
+
+.cta-btn.start {
+  background: #0f172a;
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.16);
+}
+
+.cta-btn.start:hover:not(:disabled) {
+  background: #1e293b;
+  transform: translateY(-1px);
+  box-shadow: 0 4px 10px rgba(15, 23, 42, 0.2);
+}
+
+.cta-btn.stop {
+  background: #dc2626;
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(220, 38, 38, 0.22);
+}
+
+.cta-btn.stop:hover {
+  background: #b91c1c;
+}
+
+.cta-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  box-shadow: none;
+  transform: none;
+}
+
+/* 极简规则栏 */
+.rules-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 20px;
+  padding: 11px 0 14px;
+  border-top: 1px solid #f1f5f9;
+  border-bottom: 1px solid var(--border, #e5e7eb);
+}
+
+.opt-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: #475569;
+  cursor: pointer;
+  user-select: none;
+}
+
+.path-copy-btn {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 3px 6px;
+  border-radius: 6px;
+  transition: color 0.15s, background 0.15s;
+}
+
+.path-copy-btn:hover {
+  color: #0f172a;
+  background: #f1f5f9;
+}
+
+/* 状态条 */
+.status-strip {
+  margin-top: 14px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  border: 1px solid #e5e7eb;
+  background: #f8fafc;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.status-strip.recording {
+  background: #f0f7ff;
+  border-color: #bfdbfe;
+}
+
+.status-strip.committed {
+  background: #f0fdf4;
+  border-color: #bbf7d0;
+}
+
+.status-strip.discarded {
+  background: #fffbeb;
+  border-color: #fde68a;
+}
+
+.status-strip-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.phase-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #94a3b8;
+  flex-shrink: 0;
+}
+
+.phase-dot.recording_motion {
+  background: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
+}
+
+.phase-dot.committed {
+  background: #10b981;
+}
+
+.phase-dot.discarded,
+.phase-dot.error {
+  background: #f59e0b;
+}
+
+.phase-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #0f172a;
+  flex-shrink: 0;
+}
+
+.status-detail {
+  font-size: 12.5px;
+  color: #475569;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status-strip-metrics {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12.5px;
+  color: #475569;
+  flex-shrink: 0;
+}
+
+.metric-mono {
+  font-variant-numeric: tabular-nums;
+}
+
+.inline-link-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: #2563eb;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.inline-link-btn:hover {
+  text-decoration: underline;
+}
+
+.inline-link-btn.danger {
+  color: #dc2626;
+}
+
+/* 质检报告 */
+.validate-strip {
+  margin-top: 12px;
+  padding: 11px 14px;
+  border-radius: 9px;
+  border: 1px solid #e5e7eb;
+  font-size: 12.5px;
+}
+
+.validate-strip.ok {
+  background: #f0fdf4;
+  border-color: #bbf7d0;
+  color: #166534;
+}
+
+.validate-strip.fail {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #991b1b;
+}
+
+.validate-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.validate-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
+.validate-list.error {
+  color: #b91c1c;
+}
+
+.validate-list.warn {
+  color: #b45309;
+}
+
+/* 轨迹列表 */
+.episodes-section {
+  margin-top: 20px;
+  flex: 1;
+}
+
+.episodes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.episodes-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.episodes-head h2 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.count-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 99px;
+  background: #f1f5f9;
+  color: #475569;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.episodes-hint {
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.episodes-table {
+  border-top: 1px solid var(--border, #e5e7eb);
+}
+
+.ep-row {
+  display: grid;
+  grid-template-columns: 72px 136px 64px 104px minmax(140px, 1fr) 168px;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 8px;
+  border-bottom: 1px solid #f1f5f9;
+  font-size: 13px;
+}
+
+.ep-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(6px);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #94a3b8;
+  border-bottom: 1px solid var(--border, #e5e7eb);
+  padding: 8px;
+}
+
+.ep-body-row {
+  border-radius: 7px;
+  transition: background 0.12s;
+}
+
+.ep-body-row:hover {
+  background: #f8fafc;
+}
+
+.ep-idx-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+  cursor: pointer;
+}
+
+.ep-idx-btn:hover {
+  color: #2563eb;
+}
+
+.ep-mono {
+  font-variant-numeric: tabular-nums;
+  color: #0f172a;
+}
+
+.ep-unit {
+  font-size: 12px;
+  color: #64748b;
+  margin-left: 3px;
+}
+
+.step-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: #f1f5f9;
+  color: #475569;
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.ep-time {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #94a3b8;
+}
+
+.ep-summary {
+  color: #64748b;
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ep-col-actions,
+.ep-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 4px;
+}
+
+.row-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 27px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.row-action.icon-only {
+  padding: 0 6px;
+}
+
+.row-action:hover:not(:disabled) {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.12);
+  color: #0f172a;
+}
+
+.row-action.danger:hover:not(:disabled) {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #dc2626;
+}
+
+.row-action:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.episodes-empty,
+.empty-workspace {
+  padding: 64px 24px;
+  text-align: center;
+  max-width: 500px;
+  margin: 0 auto;
+}
+
+.empty-workspace {
+  margin-top: 72px;
+}
+
+.empty-workspace h2 {
+  margin: 0 0 10px;
+  font-size: 20px;
+  font-weight: 650;
+  color: #0f172a;
+}
+
+.empty-workspace p,
+.empty-desc {
+  margin: 0 0 22px;
+  font-size: 13.5px;
+  color: #64748b;
+  line-height: 1.65;
+}
+
+.empty-title {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+/* 弹窗 */
+.modal-row-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.modal-switches {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.video-modal-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.video-modal-meta {
+  font-size: 12.5px;
+  font-weight: 400;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+.video-review-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.review-video {
+  width: 100%;
+  border-radius: 10px;
+  background: #0f172a;
+  aspect-ratio: 4 / 3;
+}
+
+.video-review-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.video-review-tip {
+  font-size: 12px;
+  color: #64748b;
+}
+
+.video-nav-btns {
+  display: flex;
+  gap: 6px;
+}
+
+.nav-step-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 11px;
+  border: 1px solid #e2e8f0;
+  border-radius: 7px;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.nav-step-btn:hover:not(:disabled) {
+  background: #f8fafc;
+}
+
+.nav-step-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+</style>

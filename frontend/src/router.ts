@@ -10,6 +10,11 @@ const routes: RouteRecordRaw[] = [
     component: () => import('./views/AgentView.vue'),
     meta: { title: 'SO-101 智能体控制' },
   },
+  {
+    path: '/dataset',
+    component: () => import('./views/DatasetView.vue'),
+    meta: { title: 'SO-101 ACT 数据采集' },
+  },
 
   { path: '/camera', redirect: { path: '/settings', query: { tab: 'camera' } } },
   {

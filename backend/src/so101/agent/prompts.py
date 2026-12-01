@@ -105,6 +105,7 @@ def build_system_prompt(
     grasp_z_mm: float | None = None,
     handeye_calibrated: bool = False,
     surface_z_mm: float | None = None,
+    subtask_note: str = "",
 ) -> str:
     cruise_z = float(cruise_z_mm) if cruise_z_mm is not None else DEFAULT_CRUISE_Z
     grasp_z = float(grasp_z_mm) if grasp_z_mm is not None else DEFAULT_GRASP_Z
@@ -130,7 +131,9 @@ def build_system_prompt(
         "   - 若目的地为**桌面/垫子/薄盘**：读取目标位置贴桌面中心 `(place_u, place_v)`，并填 `place_target_height_mm=0`。\n"
         "   - 调用 `hover_pixel` 时一并传入 `place_u, place_v, place_target_height_mm` 交给后端持久化记忆并并行精读。\n"
         "   - **SO-101 单动爪防砸顶与 3D 视差补偿已内置**：SO-101 夹爪仅右侧动爪张开、左侧定爪固定。你只需报出物体的**真实中心 `(u, v)`** 并估算 `object_width_mm` 与 `object_height_mm`，后端会自动按相机光心 3D 射线校正立体高度视差，并给左侧定爪留出外侧安全间隙（约 `W/2 + 7mm`），下降时不砸偏物体，闭爪时右侧动爪将其柔和拨靠定爪夹稳。\n"
-        "   - 同时估算最合适的夹爪朝向 `roll_deg`（让两指张合方向垂直于长条物体的长边；圆形/方形默认 `-90`）。\n"
+        "   - **通用自动找角（有长度的物体自动垂直对角，无必要时不转腕！）**：\n"
+        "     - **圆形、方形、杯子或无明显长短边物体**：**不要传** `axis_u1..v2` 也不要改动 `roll_deg`（保持默认 `-90` 直接抓取，不浪费时间转腕）。\n"
+        "     - **明显长条形或长方形物体**（笔、遥控器、牙刷、螺丝刀、工具、长纸巾包、长条盒、横放瓶子等）：在调用 `hover_pixel` 时，`(u, v)` 报目标**抓点/重心**，`object_width_mm` 报**短边宽度**，并传入扫描图中物体长轴首尾两点 `axis_u1, axis_v1, axis_u2, axis_v2`；**无需自己心算 `roll_deg`**，后端会按手眼标定与运动学自动求出精确垂直夹角并完成单动爪退让（若原本朝向已接近默认角，后端也会自动免转腕）！\n"
         "2. **悬停快速复核与直抓（少微调、快收敛！）**：调用 `hover_pixel(u, v, object_width_mm=..., object_height_mm=..., height_above_table_mm=..., roll_deg=...)` 飞到目标正上方（悬停高度应高于物体顶部留出安全净空）。\n"
         "   - 下一帧是正上方俯拍画面，`hover_pixel` 已内置 3D 视差校正与单动爪外侧退让，**默认直接调用 `descend_and_pick(object_height_mm=...)`**：\n"
         "   - **普通/宽大/非滚动目标**（纸巾包、盒子、块状物等）：只要目标主体落在两片黑色爪尖开口跨度内且左侧定爪未压在硬边缘顶部，**直接下抓，不要微调**。\n"
@@ -150,10 +153,11 @@ def build_system_prompt(
         if dry_run
         else "\n【实机闭环要求】每次移动后都会收到最新实拍画面；必须在画面确认完成且 `holding=true`（抓起任务）或 `placed=true`（放置任务）后再调用 `done(success=true)`。"
     )
+    subtask_block = f"\n\n{subtask_note.strip()}" if subtask_note and subtask_note.strip() else ""
     return f"""你是 SO-101 五轴机械臂的纯视觉（VLM）通用操作大脑，能识别并抓取桌面上任意指定物体，通过标定坐标工具与视觉闭环自主完成任务。
 
 【用户任务】
-"{instruction}"
+"{instruction}"{subtask_block}
 
 【机械臂坐标系与安全边界（单位：mm / deg）】
 - +X：机械臂正前方 [90, 325] mm；+Y：机械臂自身左侧，-Y：自身右侧 [-240, 240] mm；+Z：垂直向上 [-160, 260] mm。

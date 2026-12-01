@@ -268,6 +268,90 @@ def compensate_single_jaw_xy(
     return round(cmd_x, 1), round(cmd_y, 1), (round(shift_x, 1), round(shift_y, 1))
 
 
+def _wrap_pi(rad: float) -> float:
+    return (rad + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def solve_perpendicular_roll_deg(
+    target_x_mm: float,
+    target_y_mm: float,
+    target_z_mm: float,
+    axis_dx_mm: float,
+    axis_dy_mm: float,
+    *,
+    pitch_deg: float = 90.0,
+    preferred_roll_deg: float = -90.0,
+    seed_ticks: dict[int, int] | None = None,
+    min_axis_len_mm: float = 20.0,
+    deadband_deg: float = 12.0,
+    roll_limit_deg: float = 135.0,
+) -> tuple[float, bool, float]:
+    """根据物体在机械臂基座 XY 平面上的长轴向量，自动求解使两爪张合方向垂直于长轴的腕部 roll_deg。
+
+    - 若长轴跨度过短（< min_axis_len_mm，如圆形/方形/小物体）或最优角与默认角相差不超过 deadband_deg，
+      则直接保持 preferred_roll_deg（不无谓转腕），返回 (roll_deg, rotated=False, axis_len_mm)。
+    - 利用两指夹爪 180° 对称性，在安全范围 [-roll_limit_deg, +roll_limit_deg] 内择优选取最靠近默认角的解。
+    """
+    axis_len = math.hypot(float(axis_dx_mm), float(axis_dy_mm))
+    pref = max(-roll_limit_deg, min(roll_limit_deg, float(preferred_roll_deg)))
+    if axis_len < float(min_axis_len_mm):
+        return round(pref, 1), False, round(axis_len, 1)
+
+    ref_sol, _, _ = solve_ik_flexible_pitch(
+        target_x_mm,
+        target_y_mm,
+        target_z_mm,
+        preferred_pitch_deg=pitch_deg,
+        roll_deg=pref,
+        seed_ticks=seed_ticks,
+    )
+    if ref_sol is None:
+        return round(pref, 1), False, round(axis_len, 1)
+
+    def _jaw_xy_angle_at_roll(r_deg: float) -> float:
+        test_ticks = dict(ref_sol)
+        test_ticks[5] = joint_deg_to_tick(5, r_deg)
+        ex, ey, _ = jaw_opening_dir_world(test_ticks)
+        return math.atan2(ey, ex)
+
+    # 通过小步扰动直接由正向运动学测定 J5 旋转与世界系张合角的真实方向与灵敏度（零符号假设）
+    probe_delta = 10.0 if pref + 10.0 <= roll_limit_deg else -10.0
+    ang_ref = _jaw_xy_angle_at_roll(pref)
+    ang_probe = _jaw_xy_angle_at_roll(pref + probe_delta)
+    d_ang_deg = math.degrees(_wrap_pi(ang_probe - ang_ref))
+    rate = d_ang_deg / probe_delta
+    if abs(rate) < 0.25:
+        return round(pref, 1), False, round(axis_len, 1)
+
+    long_ang = math.atan2(float(axis_dy_mm), float(axis_dx_mm))
+    target_angles = (long_ang + math.pi * 0.5, long_ang - math.pi * 0.5)
+
+    candidates: list[float] = []
+    for t_ang in target_angles:
+        delta_world_deg = math.degrees(_wrap_pi(t_ang - ang_ref))
+        base_roll = pref + delta_world_deg / rate
+        for shift in (-360.0, 0.0, 360.0):
+            cand = base_roll + shift
+            if -roll_limit_deg <= cand <= roll_limit_deg:
+                candidates.append(cand)
+
+    if not candidates:
+        return round(pref, 1), False, round(axis_len, 1)
+
+    best_roll = min(candidates, key=lambda r: abs(r - pref))
+    if abs(best_roll - pref) <= float(deadband_deg):
+        return round(pref, 1), False, round(axis_len, 1)
+
+    # 1 步闭环微调，消除非 90° 俯仰投影带来的微小偏差，使张合方向精确正交于长轴
+    ang_now = _jaw_xy_angle_at_roll(best_roll)
+    best_target = min(target_angles, key=lambda ta: abs(_wrap_pi(ta - ang_now)))
+    err_deg = math.degrees(_wrap_pi(best_target - ang_now))
+    refined_roll = max(-roll_limit_deg, min(roll_limit_deg, best_roll + err_deg / rate))
+    if abs(refined_roll - pref) <= float(deadband_deg):
+        return round(pref, 1), False, round(axis_len, 1)
+    return round(refined_roll, 1), True, round(axis_len, 1)
+
+
 def solve_vertical_descent_ik(
     tx: float,
     ty: float,

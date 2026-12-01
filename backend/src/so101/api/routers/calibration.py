@@ -775,7 +775,7 @@ def record_end_effector_gripper(req: EndEffectorRecordGripperRequest) -> dict[st
             close_t = int(calib["close_tick"])
             span = abs(open_t - close_t)
             if span >= 80:
-                margin_close = max(55, min(90, int(span * 0.06)))
+                margin_close = max(45, min(60, int(span * 0.04)))
                 # 张开端留出约 28% 余量，避免 6 号舵机张爪微欠程（如 2880 tick）落入持物区间造成误判
                 margin_open = max(220, int(span * 0.28))
                 if open_t >= close_t:

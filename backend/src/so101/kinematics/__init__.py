@@ -33,6 +33,7 @@ from so101.kinematics.fk import (
     fk_ticks,
     fk_wrist_tf_deg,
     fk_wrist_tf_ticks,
+    hover_image_directions,
     jaw_opening_dir_world,
     joint_deg_to_tick,
     joint_tick_to_deg,
@@ -68,6 +69,7 @@ from so101.kinematics.ik import (
     compensate_single_jaw_xy,
     solve_ik,
     solve_ik_flexible_pitch,
+    solve_perpendicular_roll_deg,
     solve_vertical_descent_ik,
 )
 from so101.kinematics.vertical import (
@@ -126,6 +128,7 @@ __all__ = [
     "gripper_pct_to_tick",
     "gripper_relief_ticks",
     "gripper_tick_to_pct",
+    "hover_image_directions",
     "is_gripper_holding",
     "jaw_opening_dir_world",
     "joint_deg_to_tick",
@@ -139,6 +142,7 @@ __all__ = [
     "save_end_effector_calib",
     "solve_ik",
     "solve_ik_flexible_pitch",
+    "solve_perpendicular_roll_deg",
     "solve_tcp_pivot",
     "solve_vertical_descent_ik",
     "tick_to_deg",

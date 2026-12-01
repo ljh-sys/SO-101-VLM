@@ -186,6 +186,11 @@ def execute_cartesian_path(
         prev_present = dict(present)
         present, loads = read_arm_state(bus, present, poll_sids)
         history.append((step_start, dict(present)))
+        try:
+            from so101.hardware.runtime import runtime as _rt
+            _rt.note_live_motion(present)
+        except Exception:
+            pass
 
         # 中间路点融合：进入融合半径，或因重力静差已停稳在路点附近（<=95 ticks）即切到下一路点，
         # 避免中间路点（无重力积分补偿）因承重重力静差死锁直到超时
