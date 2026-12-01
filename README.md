@@ -1,18 +1,68 @@
-<h1 align="center">SO-101 VLM</h1>
+<div align="center">
 
-<p align="center"><strong>Vision-language control for the SO-101 robot arm</strong></p>
-<p align="center">
-  <strong>English</strong> · <a href="./README.zh-CN.md">Simplified Chinese</a><br>
-  <a href="#task-demos">Task demos</a> · <a href="#quick-start">Quick start</a> · <a href="#console-guide">Console guide</a> · <a href="#documentation">Technical documentation</a>
-</p>
+<h1>SO-101 VLM</h1>
+<p><strong>English</strong> · <a href="./README.zh-CN.md">Simplified Chinese</a></p>
+<p><strong>Vision-language control for a tabletop robot arm</strong></p>
+<p><a href="#task-demos">Hardware demos</a> · <a href="#framework-overview">Architecture</a> · <a href="#quick-start">Quick start</a> · <a href="#console-guide">Console guide</a></p>
 
-Connect a physical SO-101 to teach a motion by hand or give the arm a grasping task in natural language. The agent chooses actions from the wrist camera view. Its timeline pairs each image with the tool call and execution result.
+<img src="./docs/media/so101-wrist-grasp-overview.webp" width="100%" alt="Illustration of the SO-101 holding a tennis ball over a cup. An inset shows the ball and cup rim from the wrist camera.">
+<p><em>“Put the ball in the cup.” The wrist camera gives the model two targets. Servo feedback tells the controller when it can release the ball.</em></p>
 
-<p align="center">
-  <a href="./docs/media/so101-console-home-light.png"><img src="./docs/media/so101-console-home-light.png" width="1100" alt="Connected SO-101 home screen showing tool pose and six joint readings on the left, the 3D arm in the center, and one home pose in the teaching sequence on the right."></a>
-</p>
+</div>
 
-On Home, the 3D arm sits beside live joint angles, temperatures and voltages for J1–J6. The upper-left panel shows the tool pose and gripper ticks. To record a motion, select **Teach Mode**, guide the arm to a pose and select the **+** button in the sequence on the right. Leave teach mode to set the speed, interval and repeat count and play back the sequence.
+A tennis ball can hide the cup from a wrist camera as soon as the gripper closes. SO-101 VLM can remember the rim from an earlier scan, check whether the ball is still held after lifting, and measure where the gripper actually arrived before opening it. The vision-language model (VLM) chooses a tool for each step. A local agent harness checks that choice against the state of the arm, and the motion controller executes it.
+
+## 📚 Contents
+
+- **Explore the project** · [Capabilities](#capabilities) · [Framework overview](#framework-overview)
+- **Follow a task** · [Ball-to-cup workflow](#ball-to-cup-workflow) · [Hardware demos](#task-demos)
+- **Run it locally** · [Quick start](#quick-start) · [Console guide](#console-guide) · [Hardware](#hardware) · [Technical documentation](#documentation)
+
+## Capabilities
+
+| What you want to do | Where to start |
+|---|---|
+| Repeat a motion you can demonstrate by hand | In **Home**, guide the arm through a sequence of poses, save them, then set playback speed and timing. This path works without a model. |
+| Give the arm a visual task | In **Agent**, enter an instruction such as “Pick up the tennis ball.” Follow each tool call alongside the wrist image and the reported outcome. |
+| Use pixels to aim the gripper | In **Calibration**, pair wrist-image points with measured tabletop positions. Calibrate the gripper travel and tool center point for your arm. |
+| Change cameras or models | In **Settings**, select the wrist feed and activate a vision-capable model profile. Each profile uses the same local motion tools. |
+
+## Framework overview
+
+The VLM makes one tool decision at a time. A single call such as `descend_and_pick` can cover descent, closure and lift. The local controller handles the joint targets and reads the encoders throughout that motion.
+
+```mermaid
+flowchart TD
+    O["Fresh wrist image, joint readings and recent steps"] --> M["VLM proposes one tool call"]
+    M --> H{"Harness checks arguments and task state"}
+    H -->|Motion allowed| C["Calibrated target, IK and servo trajectory"]
+    C -->|Actual pose and gripper opening| O
+    H -->|Action rejected| R["Return the reason for the next decision"]
+    R --> O
+    H -->|Completion requested| V{"Does the recorded evidence support success?"}
+    V -->|Yes| F["Finish the task"]
+    V -->|No| R
+```
+
+<details>
+<summary>Inside the agent harness</summary>
+
+| Question at runtime | How the backend answers it |
+|---|---|
+| What changed after the last move? | The next observation requests a fresh wrist frame and includes joint angles, gripper state and recent steps. [Observation](./backend/src/so101/agent/observe.py) |
+| Is the request valid, and can the arm do it now? | The validator checks tool arguments. The dispatcher checks session state. Valid destination coordinates still lead to a refusal if the gripper is empty and the model calls `place_pixel`. [Validation](./backend/src/so101/agent/harness.py) · [Dispatch](./backend/src/so101/agent/dispatch.py) |
+| Is the arm making progress? | `LoopGuard` tracks repeated calls, blocked moves and fingertip displacement. It can prompt another approach or end a stalled run. Failure tags and `HarnessMetrics` record what happened and how much time went into model decisions and motion. [Loop guard and metrics](./backend/src/so101/agent/harness.py) |
+| What counts as done? | When the model calls `done`, the server checks the evidence for the instruction. For a placement task it can reject a success claim while the placement is still outstanding. [Completion checks](./backend/src/so101/agent/verifier.py) |
+
+The hardware-free integration test demonstrates recovery. A scripted model requests an out-of-reach target twice, the harness blocks the move, and the simulated arm completes a subsequent valid pick-and-place call. [Closed-loop test](./backend/tests/unit/test_harness.py)
+
+</details>
+
+## Ball-to-cup workflow
+
+1. **Locate both targets while the view is clear.** At the calibrated scan pose, the model can mark the ball and the cup rim in one RGB image. The backend can retain that image and refine the rim coordinates from a crop even after the ball obscures the camera. [Target refinement](./backend/src/so101/agent/dispatch.py)
+2. **Turn image coordinates into a grasp.** Hand–eye calibration maps the image to the tabletop. The controller uses the estimated target height to correct for perspective, approaches the ball and closes the gripper. It reads the gripper encoder again after the lift to detect a slip. [Pixel mapping](./backend/src/so101/domain/vision.py) · [Grasp execution](./backend/src/so101/motion/calibrated_pick.py)
+3. **Check the release position.** On the calibrated placement path the controller checks the achieved horizontal position above the cup and again after descent. If it encounters an obstruction or misses the target by more than 25 mm, it keeps the gripper closed. The server records the placement outcome. The hardware video below shows where the ball lands. [Placement checks](./backend/src/so101/motion/calibrated_pick.py)
 
 ## Task demos
 
@@ -62,6 +112,14 @@ For frontend changes, keep the backend running on port 8000 and run `npm --prefi
 </details>
 
 ## Console guide
+
+### Home · `/`
+
+<p align="center">
+  <a href="./docs/media/so101-console-home-light.png"><img src="./docs/media/so101-console-home-light.png" width="1100" alt="Connected SO-101 home screen showing tool pose and six joint readings on the left, the 3D arm in the center, and one home pose in the teaching sequence on the right."></a>
+</p>
+
+On Home, the 3D arm sits beside live joint angles, temperatures and voltages for J1–J6. The upper-left panel shows the tool pose and gripper ticks. To record a motion, select **Teach Mode**, guide the arm to a pose and select the **+** button in the sequence on the right. Leave teach mode to set the speed, interval and repeat count and play back the sequence.
 
 ### Agent · `/agent`
 
