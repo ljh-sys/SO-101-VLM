@@ -16,6 +16,12 @@ The left panel shows tool XYZ, pitch, roll and gripper ticks, along with angle, 
 
 ## Task demos
 
+### Place a ball in a cup
+
+The SO-101 picks up the yellow ball, carries it over the red cup and opens its gripper to drop the ball inside. The preview shows the final grasp and release. [Watch the full 51-second recording](./docs/media/so101-ball-in-cup.mp4?raw=1).
+
+<a href="./docs/media/so101-ball-in-cup.mp4?raw=1"><img src="./docs/media/so101-ball-in-cup.webp" width="480" alt="The gripper lifts the yellow ball from the table and releases it into the red cup."></a>
+
 ### Tennis ball pickup
 
 Two recordings of the physical SO-101 grasping a tennis ball and lifting it clear of the table. Select a preview to open the full recording. The `deepseek-flash` recording also shows the agent’s execution log.
