@@ -1,5 +1,65 @@
 <template>
   <div class="ee-wizard">
+    <section class="summary-bar">
+      <div class="summary-left">
+        <div class="summary-title-row">
+          <span class="summary-title">末端标定结果</span>
+          <span class="summary-badge" :class="calib.calibrated ? 'ok' : 'idle'">
+            <span class="badge-dot" />
+            {{ eeStatusLabel }}
+          </span>
+          <span v-if="calib.updated_at" class="summary-time">
+            更新于 {{ calib.updated_at }}
+          </span>
+        </div>
+        <div class="summary-chips">
+          <span class="metric-chip">
+            夹爪行程 <strong>{{ calib.close_tick }} ~ {{ calib.open_tick }}</strong>
+          </span>
+          <span class="metric-chip">
+            持物区间 <strong>{{ calib.hold_min_tick }} ~ {{ calib.hold_max_tick }}</strong>
+          </span>
+          <span class="metric-chip">
+            TCP <strong>({{ calib.tip_x_mm.toFixed(1) }}, {{ calib.tip_y_mm.toFixed(1) }}, {{ calib.tip_z_mm.toFixed(1) }}) mm</strong>
+          </span>
+          <span v-if="calib.tcp_fit_error_mm != null" class="metric-chip">
+            拟合误差 <strong>{{ calib.tcp_fit_error_mm }} mm</strong>
+          </span>
+        </div>
+      </div>
+      <div class="summary-actions">
+        <input
+          ref="eeImportInput"
+          type="file"
+          accept=".json,application/json"
+          class="hidden-file-input"
+          @change="onEeImportFileChange"
+        >
+        <a-tooltip title="从本地 JSON 文件导入末端标定参数">
+          <a-button
+            size="small"
+            :loading="busy === 'import'"
+            @click="triggerEeImport"
+          >
+            <template #icon><UploadOutlined /></template>
+            导入
+          </a-button>
+        </a-tooltip>
+        <a-tooltip title="将当前末端夹爪与 TCP 标定参数导出为 JSON 文件">
+          <a-button
+            size="small"
+            type="primary"
+            ghost
+            :loading="busy === 'export'"
+            @click="exportEndEffector"
+          >
+            <template #icon><DownloadOutlined /></template>
+            导出
+          </a-button>
+        </a-tooltip>
+      </div>
+    </section>
+
     <a-card :bordered="false" size="small" class="step-card">
       <a-steps :current="activeStep" size="small" class="clickable-steps" @change="onStepChange">
         <a-step title="夹爪行程标定" :status="stepStatus(0)" />
@@ -133,6 +193,38 @@
           >
             <template #icon><ShrinkOutlined /></template>
             闭合
+          </a-button>
+        </div>
+      </div>
+
+      <div class="manual-toggle-row">
+        <a-button size="small" type="link" @click="showManualGripper = !showManualGripper">
+          {{ showManualGripper ? '收起参数微调' : '手动微调行程与持物刻度' }}
+        </a-button>
+      </div>
+
+      <div v-if="showManualGripper" class="manual-box">
+        <div class="num-grid four">
+          <label class="num-item">
+            <span>张开 (open)</span>
+            <a-input-number v-model:value="form.open_tick" :min="0" :max="4095" size="small" class="num-input" @change="formDirty = true" />
+          </label>
+          <label class="num-item">
+            <span>空闭 (close)</span>
+            <a-input-number v-model:value="form.close_tick" :min="0" :max="4095" size="small" class="num-input" @change="formDirty = true" />
+          </label>
+          <label class="num-item">
+            <span>持物下限</span>
+            <a-input-number v-model:value="form.hold_min_tick" :min="0" :max="4095" size="small" class="num-input" @change="formDirty = true" />
+          </label>
+          <label class="num-item">
+            <span>持物上限</span>
+            <a-input-number v-model:value="form.hold_max_tick" :min="0" :max="4095" size="small" class="num-input" @change="formDirty = true" />
+          </label>
+        </div>
+        <div class="manual-box-actions">
+          <a-button size="small" type="primary" :loading="busy === 'save_gripper'" @click="saveGripperParams">
+            保存手动刻度
           </a-button>
         </div>
       </div>
@@ -317,6 +409,34 @@
         </div>
       </div>
 
+      <div class="manual-toggle-row">
+        <a-button size="small" type="link" @click="showManualTcp = !showManualTcp">
+          {{ showManualTcp ? '收起参数微调' : '手动微调 TCP 偏置坐标' }}
+        </a-button>
+      </div>
+
+      <div v-if="showManualTcp" class="manual-box">
+        <div class="num-grid three">
+          <label class="num-item">
+            <span>偏心 ΔX (mm)</span>
+            <a-input-number v-model:value="form.tip_x_mm" :min="-80" :max="80" :step="0.5" size="small" class="num-input" @change="formDirty = true" />
+          </label>
+          <label class="num-item">
+            <span>偏心 ΔY (mm)</span>
+            <a-input-number v-model:value="form.tip_y_mm" :min="-80" :max="80" :step="0.5" size="small" class="num-input" @change="formDirty = true" />
+          </label>
+          <label class="num-item">
+            <span>指尖 Z (mm)</span>
+            <a-input-number v-model:value="form.tip_z_mm" :min="-200" :max="-20" :step="0.5" size="small" class="num-input" @change="formDirty = true" />
+          </label>
+        </div>
+        <div class="manual-box-actions">
+          <a-button size="small" type="primary" :loading="busy === 'save_tcp'" @click="saveTcpParams">
+            保存 TCP 坐标
+          </a-button>
+        </div>
+      </div>
+
       <div class="wizard-footer">
         <a-space :size="8">
           <a-button @click="goStep(1)">上一步：重采姿态</a-button>
@@ -336,6 +456,7 @@ import {
   App as AntApp,
   Button as AButton,
   Card as ACard,
+  InputNumber as AInputNumber,
   RadioButton as ARadioButton,
   RadioGroup as ARadioGroup,
   Space as ASpace,
@@ -346,9 +467,11 @@ import {
 import {
   ArrowsAltOutlined,
   DeleteOutlined,
+  DownloadOutlined,
   EyeOutlined,
   PushpinOutlined,
   ShrinkOutlined,
+  UploadOutlined,
 } from '@ant-design/icons-vue'
 import RobotViewer from './RobotViewer.vue'
 import { api, errorMessage } from '../api'
@@ -381,13 +504,22 @@ const DEMO_POSE_TICKS: Record<TcpSlot, Record<string, number>> = {
 }
 
 const emit = defineEmits<{
-  (e: 'status-change', payload: { connected: boolean; calibrated: boolean }): void
+  (e: 'status-change', payload: {
+    connected: boolean
+    calibrated: boolean
+    open_tick: number
+    close_tick: number
+    tip_z_mm: number
+  }): void
   (e: 'go-handeye'): void
 }>()
 
 const { message } = AntApp.useApp()
 const { setTeachModeLocal } = useTeachMode()
 
+const eeImportInput = ref<HTMLInputElement | null>(null)
+const showManualGripper = ref(false)
+const showManualTcp = ref(false)
 const activeStep = ref(0)
 const previewMode = ref<'demo' | 'live'>('demo')
 const activeDemoSlot = ref<TcpSlot>('T1')
@@ -446,6 +578,13 @@ const recordedSampleCount = computed(() =>
 const radialEccentricityMm = computed(() =>
   Math.hypot(calib.tip_x_mm, calib.tip_y_mm).toFixed(1),
 )
+
+const eeStatusLabel = computed(() => {
+  if (calib.gripper_calibrated && calib.tcp_calibrated) return '完整标定'
+  if (calib.gripper_calibrated) return '夹爪已标'
+  if (calib.tcp_calibrated) return 'TCP已标'
+  return calib.calibrated ? '已生效' : '出厂默认'
+})
 
 const viewerTicks = computed(() =>
   previewMode.value === 'demo' ? demoAnimTicks.value : robot.ticks,
@@ -546,6 +685,9 @@ async function fetchState(forceSyncForm = false): Promise<void> {
     emit('status-change', {
       connected: res.robot.connected,
       calibrated: res.calibration.calibrated,
+      open_tick: res.calibration.open_tick,
+      close_tick: res.calibration.close_tick,
+      tip_z_mm: res.calibration.tip_z_mm,
     })
   } catch {
     // 静默忽略轮询抖动
@@ -705,6 +847,84 @@ async function clearTcpSamples(): Promise<void> {
   }
 }
 
+async function exportEndEffector(): Promise<void> {
+  busy.value = 'export'
+  try {
+    const res = await api<{
+      schema: string
+      exported_at: string
+      calibration: EndEffectorCalibrationData
+    }>('/api/calibration/end-effector/export')
+    const d = new Date()
+    const pad = (n: number) => String(n).padStart(2, '0')
+    const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
+    const blob = new Blob([JSON.stringify(res, null, 2)], { type: 'application/json;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `so101-end-effector-calibration-${stamp}.json`
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+    message.success('已导出末端标定配置')
+  } catch (err) {
+    message.error(errorMessage(err))
+  } finally {
+    busy.value = null
+  }
+}
+
+function triggerEeImport(): void {
+  eeImportInput.value?.click()
+}
+
+async function onEeImportFileChange(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+
+  busy.value = 'import'
+  try {
+    const text = await file.text()
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      message.error('所选文件不是合法的 JSON 格式')
+      return
+    }
+    const res = await api<{
+      calibration: EndEffectorCalibrationData
+      robot: EndEffectorStateResponse['robot']
+    }>('/api/calibration/end-effector/import', 'POST', parsed)
+    Object.assign(calib, res.calibration)
+    Object.assign(robot, res.robot)
+    syncFormFromCalib(res.calibration)
+    formDirty.value = false
+    emit('status-change', {
+      connected: res.robot.connected,
+      calibrated: res.calibration.calibrated,
+      open_tick: res.calibration.open_tick,
+      close_tick: res.calibration.close_tick,
+      tip_z_mm: res.calibration.tip_z_mm,
+    })
+    if (res.calibration.tcp_calibrated) {
+      activeStep.value = 2
+    } else if (res.calibration.gripper_calibrated) {
+      activeStep.value = 1
+    }
+    message.success(
+      `末端标定导入成功（行程 ${res.calibration.close_tick}~${res.calibration.open_tick}，TCP Z=${res.calibration.tip_z_mm}mm）`,
+    )
+  } catch (err) {
+    message.error(errorMessage(err))
+  } finally {
+    busy.value = null
+  }
+}
+
 async function resetAll(): Promise<void> {
   busy.value = 'reset'
   try {
@@ -767,6 +987,130 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-surface);
+}
+
+.summary-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.summary-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.summary-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.summary-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.summary-badge.ok {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.summary-badge.idle {
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+}
+
+.badge-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.summary-time {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.summary-chips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.metric-chip {
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  padding: 2px 9px;
+  border-radius: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.metric-chip strong {
+  color: var(--text);
+  font-weight: 600;
+  margin-left: 3px;
+}
+
+.summary-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.hidden-file-input {
+  display: none;
+}
+
+.manual-toggle-row {
+  margin-top: 10px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.manual-box {
+  margin-top: 6px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+}
+
+.manual-box .num-grid {
+  margin-top: 0;
+}
+
+.manual-box-actions {
+  margin-top: 10px;
+  display: flex;
+  justify-content: flex-end;
 }
 
 .step-card :deep(.ant-card-body) {

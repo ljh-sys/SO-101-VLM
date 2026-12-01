@@ -7,7 +7,7 @@ import threading
 import time
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -469,6 +469,181 @@ def reset_calibration() -> dict[str, Any]:
     return {"ok": True, "calibration": calib}
 
 
+def _finite_float_or_none(val: Any, lo: float = -2000.0, hi: float = 4096.0) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num < lo or num > hi:
+        return None
+    return num
+
+
+def _sanitize_imported_handeye(payload: Any) -> dict[str, Any]:
+    """校验并清洗导入的手眼标定 JSON（支持包装信封或裸标定对象）。"""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="导入数据必须为 JSON 对象")
+
+    schema = str(payload.get("schema") or "")
+    if schema.startswith("so101.end_effector"):
+        raise HTTPException(status_code=400, detail="该文件为末端标定配置，请切换到「末端标定」页面导入")
+
+    if isinstance(payload.get("handeye"), dict):
+        src = payload["handeye"]
+    elif isinstance(payload.get("calibration"), dict):
+        src = payload["calibration"]
+    else:
+        src = payload
+
+    handeye_keys = {"points", "homography", "scan_ticks", "surface_z_mm", "table_plane", "calibrated"}
+    if not any(k in src for k in handeye_keys):
+        raise HTTPException(status_code=400, detail="JSON 中未包含有效的手眼标定字段")
+
+    calib = _default_calib()
+
+    # 分辨率与扫描位
+    for dim_key, default_v in (("image_width", 640), ("image_height", 480)):
+        val = _finite_float_or_none(src.get(dim_key), 160.0, 4096.0)
+        calib[dim_key] = int(round(val)) if val is not None else default_v
+
+    raw_st = src.get("scan_ticks")
+    if isinstance(raw_st, dict):
+        clean_st: dict[str, int] = {}
+        for k, v in raw_st.items():
+            try:
+                sid = int(k)
+            except (TypeError, ValueError):
+                continue
+            fv = _finite_float_or_none(v, float(kinematics.POSITION_MIN), float(kinematics.POSITION_MAX))
+            if 1 <= sid <= 6 and fv is not None:
+                clean_st[str(sid)] = int(round(fv))
+        calib["scan_ticks"] = clean_st if len(clean_st) >= 5 else None
+
+    # 标定点 P1~P4, P0
+    raw_pts = src.get("points")
+    if isinstance(raw_pts, dict):
+        for pid in POINT_IDS:
+            pt_in = raw_pts.get(pid)
+            if not isinstance(pt_in, dict):
+                continue
+            u_v = _finite_float_or_none(pt_in.get("u"), 0.0, 4096.0)
+            v_v = _finite_float_or_none(pt_in.get("v"), 0.0, 4096.0)
+            x_v = _finite_float_or_none(pt_in.get("x_mm"), -500.0, 500.0)
+            y_v = _finite_float_or_none(pt_in.get("y_mm"), -500.0, 500.0)
+            z_v = _finite_float_or_none(pt_in.get("z_mm"), -300.0, 400.0)
+            calib["points"][pid] = {
+                "u": round(u_v, 2) if u_v is not None else None,
+                "v": round(v_v, 2) if v_v is not None else None,
+                "x_mm": round(x_v, 2) if x_v is not None else None,
+                "y_mm": round(y_v, 2) if y_v is not None else None,
+                "z_mm": round(z_v, 2) if z_v is not None else None,
+            }
+
+    # 偏置项与桌面高度/平面
+    for ok_key in ("offset_dx_mm", "offset_dy_mm", "offset_dz_mm"):
+        ov = _finite_float_or_none(src.get(ok_key), -120.0, 120.0)
+        calib[ok_key] = round(ov, 2) if ov is not None else 0.0
+
+    sz = _finite_float_or_none(src.get("surface_z_mm"), -200.0, 200.0)
+    calib["surface_z_mm"] = round(sz, 2) if sz is not None else None
+
+    tp = src.get("table_plane")
+    if isinstance(tp, list) and len(tp) == 3:
+        vals = [_finite_float_or_none(v, -1000.0, 1000.0) for v in tp]
+        if all(v is not None for v in vals):
+            calib["table_plane"] = [float(v) for v in vals if v is not None]
+
+    # 单应性矩阵：优先校验导入的 3x3，若未附带但 4 点齐全则自动解算
+    raw_h = src.get("homography")
+    valid_h: list[list[float]] | None = None
+    if isinstance(raw_h, list) and len(raw_h) == 3 and all(isinstance(r, list) and len(r) == 3 for r in raw_h):
+        try:
+            import numpy as np
+
+            mat = np.asarray(raw_h, dtype=np.float64)
+            if mat.shape == (3, 3) and bool(np.all(np.isfinite(mat))) and abs(float(np.linalg.det(mat))) > 1e-12:
+                valid_h = [[float(v) for v in row] for row in mat.tolist()]
+        except Exception:
+            valid_h = None
+
+    complete_4 = [
+        calib["points"][pid]
+        for pid in ("P1", "P2", "P3", "P4")
+        if all(calib["points"][pid].get(k) is not None for k in ("u", "v", "x_mm", "y_mm"))
+    ]
+    if valid_h is None and len(complete_4) == 4:
+        try:
+            uvs = [[float(p["u"]), float(p["v"])] for p in complete_4]
+            xys = [[float(p["x_mm"]), float(p["y_mm"])] for p in complete_4]
+            p0 = calib["points"]["P0"]
+            if all(p0.get(k) is not None for k in ("u", "v", "x_mm", "y_mm")):
+                uvs.append([float(p0["u"]), float(p0["v"])])
+                xys.append([float(p0["x_mm"]), float(p0["y_mm"])])
+            h_calc = compute_homography(uvs, xys)
+            valid_h = [[float(v) for v in row] for row in h_calc.tolist()]
+            if calib["table_plane"] is None:
+                xyzs = [
+                    [float(p["x_mm"]), float(p["y_mm"]), float(p["z_mm"])]
+                    for p in (*complete_4, p0)
+                    if p.get("x_mm") is not None and p.get("y_mm") is not None and p.get("z_mm") is not None
+                ]
+                if len(xyzs) >= 3:
+                    calib["table_plane"] = fit_table_plane(xyzs)
+                    if calib["surface_z_mm"] is None:
+                        calib["surface_z_mm"] = round(sum(pt[2] for pt in xyzs) / len(xyzs), 2)
+        except Exception:
+            valid_h = None
+
+    calib["homography"] = valid_h
+    me = _finite_float_or_none(src.get("mean_error_mm"), 0.0, 500.0)
+    ce = _finite_float_or_none(src.get("check_error_mm"), 0.0, 500.0)
+    if me is None and valid_h is not None and len(complete_4) == 4:
+        try:
+            ev = evaluate_reprojection(
+                valid_h,
+                [[float(p["u"]), float(p["v"])] for p in complete_4],
+                [[float(p["x_mm"]), float(p["y_mm"])] for p in complete_4],
+            )
+            me = ev["mean_error_mm"]
+        except Exception:
+            me = None
+    calib["mean_error_mm"] = round(me, 2) if me is not None else None
+    calib["check_error_mm"] = round(ce, 2) if ce is not None else None
+
+    wants_calibrated = bool(src.get("calibrated", valid_h is not None))
+    if wants_calibrated and valid_h is None:
+        raise HTTPException(status_code=400, detail="导入的手眼标定缺少有效的单应性矩阵 (homography) 或 P1~P4 对应点")
+    calib["calibrated"] = bool(wants_calibrated and valid_h is not None)
+    return calib
+
+
+@router.get("/export")
+def export_handeye_calibration() -> dict[str, Any]:
+    with _lock:
+        calib = _load_calib()
+    return {
+        "ok": True,
+        "schema": "so101.handeye_calibration.v1",
+        "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "calibration": calib,
+    }
+
+
+@router.post("/import")
+def import_handeye_calibration(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    clean = _sanitize_imported_handeye(payload)
+    with _lock:
+        _save_calib(clean)
+        saved = _load_calib()
+    return {
+        "ok": True,
+        "calibration": saved,
+        "robot": _live_robot_info(),
+    }
+
+
 # ==================== 末端（夹爪 + TCP 偏置）标定 ====================
 
 
@@ -707,3 +882,61 @@ def reset_end_effector() -> dict[str, Any]:
     with _lock:
         saved = kinematics.reset_end_effector_calib()
     return {"ok": True, "calibration": saved, "robot": _live_ee_robot_info()}
+
+
+@router.get("/end-effector/export")
+def export_end_effector_calibration() -> dict[str, Any]:
+    with _lock:
+        calib = kinematics.get_end_effector_calib()
+    return {
+        "ok": True,
+        "schema": "so101.end_effector_calibration.v1",
+        "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "calibration": calib,
+    }
+
+
+@router.post("/end-effector/import")
+def import_end_effector_calibration(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="导入数据必须为 JSON 对象")
+    schema = str(payload.get("schema") or "")
+    if schema.startswith("so101.handeye"):
+        raise HTTPException(status_code=400, detail="该文件为手眼标定配置，请切换到「手眼标定」页面导入")
+
+    if isinstance(payload.get("end_effector"), dict):
+        src = payload["end_effector"]
+    elif isinstance(payload.get("calibration"), dict):
+        src = payload["calibration"]
+    else:
+        src = payload
+
+    ee_keys = {"open_tick", "close_tick", "hold_min_tick", "hold_max_tick", "tip_x_mm", "tip_y_mm", "tip_z_mm"}
+    if not any(k in src for k in ee_keys):
+        raise HTTPException(status_code=400, detail="JSON 中未包含有效的末端标定字段")
+
+    # 预先校验关键数值范围，避免无效 JSON 被静默吞回默认值
+    if "open_tick" in src and "close_tick" in src:
+        o_v = _finite_float_or_none(src.get("open_tick"), float(kinematics.POSITION_MIN), float(kinematics.POSITION_MAX))
+        c_v = _finite_float_or_none(src.get("close_tick"), float(kinematics.POSITION_MIN), float(kinematics.POSITION_MAX))
+        if o_v is None or c_v is None:
+            raise HTTPException(status_code=400, detail="导入的 open_tick / close_tick 超出舵机有效范围 [0, 4095]")
+        if abs(int(round(o_v)) - int(round(c_v))) < 50:
+            raise HTTPException(status_code=400, detail="导入的张开刻度与空闭刻度差值不能小于 50")
+        health_pre = kinematics.check_gripper_stroke_health(int(round(o_v)), int(round(c_v)))
+        if health_pre["level"] == "error":
+            raise HTTPException(status_code=400, detail=health_pre["warning"])
+
+    for tk, lo, hi in (("tip_x_mm", -80.0, 80.0), ("tip_y_mm", -80.0, 80.0), ("tip_z_mm", -200.0, -20.0)):
+        if tk in src and _finite_float_or_none(src.get(tk), lo, hi) is None:
+            raise HTTPException(status_code=400, detail=f"导入的 {tk} 超出合理物理范围 [{lo}, {hi}] mm")
+
+    with _lock:
+        saved = kinematics.save_end_effector_calib(src)
+        stroke_health = kinematics.check_gripper_stroke_health(int(saved["open_tick"]), int(saved["close_tick"]))
+    return {
+        "ok": True,
+        "stroke_health": stroke_health,
+        "calibration": saved,
+        "robot": _live_ee_robot_info(),
+    }

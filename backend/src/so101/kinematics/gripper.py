@@ -105,8 +105,26 @@ def _sanitize_calib(raw_dict: dict[str, Any] | None) -> dict[str, Any]:
     samples_out: dict[str, Any] = {slot: None for slot in TCP_SLOTS}
     if isinstance(samples_in, dict):
         for slot in TCP_SLOTS:
-            if isinstance(samples_in.get(slot), dict):
-                samples_out[slot] = samples_in[slot]
+            item = samples_in.get(slot)
+            if isinstance(item, dict) and isinstance(item.get("ticks"), dict):
+                clean_ticks: dict[str, int] = {}
+                for sid_k, t_val in item["ticks"].items():
+                    try:
+                        sid_i = int(sid_k)
+                        if 1 <= sid_i <= 6:
+                            clean_ticks[str(sid_i)] = max(POSITION_MIN, min(POSITION_MAX, int(round(float(t_val)))))
+                    except Exception:
+                        continue
+                if len(clean_ticks) >= 5:
+                    clean_item: dict[str, Any] = {"ticks": clean_ticks}
+                    for fk in ("pitch_deg", "roll_deg", "x_mm", "y_mm", "z_mm"):
+                        try:
+                            fv = float(item[fk])
+                            if math.isfinite(fv):
+                                clean_item[fk] = round(fv, 2)
+                        except Exception:
+                            pass
+                    samples_out[slot] = clean_item
     data["tcp_samples"] = samples_out
 
     err_val = raw_dict.get("tcp_fit_error_mm")

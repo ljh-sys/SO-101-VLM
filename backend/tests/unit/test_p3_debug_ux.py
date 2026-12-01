@@ -121,3 +121,81 @@ def test_manual_jog_preserves_current_wrist_roll():
         target, _, desc = parse_and_apply_command(action, 15.0, curr)
         assert target is not None, f"{action} failed: {desc}"
         assert abs(target[5] - j5_before) <= 3, f"{action} rotated J5 from {j5_before} to {target[5]}"
+
+
+def test_handeye_and_end_effector_calibration_export_import_roundtrip(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    from so101 import kinematics
+    from so101.api.routers import calibration as cal_router
+    from so101.kinematics import gripper as ee_mod
+
+    store: dict[str, str] = {}
+    monkeypatch.setattr(cal_router.settings_repo, "get", lambda k: store.get(k))
+    monkeypatch.setattr(cal_router.settings_repo, "set", lambda k, v: store.__setitem__(k, v))
+    monkeypatch.setattr(ee_mod.settings_repo, "get", lambda k: store.get(k))
+    monkeypatch.setattr(ee_mod.settings_repo, "set", lambda k, v: store.__setitem__(k, v))
+    monkeypatch.setattr(ee_mod.settings_repo, "delete", lambda k: store.pop(k, None))
+    ee_mod.refresh_end_effector_calib()
+
+    # 1. 手眼标定导入（含仅给出 P1~P4 时自动求解单应性矩阵）+ 导出往返
+    handeye_payload = {
+        "schema": "so101.handeye_calibration.v1",
+        "calibration": {
+            "calibrated": True,
+            "image_width": 640,
+            "image_height": 480,
+            "scan_ticks": {"1": 2000, "2": 1650, "3": 2550, "4": 2500, "5": 1024, "6": 2950},
+            "points": {
+                "P1": {"u": 180, "v": 300, "x_mm": 210.0, "y_mm": 105.0, "z_mm": -1.0},
+                "P2": {"u": 440, "v": 270, "x_mm": 225.0, "y_mm": -60.0, "z_mm": -1.0},
+                "P3": {"u": 165, "v": 130, "x_mm": 315.0, "y_mm": 108.0, "z_mm": -9.0},
+                "P4": {"u": 420, "v": 100, "x_mm": 330.0, "y_mm": -48.0, "z_mm": -8.0},
+                "P0": {"u": 300, "v": 200, "x_mm": 268.0, "y_mm": 26.0, "z_mm": -5.0},
+            },
+        },
+    }
+    res_hi = cal_router.import_handeye_calibration(handeye_payload)
+    assert res_hi["ok"] is True
+    assert res_hi["calibration"]["calibrated"] is True
+    assert res_hi["calibration"]["homography"] is not None
+    assert res_hi["calibration"]["surface_z_mm"] is not None
+    exported_h = cal_router.export_handeye_calibration()
+    assert exported_h["schema"] == "so101.handeye_calibration.v1"
+    assert exported_h["calibration"]["points"]["P1"]["x_mm"] == 210.0
+
+    # 错传末端文件到手眼接口时应给出清晰中文提示
+    with pytest.raises(HTTPException):
+        cal_router.import_handeye_calibration({"schema": "so101.end_effector_calibration.v1", "calibration": {}})
+
+    # 2. 末端标定导入 + 导出往返 + 非法物理范围拦截
+    ee_payload = {
+        "schema": "so101.end_effector_calibration.v1",
+        "calibration": {
+            "calibrated": True,
+            "gripper_calibrated": True,
+            "tcp_calibrated": True,
+            "open_tick": 3060,
+            "close_tick": 1595,
+            "hold_min_tick": 1680,
+            "hold_max_tick": 2650,
+            "relief_ticks": 35,
+            "tip_x_mm": -6.5,
+            "tip_y_mm": 0.4,
+            "tip_z_mm": -97.5,
+        },
+    }
+    res_ei = cal_router.import_end_effector_calibration(ee_payload)
+    assert res_ei["ok"] is True
+    assert res_ei["calibration"]["open_tick"] == 3060
+    assert res_ei["calibration"]["tip_z_mm"] == -97.5
+    assert kinematics.gripper_open_tick() == 3060
+    exported_e = cal_router.export_end_effector_calibration()
+    assert exported_e["schema"] == "so101.end_effector_calibration.v1"
+    assert exported_e["calibration"]["tip_x_mm"] == -6.5
+
+    # 非法行程（差值过小）与错传手眼配置均应报错
+    with pytest.raises(HTTPException):
+        cal_router.import_end_effector_calibration({"open_tick": 1600, "close_tick": 1590})
+    with pytest.raises(HTTPException):
+        cal_router.import_end_effector_calibration({"schema": "so101.handeye_calibration.v1", "calibration": {}})
