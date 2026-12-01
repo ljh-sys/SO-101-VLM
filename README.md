@@ -6,7 +6,13 @@
   <a href="#task-demos">Task demos</a> · <a href="#quick-start">Quick start</a> · <a href="#console-guide">Console guide</a> · <a href="#documentation">Technical documentation</a>
 </p>
 
-Give the arm a task in natural language, then follow what the model sees, which tool it selects, and how the arm moves. The same browser console supports hands-on motion teaching, hand–eye calibration, and live camera monitoring.
+Connect a physical SO-101 to teach a motion by hand or give the arm a grasping task in natural language. The agent chooses actions from the wrist camera view. Its timeline pairs each image with the tool call and execution result.
+
+<p align="center">
+  <a href="./docs/media/so101-console-home.png"><img src="./docs/media/so101-console-home.png" width="1100" alt="Connected SO-101 home screen showing tool pose and six joint readings on the left, the 3D arm in the center, and one home pose in the teaching sequence on the right."></a>
+</p>
+
+The left panel shows tool XYZ, pitch, roll and gripper ticks, along with angle, temperature and voltage for J1–J6. The 3D viewer offers front, side and top views. On the right, the sequence starts with a home pose (初始位姿). Select **＋** to record another pose, then set the playback speed, interval and repeat count below the sequence.
 
 ## Task demos
 
@@ -19,14 +25,6 @@ Two recordings of the physical SO-101 grasping a tennis ball and lifting it clea
 | `gpt-6.2-astra` | <a href="./docs/media/so101-tennis-ball.mp4?raw=1"><img src="./docs/media/so101-tennis-ball.webp" width="300" alt="SO-101 grasping and lifting the tennis ball with gpt-6.2-astra"></a> | [Watch · 0:21](./docs/media/so101-tennis-ball.mp4?raw=1) |
 | `deepseek-flash` | <a href="./docs/media/tennis-ball-deepseek-flash.mp4?raw=1"><img src="./docs/media/tennis-ball-deepseek-flash.webp" width="300" alt="SO-101 grasping and lifting the tennis ball with deepseek-flash"></a> | [Watch · 0:23](./docs/media/tennis-ball-deepseek-flash.mp4?raw=1) |
 
-## Console home
-
-<p align="center">
-  <a href="./docs/media/so101-console-home.png"><img src="./docs/media/so101-console-home.png" width="960" alt="SO-101 home screen with joint telemetry and tool pose on the left, a 3D arm in the center, and a recorded motion sequence on the right"></a>
-</p>
-
-The home view pairs live joint readings with a 3D model of the arm. Record a pose in the sequence panel, then replay it at a chosen speed.
-
 ## Quick start
 
 **1. Install and build.** On Linux, use Python 3.12 and Node.js 24 with npm.
@@ -35,7 +33,7 @@ The home view pairs live joint readings with a 3D model of the arm. Record a pos
 git clone https://github.com/ljh-sys/SO-101-VLM.git
 cd SO-101-VLM
 python3.12 -m venv .venv
-.venv/bin/python -m pip install -e ./backend
+.venv/bin/python -m pip install -e ./backend websockets
 npm --prefix frontend ci
 npm --prefix frontend run build
 ```
@@ -46,7 +44,7 @@ npm --prefix frontend run build
 .venv/bin/python -m uvicorn so101.main:app --host 127.0.0.1 --port 8000
 ```
 
-**3. Open the console.** Visit `http://127.0.0.1:8000`, connect your serial port and camera in **Settings**, then run tasks from **Agent**.
+**3. Connect the arm.** Open `http://127.0.0.1:8000`. In **Settings → 机械臂串口**, select the serial port and click **连接** (Connect). On **Home**, look for the green **真机已连接** badge and readings for all six joints. For visual grasping, select the wrist camera's color feed on **Camera**, then add and activate a model profile under **Settings → 大模型接入**.
 
 <details>
 <summary>Background service and frontend development</summary>
@@ -59,18 +57,19 @@ For frontend changes, keep the backend running on port 8000 and run `npm --prefi
 
 ## Console guide
 
-| Task | Where | What to do |
-|---|---|---|
-| Give a task in natural language | Settings · `/settings` → Agent · `/agent` | Save the model, API endpoint and key. Enter a task and follow the camera frames and tool calls. |
-| Teach and replay a motion | Home · `/` | Release torque, guide the arm by hand, record a series of poses and replay them at an adjustable speed. |
-| Inspect the arm and camera | Home · `/` and Camera · `/camera` | Compare the Three.js arm model with joint telemetry. Check the camera orientation and capture a reference frame. |
-| Calibrate a tabletop grasp | Hand–eye · `/calibration` | Pair image targets with measured tabletop coordinates and verify reprojection accuracy. |
+| Page | What to do |
+|---|---|
+| Home · `/` | Enter teach mode (示教模式), guide the arm by hand and select **＋** to record each pose. Leave teach mode to replay one pose or the whole sequence. |
+| Agent · `/agent` | Enter a task such as “Put the ball in the cup.” Follow the wrist view, tool calls and gripper state as the arm locates, picks and places the ball. Enable **试跑** (Dry run) to exercise tool calls with a virtual arm. |
+| Camera · `/camera` | Select the wrist camera, adjust resolution and rotation, or save a frame. For an Intel RealSense D405, choose the color interface marked **[RGB]** and check that the gripper and work surface are visible. |
+| Calibration · `/calibration` | In the hand–eye wizard, pair image points P1–P4 with measured tabletop positions and check the mapping at P0. A separate wizard handles end-effector calibration. |
+| Settings · `/settings` | Connect the serial port and save multiple model profiles with their endpoints and API keys. Test image-input connectivity, then activate the profile for the task. |
 
 ## Hardware
 
 The SO-101 has five positioning joints and one actuated gripper. The backend drives six Feetech STS3215 servos over a 1 Mbps serial bus. For live vision on Linux, connect a UVC camera and install GStreamer with `gst-launch-1.0`.
 
-For a first physical run, select the serial port in **Settings**, inspect the feed in **Camera**, and record a home pose with sufficient clearance on the **Home** page. Start at low playback speed with the workspace clear. The console provides an emergency stop during motion.
+Before the first playback, record a home pose with sufficient clearance, clear the workspace and start at low speed. The emergency stop (急停) is in the upper-right corner.
 
 ## Documentation
 

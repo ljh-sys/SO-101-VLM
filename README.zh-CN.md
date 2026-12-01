@@ -1,12 +1,18 @@
 <h1 align="center">SO-101 VLM</h1>
 
-<p align="center"><strong>面向 SO-101 机械臂的视觉语言控制台</strong></p>
+<p align="center"><strong>SO-101 具身视觉控制台</strong></p>
 <p align="center">
   <a href="./README.md">English</a> · <strong>简体中文</strong><br>
   <a href="#任务演示">任务演示</a> · <a href="#快速开始">快速开始</a> · <a href="#控制台指南">控制台指南</a> · <a href="#技术文档">技术文档</a>
 </p>
 
-用自然语言给机械臂下达任务，在网页里查看模型看到的画面、选择的工具和机械臂的执行过程。同一个控制台也支持手动示教、动作回放、手眼标定与实时相机监控。
+在浏览器里连接 SO-101 真机，可以用手引导机械臂录制动作，也可以用自然语言下达抓取任务。智能体根据腕部相机画面选择动作，每一步的图像、工具调用和执行结果都能在页面上对照查看。
+
+<p align="center">
+  <a href="./docs/media/so101-console-home.png"><img src="./docs/media/so101-console-home.png" width="1100" alt="真机已连接的 SO-101 主页。左栏显示末端坐标和六个关节的遥测，中间显示机械臂的三维姿态，右栏示教序列中有一条初始位姿。"></a>
+</p>
+
+图中左栏显示末端 XYZ、俯仰角、翻滚角和夹爪刻度，以及 J1–J6 的角度、温度和电压。中间的三维视图可切换正视、侧视和顶视。右栏已记录一条「初始位姿」，点 **＋** 可继续记录，底部可设置回放速度、位姿间隔和循环次数。
 
 ## 任务演示
 
@@ -19,14 +25,6 @@
 | `gpt-6.2-astra` | <a href="./docs/media/so101-tennis-ball.mp4?raw=1"><img src="./docs/media/so101-tennis-ball.webp" width="300" alt="gpt-6.2-astra 控制 SO-101 夹住网球并将球提离桌面"></a> | [观看 · 21 秒](./docs/media/so101-tennis-ball.mp4?raw=1) |
 | `deepseek-flash` | <a href="./docs/media/tennis-ball-deepseek-flash.mp4?raw=1"><img src="./docs/media/tennis-ball-deepseek-flash.webp" width="300" alt="deepseek-flash 控制 SO-101 夹住网球并将球提离桌面"></a> | [观看 · 23 秒](./docs/media/tennis-ball-deepseek-flash.mp4?raw=1) |
 
-## 控制台主页
-
-<p align="center">
-  <a href="./docs/media/so101-console-home.png"><img src="./docs/media/so101-console-home.png" width="960" alt="SO-101 控制台主页，左侧是末端位姿和关节读数，中间是三维机械臂，右侧是已记录的示教动作序列"></a>
-</p>
-
-主页把关节读数和三维机械臂放在同一视图里，方便对照实机姿态。右侧可记录当前位姿，再按设定速度回放整段动作。
-
 ## 快速开始
 
 **1. 安装依赖并构建前端。** 在 Linux 上准备 Python 3.12、Node.js 24 和 npm。
@@ -35,7 +33,7 @@
 git clone https://github.com/ljh-sys/SO-101-VLM.git
 cd SO-101-VLM
 python3.12 -m venv .venv
-.venv/bin/python -m pip install -e ./backend
+.venv/bin/python -m pip install -e ./backend websockets
 npm --prefix frontend ci
 npm --prefix frontend run build
 ```
@@ -46,7 +44,7 @@ npm --prefix frontend run build
 .venv/bin/python -m uvicorn so101.main:app --host 127.0.0.1 --port 8000
 ```
 
-**3. 打开控制台。** 访问 `http://127.0.0.1:8000`，在**设置**页连接串口与相机并配置 VLM，即可在**智能体**页下达自然语言任务。
+**3. 连接真机。** 浏览器打开 `http://127.0.0.1:8000`，在 **设置 → 机械臂串口** 中选择设备并点击「连接」。回到主页，确认右上角显示「真机已连接」，左栏能读到六个关节。使用视觉抓取前，在 **相机** 页选择腕部相机的彩色画面，在 **设置 → 大模型接入** 添加并启用模型配置。
 
 <details>
 <summary>后台服务与前端开发</summary>
@@ -59,18 +57,19 @@ npm --prefix frontend run build
 
 ## 控制台指南
 
-| 想做什么 | 页面 | 操作 |
-|---|---|---|
-| 用自然语言下达任务 | 设置 · `/settings` → 智能体 · `/agent` | 保存模型、接口地址和密钥。输入任务，观察每一步的相机画面和工具调用。 |
-| 录制并回放动作 | 主页 · `/` | 释放扭矩，用手引导机械臂，逐个记录位姿，再按设定速度回放整段动作。 |
-| 检查关节与相机 | 主页 · `/` 和相机 · `/camera` | 对照 Three.js 模型和关节读数，确认相机方向，截取参考帧。 |
-| 校准桌面抓取 | 手眼标定 · `/calibration` | 将图像中的靶点与桌面实测坐标配对，完成手眼单应与桌面坡度校准。 |
+| 页面 | 可以做什么 |
+|---|---|
+| 主页 · `/` | 点击「示教模式」，用手引导机械臂到目标位姿，点示教序列的 **＋** 记录。退出示教模式后，可单步回放或播放整段序列。 |
+| 智能体 · `/agent` | 输入任务，例如「把桌上的小球放到杯子里」。结合腕部画面、工具调用和夹持状态，查看机械臂在哪一步定位、夹取或放置。打开「试跑」可先用虚拟机械臂执行工具调用。 |
+| 相机 · `/camera` | 选择腕部设备，调整分辨率和旋转角度，或保存当前画面。使用 Intel RealSense D405 时，选择标有 **[RGB]** 的彩色接口，确认画面能看到夹爪和工作台。 |
+| 标定 · `/calibration` | 在「手眼标定」中将图像上的 P1–P4 与桌面实测位置配对，用 P0 验收映射。「末端标定」有独立的操作向导。 |
+| 设置 · `/settings` | 连接串口，保存多组模型、接口地址和 API Key。可测试多模态连通性，再启用本次任务要用的配置。 |
 
 ## 真机接入
 
 SO-101 包含五个定位关节和一个主动夹爪。后端以 1 Mbps 通过串口总线驱动六个 Feetech STS3215 舵机。Linux 下使用实物相机时，接入 UVC 摄像头并安装包含 `gst-launch-1.0` 的 GStreamer。
 
-首次上机时，在**设置**里选择串口，在**相机**页确认画面，再在**主页**记录周围有足够空间的初始位姿。清空运动范围后，先低速回放。运动过程中可以使用控制台的急停按钮。
+首次回放前，记录一个周围有足够空间的初始位姿，清空运动范围，从低速开始。运动过程中可使用页面右上角的「急停」。
 
 ## 技术文档
 
