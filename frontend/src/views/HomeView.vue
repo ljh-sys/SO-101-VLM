@@ -105,7 +105,7 @@
             <div class="joint-meta">
               <span>{{ row.temp === null ? '—' : `${row.temp} °C` }}</span>
               <span>{{ row.voltage === null ? '—' : `${row.voltage.toFixed(1)} V` }}</span>
-              <a-tooltip v-if="row.error && !isBusOffline" :title="describeServoError(row.error)">
+              <a-tooltip v-if="connected && !isBusOffline && row.error" :title="describeServoError(row.error)">
                 <a-tag color="error" class="compact-tag">故障</a-tag>
               </a-tooltip>
             </div>
@@ -128,18 +128,38 @@
 
       <!-- 顶部轻量状态条（断线时安静收敛为单条提示，不再刷屏） -->
       <div v-if="!connected || isBusOffline || servoErrors.length || teachMode" class="hud-top-banners">
-        <div v-if="!connected || isBusOffline" class="top-pill info">
-          <span>{{ isBusOffline ? '串口通信已断开，请检查 USB 线或供电' : '机械臂未连接' }}</span>
-          <a-button size="small" type="link" @click="goSettings">串口设置</a-button>
+        <div
+          v-if="!connected || isBusOffline"
+          class="top-pill has-action"
+          :class="isBusOffline ? 'danger' : 'info'"
+        >
+          <span class="pill-dot" :class="isBusOffline ? 'danger' : 'warn'" />
+          <span class="pill-msg">{{ isBusOffline ? '串口通信已断开，请检查 USB 线或供电' : '机械臂未连接' }}</span>
+          <button
+            type="button"
+            class="pill-action-btn"
+            :class="isBusOffline ? 'danger' : 'ink'"
+            @click="goSettings"
+          >
+            <span>串口设置</span>
+            <span class="pill-arrow" aria-hidden="true">›</span>
+          </button>
         </div>
-        <div v-else-if="servoErrors.length" class="top-pill danger">
+        <div v-else-if="servoErrors.length" class="top-pill danger has-action">
+          <span class="pill-dot danger" />
           <span class="pill-msg">{{ faultBannerText }}</span>
-          <a-button size="small" danger type="primary" :disabled="!connected" @click="recoverFaulted">
+          <button
+            type="button"
+            class="pill-action-btn danger"
+            :disabled="!connected"
+            @click="recoverFaulted"
+          >
             恢复
-          </a-button>
+          </button>
         </div>
         <div v-else-if="teachMode" class="top-pill success">
-          <span>示教模式已开启 · 可手掰机械臂后点右侧「+」记录</span>
+          <span class="pill-dot success" />
+          <span class="pill-msg">示教模式已开启 · 可手掰机械臂后点右侧「+」记录</span>
         </div>
       </div>
 
@@ -495,7 +515,7 @@ import {
   normalizeArmViewCalibration,
 } from '../armCalibration'
 import type { ArmViewCalibration } from '../armCalibration'
-import { describeServoError, isServoCommError } from '../servoError'
+import { describeServoError, isServoCommError, translateHardwareError } from '../servoError'
 import { CENTER, JOINT_LABELS, JOINT_SHORT_LABELS, POSITION_RANGE } from '../joints'
 import type {
   ActionRecord,
@@ -623,9 +643,10 @@ const liveTicks = computed<Record<string, number>>(() => {
 const displayTicks = computed(() => (freeze.value ? previewTicks.value : stableTicks.value))
 const canRecord = computed(() => connected.value && Object.keys(liveTicks.value).length > 0)
 
-const erroredServos = computed(() =>
-  Object.entries(servos.value).filter(([, servo]) => Boolean(servo.error)),
-)
+const erroredServos = computed(() => {
+  if (!connected.value) return []
+  return Object.entries(servos.value).filter(([, servo]) => Boolean(servo.error))
+})
 
 const isBusOffline = computed(() => {
   if (!connected.value || !erroredServos.value.length) return false
@@ -633,9 +654,10 @@ const isBusOffline = computed(() => {
   return allComm && Object.keys(liveTicks.value).length === 0
 })
 
-const servoErrors = computed(() =>
-  erroredServos.value.map(([sid, servo]) => `J${sid} ${describeServoError(servo.error)}`),
-)
+const servoErrors = computed(() => {
+  if (!connected.value || isBusOffline.value) return []
+  return erroredServos.value.map(([sid, servo]) => `J${sid} ${describeServoError(servo.error)}`)
+})
 
 const faultBannerText = computed(() => {
   if (!servoErrors.value.length) return ''
@@ -644,7 +666,7 @@ const faultBannerText = computed(() => {
 })
 
 const jointRows = computed(() => JOINT_IDS.map((sid) => {
-  const servo = servos.value[String(sid)]
+  const servo = connected.value ? servos.value[String(sid)] : undefined
   const tick = servo?.position ?? null
   return {
     sid,
@@ -653,7 +675,7 @@ const jointRows = computed(() => JOINT_IDS.map((sid) => {
     deg: tick === null ? null : calibratedDegFromTick(sid, tick, calibration.value),
     temp: servo?.temperature ?? null,
     voltage: servo?.voltage ?? null,
-    error: servo?.error ?? null,
+    error: connected.value && !isBusOffline.value ? (servo?.error ?? null) : null,
     pct: tick === null ? 0 : Math.max(0, Math.min(100, (tick / POSITION_RANGE) * 100)),
   }
 }))
@@ -677,7 +699,7 @@ const progressPct = computed(() => {
 const playText = computed(() => {
   const status = playStatus.value
   if (status.running) return `播放中 ${Math.max(0, status.index + 1)}/${status.total}`
-  if (status.error) return `失败:${status.error}`
+  if (status.error) return `失败：${translateHardwareError(status.error)}`
   if (status.total > 0 && status.index >= status.total - 1) return '播放完成'
   return '空闲'
 })
@@ -859,8 +881,14 @@ function openSocket(): void {
     try {
       const msg = JSON.parse(event.data as string) as SocketMessage
       if (msg.type !== 'state') return
-      if (msg.connected !== undefined) connected.value = msg.connected
-      if (msg.servos) {
+      if (msg.connected !== undefined) {
+        connected.value = msg.connected
+        if (!msg.connected) {
+          servos.value = {}
+          tcp.value = null
+        }
+      }
+      if (msg.servos && connected.value) {
         servos.value = msg.servos
         const next: Record<string, number> = {}
         for (const [sid, servo] of Object.entries(msg.servos)) {
@@ -868,7 +896,7 @@ function openSocket(): void {
         }
         if (JOINT_IDS.every((sid) => next[String(sid)] !== undefined)) stableTicks.value = next
       }
-      tcp.value = msg.pose ?? null
+      tcp.value = connected.value ? (msg.pose ?? null) : null
     } catch {
       // ignore malformed frame
     }
@@ -880,7 +908,7 @@ function openSocket(): void {
   }
 }
 
-async function connect(): Promise<void> {
+async function connect(silent = false): Promise<void> {
   const targetPort = port.value.trim()
   const targetBaud = baud.value ?? 1_000_000
   try {
@@ -889,13 +917,13 @@ async function connect(): Promise<void> {
       baud: targetBaud,
     })
     connected.value = true
-    message.success(`已连接 ${targetPort} (${res.ids.length} 个舵机就绪)`)
+    if (!silent) message.success(`已连接 ${targetPort}（${res.ids.length} 个舵机就绪）`)
     openSocket()
     await refreshStatus()
     await loadActions()
   } catch (err) {
     connected.value = false
-    message.error(`连接失败: ${errorMessage(err)}`)
+    if (!silent) message.error(`连接失败：${errorMessage(err)}`)
   }
 }
 
@@ -919,7 +947,10 @@ async function refreshStatus(): Promise<void> {
     if (status.port) port.value = status.port
     if (status.baud) baud.value = status.baud
     setTeachModeLocal(status.teach_mode, status.connected)
-    if (!socket || socket.readyState === WebSocket.CLOSED) {
+    if (!status.connected) {
+      servos.value = {}
+      tcp.value = null
+    } else if (!socket || socket.readyState === WebSocket.CLOSED) {
       servos.value = status.servos || {}
     }
   } catch {
@@ -1135,7 +1166,7 @@ async function tryAutoConnect(): Promise<void> {
   if (autoConnectAttempted.value || connected.value) return
   autoConnectAttempted.value = true
   if (!port.value.trim()) return
-  await connect()
+  await connect(true)
 }
 
 watch(freeze, (enabled) => {
@@ -1168,7 +1199,7 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: 276px minmax(0, 1fr) 304px;
   width: 100%;
-  height: calc(100vh - 56px);
+  height: calc(100vh - var(--header-height, 58px));
   overflow: hidden;
   background: #d8dde4;
 }
@@ -1501,13 +1532,43 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   max-width: 100%;
-  padding: 5px 12px;
+  min-height: 32px;
+  padding: 5px 13px;
   border-radius: 999px;
   font-size: 12px;
   font-weight: 500;
-  backdrop-filter: blur(10px);
-  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+  line-height: 1;
+  backdrop-filter: blur(14px) saturate(1.4);
+  -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
   white-space: nowrap;
+}
+
+.top-pill.has-action {
+  padding: 4px 4px 4px 12px;
+  gap: 9px;
+}
+
+.pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.pill-dot.warn {
+  background: #f59e0b;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.16);
+}
+
+.pill-dot.danger {
+  background: #ef4444;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.16);
+}
+
+.pill-dot.success {
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16);
 }
 
 .pill-msg {
@@ -1516,21 +1577,71 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
+.pill-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: none;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, transform 0.12s ease, opacity 0.15s ease;
+}
+
+.pill-action-btn.ink {
+  background: #0f172a;
+  color: #ffffff;
+}
+
+.pill-action-btn.ink:hover:not(:disabled) {
+  background: #1e293b;
+}
+
+.pill-action-btn.danger {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.pill-action-btn.danger:hover:not(:disabled) {
+  background: #b91c1c;
+}
+
+.pill-action-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.pill-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pill-arrow {
+  font-size: 13px;
+  line-height: 1;
+  opacity: 0.78;
+  transform: translateY(-0.5px);
+}
+
 .top-pill.info {
-  background: rgba(255, 255, 255, 0.92);
-  border: 1px solid rgba(15, 23, 42, 0.09);
+  background: rgba(255, 255, 255, 0.9);
+  border: 1px solid rgba(15, 23, 42, 0.08);
   color: #334155;
 }
 
 .top-pill.success {
-  background: rgba(236, 253, 245, 0.94);
-  border: 1px solid #a7f3d0;
+  background: rgba(236, 253, 245, 0.92);
+  border: 1px solid rgba(16, 185, 129, 0.25);
   color: #065f46;
 }
 
 .top-pill.danger {
-  background: rgba(254, 242, 242, 0.96);
-  border: 1px solid #fecaca;
+  background: rgba(254, 242, 242, 0.94);
+  border: 1px solid rgba(239, 68, 68, 0.22);
   color: #b91c1c;
 }
 

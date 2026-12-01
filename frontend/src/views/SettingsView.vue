@@ -480,9 +480,9 @@ async function connectSerial(): Promise<void> {
     })
     await refreshStatus()
     await refreshPorts()
-    message.success(`已连接 ${serialPort.value} (${res.ids.length} 个舵机)`)
+    message.success(`已连接 ${serialPort.value}（${res.ids.length} 个舵机）`)
   } catch (err) {
-    message.error(`连接失败: ${errorMessage(err)}`)
+    message.error(`连接失败：${errorMessage(err)}`)
   } finally {
     connecting.value = false
   }

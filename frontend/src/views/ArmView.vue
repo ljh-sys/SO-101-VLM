@@ -103,7 +103,7 @@
             <div class="joint-meta">
               <span>{{ row.temp === null ? '—' : `${row.temp}℃` }}</span>
               <span>{{ row.voltage === null ? '—' : `${row.voltage.toFixed(1)}V` }}</span>
-              <a-tooltip v-if="row.error" :title="describeServoError(row.error)">
+              <a-tooltip v-if="connected && row.error" :title="describeServoError(row.error)">
                 <a-tag color="error" class="compact-tag">故障</a-tag>
               </a-tooltip>
             </div>

@@ -80,17 +80,33 @@ def status() -> dict[str, Any]:
     return runtime.status_snapshot()
 
 
+def _format_serial_open_error(port: str, exc: Exception) -> str:
+    """将底层 pyserial / OS 串口异常转为简洁可读的中文提示。"""
+    raw = str(exc)
+    low = raw.lower()
+    if "no such file or directory" in low or "errno 2" in low or isinstance(exc, FileNotFoundError):
+        return f"未检测到串口 {port}，请检查 USB 线连接"
+    if "permission denied" in low or "errno 13" in low or isinstance(exc, PermissionError):
+        return f"无权访问串口 {port}，请检查串口权限 (dialout)"
+    if "device or resource busy" in low or "errno 16" in low:
+        return f"串口 {port} 正被其他程序占用，请关闭占用进程后重试"
+    if "input/output error" in low or "errno 5" in low:
+        return f"串口 {port} 通信异常，请重新插拔 USB 线后重试"
+    return f"无法打开串口 {port}，请检查连接状态"
+
+
 @router.post("/api/connect")
 def connect(req: ConnectRequest) -> dict[str, Any]:
     try:
         found = runtime.open_serial(req.port, req.baud)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"无法打开串口: {exc}") from exc
+        logger.warning("打开串口 %s 失败: %s", req.port, exc)
+        raise HTTPException(status_code=400, detail=_format_serial_open_error(req.port, exc)) from exc
     if not found:
         runtime.close_serial()
         raise HTTPException(
             status_code=409,
-            detail="串口已打开,但未发现舵机;请检查舵机供电、总线和转接板",
+            detail="串口已打开，但未检测到舵机，请检查供电与总线接线",
         )
     with runtime.lock:
         runtime.state["serial_port"] = req.port

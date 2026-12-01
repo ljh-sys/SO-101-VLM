@@ -17,7 +17,7 @@
       message="机械臂尚未连接"
     />
 
-    <div v-if="servoErrors.length" class="servo-error-bar">
+    <div v-if="connected && servoErrors.length" class="servo-error-bar">
       <a-alert
         type="error"
         show-icon
@@ -355,7 +355,7 @@ function openSocket(): void {
   }
 }
 
-async function connect(): Promise<void> {
+async function connect(silent = false): Promise<void> {
   const targetPort = port.value.trim()
   const targetBaud = baud.value ?? 1_000_000
   try {
@@ -364,13 +364,13 @@ async function connect(): Promise<void> {
       baud: targetBaud,
     })
     connected.value = true
-    message.success(`已连接 ${targetPort} (${res.ids.length} 个舵机就绪)`)
+    if (!silent) message.success(`已连接 ${targetPort}（${res.ids.length} 个舵机就绪）`)
     openSocket()
     await refreshStatus()
     await loadActions()
   } catch (err) {
     connected.value = false
-    message.error(`连接失败: ${errorMessage(err)}`)
+    if (!silent) message.error(`连接失败：${errorMessage(err)}`)
   }
 }
 
@@ -638,7 +638,7 @@ async function tryAutoConnect(): Promise<void> {
   if (autoConnectAttempted.value || connected.value) return
   autoConnectAttempted.value = true
   if (!port.value.trim()) return
-  await connect()
+  await connect(true)
 }
 
 onMounted(async () => {

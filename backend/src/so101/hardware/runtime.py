@@ -341,14 +341,15 @@ class ArmRuntime:
     def status_snapshot(self) -> dict[str, Any]:
         with self.lock:
             bus = self.state["bus"]
+            is_connected = bus is not None and bus.is_open
             return {
-                "connected": bus is not None and bus.is_open,
-                "port": self.state["port"],
-                "baud": self.state["baud"],
-                "ids": self.state["ids"],
-                "servos": self.state["servos"],
-                "health": dict(self.state.get("health") or evaluate_bus_health({})),
-                "teach_mode": self.state["teach_mode"],
+                "connected": is_connected,
+                "port": self.state["port"] if is_connected else None,
+                "baud": self.state["baud"] if is_connected else None,
+                "ids": self.state["ids"] if is_connected else [],
+                "servos": self.state["servos"] if is_connected else {},
+                "health": dict(self.state.get("health") or evaluate_bus_health({})) if is_connected else evaluate_bus_health({}),
+                "teach_mode": self.state["teach_mode"] if is_connected else False,
             }
 
     def freeze_in_place(self) -> bool:

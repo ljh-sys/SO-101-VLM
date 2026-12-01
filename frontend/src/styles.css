@@ -198,6 +198,36 @@ body {
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.10) !important;
 }
 
+/* 全局轻提示（Toast）：位置避开顶栏、收敛宽度、磨砂精简质感 */
+.ant-message .ant-message-notice-content {
+  max-width: min(460px, calc(100vw - 32px));
+  padding: 9px 16px !important;
+  border-radius: 12px !important;
+  background: rgba(255, 255, 255, 0.96) !important;
+  backdrop-filter: blur(14px) saturate(1.4);
+  -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.09), 0 2px 6px rgba(15, 23, 42, 0.04) !important;
+  color: #0f172a;
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: left;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.ant-message .ant-message-custom-content {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ant-message .ant-message-custom-content > .anticon {
+  margin-inline-end: 0 !important;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
 @media (max-width: 640px) {
   .page { padding: 16px; }
 }

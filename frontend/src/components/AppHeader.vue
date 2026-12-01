@@ -294,7 +294,7 @@ onUnmounted(() => {
   justify-self: center;
   display: inline-flex;
   align-items: stretch;
-  gap: 4px;
+  gap: 6px;
   height: 100%;
   min-width: 0;
   overflow-x: auto;
@@ -313,9 +313,9 @@ onUnmounted(() => {
   padding: 0 2px;
   color: #64748b;
   font-family: var(--font-sans);
-  font-size: 13.5px;
+  font-size: 15px;
   font-weight: 500;
-  letter-spacing: 0.01em;
+  letter-spacing: 0.015em;
   text-decoration: none;
   white-space: nowrap;
   flex-shrink: 0;
@@ -326,10 +326,10 @@ onUnmounted(() => {
 .tab-inner {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 12px;
-  border-radius: 8px;
+  gap: 7px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 9px;
   transition: background-color 0.16s ease, color 0.16s ease;
 }
 
@@ -351,10 +351,10 @@ onUnmounted(() => {
 }
 
 .tab-icon {
-  width: 14px;
-  height: 14px;
+  width: 15.5px;
+  height: 15.5px;
   flex-shrink: 0;
-  opacity: 0.65;
+  opacity: 0.7;
   transition: opacity 0.16s ease;
 }
 
@@ -365,11 +365,11 @@ onUnmounted(() => {
 
 .tab-indicator {
   position: absolute;
-  left: 12px;
-  right: 12px;
+  left: 14px;
+  right: 14px;
   bottom: 0;
-  height: 2px;
-  border-radius: 2px 2px 0 0;
+  height: 2.5px;
+  border-radius: 99px 99px 0 0;
   background: #0f172a;
   transform: scaleX(0);
   opacity: 0;
@@ -578,8 +578,8 @@ onUnmounted(() => {
 @media (max-width: 1024px) {
   .brand :deep(.robot-logo) { height: 28px !important; }
   .brand-subtitle { display: none; }
-  .app-tab { font-size: 13px; }
-  .tab-inner { padding: 0 9px; }
+  .app-tab { font-size: 14px; }
+  .tab-inner { padding: 0 10px; }
 }
 
 @media (max-width: 768px) {
