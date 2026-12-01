@@ -12,7 +12,7 @@ Connect a physical SO-101 to teach a motion by hand or give the arm a grasping t
   <a href="./docs/media/so101-console-home-light.png"><img src="./docs/media/so101-console-home-light.png" width="1100" alt="Connected SO-101 home screen showing tool pose and six joint readings on the left, the 3D arm in the center, and one home pose in the teaching sequence on the right."></a>
 </p>
 
-The left panel shows tool XYZ, pitch, roll and gripper ticks, along with angle, temperature and voltage for J1–J6. The 3D viewer offers front, side and top views. On the right, the sequence starts with a home pose (初始位姿). Select **＋** to record another pose, then set the playback speed, interval and repeat count below the sequence.
+On Home, the 3D arm sits beside live joint angles, temperatures and voltages for J1–J6. The upper-left panel shows the tool pose and gripper ticks. To record a motion, enter teach mode (示教模式), guide the arm to a pose and select **＋** in the sequence on the right. Leave teach mode to set the speed, interval and repeat count and play back the sequence.
 
 ## Task demos
 
@@ -50,7 +50,7 @@ npm --prefix frontend run build
 .venv/bin/python -m uvicorn so101.main:app --host 127.0.0.1 --port 8000
 ```
 
-**3. Connect the arm.** Open `http://127.0.0.1:8000`. In **Settings → 机械臂串口**, select the serial port and click **连接** (Connect). On **Home**, look for the green **真机已连接** badge and readings for all six joints. For visual grasping, select the wrist camera's color feed on **Camera**, then add and activate a model profile under **Settings → 大模型接入**.
+**3. Connect the arm.** Open `http://127.0.0.1:8000`. In **Settings → 机械臂串口**, select the serial port and click **连接** (Connect). On **Home**, look for the green **真机已连接** badge and readings for all six joints. For visual grasping, select the color feed under **Settings → 腕部相机**, then add and activate a model profile under **Settings → 大模型接入**.
 
 <details>
 <summary>Background service and frontend development</summary>
@@ -63,13 +63,29 @@ For frontend changes, keep the backend running on port 8000 and run `npm --prefi
 
 ## Console guide
 
-| Page | What to do |
-|---|---|
-| Home · `/` | Enter teach mode (示教模式), guide the arm by hand and select **＋** to record each pose. Leave teach mode to replay one pose or the whole sequence. |
-| Agent · `/agent` | Enter a task such as “Put the ball in the cup.” Follow the wrist view, tool calls and gripper state as the arm locates, picks and places the ball. Enable **试跑** (Dry run) to exercise tool calls with a virtual arm. |
-| Camera · `/camera` | Select the wrist camera, adjust resolution and rotation, or save a frame. For an Intel RealSense D405, choose the color interface marked **[RGB]** and check that the gripper and work surface are visible. |
-| Calibration · `/calibration` | In the hand–eye wizard, pair image points P1–P4 with measured tabletop positions and check the mapping at P0. A separate wizard handles end-effector calibration. |
-| Settings · `/settings` | Connect the serial port and save multiple model profiles with their endpoints and API keys. Test image-input connectivity, then activate the profile for the task. |
+### Agent · `/agent`
+
+Check the wrist view on the left to see whether the target is in frame. Select a suggested task, such as “Put the ball in the cup,” to fill the input, then press Enter to send it. Each conversation runs one task. Select a recent run in the sidebar to review its images, tool calls and execution results step by step.
+
+<p align="center">
+  <a href="./docs/media/so101-console-agent.png"><img src="./docs/media/so101-console-agent.png" width="1100" alt="Agent screen with a tennis ball and two colored blocks in the wrist view, recent runs below, and suggested instructions above the task input."></a>
+</p>
+
+### Calibration · `/calibration`
+
+Hand–eye calibration pairs image points P1–P4 with tabletop coordinates and checks the mapping at P0. The saved calibration shown below has a table height of −5.08 mm and a mean fit error of 1.32 mm. End-effector calibration sets the gripper travel and tool center point (TCP) offset. Select either module to import or export its calibration as JSON.
+
+<p align="center">
+  <a href="./docs/media/so101-console-calibration.png"><img src="./docs/media/so101-console-calibration.png" width="1100" alt="Completed hand–eye calibration with a live wrist view, table height and fit error. Both calibration modules are marked complete in the sidebar."></a>
+</p>
+
+### Settings · `/settings`
+
+Use **机械臂串口** to connect the arm and **腕部相机** to select the camera, resolution and rotation. For an Intel RealSense D405, choose the color interface marked **[RGB]**. Under **大模型接入**, save model profiles, test image-input connectivity and select the profile the agent should use. The active profile has a green **当前使用** label.
+
+<p align="center">
+  <a href="./docs/media/so101-console-settings.png"><img src="./docs/media/so101-console-settings.png" width="1100" alt="Model profiles in Settings with Qwen Flash marked active. Serial and wrist-camera settings are available in the left sidebar."></a>
+</p>
 
 ## Hardware
 
