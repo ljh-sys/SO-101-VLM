@@ -31,6 +31,16 @@
             :options="ROTATION_OPTIONS"
             @change="onRotationChange"
           />
+          <a-button
+            size="small"
+            type="primary"
+            class="save-cam-btn"
+            :disabled="!selectedDevice || saving"
+            :loading="saving"
+            @click="onSaveClick"
+          >
+            {{ hasUnsavedChanges ? '保存' : '已保存' }}
+          </a-button>
           <a-button size="small" shape="circle" aria-label="拍照保存" :disabled="mode !== 'server'" :loading="snapping" @click="takeSnapshot">
             <template #icon><CameraOutlined /></template>
           </a-button>
@@ -49,8 +59,9 @@
       />
       <div v-if="mode === 'idle' || !hasFrame" class="placeholder">
         <VideoCameraOutlined class="placeholder-icon" />
-        <p>{{ selectedDevice ? (mode === 'server' ? '正在连接相机画面...' : '等待相机画面') : '未配置相机' }}</p>
-        <span v-if="!selectedDevice">请选择设备后自动开启</span>
+        <p>{{ selectedDevice ? (mode === 'server' ? '正在连接相机画面...' : '已保存的相机未连接') : '未配置相机' }}</p>
+        <span v-if="!selectedDevice">请选择腕部相机并点击「保存」</span>
+        <span v-else-if="mode === 'idle'">请检查腕部相机 USB 连接后点击刷新，或重新选择并保存</span>
       </div>
     </div>
 
@@ -93,11 +104,15 @@ const { message } = AntApp.useApp()
 const canvasEl = ref<HTMLCanvasElement | null>(null)
 const devices = ref<CameraDevice[]>([])
 const selectedDevice = ref<string | undefined>(undefined)
+const savedDevice = ref<string>('')
+const savedResolution = ref('640x480')
+const savedRotation = ref(0)
 const resolution = ref('640x480')
 const rotation = ref(0)
 const mode = ref<PreviewMode>('idle')
 const hasFrame = ref(false)
 const loadingDevices = ref(false)
+const saving = ref(false)
 const snapping = ref(false)
 const error = ref('')
 const resolutionText = ref('')
@@ -117,10 +132,26 @@ let painting = false
 let pendingJpeg: Uint8Array | null = null
 let unmounted = false
 
-const deviceOptions = computed(() => devices.value.map((item) => ({
-  label: `${item.name} (${item.device})`,
-  value: item.device,
-})))
+const deviceOptions = computed(() => {
+  const opts = devices.value.map((item) => ({
+    label: `${item.name} (${item.device})`,
+    value: item.device,
+  }))
+  // 若已保存设备当前离线，仍保留在下拉框中展示而不静默替换成电脑自带摄像头
+  if (selectedDevice.value && !opts.some((o) => o.value === selectedDevice.value)) {
+    opts.unshift({
+      label: `已保存（当前未连接） (${selectedDevice.value})`,
+      value: selectedDevice.value,
+    })
+  }
+  return opts
+})
+
+const hasUnsavedChanges = computed(() => (
+  (selectedDevice.value || '') !== savedDevice.value
+  || resolution.value !== savedResolution.value
+  || rotation.value !== savedRotation.value
+))
 
 function cameraConfig(data: SettingsResponse): { device: string; resolution: string; rotation: number } {
   return props.index === 1
@@ -331,12 +362,15 @@ async function loadSettings(): Promise<void> {
   try {
     const data = await api<SettingsResponse>('/api/settings')
     const cfg = cameraConfig(data)
-    if (cfg.device) selectedDevice.value = cfg.device
+    savedDevice.value = cfg.device || ''
+    selectedDevice.value = cfg.device || undefined
     if (RESOLUTION_OPTIONS.some((item) => item.value === cfg.resolution)) {
       resolution.value = cfg.resolution
+      savedResolution.value = cfg.resolution
     }
     if (ROTATION_OPTIONS.some((item) => item.value === cfg.rotation)) {
       rotation.value = cfg.rotation
+      savedRotation.value = cfg.rotation
     }
   } catch (err) {
     console.warn(`读取相机 ${props.index} 配置失败`, err)
@@ -348,11 +382,16 @@ async function loadDevices(): Promise<void> {
   try {
     const res = await api<CameraDevicesResponse>('/api/camera/devices')
     devices.value = res.devices || []
+    // 兼容旧配置存的 /dev/videoN 与新接口返回的 /dev/v4l/by-id/... (videoN) 自动精确匹配；
+    // 绝不静默回退到 devices[0]（防止误用电脑自带摄像头）
     if (selectedDevice.value && !devices.value.some((item) => item.device === selectedDevice.value)) {
-      selectedDevice.value = undefined
-    }
-    if (!selectedDevice.value && props.index === 1) {
-      selectedDevice.value = devices.value[0]?.device
+      const m = /^\/dev\/(video\d+)$/.exec(selectedDevice.value)
+      if (m) {
+        const matched = devices.value.find((item) => item.name.includes(`(${m[1]})`))
+        if (matched) {
+          selectedDevice.value = matched.device
+        }
+      }
     }
   } catch (err) {
     error.value = `获取相机设备失败: ${errorMessage(err)}`
@@ -405,8 +444,9 @@ function onVisibilityChange(): void {
   }
 }
 
-async function saveSettings(): Promise<void> {
+async function saveSettings(showToast = false): Promise<void> {
   if (!selectedDevice.value) return
+  saving.value = true
   try {
     await api('/api/settings/camera', 'POST', {
       slot: props.index,
@@ -414,8 +454,27 @@ async function saveSettings(): Promise<void> {
       resolution: resolution.value,
       rotation: rotation.value,
     })
+    savedDevice.value = selectedDevice.value
+    savedResolution.value = resolution.value
+    savedRotation.value = rotation.value
+    if (showToast) {
+      message.success(`${props.title}配置已保存`)
+    }
   } catch (err) {
-    console.warn(`保存相机 ${props.index} 配置失败`, err)
+    if (showToast) {
+      message.error(`保存失败: ${errorMessage(err)}`)
+    } else {
+      console.warn(`保存相机 ${props.index} 配置失败`, err)
+    }
+  } finally {
+    saving.value = false
+  }
+}
+
+async function onSaveClick(): Promise<void> {
+  await saveSettings(true)
+  if (selectedDevice.value && devices.value.some((item) => item.device === selectedDevice.value)) {
+    openCamera()
   }
 }
 
@@ -424,19 +483,17 @@ function onDeviceChange(): void {
     closePreview()
     return
   }
-  void saveSettings()
+  // 切换下拉框先实时预览确认画面，点击「保存」后再持久写入配置
   openCamera()
 }
 
 function onResolutionChange(): void {
   if (!selectedDevice.value) return
-  void saveSettings()
   openCamera()
 }
 
 function onRotationChange(): void {
   if (!selectedDevice.value) return
-  void saveSettings()
   openCamera()
 }
 
@@ -468,11 +525,10 @@ function takeSnapshot(): void {
 async function reload(): Promise<void> {
   await loadSettings()
   await loadDevices()
-  if (selectedDevice.value) {
-    if (!props.compact) {
-      await saveSettings()
-    }
+  if (selectedDevice.value && devices.value.some((item) => item.device === selectedDevice.value)) {
     openCamera()
+  } else {
+    closePreview()
   }
 }
 
@@ -480,11 +536,10 @@ onMounted(async () => {
   document.addEventListener('visibilitychange', onVisibilityChange)
   await loadSettings()
   await loadDevices()
-  if (selectedDevice.value) {
-    if (!props.compact) {
-      await saveSettings()
-    }
+  if (selectedDevice.value && devices.value.some((item) => item.device === selectedDevice.value)) {
     openCamera()
+  } else {
+    closePreview()
   }
 })
 
