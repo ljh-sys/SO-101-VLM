@@ -461,3 +461,36 @@ export interface DatasetValidateReport {
   warnings: string[]
   checked_at: string
 }
+
+export interface PolicyModelInfo {
+  id: string
+  type: string
+  vision_backbone: string
+  chunk_size: number
+  n_action_steps: number
+  camera_keys: string[]
+  image_shape: number[] | null
+  state_dim: number
+  action_dim: number
+  size_mb: number
+  path: string
+  readme: string
+}
+
+export interface PolicyRunnerStatus {
+  running: boolean
+  model_id: string | null
+  phase: 'idle' | 'loading' | 'moving_scan' | 'running' | 'success' | 'stopped' | 'timeout' | 'error'
+  detail: string
+  chunk_count: number
+  step_count: number
+  fps: number
+  last_infer_ms: number
+  avg_infer_ms: number
+  elapsed_s: number
+  holding: boolean
+  last_state: number[]
+  last_action: number[]
+  summary: string
+  error: string
+}

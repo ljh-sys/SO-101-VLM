@@ -9,12 +9,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from so101 import config
-from so101.api.routers import agent, calibration, camera, dataset, servo, settings, teach
+from so101.api.routers import agent, calibration, camera, dataset, policy, servo, settings, teach
 from so101.container import build_container
 from so101.core.errors import AppError
 from so101.hardware.runtime import runtime
 
-SPA_ROUTES = ("/", "/teach", "/settings", "/camera", "/agent", "/dataset", "/arm", "/calibration")
+SPA_ROUTES = ("/", "/teach", "/settings", "/camera", "/agent", "/dataset", "/policy", "/arm", "/calibration")
 
 
 def _prewarm_background(cancel_event: Any) -> None:
@@ -91,6 +91,7 @@ def create_app() -> FastAPI:
     app.include_router(teach.create_router(container.teach_service))
     app.include_router(agent.create_router(container.agent_service))
     app.include_router(dataset.create_router(container.agent_service))
+    app.include_router(policy.router)
 
     for route in SPA_ROUTES:
         app.add_api_route(route, _spa_index, methods=["GET"], include_in_schema=False)

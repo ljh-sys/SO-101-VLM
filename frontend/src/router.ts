@@ -15,6 +15,11 @@ const routes: RouteRecordRaw[] = [
     component: () => import('./views/DatasetView.vue'),
     meta: { title: 'SO-101 ACT 数据采集' },
   },
+  {
+    path: '/policy',
+    component: () => import('./views/PolicyView.vue'),
+    meta: { title: 'SO-101 ACT 策略部署' },
+  },
 
   { path: '/camera', redirect: { path: '/settings', query: { tab: 'camera' } } },
   {

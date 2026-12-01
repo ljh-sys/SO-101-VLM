@@ -59,8 +59,14 @@ def diagnose_serial(req: ConnectRequest) -> dict[str, Any]:
 
 @router.post("/api/emergency-stop")
 def emergency_stop() -> dict[str, Any]:
-    """全局硬件急停：立即中断智能体闭环并将已连接舵机冻结在当前位置（防卸力砸桌）。"""
+    """全局硬件急停：立即中断智能体与 ACT 策略闭环，并将已连接舵机冻结在当前位置（防卸力砸桌）。"""
     agent_state.request_abort()
+    try:
+        from so101.policy.runner import policy_runner
+
+        policy_runner.request_stop()
+    except Exception:
+        pass
     frozen = runtime.freeze_in_place()
     return {
         "ok": True,

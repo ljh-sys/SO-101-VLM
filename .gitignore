@@ -33,6 +33,7 @@ run.pid
 settings.json.tmp
 backend/database/
 backend/datasets/
+backend/models/
 *.db
 *.db-shm
 *.db-wal
