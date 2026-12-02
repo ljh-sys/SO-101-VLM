@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 自动备份云端 PostgreSQL 到对象存储 OSS（支持 cron 定时运行，默认保留最近 14 份备份）
-# 示例 crontab（每天凌晨 03:30 备份）：
-#   30 3 * * * /home/ljh/robot_ljh/shell/backup_pg_to_oss.sh >> /tmp/so101-backup.log 2>&1
+# 示例 crontab（每天凌晨 03:30 备份，请替换为实际部署目录）：
+#   30 3 * * * /opt/so101-vlm/shell/backup_pg_to_oss.sh >> /tmp/so101-backup.log 2>&1
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

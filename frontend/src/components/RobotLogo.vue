@@ -1,7 +1,7 @@
 <template>
   <img
     class="robot-logo"
-    src="/so101-vlm-logo.svg"
+    src="/so101-vlm-logo.png"
     alt="SO-101 VLM"
     :style="{ height: typeof size === 'number' ? `${size}px` : size }"
     draggable="false"

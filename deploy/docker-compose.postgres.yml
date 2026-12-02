@@ -1,0 +1,31 @@
+# 一键启动本地/云端 PostgreSQL 16，并自动执行 deploy/sql/init_pg16.sql 建表
+#
+# 使用方式（在项目根目录执行）：
+#   POSTGRES_PASSWORD=your_strong_password docker compose -f deploy/docker-compose.postgres.yml up -d
+#
+# 随后在项目根目录 .env 中填写：
+#   SO101_DATABASE_URL=postgresql://so101_vlm:your_strong_password@127.0.0.1:8432/so101_vlm
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: so101-vlm-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-so101_vlm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-so101_vlm_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-so101_vlm}
+      TZ: Asia/Shanghai
+    ports:
+      - "${PG_PORT:-8432}:5432"
+    volumes:
+      - so101_pgdata:/var/lib/postgresql/data
+      - ./sql/init_pg16.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-so101_vlm} -d ${POSTGRES_DB:-so101_vlm}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  so101_pgdata:

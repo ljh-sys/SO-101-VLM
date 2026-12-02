@@ -5,11 +5,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=ljh
-WorkingDirectory=/home/ljh/robot_ljh/backend
-Environment=PYTHONPATH=/home/ljh/robot_ljh/backend/src
+# 请按实际部署用户与目录修改 User、WorkingDirectory、PYTHONPATH 和 ExecStart
+User=so101
+WorkingDirectory=/opt/so101-vlm/backend
+Environment=PYTHONPATH=/opt/so101-vlm/backend/src
 Environment=SO101_LOG_FILE=/tmp/so101-vlm.log
-ExecStart=/home/ljh/robot_ljh/.venv/bin/python -m uvicorn so101.main:app --app-dir /home/ljh/robot_ljh/backend/src --host 0.0.0.0 --port 8000
+ExecStart=/opt/so101-vlm/.venv/bin/python -m uvicorn so101.main:app --app-dir /opt/so101-vlm/backend/src --host 0.0.0.0 --port 8000
 Restart=always
 RestartSec=3
 TimeoutStopSec=15

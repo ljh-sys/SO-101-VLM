@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./docs/media/so101-vlm-logo.webp" width="920" alt="SO-101 VLM 彩色积木字标，左侧是一支张开夹爪的桌面机械臂">
+<img src="./docs/media/so101-vlm-logo.webp" width="760" alt="SO-101 VLM 标志：深蓝极简机械臂（带蓝色腕关节）与斜体 SO-101 VLM 字标">
 
 <h1>SO-101 VLM · 桌面机械臂视觉控制与示教平台</h1>
 <p><strong><a href="#项目能做什么">项目亮点</a> &nbsp;|&nbsp; <a href="#框架概览">架构</a> &nbsp;|&nbsp; <a href="#任务演示">演示</a> &nbsp;|&nbsp; <a href="#快速开始">快速开始</a> &nbsp;|&nbsp; <a href="#技术文档">文档</a></strong></p>
@@ -108,31 +108,47 @@ SO-101 从桌面夹起黄色小球，移到红色杯子上方，松开夹爪让�
 
 ## 快速开始
 
-**1. 安装依赖并构建前端。** 在 Linux 上准备 Python 3.12、Node.js 24 和 npm。
+**1. 拉取代码并一键初始化。** 在 Linux 上准备 Python 3.12+、Node.js 20+（推荐 24）和 npm：
 
 ```bash
 git clone https://github.com/ljh-sys/SO-101-VLM.git
 cd SO-101-VLM
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -e ./backend websockets
-npm --prefix frontend ci
-npm --prefix frontend run build
+./shell/setup.sh
+# 若需要本地运行 ACT 模仿学习策略推理（PyTorch），改为：
+# ./shell/setup.sh --with-policy
 ```
 
-**2. 启动控制台。** 在仓库根目录运行以下命令。结束时在同一终端按 Ctrl+C 即可停止服务。
+`./shell/setup.sh` 会自动创建 `.venv`、安装后端依赖、构建 `frontend/dist`，并生成 `.env`（含随机 64 位 `SO101_AUTH_SECRET`）。
+
+**2. 配置 PostgreSQL 16 数据库。**
+
+- **已有 PostgreSQL**：直接把连接串写入根目录 `.env` 的 `SO101_DATABASE_URL`（应用首次启动会自动建表并完成迁移，也可以手动执行 [`deploy/sql/init_pg16.sql`](./deploy/sql/init_pg16.sql) 预先初始化）。
+- **使用 Docker 一键起库**（自动挂载 `deploy/sql/init_pg16.sql` 完成建表）：
 
 ```bash
-.venv/bin/python -m uvicorn so101.main:app --host 127.0.0.1 --port 8000
+POSTGRES_PASSWORD=your_strong_password docker compose -f deploy/docker-compose.postgres.yml up -d
 ```
 
-**3. 连接真机。** 浏览器打开 `http://127.0.0.1:8000`，在 **设置 → 机械臂串口** 中选择设备并点击「连接」。回到主页，确认右上角显示「真机已连接」，左栏能读到六个关节。使用视觉抓取前，在 **设置 → 腕部相机** 选择彩色画面，在 **设置 → 大模型接入** 添加并启用模型配置。
+然后在 `.env` 中填入：
+
+```env
+SO101_DATABASE_URL=postgresql://so101_vlm:your_strong_password@127.0.0.1:8432/so101_vlm
+```
+
+**3. 启动控制台并注册账号。**
+
+```bash
+./shell/start.sh
+```
+
+浏览器打开 `http://127.0.0.1:8000`，首次使用点击「注册新设备」创建账号即可进入控制台。接着在 **设置 → 机械臂串口 / 腕部相机 / 大模型接入 / 云端存储** 完成设备与云端配置。
 
 <details>
-<summary>后台服务与前端开发</summary>
+<summary>前台运行、后台日志与前端开发</summary>
 
-需要后台运行时，执行 `./shell/start.sh`。日志位于 `/tmp/robot_ljh.log`，进程号保存在 `/tmp/robot_ljh.pid`。执行 `./shell/stop.sh` 可停止服务。
-
-开发前端时，保持后端在 8000 端口运行，另开终端执行 `npm --prefix frontend run dev`，再打开 `http://localhost:5173`。Vite 会把 API 和 WebSocket 请求转发给后端。
+- 后台日志位于 `/tmp/so101-vlm.log`，进程号保存在 `/tmp/so101-vlm.pid`，停止服务执行 `./shell/stop.sh`。
+- 前台调试运行：`.venv/bin/python -m uvicorn so101.main:app --app-dir backend/src --host 127.0.0.1 --port 8000`（按 Ctrl+C 停止）。
+- 开发前端时，保持后端在 8000 端口运行，另开终端执行 `npm --prefix frontend run dev`，再打开 `http://localhost:5173`。Vite 会把 API 和 WebSocket 请求转发给后端。
 
 </details>
 

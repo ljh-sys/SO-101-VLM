@@ -8,20 +8,29 @@ version = "1.0.0"
 description = "SO-101-VLM embodied vision control, LeRobot dataset collection, and ACT policy console"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.165,<0.166",
-    "uvicorn>=0.54,<0.55",
+    "fastapi>=0.115,<1.0",
+    "uvicorn[standard]>=0.30,<1.0",
+    "websockets>=12.0",
     "pyserial>=3.5,<4.0",
     "numpy>=1.26",
     "pillow>=10.0",
     "boto3>=1.36",
     "python-multipart>=0.0.9",
     "pyyaml>=6.0",
+    "python-dotenv>=1.0",
     "psycopg[binary]>=3.2",
     "psycopg-pool>=3.2",
     "cryptography>=42.0",
+    "pyarrow>=15.0",
+    "imageio-ffmpeg>=0.5",
 ]
 
 [project.optional-dependencies]
+policy = [
+    "torch>=2.2",
+    "torchvision>=0.17",
+    "safetensors>=0.4",
+]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",

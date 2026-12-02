@@ -49,16 +49,13 @@ def _camera_key(slot: int, field: str) -> str:
 
 
 def _read_camera(slot: int) -> dict[str, Any]:
-    from so101.core.app_config import get_app_config
-
-    cam_cfg = get_app_config().camera
     device = settings_repo.get(_camera_key(slot, "device")) or ""
-    resolution = settings_repo.get(_camera_key(slot, "resolution")) or cam_cfg.default_resolution
-    rotation_raw = settings_repo.get(_camera_key(slot, "rotation")) or str(cam_cfg.default_rotation)
+    resolution = settings_repo.get(_camera_key(slot, "resolution")) or "640x480"
+    rotation_raw = settings_repo.get(_camera_key(slot, "rotation")) or "0"
     try:
         rotation = int(rotation_raw)
     except ValueError:
-        rotation = cam_cfg.default_rotation
+        rotation = 0
     if rotation not in (0, 90, 180, 270):
         rotation = 0
     return {"device": device, "resolution": resolution, "rotation": rotation}

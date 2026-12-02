@@ -15,14 +15,13 @@ from so101.policy.runner import PolicyRunSpec, policy_runner
 from so101.storage import ObjectStorageError
 
 router = APIRouter(prefix="/api/policies", tags=["policies"])
-_POLICY_CFG = get_app_config().policy
 
 
 class PolicyStartRequest(BaseModel):
-    fps: int = Field(default=_POLICY_CFG.default_fps, ge=10, le=30)
-    n_action_steps: int = Field(default=_POLICY_CFG.default_n_action_steps, ge=5, le=50)
-    max_duration_s: float = Field(default=_POLICY_CFG.default_max_duration_s, ge=3.0, le=60.0)
-    speed_scale: float = Field(default=_POLICY_CFG.default_speed_scale, ge=0.3, le=1.0)
+    fps: int = Field(default=30, ge=10, le=30)
+    n_action_steps: int = Field(default=25, ge=5, le=50)
+    max_duration_s: float = Field(default=20.0, ge=3.0, le=60.0)
+    speed_scale: float = Field(default=0.85, ge=0.3, le=1.0)
     auto_scan_start: bool = True
     stop_on_hold: bool = True
 

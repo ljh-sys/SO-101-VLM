@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PIDFILE="/tmp/robot_ljh.pid"
+PIDFILE="/tmp/so101-vlm.pid"
+LEGACY_PIDFILE="/tmp/robot_ljh.pid"
 OLD_ROOT_PIDFILE="$ROOT/run.pid"
 
 STOPPED=false
 
-for f in "$PIDFILE" "$OLD_ROOT_PIDFILE"; do
+for f in "$PIDFILE" "$LEGACY_PIDFILE" "$OLD_ROOT_PIDFILE"; do
   if [ -f "$f" ]; then
     PID="$(cat "$f" 2>/dev/null || true)"
     if [ -n "$PID" ]; then

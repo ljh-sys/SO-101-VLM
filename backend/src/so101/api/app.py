@@ -53,16 +53,15 @@ def _prewarm_background(cancel_event: Any) -> None:
             log.warning("串口自动连接失败: %s", exc)
     if CAMERA_GST is not None and not cancel_event.is_set():
         try:
-            cam_cfg = get_app_config().camera
             dev = settings_repo.get("camera_device") or ""
             if config.CAMERA_DEVICE_RE.fullmatch(dev) and Path(dev).exists():
-                res = settings_repo.get("camera_resolution") or cam_cfg.default_resolution
+                res = settings_repo.get("camera_resolution") or "640x480"
                 parts = res.lower().split("x")
                 w = int(parts[0]) if len(parts) == 2 and parts[0].isdigit() else 640
                 h = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else 480
-                rot_s = settings_repo.get("camera_rotation") or str(cam_cfg.default_rotation)
-                rot = int(rot_s) if rot_s.isdigit() else cam_cfg.default_rotation
-                camera_hub.get_worker(dev, w, h, cam_cfg.default_fps, rot).ensure_started()
+                rot_s = settings_repo.get("camera_rotation") or "0"
+                rot = int(rot_s) if rot_s.isdigit() else 0
+                camera_hub.get_worker(dev, w, h, 30, rot).ensure_started()
         except Exception as exc:
             log.warning("主相机预热失败: %s", exc)
 
@@ -183,11 +182,18 @@ def create_app() -> FastAPI:
         name="robot-assets",
     )
 
-    @app.get("/favicon.svg", include_in_schema=False)
+    @app.get("/favicon.png", include_in_schema=False)
     def favicon() -> FileResponse:
-        svg = config.FRONTEND_DIST / "favicon.svg"
-        if not svg.is_file():
+        icon = config.FRONTEND_DIST / "favicon.png"
+        if not icon.is_file():
             raise HTTPException(status_code=404)
-        return FileResponse(svg, media_type="image/svg+xml")
+        return FileResponse(icon, media_type="image/png")
+
+    @app.get("/so101-vlm-logo.png", include_in_schema=False)
+    def brand_logo() -> FileResponse:
+        logo = config.FRONTEND_DIST / "so101-vlm-logo.png"
+        if not logo.is_file():
+            raise HTTPException(status_code=404)
+        return FileResponse(logo, media_type="image/png")
 
     return app

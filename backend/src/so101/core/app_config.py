@@ -38,69 +38,17 @@ class DatabaseSection(BaseModel):
     url: str = ""
 
 
-class HardwareSection(BaseModel):
-    serial_port: str = ""
-    serial_baud: int = 1_000_000
-    default_speed_percent: int = 100
-
-
-class CameraSection(BaseModel):
-    default_resolution: str = "640x480"
-    default_fps: int = 30
-    default_rotation: int = 0
-
-
-class StorageSection(BaseModel):
-    provider: str = "aliyun_oss"
-    endpoint: str = "https://oss-cn-beijing.aliyuncs.com"
-    region: str = "cn-beijing"
-    bucket: str = "so-101-vlm"
-    access_key_id: str = ""
-    access_key_secret: str = ""
-    prefix: str = ""
-    addressing_style: str = "virtual"
-    presign_expires_s: int = 900
-
-
-class DatasetSection(BaseModel):
-    codebase_version: str = "v2.1"
-    fps: int = 30
-    default_target_episodes: int = 50
-    only_clean_success: bool = True
-    auto_return_scan: bool = True
-    max_clean_steps: int = 8
-
-
 class PolicySection(BaseModel):
-    default_fps: int = 30
-    default_n_action_steps: int = 25
-    default_speed_scale: float = 0.85
-    default_max_duration_s: float = 20.0
     tmp_cache_dir: str = "/tmp/so101_model_cache"
     max_upload_mb: int = 1024
     max_cache_mb: int = 2048
-
-
-class LlmSection(BaseModel):
-    provider: str = "anthropic"
-    model: str = "claude-sonnet-5-5"
-    base_url: str = "https://api.anthropic.com"
-    temperature: float = 0.7
-    max_tokens: int = 4096
-    system_prompt: str = "你是一个机械臂控制助手,负责理解用户指令并生成动作序列。"
-    enabled: bool = True
 
 
 class AppConfig(BaseModel):
     app: AppSection = Field(default_factory=AppSection)
     auth: AuthSection = Field(default_factory=AuthSection)
     database: DatabaseSection = Field(default_factory=DatabaseSection)
-    hardware: HardwareSection = Field(default_factory=HardwareSection)
-    camera: CameraSection = Field(default_factory=CameraSection)
-    storage: StorageSection = Field(default_factory=StorageSection)
-    dataset: DatasetSection = Field(default_factory=DatasetSection)
     policy: PolicySection = Field(default_factory=PolicySection)
-    llm: LlmSection = Field(default_factory=LlmSection)
 
 
 def _parse_dotenv(path: Path) -> dict[str, str]:
@@ -165,8 +113,6 @@ def load_app_config(
     if "database" in merged:
         logger.warning("已忽略 YAML 中的 database 配置段落，数据库连接信息必须通过 .env 的 SO101_DATABASE_URL 配置")
         merged.pop("database", None)
-    if isinstance(merged.get("storage"), dict):
-        merged["storage"].pop("enabled", None)
     if isinstance(merged.get("auth"), dict):
         merged["auth"].pop("register_invite_code", None)
 
@@ -187,14 +133,6 @@ def load_app_config(
         ("SO101_AUTH_TOKEN_TTL_DAYS", "auth", "token_ttl_days", int),
         ("SO101_REGISTER_INVITE_CODE", "auth", "register_invite_code", str),
         ("SO101_DATABASE_URL", "database", "url", str),
-        ("SO101_SERIAL_PORT", "hardware", "serial_port", str),
-        ("SO101_SERIAL_BAUD", "hardware", "serial_baud", int),
-        ("SO101_OSS_ENDPOINT", "storage", "endpoint", str),
-        ("SO101_OSS_REGION", "storage", "region", str),
-        ("SO101_OSS_BUCKET", "storage", "bucket", str),
-        ("SO101_OSS_PREFIX", "storage", "prefix", str),
-        ("SO101_OSS_ACCESS_KEY_ID", "storage", "access_key_id", str),
-        ("SO101_OSS_ACCESS_KEY_SECRET", "storage", "access_key_secret", str),
         ("SO101_MODEL_CACHE_DIR", "policy", "tmp_cache_dir", str),
     ]
     for env_key, section, field, caster in env_overrides:

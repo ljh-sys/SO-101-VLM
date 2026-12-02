@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./docs/media/so101-vlm-logo.webp" width="920" alt="SO-101 VLM in colorful construction bricks beside a small articulated arm with an open gripper">
+<img src="./docs/media/so101-vlm-logo.webp" width="760" alt="SO-101 VLM logo featuring a minimalist navy robotic arm with a blue wrist joint beside the italic SO-101 VLM wordmark">
 
 <h1>SO-101 VLM · Vision-guided control and teaching for a tabletop robot arm</h1>
 <p><strong><a href="#capabilities">Highlights</a> &nbsp;|&nbsp; <a href="#framework-overview">Architecture</a> &nbsp;|&nbsp; <a href="#task-demos">Demos</a> &nbsp;|&nbsp; <a href="#quick-start">Quick start</a> &nbsp;|&nbsp; <a href="#documentation">Docs</a></strong></p>
@@ -108,31 +108,47 @@ During deployment, the local Action Chunking Transformer (ACT) predicts 50 actio
 
 ## Quick start
 
-**1. Install and build.** On Linux, use Python 3.12 and Node.js 24 with npm.
+**1. Clone and run one-click setup.** On Linux, prepare Python 3.12+, Node.js 20+ (24 recommended), and npm:
 
 ```bash
 git clone https://github.com/ljh-sys/SO-101-VLM.git
 cd SO-101-VLM
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -e ./backend websockets
-npm --prefix frontend ci
-npm --prefix frontend run build
+./shell/setup.sh
+# Add --with-policy if you also want local PyTorch ACT policy inference:
+# ./shell/setup.sh --with-policy
 ```
 
-**2. Start the console.** Run this from the repository root. Use Ctrl+C in the same terminal to stop the server.
+`./shell/setup.sh` creates `.venv`, installs backend dependencies, builds `frontend/dist`, and generates `.env` with a persistent random 64-hex `SO101_AUTH_SECRET`.
+
+**2. Configure PostgreSQL 16.**
+
+- **Existing PostgreSQL**: set `SO101_DATABASE_URL` in `.env` (tables and migrations auto-initialize on first start; you can also pre-initialize manually with [`deploy/sql/init_pg16.sql`](./deploy/sql/init_pg16.sql)).
+- **Start PostgreSQL 16 via Docker** (automatically mounts `deploy/sql/init_pg16.sql`):
 
 ```bash
-.venv/bin/python -m uvicorn so101.main:app --host 127.0.0.1 --port 8000
+POSTGRES_PASSWORD=your_strong_password docker compose -f deploy/docker-compose.postgres.yml up -d
 ```
 
-**3. Connect the arm.** Open `http://127.0.0.1:8000`. In **Settings → Arm Serial Port**, select the serial port and click **Connect**. On **Home**, look for the green **Robot Connected** badge and readings for all six joints. For visual grasping, select the color feed under **Settings → Wrist Camera**, then add and activate a model profile under **Settings → Model Connections**.
+Then set in `.env`:
+
+```env
+SO101_DATABASE_URL=postgresql://so101_vlm:your_strong_password@127.0.0.1:8432/so101_vlm
+```
+
+**3. Start the console and register an account.**
+
+```bash
+./shell/start.sh
+```
+
+Open `http://127.0.0.1:8000`, click **Register** to create your device account, then configure **Settings → Arm Serial Port / Wrist Camera / Model Connections / Cloud Storage**.
 
 <details>
-<summary>Background service and frontend development</summary>
+<summary>Foreground mode, background logs, and frontend development</summary>
 
-To run the built console in the background, use `./shell/start.sh`. Diagnostics go to `/tmp/robot_ljh.log` and the process ID is stored in `/tmp/robot_ljh.pid`. Use `./shell/stop.sh` to stop it.
-
-For frontend changes, keep the backend running on port 8000 and run `npm --prefix frontend run dev` in a second terminal. Open `http://localhost:5173`. Vite forwards API and WebSocket requests to the backend.
+- Background logs are written to `/tmp/so101-vlm.log`, PID to `/tmp/so101-vlm.pid`. Stop with `./shell/stop.sh`.
+- Foreground run: `.venv/bin/python -m uvicorn so101.main:app --app-dir backend/src --host 127.0.0.1 --port 8000` (press Ctrl+C to stop).
+- For frontend changes, keep the backend running on port 8000 and run `npm --prefix frontend run dev` in a second terminal. Open `http://localhost:5173`. Vite forwards API and WebSocket requests to the backend.
 
 </details>
 

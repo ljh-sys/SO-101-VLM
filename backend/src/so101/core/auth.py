@@ -130,10 +130,20 @@ def _get_auth_secret() -> bytes:
     with _SECRET_LOCK:
         if _CACHED_SECRET:
             return _CACHED_SECRET.encode("utf-8")
-        env_val = os.environ.get("SO101_AUTH_SECRET") or _parse_dotenv(DEFAULT_ENV_FILE).get("SO101_AUTH_SECRET")
-        if env_val and len(env_val.strip()) >= 16:
-            _CACHED_SECRET = env_val.strip()
+        env_val = (
+            os.environ.get("SO101_AUTH_SECRET")
+            or _parse_dotenv(DEFAULT_ENV_FILE).get("SO101_AUTH_SECRET")
+            or ""
+        ).strip()
+        if len(env_val) >= 16 and not env_val.lower().startswith("change-me"):
+            _CACHED_SECRET = env_val
         else:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "未配置有效的 SO101_AUTH_SECRET（或仍为占位符），本次将使用临时随机密钥；"
+                "重启后已登录会话与加密落库的 API/OSS 密钥将无法解密，请尽快在 .env 中设置固定随机密钥（可运行 ./shell/setup.sh 自动生成）。"
+            )
             _CACHED_SECRET = secrets.token_hex(32)
         return _CACHED_SECRET.encode("utf-8")
 

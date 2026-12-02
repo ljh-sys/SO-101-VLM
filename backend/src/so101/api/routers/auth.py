@@ -54,6 +54,20 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = Field(..., min_length=6, max_length=128)
 
 
+class ManageCreateUserRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=32)
+    password: str = Field(..., min_length=6, max_length=128)
+    display_name: str = Field(default="", max_length=64)
+    device_label: str = Field(default="", max_length=64)
+
+
+class ManageUpdateUserRequest(BaseModel):
+    username: str | None = Field(default=None, min_length=3, max_length=32)
+    display_name: str | None = Field(default=None, max_length=64)
+    device_label: str | None = Field(default=None, max_length=64)
+    password: str | None = Field(default=None, max_length=128)
+
+
 def _client_ip(request: Request) -> str:
     fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
     if fwd:
@@ -256,3 +270,106 @@ def change_password(req: ChangePasswordRequest, request: Request, response: Resp
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def _require_current_user() -> dict[str, Any]:
+    uid = get_current_user_id()
+    current = user_repo.get_by_id(uid, use_cache=False)
+    if current is None:
+        raise HTTPException(status_code=401, detail="账号不存在或已失效")
+    return current
+
+
+@router.get("/users")
+def list_accounts(q: str = "") -> dict[str, Any]:
+    """查看全部设备账号及统计（所有已登录账号均可访问）。"""
+    current = _require_current_user()
+    items = user_repo.list_users_with_stats(keyword=q)
+    for item in items:
+        item["is_current"] = item["id"] == current["id"]
+    return {"ok": True, "users": items, "total": len(items)}
+
+
+@router.post("/users")
+def create_account(req: ManageCreateUserRequest) -> dict[str, Any]:
+    """新增设备账号。"""
+    _require_current_user()
+    try:
+        created = user_repo.create_user(
+            username=req.username,
+            password=req.password,
+            display_name=req.display_name,
+            device_label=req.device_label,
+        )
+        return {"ok": True, "user": created}
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put("/users/{user_id}")
+def update_account(
+    user_id: str,
+    req: ManageUpdateUserRequest,
+    request: Request,
+    response: Response,
+) -> dict[str, Any]:
+    """编辑任意设备账号资料或重置密码。"""
+    current = _require_current_user()
+    try:
+        updated = user_repo.update_user_admin(
+            user_id,
+            username=req.username,
+            display_name=req.display_name,
+            device_label=req.device_label,
+            new_password=req.password,
+        )
+        # 若修改的是当前登录账号（改名或改密），顺手刷新当前浏览器 Cookie 避免误掉线
+        if updated["id"] == current["id"] and (
+            (req.password is not None and req.password != "") or req.username is not None
+        ):
+            fresh_token = create_access_token(
+                updated["id"],
+                updated["username"],
+                token_version=int(updated.get("token_version") or 1),
+            )
+            _set_auth_cookie(request, response, fresh_token)
+            set_active_operator(updated["id"], updated["username"])
+        return {"ok": True, "user": updated}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/users/{user_id}/force-logout")
+def force_logout_account(user_id: str, response: Response) -> dict[str, Any]:
+    """强制下线指定设备账号的全部已登录会话。"""
+    current = _require_current_user()
+    try:
+        user_repo.bump_token_version(user_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    logged_out_self = user_id == current["id"]
+    if logged_out_self:
+        response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+    return {"ok": True, "logged_out_self": logged_out_self, "message": "已强制下线该账号的全部设备会话"}
+
+
+@router.delete("/users/{user_id}")
+def delete_account(user_id: str, response: Response) -> dict[str, Any]:
+    """删除任意设备账号及其名下全部数据库记录。"""
+    current = _require_current_user()
+    try:
+        deleted = user_repo.delete_user(user_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    deleted_self = user_id == current["id"]
+    if deleted_self:
+        response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+    return {"ok": True, "deleted": deleted, "deleted_self": deleted_self}

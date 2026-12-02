@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from so101.core.app_config import DEFAULT_CONFIG_YAML, get_app_config
+from so101.core.app_config import DEFAULT_CONFIG_YAML
 from so101.repositories import settings_repo
 
 logger = logging.getLogger(__name__)
@@ -18,8 +18,6 @@ FRONTEND_DIST = ROOT / "frontend" / "dist"
 CONFIG_YAML_PATH = DEFAULT_CONFIG_YAML
 LEGACY_SETTINGS_PATH = BACKEND_DIR / "settings.json"
 
-_APP_CFG = get_app_config()
-
 CAMERA_DEVICE_RE = re.compile(
     r"^(?:/dev/video\d+|/dev/v4l/by-id/[A-Za-z0-9._:@+-]+)$"
 )
@@ -27,11 +25,19 @@ SERIAL_PORT_RE = re.compile(
     r"^(?:/dev/(?:ttyUSB|ttyACM)\d+|/dev/serial/by-id/[A-Za-z0-9._:@+-]+)$"
 )
 
-DEFAULT_SERIAL_PORT = _APP_CFG.hardware.serial_port
-DEFAULT_SERIAL_BAUD = _APP_CFG.hardware.serial_baud
-DEFAULT_SPEED_PERCENT = max(1, min(100, int(_APP_CFG.hardware.default_speed_percent)))
+DEFAULT_SERIAL_PORT = ""
+DEFAULT_SERIAL_BAUD = 1_000_000
+DEFAULT_SPEED_PERCENT = 100
 
-LLM_DEFAULTS: dict[str, Any] = _APP_CFG.llm.model_dump()
+LLM_DEFAULTS: dict[str, Any] = {
+    "provider": "openai",
+    "model": "",
+    "base_url": "",
+    "temperature": 0.7,
+    "max_tokens": 4096,
+    "system_prompt": "你是一个机械臂控制助手,负责理解用户指令并生成动作序列。",
+    "enabled": True,
+}
 
 LLM_SETTING_KEYS: dict[str, str] = {
     "provider": "llm_provider",

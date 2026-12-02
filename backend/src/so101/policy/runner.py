@@ -6,13 +6,12 @@ import math
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from so101 import kinematics
 from so101.agent.state import state as agent_state
-from so101.core.app_config import get_app_config
 from so101.core.auth import get_current_user_id, get_current_username, run_in_user_context
 from so101.dataset.recorder import dataset_collector
 from so101.dataset.schema import DEFAULT_FPS, state_vec_to_ticks, ticks_to_state_vec
@@ -22,9 +21,11 @@ from so101.hardware.runtime import runtime
 from so101.hardware.servo_bus import ServoBus, ServoError
 from so101.motion.presets import safe_move_to_preset
 from so101.motion.trajectory import DEFAULT_SERVO_ACCEL, clamp_joint_tick_to_limits
-from so101.policy.act_model import ACTPolicyRuntime
 from so101.policy.registry import inspect_model, resolve_pretrained_dir
 from so101.repositories import settings_repo
+
+if TYPE_CHECKING:
+    from so101.policy.act_model import ACTPolicyRuntime
 
 logger = logging.getLogger(__name__)
 
@@ -33,16 +34,13 @@ MAX_STEP_TICKS_ARM = 65
 MAX_STEP_TICKS_GRIPPER = 110
 
 
-_POLICY_CFG = get_app_config().policy
-
-
 @dataclass(frozen=True)
 class PolicyRunSpec:
     model_id: str
-    fps: int = _POLICY_CFG.default_fps
-    n_action_steps: int = _POLICY_CFG.default_n_action_steps  # 每次推理执行的动作步数（<= chunk_size）
-    max_duration_s: float = _POLICY_CFG.default_max_duration_s
-    speed_scale: float = _POLICY_CFG.default_speed_scale  # 0.3..1.0，硬件速度安全系数
+    fps: int = DEFAULT_FPS
+    n_action_steps: int = 25  # 每次推理执行的动作步数（<= chunk_size）
+    max_duration_s: float = 20.0
+    speed_scale: float = 0.85  # 0.3..1.0，硬件速度安全系数
     auto_scan_start: bool = True  # 启动前先平滑归标定扫描位（对齐训练集首帧分布）
     stop_on_hold: bool = True  # 抓稳并抬离稳定后自动收口（夹爪泄压防过热）
 
@@ -77,6 +75,12 @@ class ACTPolicyRunner:
         with self._lock:
             if self._cached_model_id == model_id and self._cached_runtime is not None:
                 return self._cached_runtime
+        try:
+            from so101.policy.act_model import ACTPolicyRuntime
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                f"缺少本地 ACT 策略推理依赖 ({exc.name})，请先执行: .venv/bin/python -m pip install -e './backend[policy]'"
+            ) from exc
         pretrained = resolve_pretrained_dir(model_id)
         rt = ACTPolicyRuntime(pretrained, device="cpu")
         with self._lock:

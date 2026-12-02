@@ -11,10 +11,10 @@ from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from so101.agent.state import state as agent_state
-from so101.core.app_config import get_app_config
 from so101.core.auth import get_current_user_id, get_current_username, run_in_user_context
 from so101.dataset.recorder import dataset_collector
 from so101.dataset.replay import replay_episode_open_loop
+from so101.dataset.schema import DEFAULT_FPS
 from so101.dataset.store import dataset_store
 from so101.domain.agent import AgentRunSpec
 from so101.hardware.camera_hub import load_camera_lock_config
@@ -22,18 +22,16 @@ from so101.hardware.runtime import runtime
 from so101.services.agent_service import AgentService
 from so101.storage import ObjectStorageError
 
-_DS_CFG = get_app_config().dataset
-
 
 class DatasetCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     task: str = Field(..., min_length=1, max_length=300)
     slug: str | None = Field(default=None, max_length=64)
-    target_episodes: int = Field(default=_DS_CFG.default_target_episodes, ge=1, le=10000)
-    only_clean_success: bool = _DS_CFG.only_clean_success
-    auto_return_scan: bool = _DS_CFG.auto_return_scan
-    max_clean_steps: int = Field(default=_DS_CFG.max_clean_steps, ge=2, le=20)
-    fps: int = Field(default=_DS_CFG.fps, ge=10, le=60)
+    target_episodes: int = Field(default=50, ge=1, le=10000)
+    only_clean_success: bool = True
+    auto_return_scan: bool = True
+    max_clean_steps: int = Field(default=8, ge=2, le=20)
+    fps: int = Field(default=DEFAULT_FPS, ge=10, le=60)
 
 
 class DatasetUpdateRequest(BaseModel):

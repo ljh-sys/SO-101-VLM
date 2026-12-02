@@ -15,15 +15,13 @@ import threading
 import time
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterator
 
-from so101.core.app_config import get_app_config
 from so101.repositories import settings_repo
 
 logger = logging.getLogger(__name__)
 
 CAMERA_GST = shutil.which("gst-launch-1.0")
-_CAM_RES_PARTS = get_app_config().camera.default_resolution.lower().split("x")
-DEFAULT_WIDTH = int(_CAM_RES_PARTS[0]) if len(_CAM_RES_PARTS) == 2 and _CAM_RES_PARTS[0].isdigit() else 640
-DEFAULT_HEIGHT = int(_CAM_RES_PARTS[1]) if len(_CAM_RES_PARTS) == 2 and _CAM_RES_PARTS[1].isdigit() else 480
+DEFAULT_WIDTH = 640
+DEFAULT_HEIGHT = 480
 DEFAULT_JPEG_QUALITY = 90
 
 _VIDIOC_ENUM_FMT = 0xC0405602

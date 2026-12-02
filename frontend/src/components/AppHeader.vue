@@ -27,48 +27,81 @@
     </nav>
 
     <div class="header-right">
-      <a-tooltip :title="statusTooltip">
-        <span class="status-pill" :class="statusPillClass">
-          <span class="status-dot" />
-          <span class="status-pill-text">{{ statusPillText }}</span>
-        </span>
-      </a-tooltip>
+      <div class="ctrl-dock">
+        <a-tooltip :title="statusTooltip">
+          <span class="status-pill" :class="statusPillClass">
+            <span class="status-dot" />
+            <span class="status-pill-text">{{ statusPillText }}</span>
+          </span>
+        </a-tooltip>
 
-      <a-tooltip v-if="healthAlertText && !busOffline" :title="healthAlertText">
-        <span class="health-pill" :class="healthLevel">
-          {{ healthLevel === 'critical' ? '硬件告警' : '预警' }}
-        </span>
-      </a-tooltip>
+        <a-tooltip v-if="healthAlertText && !busOffline" :title="healthAlertText">
+          <span class="health-pill" :class="healthLevel">
+            {{ healthLevel === 'critical' ? '硬件告警' : '预警' }}
+          </span>
+        </a-tooltip>
 
-      <button
-        type="button"
-        class="hdr-btn teach-btn"
-        :class="{ active: teachMode }"
-        :disabled="!effectiveConnected || togglingTeachMode"
-        @click="onToggleTeachMode"
-      >
-        {{ teachMode ? '退出示教' : '示教模式' }}
-      </button>
+        <span class="dock-sep" aria-hidden="true" />
 
-      <button
-        type="button"
-        class="hdr-btn estop-btn"
-        :disabled="stopping"
-        @click="onEmergencyStop"
-      >
-        <span class="estop-dot" />
-        <span>{{ stopping ? '急停中' : '急停' }}</span>
-      </button>
+        <button
+          type="button"
+          class="dock-btn teach-btn"
+          :class="{ active: teachMode }"
+          :disabled="!effectiveConnected || togglingTeachMode"
+          :title="teachMode ? '退出示教模式并锁定舵机力矩' : '进入示教模式（释放力矩，可手扶机械臂记录位姿）'"
+          @click="onToggleTeachMode"
+        >
+          <svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path
+              v-if="teachMode"
+              d="M4.8 7.5V5.4a3.2 3.2 0 0 1 6.4 0v2.1M4 7.5h8a1 1 0 0 1 1 1v4a1.3 1.3 0 0 1-1.3 1.3H4.3A1.3 1.3 0 0 1 3 12.5v-4a1 1 0 0 1 1-1Z"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <path
+              v-else
+              d="M5.2 7.5V5.5a2.8 2.8 0 0 1 5.4-1M4 7.5h8a1 1 0 0 1 1 1v4a1.3 1.3 0 0 1-1.3 1.3H4.3A1.3 1.3 0 0 1 3 12.5v-4a1 1 0 0 1 1-1Z"
+              stroke="currentColor"
+              stroke-width="1.45"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span>{{ teachMode ? '退出示教' : '示教模式' }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="dock-btn estop-btn"
+          :disabled="stopping"
+          title="紧急停止所有运动并释放力矩"
+          @click="onEmergencyStop"
+        >
+          <svg class="btn-icon estop-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.5" opacity="0.88" />
+            <rect x="5.6" y="5.6" width="4.8" height="4.8" rx="1.1" fill="currentColor" />
+          </svg>
+          <span>{{ stopping ? '急停中' : '急停' }}</span>
+        </button>
+      </div>
 
       <a-dropdown v-if="authUser" placement="bottomRight" :trigger="['click']">
-        <button type="button" class="hdr-btn account-btn" :title="authUser.device_label || authUser.username">
-          <UserOutlined />
+        <button type="button" class="account-btn" :title="authUser.device_label || authUser.username">
+          <svg class="account-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="5.4" r="2.5" stroke="currentColor" stroke-width="1.45" />
+            <path d="M3.4 13.2c.6-2.2 2.3-3.4 4.6-3.4s4 1.2 4.6 3.4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+          </svg>
           <span class="account-name">{{ authUser.username }}</span>
+          <svg class="account-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M3 4.6 6 7.6 9 4.6" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
         </button>
         <template #overlay>
           <a-menu class="account-menu">
             <div class="account-menu-head">
-              <strong>{{ authUser.display_name || authUser.username }}</strong>
+              <strong>{{ authUser.username }}</strong>
               <span>{{ authUser.device_label || '独立设备账号' }}</span>
             </div>
             <a-menu-divider />
@@ -124,7 +157,6 @@ import {
   Modal as AModal,
   Tooltip as ATooltip,
 } from 'ant-design-vue'
-import { UserOutlined } from '@ant-design/icons-vue'
 import { useRoute } from 'vue-router'
 import { api, errorMessage } from '../api'
 import { useAuth } from '../composables/useAuth'
@@ -461,7 +493,7 @@ onUnmounted(() => {
   opacity: 1;
 }
 
-/* 右侧精简操作区 */
+/* 右侧精致控制台工具组（与主导航胶囊同设计语言） */
 .header-right {
   justify-self: end;
   display: flex;
@@ -470,22 +502,43 @@ onUnmounted(() => {
   flex-shrink: 0;
 }
 
+.ctrl-dock {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 40px;
+  padding: 3px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.042);
+  border: 1px solid rgba(15, 23, 42, 0.055);
+  box-shadow: inset 0 1px 1.5px rgba(15, 23, 42, 0.03);
+}
+
+.dock-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 2px;
+  background: rgba(15, 23, 42, 0.1);
+  flex-shrink: 0;
+}
+
 .status-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 11px;
-  border-radius: 999px;
+  gap: 7px;
+  height: 32px;
+  padding: 0 10px 0 11px;
+  border-radius: 9px;
   font-size: 12.5px;
   font-weight: 500;
-  letter-spacing: 0.015em;
+  letter-spacing: 0.01em;
   white-space: nowrap;
-  border: 1px solid transparent;
-  transition: background-color 0.2s ease, border-color 0.2s ease;
+  cursor: default;
+  transition: background-color 0.2s ease, color 0.2s ease;
 }
 
 .status-dot {
+  position: relative;
   width: 7px;
   height: 7px;
   border-radius: 50%;
@@ -493,50 +546,58 @@ onUnmounted(() => {
 }
 
 .status-pill.is-online {
-  background: #ecfdf3;
-  border-color: #c8f0d8;
   color: #067647;
 }
-.status-pill.is-online .status-dot { background: #17b26a; }
+.status-pill.is-online .status-dot {
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18);
+}
 
 .status-pill.is-running {
-  background: #eff6ff;
-  border-color: #bfdbfe;
+  background: rgba(37, 99, 235, 0.08);
   color: #1d4ed8;
 }
 .status-pill.is-running .status-dot {
   background: #2563eb;
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.2);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.22);
+  animation: dot-pulse 1.6s ease-in-out infinite;
 }
 
 .status-pill.is-dry {
-  background: #fffbeb;
-  border-color: #fde68a;
   color: #b45309;
 }
-.status-pill.is-dry .status-dot { background: #f59e0b; }
+.status-pill.is-dry .status-dot {
+  background: #f59e0b;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.18);
+}
 
 .status-pill.is-sim {
-  background: #f5f3ff;
-  border-color: #ddd6fe;
   color: #6d28d9;
 }
-.status-pill.is-sim .status-dot { background: #7c3aed; }
+.status-pill.is-sim .status-dot {
+  background: #7c3aed;
+  box-shadow: 0 0 0 3px rgba(124, 58, 237, 0.18);
+}
 
 .status-pill.is-offline {
-  background: #f3f5f8;
-  border-color: #e4e7ec;
-  color: #667085;
+  color: #64748b;
 }
-.status-pill.is-offline .status-dot { background: #98a2b3; }
+.status-pill.is-offline .status-dot {
+  background: #94a3b8;
+}
+
+@keyframes dot-pulse {
+  0%, 100% { box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.28); }
+  50% { box-shadow: 0 0 0 5px rgba(37, 99, 235, 0.06); }
+}
 
 .health-pill {
   display: inline-flex;
   align-items: center;
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 999px;
-  font-size: 12px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -553,119 +614,172 @@ onUnmounted(() => {
   border: 1px solid #fca5a5;
 }
 
-.slot-actions {
+.dock-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-}
-
-.slot-actions :deep(.ant-btn) {
-  height: 30px;
-  border-radius: 8px;
-  font-size: 12.5px;
-  font-weight: 500;
+  justify-content: center;
+  gap: 5.5px;
+  height: 32px;
   padding: 0 11px;
-  transition: all 0.16s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.slot-actions :deep(.ant-btn.ant-btn-icon-only),
-.slot-actions :deep(.ant-btn.ant-btn-circle) {
-  width: 30px;
-  min-width: 30px;
-  height: 30px;
-  padding: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.slot-actions :deep(.ant-btn.ant-btn-circle) {
-  border-radius: 50%;
-}
-
-.slot-actions :deep(.ant-btn:active) {
-  transform: scale(0.95);
-}
-
-.hdr-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 8px;
+  border-radius: 9px;
+  border: 1px solid transparent;
   font-family: var(--font-sans);
   font-size: 12.5px;
   font-weight: 500;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.015em;
   cursor: pointer;
   white-space: nowrap;
-  border: 1px solid #dce2ec;
-  background: #ffffff;
-  color: #344054;
-  transition: background-color 0.16s ease,
+  user-select: none;
+  transition:
+    background-color 0.16s ease,
     border-color 0.16s ease,
     color 0.16s ease,
     box-shadow 0.16s ease,
     transform 0.12s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.hdr-btn:hover:not(:disabled) {
-  background: #f8fafc;
-  border-color: #c4cfde;
-  color: #0f172a;
+.dock-btn:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
-.hdr-btn:active:not(:disabled) {
-  transform: scale(0.95);
-}
-
-.hdr-btn:disabled {
-  opacity: 0.45;
+.dock-btn:disabled {
+  opacity: 0.42;
   cursor: not-allowed;
 }
 
+.btn-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.teach-btn {
+  background: #ffffff;
+  color: #334155;
+  border-color: rgba(15, 23, 42, 0.07);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+.teach-btn .btn-icon {
+  opacity: 0.72;
+}
+
+.teach-btn:hover:not(:disabled) {
+  background: #ffffff;
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 2px 5px rgba(15, 23, 42, 0.09);
+}
+
+.teach-btn:hover:not(:disabled) .btn-icon {
+  opacity: 1;
+}
+
 .teach-btn.active {
-  background: #eef5ff;
+  background: #eff6ff;
   border-color: #93c5fd;
-  color: #1668dc;
+  color: #1d4ed8;
   font-weight: 600;
+  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.14);
+}
+
+.teach-btn.active .btn-icon {
+  opacity: 1;
+  color: #2563eb;
 }
 
 .estop-btn {
-  border-color: #e53935;
-  background: linear-gradient(180deg, #f04438 0%, #dc2626 100%);
+  padding: 0 12px;
+  border-color: #dc2626;
+  background: linear-gradient(180deg, #ef4444 0%, #dc2626 100%);
   color: #ffffff;
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(220, 38, 38, 0.25);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 1px 2.5px rgba(220, 38, 38, 0.28);
 }
 
 .estop-btn:hover:not(:disabled) {
-  background: linear-gradient(180deg, #ef4444 0%, #b91c1c 100%);
+  background: linear-gradient(180deg, #f04438 0%, #b91c1c 100%);
   border-color: #b91c1c;
-  color: #ffffff;
-  box-shadow: 0 2px 8px rgba(220, 38, 38, 0.32);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 3px 10px rgba(220, 38, 38, 0.34);
 }
 
-.estop-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.92);
+.estop-icon {
+  width: 14px;
+  height: 14px;
 }
 
 .account-btn {
-  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6.5px;
+  height: 40px;
+  padding: 0 11px 0 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: #ffffff;
   color: #334155;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  transition:
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease,
+    box-shadow 0.16s ease,
+    transform 0.12s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.account-btn:hover {
   background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.15);
+  color: #0f172a;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+}
+
+.account-btn:active {
+  transform: scale(0.97);
+}
+
+.account-icon {
+  width: 14.5px;
+  height: 14.5px;
+  color: #64748b;
+  flex-shrink: 0;
+  transition: color 0.16s ease;
+}
+
+.account-btn:hover .account-icon {
+  color: #0f172a;
 }
 
 .account-name {
-  max-width: 84px;
+  max-width: 92px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-weight: 600;
+  color: #1e293b;
+}
+
+.account-chevron {
+  width: 11px;
+  height: 11px;
+  color: #94a3b8;
+  flex-shrink: 0;
+  transition: color 0.15s ease, transform 0.15s ease;
+}
+
+.account-btn:hover .account-chevron {
+  color: #475569;
 }
 
 .account-menu-head {
@@ -720,17 +834,20 @@ onUnmounted(() => {
 @media (max-width: 1024px) {
   .brand :deep(.robot-logo) { height: 28px !important; }
   .brand-subtitle { display: none; }
-  .app-tabs { height: 36px; padding: 2.5px; border-radius: 10px; }
-  .app-tab { height: 29px; padding: 0 9px; font-size: 13px; border-radius: 7.5px; gap: 5px; }
+  .app-tabs, .ctrl-dock { height: 36px; padding: 2.5px; border-radius: 10px; }
+  .app-tab, .status-pill, .dock-btn { height: 29px; border-radius: 7.5px; }
+  .app-tab { padding: 0 9px; font-size: 13px; gap: 5px; }
   .tab-icon { width: 14px; height: 14px; }
+  .account-btn { height: 36px; border-radius: 10px; padding: 0 9px 0 10px; }
 }
 
 @media (max-width: 768px) {
   .app-header { gap: 8px; padding: 0 12px; }
   .brand :deep(.robot-logo) { height: 24px !important; }
-  .tab-icon { display: none; }
+  .tab-icon, .btn-icon, .account-chevron { display: none; }
   .status-pill-text { display: none; }
   .status-pill { padding: 0 8px; }
   .account-name { display: none; }
+  .account-btn { padding: 0 9px; }
 }
 </style>

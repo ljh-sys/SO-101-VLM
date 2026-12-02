@@ -167,5 +167,34 @@ def test_multi_account_complete_device_isolation() -> None:
         assert verify_token_for_user(new_tok, users, use_cache=True)[1] is None
         assert users.authenticate("colleague01", "secret123") is None
         assert users.authenticate("colleague01", "newpass456") is not None
+
+        # 账号管理 CRUD、关键词检索、统计汇总与级联删除验证（无管理员门槛，任意账号均可增删改查任意账号）
+        listed_all = users.list_users_with_stats()
+        assert len(listed_all) == 2
+        by_name = {x["username"]: x for x in listed_all}
+        assert by_name["vlm123"]["stats"]["actions"] == 2
+        assert by_name["vlm123"]["stats"]["sessions"] == 1
+        assert by_name["vlm123"]["stats"]["datasets"] == 1
+        assert by_name["vlm123"]["stats"]["models"] == 1
+        assert len(users.list_users_with_stats(keyword="2号设备")) == 1
+
+        # 任意账号可修改任意设备账号的名称、备注与重置密码
+        u2_updated = users.update_user_admin(
+            u2["id"],
+            username="arm_02",
+            display_name="2号机械臂",
+            device_label="实验室B区",
+            new_password="resetpass789",
+        )
+        assert u2_updated["username"] == "arm_02"
+        assert u2_updated["display_name"] == "2号机械臂"
+        assert users.authenticate("arm_02", "resetpass789") is not None
+
+        # 任意账号均可删除任意账号（含级联清除其名下数据）
+        users.delete_user(u2["id"])
+        assert users.get_by_id(u2["id"]) is None
+        assert users.count() == 1
+        users.delete_user(u1["id"])
+        assert users.count() == 0
     finally:
         db.drop_schema()

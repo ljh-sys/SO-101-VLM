@@ -93,6 +93,10 @@
           <CloudStoragePanel />
         </template>
 
+        <template v-else-if="activeSection === 'accounts'">
+          <AccountManagePanel />
+        </template>
+
         <template v-else>
           <header class="section-header">
             <div class="section-title-group">
@@ -321,6 +325,7 @@ import {
   PlusOutlined,
   SyncOutlined,
 } from '@ant-design/icons-vue'
+import AccountManagePanel from '../components/AccountManagePanel.vue'
 import AppHeader from '../components/AppHeader.vue'
 import CameraPanel from '../components/CameraPanel.vue'
 import CloudStoragePanel from '../components/CloudStoragePanel.vue'
@@ -387,12 +392,13 @@ const SECTION_ITEMS = [
   { key: 'camera', label: '腕部相机' },
   { key: 'llm', label: '大模型接入' },
   { key: 'storage', label: '云端存储' },
+  { key: 'accounts', label: '账号管理' },
 ] as const
 
 type SectionKey = (typeof SECTION_ITEMS)[number]['key']
 
 function normalizeSection(tab: unknown): SectionKey {
-  if (tab === 'camera' || tab === 'llm' || tab === 'serial' || tab === 'storage') return tab
+  if (tab === 'camera' || tab === 'llm' || tab === 'serial' || tab === 'storage' || tab === 'accounts') return tab
   return 'serial'
 }
 

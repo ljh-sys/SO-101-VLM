@@ -78,6 +78,42 @@ class UserRepository:
             rows = conn.execute("SELECT * FROM users ORDER BY created_at ASC, username ASC").fetchall()
         return [self._to_public(r) for r in rows]
 
+    def list_users_with_stats(self, *, keyword: str = "") -> list[dict[str, Any]]:
+        """列出全部设备账号及各自名下的示教动作/会话/数据集/策略统计，支持按关键词模糊检索。"""
+        kw = keyword.strip().lower()
+        sql = """
+            SELECT
+                u.*,
+                COALESCE(a.cnt, 0) AS action_count,
+                COALESCE(s.cnt, 0) AS session_count,
+                COALESCE(d.cnt, 0) AS dataset_count,
+                COALESCE(p.cnt, 0) AS model_count
+            FROM users u
+            LEFT JOIN (SELECT user_id, COUNT(*) AS cnt FROM actions GROUP BY user_id) a ON a.user_id = u.id
+            LEFT JOIN (SELECT user_id, COUNT(*) AS cnt FROM agent_sessions GROUP BY user_id) s ON s.user_id = u.id
+            LEFT JOIN (SELECT user_id, COUNT(*) AS cnt FROM datasets GROUP BY user_id) d ON d.user_id = u.id
+            LEFT JOIN (SELECT user_id, COUNT(*) AS cnt FROM policy_models GROUP BY user_id) p ON p.user_id = u.id
+        """
+        params: list[Any] = []
+        if kw:
+            like = f"%{kw}%"
+            sql += " WHERE LOWER(u.username) LIKE ? OR LOWER(u.display_name) LIKE ? OR LOWER(u.device_label) LIKE ?"
+            params.extend([like, like, like])
+        sql += " ORDER BY u.created_at ASC, u.username ASC"
+        with self._db.connection() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = self._to_public(r)
+            item["stats"] = {
+                "actions": int(r["action_count"] or 0),
+                "sessions": int(r["session_count"] or 0),
+                "datasets": int(r["dataset_count"] or 0),
+                "models": int(r["model_count"] or 0),
+            }
+            out.append(item)
+        return out
+
     def count(self) -> int:
         with self._db.connection() as conn:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
@@ -220,3 +256,71 @@ class UserRepository:
         if row is None:
             raise FileNotFoundError("账号不存在")
         return int(row["token_version"])
+
+    def update_user_admin(
+        self,
+        user_id: str,
+        *,
+        username: str | None = None,
+        display_name: str | None = None,
+        device_label: str | None = None,
+        new_password: str | None = None,
+    ) -> dict[str, Any]:
+        """编辑任意设备账号资料或重置密码（重置密码同时递增 token_version）。"""
+        cur = self.get_by_id(user_id)
+        if cur is None:
+            raise FileNotFoundError("账号不存在")
+
+        new_username = cur["username"]
+        if username is not None:
+            clean_user = username.strip().lower()
+            if not _USERNAME_RE.fullmatch(clean_user):
+                raise ValueError("账号名需为 3~32 位字母、数字、下划线或短横线，且以字母或数字开头")
+            if clean_user != cur["username"]:
+                other = self.get_by_username(clean_user)
+                if other is not None and other["id"] != user_id:
+                    raise FileExistsError(f"账号 {clean_user} 已存在")
+            new_username = clean_user
+
+        new_display = cur["display_name"] if display_name is None else (display_name.strip() or new_username)
+        new_device = cur["device_label"] if device_label is None else device_label.strip()
+
+        if new_password is not None and new_password != "":
+            if len(new_password) < 6 or len(new_password) > 128:
+                raise ValueError("密码长度需在 6~128 位之间")
+
+        with self._db.connection() as conn:
+            now = _utc_now_iso()
+            if new_password is not None and new_password != "":
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET username = ?, display_name = ?, device_label = ?,
+                        password_hash = ?, token_version = COALESCE(token_version, 1) + 1, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_username, new_display, new_device, hash_password(new_password), now, user_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET username = ?, display_name = ?, device_label = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_username, new_display, new_device, now, user_id),
+                )
+        self.invalidate_cache(user_id)
+        updated = self.get_by_id(user_id)
+        assert updated is not None
+        return updated
+
+    def delete_user(self, user_id: str) -> dict[str, Any]:
+        """删除任意设备账号及其全部级联数据库记录。"""
+        target = self.get_by_id(user_id)
+        if target is None:
+            raise FileNotFoundError("账号不存在")
+        with self._db.connection() as conn:
+            conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        self.invalidate_cache(user_id)
+        return target

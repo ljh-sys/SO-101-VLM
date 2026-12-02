@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from so101.core.app_config import get_app_config
 from so101.core.crypto import decrypt_secret, encrypt_secret
 from so101.repositories import settings_repo
 
@@ -15,18 +14,17 @@ VALID_ADDRESSING = ("virtual", "path", "auto")
 
 
 def default_storage_config() -> dict[str, Any]:
-    s = get_app_config().storage
     return {
         "enabled": True,
-        "provider": s.provider,
-        "endpoint": s.endpoint,
-        "region": s.region,
-        "bucket": s.bucket,
-        "access_key_id": s.access_key_id,
-        "access_key_secret": s.access_key_secret,
-        "prefix": s.prefix,
-        "addressing_style": s.addressing_style,
-        "presign_expires_s": int(s.presign_expires_s),
+        "provider": "aliyun_oss",
+        "endpoint": "https://oss-cn-beijing.aliyuncs.com",
+        "region": "cn-beijing",
+        "bucket": "",
+        "access_key_id": "",
+        "access_key_secret": "",
+        "prefix": "",
+        "addressing_style": "virtual",
+        "presign_expires_s": 900,
     }
 
 
