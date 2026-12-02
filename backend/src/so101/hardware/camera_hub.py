@@ -892,7 +892,16 @@ class CameraHub:
         ensure_running: bool = False,
         max_age_s: float = 1.5,
     ) -> tuple[int, float, bytes | None]:
-        """非阻塞获取最新一帧 JPEG（已含设定旋转角），供 30Hz 数采录制器零冲突抽帧。"""
+        """非阻塞获取最新一帧 JPEG（已含设定旋转角），供 30Hz 数采录制器与策略推理零延迟抽帧。"""
+        # 30Hz 热路径快速通道：调用方已传入设备路径且仅抽帧不拉起时，直接查内存 worker，零数据库查询
+        if device and not ensure_running:
+            worker = self.get_active_worker(device)
+            if worker is not None:
+                seq, ts, jpg = worker.peek_latest()
+                if jpg is None or (ts > 0.0 and (time.monotonic() - ts) > max_age_s):
+                    return seq, ts, None
+                return seq, ts, jpg
+
         dev, width, height, rotate = self.get_camera_params_for_device(device)
         if not dev:
             return 0, 0.0, None

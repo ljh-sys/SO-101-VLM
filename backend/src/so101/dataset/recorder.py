@@ -86,8 +86,10 @@ def audit_agent_episode(
     max_clean_steps: int = 8,
     min_frames: int = MIN_EPISODE_FRAMES,
     max_frames: int = MAX_EPISODE_FRAMES,
+    target_fps: int = DEFAULT_FPS,
+    motion_elapsed_s: float = 0.0,
 ) -> EpisodeAuditResult:
-    """四层成功门禁：严格拒绝一切失败、急停、异常与脏轨迹。"""
+    """四层成功门禁：严格拒绝一切失败、急停、异常、严重掉帧与脏轨迹。"""
     if final_status != "success":
         return EpisodeAuditResult(
             accepted=False,
@@ -104,6 +106,19 @@ def audit_agent_episode(
             accepted=False,
             reason=f"有效运动帧数超限（{len(frames)} > {max_frames} 帧），轨迹冗长已丢弃",
         )
+
+    # 实测采样率门禁：若实际运动超过 2.0s 但采集帧率不足目标帧率的 60%，说明录帧卡顿严重（会导致快进畸变），直接拒绝入库
+    if motion_elapsed_s >= 2.0 and target_fps > 0:
+        actual_fps = len(frames) / float(motion_elapsed_s)
+        min_accept_fps = float(target_fps) * 0.60
+        if actual_fps < min_accept_fps:
+            return EpisodeAuditResult(
+                accepted=False,
+                reason=(
+                    f"录帧采样率过低（实测 {actual_fps:.1f}Hz < {min_accept_fps:.0f}Hz，"
+                    f"运动 {motion_elapsed_s:.1f}s 仅录到 {len(frames)} 帧），已自动丢弃以防快进畸变污染 ACT 训练"
+                ),
+            )
 
     bad_jpegs = sum(1 for f in frames if not f.jpeg_bytes or len(f.jpeg_bytes) < 128)
     if bad_jpegs > 0:
@@ -182,6 +197,8 @@ class EpisodeRecorderHook:
         self._frames: list[RecordedFrame] = []
         self._gate_open = False
         self._gate_close_at = 0.0
+        self._gate_opened_at = 0.0
+        self._total_motion_s = 0.0
         self._active_tool = ""
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
@@ -316,6 +333,7 @@ class EpisodeRecorderHook:
         with self._lock:
             self._active_tool = tool_name
             self._gate_open = True
+            self._gate_opened_at = time.monotonic()
             self._gate_close_at = 0.0
         self._set_phase("recording_motion", f"正在录制 `{tool_name}` 运动轨迹")
 
@@ -329,6 +347,9 @@ class EpisodeRecorderHook:
             for _ in range(sim_frames):
                 self._sample_once()
         with self._lock:
+            if not self.dry_run and self._gate_opened_at > 0.0:
+                self._total_motion_s += max(0.0, time.monotonic() - self._gate_opened_at)
+                self._gate_opened_at = 0.0
             self._gate_open = False
             self._gate_close_at = time.monotonic() + 0.15
             self._active_tool = ""
@@ -361,6 +382,7 @@ class EpisodeRecorderHook:
         with self._lock:
             frames = list(self._frames)
             self._frames.clear()
+            motion_elapsed_s = 0.0 if self.dry_run else self._total_motion_s
 
         self._set_phase("auditing", f"正在审核轨迹（共 {len(frames)} 帧）...")
         audit = audit_agent_episode(
@@ -369,6 +391,8 @@ class EpisodeRecorderHook:
             frames=frames,
             only_clean_success=self.only_clean_success,
             max_clean_steps=self.max_clean_steps,
+            target_fps=self.fps,
+            motion_elapsed_s=motion_elapsed_s,
         )
 
         if not audit.accepted:
@@ -393,7 +417,7 @@ class EpisodeRecorderHook:
             )
             self.outcome = "committed"
             self.outcome_reason = (
-                f"已入库 Episode #{committed['episode_index']:03d}（{committed['length']} 帧 / {committed['duration_s']}s）"
+                f"已入库 Episode #{committed['episode_index'] + 1:03d}（{committed['length']} 帧 / {committed['duration_s']}s）"
             )
             self.committed_episode = committed
             self._set_phase("committed", self.outcome_reason)
