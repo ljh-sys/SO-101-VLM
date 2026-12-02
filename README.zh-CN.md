@@ -28,10 +28,12 @@ SO-101 VLM 把腕部相机、机械臂和视觉语言模型接入同一个浏览
 ## 框架概览
 
 <p align="center">
-  <a href="./docs/media/framework-overview-zh.webp"><img src="./docs/media/framework-overview-zh.webp" width="1100" alt="腕部观测经过视觉语言模型和 Agent harness 转成真机动作，实测位姿和夹爪开度回到下一轮观测。下方另示手动示教和位姿回放路径。"></a>
+  <a href="./docs/media/framework-overview-zh.webp"><img src="./docs/media/framework-overview-zh.webp" width="1100" alt="腕部观测驱动 VLM 调用工具，实测状态反馈至下一轮决策。采集的 LeRobot 示范用于离线训练 ACT，再在真机闭环运行。手动示教的位姿也可保存和回放。"></a>
 </p>
 
-每一轮，模型根据腕部画面和关节读数选择工具。Agent harness 校验请求，运动控制器执行获准的动作，再把实测结果交回下一轮。切换到示教模式，也可以直接回放已保存的位姿序列。
+腕部画面和关节读数告诉视觉语言模型（VLM）目标和夹爪在哪里。模型每轮选择一个工具，智能体根据当前机械臂状态校验参数，本地控制器驱动舵机。模型再依据新的观测决定下一步。手动示教时，操作者也可以拖动机械臂记录一组位姿，退出示教模式后在主页回放。
+
+同一套智能体可以采集抓取示范。采集器按帧对齐腕部画面和实测关节位置，导出时将视频、状态和动作写成 LeRobot v2.1 或 v3.0 数据集。用这些轨迹离线训练后，可以在策略页本地运行 ACT。它根据新的腕部画面和关节状态预测一段动作，执行其中一部分，再重新观察。[网球抓取训练与真机结果](#act-tennis-pick)
 
 <details>
 <summary>展开看 Agent harness 每一步检查什么</summary>
@@ -176,6 +178,10 @@ SO101_DATABASE_URL=postgresql://so101_vlm:your_strong_password@127.0.0.1:8432/so
   <a href="./docs/media/so101-console-dataset.png"><img src="./docs/media/so101-console-dataset.png" width="1100" alt="抓取网球训练集已收录 52 条轨迹，共 10,962 个有效帧，有效运动时长为 365.4 秒。"></a>
 </p>
 
+### 策略 · `/policy`
+
+选中训练好的 ACT 模型，可以查看输入分辨率和动作块长度。运行时，对照六个轴的策略目标与实测值，并从腕部画面确认夹爪何时夹住球。[查看策略页原图](./docs/media/act-tennis-pick-console.png)
+
 ### 标定 · `/calibration`
 
 「手眼标定」用 P1–P4 建立图像与桌面坐标的对应关系，再用 P0 检验。图中这套标定已锁定生效，桌面高度为 −5.08 mm，拟合误差为 1.32 mm。「末端标定」用于校准夹爪行程和工具中心点（TCP）偏置。选中相应模块后，可在左下角导入或导出标定 JSON。
@@ -209,6 +215,8 @@ backend/src/so101/agent/        观测、工具调度、循环守卫与完成验
 backend/src/so101/kinematics/   运动学求解与坐标换算
 backend/src/so101/motion/       轨迹执行、夹爪与标定抓放
 backend/src/so101/hardware/     舵机总线与硬件状态
+backend/src/so101/dataset/      示范轨迹采集与 LeRobot 数据集导出
+backend/src/so101/policy/       ACT 模型加载与闭环推理
 frontend/src/views/             网页控制台各页面
 backend/tests/unit/             后端单元测试与闭环试跑
 docs/                           技术文档、实机录像与界面截图

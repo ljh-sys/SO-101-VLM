@@ -28,10 +28,12 @@ SO-101 VLM connects a wrist camera, a physical arm and a vision-language model i
 ## Framework overview
 
 <p align="center">
-  <a href="./docs/media/framework-overview-en.webp"><img src="./docs/media/framework-overview-en.webp" width="1100" alt="Control loop from wrist observations through the VLM and agent harness to servo motion. Measured pose and gripper opening feed the next observation. A second path replays taught poses."></a>
+  <a href="./docs/media/framework-overview-en.webp"><img src="./docs/media/framework-overview-en.webp" width="1100" alt="Wrist observations guide VLM tool calls, and measured arm state feeds the next decision. Recorded LeRobot demonstrations feed offline ACT training, followed by closed-loop inference on the arm. Hand-guided poses can also be saved and replayed."></a>
 </p>
 
-Wrist images and joint readings guide each tool call. The harness checks the request. After an approved motion, the controller returns the measured result for the next decision. In teach mode, the arm can also replay a saved pose sequence.
+The wrist camera and joint sensors show the VLM where the object and gripper are. The VLM chooses one tool, the agent checks its arguments against the current arm state, and the local controller drives the servos. The next decision uses a fresh observation. For manual teaching, the operator guides the arm through a sequence of poses and can replay the saved sequence from Home.
+
+The same agent can collect demonstrations. The recorder pairs wrist frames with measured joint positions, and the exporter writes the video, states and actions as a LeRobot v2.1 or v3.0 dataset. After offline training, the Policy page runs ACT locally. It takes a new wrist image and joint state, predicts a block of actions and executes part of that block before observing again. [Tennis ball training and real-arm run](#act-tennis-pick)
 
 <details>
 <summary>Inside the agent harness</summary>
@@ -176,6 +178,10 @@ Select a dataset to check recording progress. Open a trajectory to review the wr
   <a href="./docs/media/so101-console-dataset.png"><img src="./docs/media/so101-console-dataset.png" width="1100" alt="Tennis ball pickup dataset with 52 recorded trajectories, 10,962 valid frames and 365.4 seconds of motion."></a>
 </p>
 
+### Policy · `/policy`
+
+Select a trained ACT model to see its input resolution and action chunk size. During a run, compare the targets for all six axes with the measured values and watch the wrist view to see when the gripper closes on the ball. [Policy console screenshot](./docs/media/act-tennis-pick-console.png)
+
 ### Calibration · `/calibration`
 
 Hand–eye calibration pairs image points P1–P4 with tabletop coordinates and checks the mapping at P0. The saved calibration shown below has a table height of −5.08 mm and a mean fit error of 1.32 mm. End-effector calibration sets the gripper travel and tool center point (TCP) offset. Select either module to import or export its calibration as JSON.
@@ -209,6 +215,8 @@ backend/src/so101/agent/        Observations, tool dispatch, loop guards and com
 backend/src/so101/kinematics/   Kinematics and coordinate transforms
 backend/src/so101/motion/       Trajectory execution, gripper control and calibrated pick-and-place
 backend/src/so101/hardware/     Servo bus and hardware state
+backend/src/so101/dataset/      Demonstration recording and LeRobot export
+backend/src/so101/policy/       ACT model loading and closed-loop inference
 frontend/src/views/             Browser console pages
 backend/tests/unit/             Backend unit tests and closed-loop dry runs
 docs/                           Technical documentation, real-arm videos and console screenshots
