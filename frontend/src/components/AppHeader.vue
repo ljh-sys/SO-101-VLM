@@ -87,8 +87,18 @@
         </button>
       </div>
 
-      <a-dropdown v-if="authUser" placement="bottomRight" :trigger="['click']">
-        <button type="button" class="account-btn" :title="authUser.device_label || authUser.username">
+      <a-dropdown
+        v-if="authUser"
+        v-model:open="accountMenuOpen"
+        placement="bottomRight"
+        :trigger="['click']"
+      >
+        <button
+          type="button"
+          class="account-btn"
+          :class="{ open: accountMenuOpen }"
+          :title="authUser.device_label || authUser.username"
+        >
           <svg class="account-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <circle cx="8" cy="5.4" r="2.5" stroke="currentColor" stroke-width="1.45" />
             <path d="M3.4 13.2c.6-2.2 2.3-3.4 4.6-3.4s4 1.2 4.6 3.4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
@@ -99,22 +109,29 @@
           </svg>
         </button>
         <template #overlay>
-          <a-menu class="account-menu">
-            <div class="account-menu-head">
-              <strong>{{ authUser.username }}</strong>
-              <span>{{ authUser.device_label || '独立设备账号' }}</span>
+          <div class="so101-account-popover" role="menu">
+            <div class="so101-popover-head">
+              <div class="so101-popover-title-row">
+                <strong>{{ authUser.username }}</strong>
+                <span class="so101-popover-online" title="当前在线" />
+              </div>
+              <span class="so101-popover-sub">{{ authUser.device_label || '独立设备账号' }}</span>
             </div>
-            <a-menu-divider />
-            <a-menu-item key="password" @click="openPasswordModal">
-              修改密码
-            </a-menu-item>
-            <a-menu-item key="logout-all" @click="onLogoutAll">
-              下线全部设备
-            </a-menu-item>
-            <a-menu-item key="logout" danger @click="onLogout">
-              退出 / 切换账号
-            </a-menu-item>
-          </a-menu>
+            <button type="button" class="so101-popover-item" role="menuitem" @click="openPasswordModal">
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="6.2" cy="7.5" r="2.7" stroke="currentColor" stroke-width="1.45" />
+                <path d="M8.5 9.1 13 13.6M11 11.6l1.3-1.3M12.4 13l1.1-1.1" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>修改密码</span>
+            </button>
+            <div class="so101-popover-divider" />
+            <button type="button" class="so101-popover-item is-danger" role="menuitem" @click="onLogout">
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M6.2 3.2H4.3A1.3 1.3 0 0 0 3 4.5v7a1.3 1.3 0 0 0 1.3 1.3h1.9M10.2 10.8 13 8l-2.8-2.8M12.8 8H6.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>退出登录</span>
+            </button>
+          </div>
         </template>
       </a-dropdown>
     </div>
@@ -151,9 +168,6 @@ import {
   App as AntApp,
   Dropdown as ADropdown,
   InputPassword as AInputPassword,
-  Menu as AMenu,
-  MenuDivider as AMenuDivider,
-  MenuItem as AMenuItem,
   Modal as AModal,
   Tooltip as ATooltip,
 } from 'ant-design-vue'
@@ -180,8 +194,8 @@ const NAV_TABS: NavTab[] = [
 ]
 
 const route = useRoute()
-const { message, modal } = AntApp.useApp()
-const { user: authUser, logoutAccount, logoutAllDevices } = useAuth()
+const { message } = AntApp.useApp()
+const { user: authUser, logoutAccount } = useAuth()
 const { teachMode, armConnected, togglingTeachMode, syncTeachModeState, toggleTeachMode } = useTeachMode()
 const {
   liveConnected,
@@ -195,6 +209,7 @@ const {
   releaseRobotStatusPolling,
 } = useRobotStatus()
 
+const accountMenuOpen = ref(false)
 const pwdModalOpen = ref(false)
 const savingPwd = ref(false)
 const oldPassword = ref('')
@@ -202,6 +217,7 @@ const newPassword = ref('')
 const confirmNewPassword = ref('')
 
 function openPasswordModal(): void {
+  accountMenuOpen.value = false
   oldPassword.value = ''
   newPassword.value = ''
   confirmNewPassword.value = ''
@@ -237,26 +253,9 @@ async function submitChangePassword(): Promise<void> {
 }
 
 async function onLogout(): Promise<void> {
+  accountMenuOpen.value = false
   await logoutAccount()
   window.location.href = '/login'
-}
-
-function onLogoutAll(): void {
-  modal.confirm({
-    title: '强制下线全部设备',
-    content: '将立即吊销该账号在所有浏览器和设备上的登录凭证，需要重新登录。确定继续吗？',
-    okText: '确认下线',
-    okType: 'danger',
-    cancelText: '取消',
-    async onOk() {
-      try {
-        await logoutAllDevices()
-        window.location.href = '/login'
-      } catch (err) {
-        message.error(errorMessage(err))
-      }
-    },
-  })
 }
 
 const props = withDefaults(defineProps<{
@@ -778,26 +777,18 @@ onUnmounted(() => {
   transition: color 0.15s ease, transform 0.15s ease;
 }
 
-.account-btn:hover .account-chevron {
+.account-btn:hover .account-chevron,
+.account-btn.open .account-chevron {
   color: #475569;
 }
 
-.account-menu-head {
-  padding: 8px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 168px;
+.account-btn.open {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.16);
 }
 
-.account-menu-head strong {
-  font-size: 13px;
-  color: #0f172a;
-}
-
-.account-menu-head span {
-  font-size: 11.5px;
-  color: #64748b;
+.account-btn.open .account-chevron {
+  transform: rotate(180deg);
 }
 
 .pwd-form {
@@ -849,5 +840,127 @@ onUnmounted(() => {
   .status-pill { padding: 0 8px; }
   .account-name { display: none; }
   .account-btn { padding: 0 9px; }
+}
+</style>
+
+<style>
+.so101-account-popover {
+  width: 192px;
+  padding: 6px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow:
+    0 12px 32px -4px rgba(15, 23, 42, 0.12),
+    0 4px 10px -2px rgba(15, 23, 42, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+}
+
+.so101-popover-head {
+  padding: 9px 11px;
+  margin-bottom: 4px;
+  border-radius: 9px;
+  background: #f8fafc;
+  border: 1px solid #f1f5f9;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.so101-popover-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.so101-popover-title-row strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #0f172a;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.so101-popover-online {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16);
+  flex-shrink: 0;
+}
+
+.so101-popover-sub {
+  font-size: 12px;
+  color: #64748b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.so101-popover-item {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: #334155;
+  font-size: 13px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.so101-popover-item svg {
+  width: 14.5px;
+  height: 14.5px;
+  color: #64748b;
+  flex-shrink: 0;
+  transition: color 0.14s ease;
+}
+
+.so101-popover-item:hover {
+  background: #f1f5f9;
+  color: #0f172a;
+}
+
+.so101-popover-item:hover svg {
+  color: #0f172a;
+}
+
+.so101-popover-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: #f1f5f9;
+}
+
+.so101-popover-item.is-danger {
+  color: #dc2626;
+}
+
+.so101-popover-item.is-danger svg {
+  color: #ef4444;
+}
+
+.so101-popover-item.is-danger:hover {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.so101-popover-item.is-danger:hover svg {
+  color: #b91c1c;
 }
 </style>
