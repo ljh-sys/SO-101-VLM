@@ -20,7 +20,7 @@ SO-101 VLM connects a wrist camera, a physical arm and a vision-language model i
 - **Review a run.** Inspect the image, tool arguments and result for each step to see where a request was rejected, motion was blocked or a grasp slipped.
 
 <p align="center">
-  <a href="./docs/media/so101-console-home-light.png"><img src="./docs/media/so101-console-home-light.png" width="1100" alt="Connected SO-101 home screen showing tool pose and six joint readings on the left, the 3D arm in the center, and one home pose in the teaching sequence on the right."></a>
+  <a href="./docs/media/so101-console-home-light.png"><img src="./docs/media/so101-console-home-light.png" width="1100" alt="Connected SO-101 home screen showing tool pose and six joint readings on the left, the 3D arm in the center, and three taught poses (home, extended and rest) on the right."></a>
 </p>
 
 <a name="framework-overview"></a>
@@ -99,10 +99,10 @@ During deployment, the local Action Chunking Transformer (ACT) predicts 50 actio
 
 | [Watch the 8.5-second recording](./docs/media/act-tennis-pick.mp4?raw=1) | [Open the policy console screenshot](./docs/media/act-tennis-pick-console.png) |
 |:---:|:---:|
-| <a href="./docs/media/act-tennis-pick.mp4?raw=1"><img src="./docs/media/act-tennis-pick.webp" width="480" alt="The gripper approaches the yellow tennis ball on the table, closes around it and lifts it."></a> | <a href="./docs/media/act-tennis-pick-console.png"><img src="./docs/media/act-tennis-pick-console.png" width="560" alt="The wrist camera shows the tennis ball between the fingers. The ACT console reports 215 steps and a stable grasp."></a> |
+| <a href="./docs/media/act-tennis-pick.mp4?raw=1"><img src="./docs/media/act-tennis-pick.webp" width="480" alt="The gripper approaches the yellow tennis ball on the table, closes around it and lifts it."></a> | <a href="./docs/media/act-tennis-pick-console.png"><img src="./docs/media/act-tennis-pick-console.png" width="560" alt="The wrist camera shows the tennis ball between the fingers. The ACT console reports 241 steps and a stable grasp."></a> |
 
 - **Training and validation.** The `tennis_pick_act` policy trained on 50 trajectories. Its best checkpoint at step 30,000 reached a normalized action L1 error of **0.1280** on 10 held-out trajectories.
-- **Run shown in the screenshot.** The arm executed **215 steps** across **9 action chunks** in **9.1 s**. CPU inference averaged **34 ms per chunk**. The run ended when the controller detected a steady grasp above the table.
+- **Run shown in the screenshot.** The arm executed **241 steps** across **10 action chunks** in **20.0 s**. Inference averaged **38 ms per chunk**. The run ended when the controller detected a steady grasp above the table.
 
 <a name="quick-start"></a>
 
@@ -165,7 +165,15 @@ On Home, the 3D arm sits beside live joint angles, temperatures and voltages for
 Check the wrist view on the left to see whether the target is in frame. Select a suggested task, such as “Put the ball in the cup,” to fill the input, then press Enter to send it. Each conversation runs one task. Select a recent run in the sidebar to review its images, tool calls and execution results step by step.
 
 <p align="center">
-  <a href="./docs/media/so101-console-agent.png"><img src="./docs/media/so101-console-agent.png" width="1100" alt="Qwen 3.8 Flash tennis ball pickup. The wrist view shows the grasped ball, and the timeline shows alignment, grasp and completion in three steps over 19.2 seconds."></a>
+  <a href="./docs/media/so101-console-agent.png"><img src="./docs/media/so101-console-agent.png" width="1100" alt="Qwen 3.8 Flash tennis ball pickup. The wrist view shows the grasped ball, and the timeline shows alignment, grasp and completion in three steps over 21.1 seconds."></a>
+</p>
+
+### Data collection · `/dataset`
+
+Select a dataset to check recording progress. Open a trajectory to review the wrist-camera footage, or use the export menu to download the dataset.
+
+<p align="center">
+  <a href="./docs/media/so101-console-dataset.png"><img src="./docs/media/so101-console-dataset.png" width="1100" alt="Tennis ball pickup dataset with 52 recorded trajectories, 10,962 valid frames and 365.4 seconds of motion."></a>
 </p>
 
 ### Calibration · `/calibration`
@@ -181,7 +189,7 @@ Hand–eye calibration pairs image points P1–P4 with tabletop coordinates and 
 Use **Arm Serial Port** to connect the arm and **Wrist Camera** to select the camera, resolution and rotation. For an Intel RealSense D405, choose the color interface marked **[RGB]**. Under **Model Connections**, save model profiles, test image-input connectivity and select the profile the agent should use. The active profile has a green **In Use** label.
 
 <p align="center">
-  <a href="./docs/media/so101-console-settings.png"><img src="./docs/media/so101-console-settings.png" width="1100" alt="Model profiles in Settings with Qwen Flash marked active. Serial and wrist-camera settings are available in the left sidebar."></a>
+  <a href="./docs/media/so101-console-settings.png"><img src="./docs/media/so101-console-settings.png" width="1100" alt="Model profiles in Settings with qwen3.8-flash marked active. The sidebar also lists cloud storage and account management."></a>
 </p>
 
 <a name="hardware"></a>

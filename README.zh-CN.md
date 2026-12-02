@@ -20,7 +20,7 @@ SO-101 VLM 把腕部相机、机械臂和视觉语言模型接入同一个浏览
 - **执行复盘**　按步骤对照腕部图像、工具参数与结果，查看哪一步被拦截、发生受阻或检测到滑落。
 
 <p align="center">
-  <a href="./docs/media/so101-console-home-light.png"><img src="./docs/media/so101-console-home-light.png" width="1100" alt="真机已连接的 SO-101 主页。左栏显示末端坐标和六个关节的遥测，中间显示机械臂的三维姿态，右栏示教序列中有一条初始位姿。"></a>
+  <a href="./docs/media/so101-console-home-light.png"><img src="./docs/media/so101-console-home-light.png" width="1100" alt="真机已连接的 SO-101 主页。左栏显示末端坐标和六个关节的遥测，中间显示机械臂的三维姿态，右栏的示教序列列出初始位姿、伸直和休息三个姿态。"></a>
 </p>
 
 <a name="框架概览"></a>
@@ -99,10 +99,10 @@ SO-101 从桌面夹起黄色小球，移到红色杯子上方，松开夹爪让�
 
 | [观看 8.5 秒真机录像](./docs/media/act-tennis-pick.mp4?raw=1) | [查看策略页原图](./docs/media/act-tennis-pick-console.png) |
 |:---:|:---:|
-| <a href="./docs/media/act-tennis-pick.mp4?raw=1"><img src="./docs/media/act-tennis-pick.webp" width="480" alt="夹爪靠近桌上的黄色网球，合拢并把球提起。"></a> | <a href="./docs/media/act-tennis-pick-console.png"><img src="./docs/media/act-tennis-pick-console.png" width="560" alt="腕部画面中网球位于两指之间。策略页显示已稳定夹持，本次共执行 215 步。"></a> |
+| <a href="./docs/media/act-tennis-pick.mp4?raw=1"><img src="./docs/media/act-tennis-pick.webp" width="480" alt="夹爪靠近桌上的黄色网球，合拢并把球提起。"></a> | <a href="./docs/media/act-tennis-pick-console.png"><img src="./docs/media/act-tennis-pick-console.png" width="560" alt="腕部画面中网球位于两指之间。策略页显示已稳定夹持，本次共执行 241 步。"></a> |
 
 - **训练与验证。** `tennis_pick_act` 使用 50 条轨迹训练。在独立的 10 条验证轨迹上，第 30,000 步的检查点取得最低归一化动作 L1 误差 **0.1280**。
-- **截图中的真机结果。** 机械臂在 **9.1 秒**内执行了 **9 个动作块**，共 **215 步**，CPU 平均每块推理 **34 毫秒**。控制器检测到夹爪稳定持球并抬离桌面后，结束运行。
+- **截图中的真机结果。** 机械臂在 **20.0 秒**内执行了 **10 个动作块**，共 **241 步**，平均每块推理耗时 **38 毫秒**。控制器检测到夹爪稳定持球并抬离桌面后，结束运行。
 
 <a name="快速开始"></a>
 
@@ -165,7 +165,15 @@ SO101_DATABASE_URL=postgresql://so101_vlm:your_strong_password@127.0.0.1:8432/so
 先看左侧腕部画面，确认目标在视野里。点击「把桌上的小球放到杯子里」可以填入示例指令，按 Enter 发送。每次对话执行一个任务。要复盘某次抓取，点左侧「最近记录」，即可逐步对照当时的图像、工具调用和执行结果。
 
 <p align="center">
-  <a href="./docs/media/so101-console-agent.png"><img src="./docs/media/so101-console-agent.png" width="1100" alt="千问 3.8 Flash 抓球记录。腕部画面显示夹住的网球，右侧依次列出悬停对准、垂降抓取和任务收尾，共 3 步，耗时 19.2 秒。"></a>
+  <a href="./docs/media/so101-console-agent.png"><img src="./docs/media/so101-console-agent.png" width="1100" alt="千问 3.8 Flash 抓球记录。腕部画面显示夹住的网球，右侧依次列出悬停对准、垂降抓取和任务收尾，共 3 步，耗时 21.1 秒。"></a>
+</p>
+
+### 数采 · `/dataset`
+
+选中数据集可查看采集进度。点击轨迹编号或「回看」可查看腕部相机录像，点击「导出数据包」可下载数据集。
+
+<p align="center">
+  <a href="./docs/media/so101-console-dataset.png"><img src="./docs/media/so101-console-dataset.png" width="1100" alt="抓取网球训练集已收录 52 条轨迹，共 10,962 个有效帧，有效运动时长为 365.4 秒。"></a>
 </p>
 
 ### 标定 · `/calibration`
@@ -181,7 +189,7 @@ SO101_DATABASE_URL=postgresql://so101_vlm:your_strong_password@127.0.0.1:8432/so
 在「机械臂串口」连接真机，在「腕部相机」选择设备、分辨率和旋转角度。使用 Intel RealSense D405 时，选择标有 **[RGB]** 的彩色接口。「大模型接入」支持保存多组配置、测试多模态连通性和切换模型；绿色的「当前使用」标记指明智能体将调用哪一组。
 
 <p align="center">
-  <a href="./docs/media/so101-console-settings.png"><img src="./docs/media/so101-console-settings.png" width="1100" alt="设置页的大模型接入列表。通义千问 Flash 标有“当前使用”，左栏还有机械臂串口和腕部相机入口。"></a>
+  <a href="./docs/media/so101-console-settings.png"><img src="./docs/media/so101-console-settings.png" width="1100" alt="设置页的大模型接入列表。qwen3.8-flash 标有“当前使用”，左栏可进入云端存储和账号管理。"></a>
 </p>
 
 <a name="真机接入"></a>
