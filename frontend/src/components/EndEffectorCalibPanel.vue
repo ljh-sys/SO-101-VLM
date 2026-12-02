@@ -49,14 +49,19 @@
         </div>
         <div class="res-box">
           <span class="res-k">TCP 拟合误差</span>
-          <span class="res-v good">
+          <span class="res-v" :class="{ good: (calib.tcp_fit_error_mm ?? 99) < 2.5 }">
             {{ calib.tcp_fit_error_mm != null ? `${calib.tcp_fit_error_mm} mm` : '已锁定' }}
           </span>
         </div>
       </div>
 
-      <div class="locked-note">
-        标定已结束并锁定生效；如需重新标定，请点击左下角「恢复默认」。
+      <div class="locked-footer">
+        <div class="locked-note">
+          标定已结束并锁定生效；如需重新标定，请点击左下角「恢复默认」。
+        </div>
+        <a-button type="primary" size="small" @click="emit('go-handeye')">
+          下一步：前往手眼标定
+        </a-button>
       </div>
     </a-card>
 
@@ -450,23 +455,23 @@ type TcpSlot = 'T1' | 'T2' | 'T3' | 'T4'
 const TCP_SLOTS: TcpSlot[] = ['T1', 'T2', 'T3', 'T4']
 const SLOT_HINTS: Record<TcpSlot, string> = {
   T1: '垂直正面',
-  T2: '腕翻左转',
-  T3: '腕翻右转',
+  T2: '腕翻侧转',
+  T3: '腕翻反面',
   T4: '倾斜姿态',
 }
 const SLOT_GUIDES: Record<TcpSlot, string> = {
-  T1: '闭合爪尖竖直向下顶住红点',
-  T2: '爪尖不离红点，只把第5轴向左拧约85°',
-  T3: '爪尖不离红点，把第5轴向右拧约85°',
-  T4: '爪尖不离红点，手腕明显前倾斜顶住',
+  T1: '闭合爪尖竖直向下顶住红点（两爪左右平齐正对前方）',
+  T2: '爪尖不离红点，只把第5轴拧约90°（两爪转为前后向）',
+  T3: '爪尖不离红点，继续把第5轴拧约90°（与正面呈180°翻转）',
+  T4: '回到正面姿态，爪尖不离红点，手腕明显前倾斜顶住',
 }
-// 四组经逆解验证的标准示范刻度：闭合爪尖均精准落在同一桌面红点 (240, 0, 12)mm
+// 四组经逆解验证的标准示范刻度：以常见正面抓取姿态（roll=-90°）为 T1 基准，闭合爪尖均精准落在同一桌面红点 (240, 0, 12)mm
 const DEMO_MARKER: [number, number, number] = [0.24, 0.0, 0.012]
 const DEMO_POSE_TICKS: Record<TcpSlot, Record<string, number>> = {
-  T1: { 1: 2048, 2: 2196, 3: 2166, 4: 2806, 5: 2048, 6: 1450 },
-  T2: { 1: 2073, 2: 2157, 3: 2220, 4: 2791, 5: 1081, 6: 1450 },
-  T3: { 1: 2022, 2: 2159, 3: 2218, 4: 2791, 5: 3015, 6: 1450 },
-  T4: { 1: 2048, 2: 1777, 3: 2781, 4: 2211, 5: 2048, 6: 1450 },
+  T1: { 1: 2073, 2: 2154, 3: 2225, 4: 2789, 5: 1024, 6: 1450 },
+  T2: { 1: 2048, 2: 2196, 3: 2166, 4: 2806, 5: 2048, 6: 1450 },
+  T3: { 1: 2022, 2: 2155, 3: 2223, 4: 2790, 5: 3072, 6: 1450 },
+  T4: { 1: 2073, 2: 1758, 3: 2826, 4: 2187, 5: 1024, 6: 1450 },
 }
 
 const emit = defineEmits<{
@@ -474,7 +479,9 @@ const emit = defineEmits<{
     connected: boolean
     calibrated: boolean
     finalized?: boolean
+    updated_at?: string | null
   }): void
+  (e: 'go-handeye'): void
 }>()
 
 const { message, modal } = AntApp.useApp()
@@ -651,6 +658,7 @@ async function fetchState(forceSyncForm = false): Promise<void> {
       connected: res.robot.connected,
       calibrated: res.calibration.calibrated,
       finalized: Boolean(res.calibration.finalized),
+      updated_at: res.calibration.updated_at ?? null,
     })
   } catch {
     // 静默忽略轮询抖动
@@ -867,6 +875,7 @@ async function applyEeImport(parsed: unknown): Promise<void> {
       connected: res.robot.connected,
       calibrated: res.calibration.calibrated,
       finalized: Boolean(res.calibration.finalized),
+      updated_at: res.calibration.updated_at ?? null,
     })
     if (res.calibration.tcp_calibrated) {
       activeStep.value = 2
@@ -926,6 +935,7 @@ async function finalizeEndEffector(): Promise<void> {
       connected: res.robot.connected,
       calibrated: res.calibration.calibrated,
       finalized: Boolean(res.calibration.finalized),
+      updated_at: res.calibration.updated_at ?? null,
     })
     message.success('末端标定已完成并锁定生效')
   } catch (err) {
@@ -951,6 +961,7 @@ async function resetAll(): Promise<void> {
       connected: robot.connected,
       calibrated: res.calibration.calibrated,
       finalized: Boolean(res.calibration.finalized),
+      updated_at: res.calibration.updated_at ?? null,
     })
     message.success('已恢复末端默认参数')
   } catch (err) {
@@ -1018,11 +1029,19 @@ onBeforeUnmount(() => {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
-.locked-note {
+.locked-footer {
   margin-top: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   padding: 11px 14px;
   border-radius: 10px;
   background: #f8f9fb;
+  flex-wrap: wrap;
+}
+
+.locked-note {
   font-size: 12.5px;
   color: #475569;
   line-height: 1.55;

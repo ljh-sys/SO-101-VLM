@@ -6,22 +6,7 @@
 
   <main class="calib-workspace">
     <aside class="calib-sidebar">
-      <div class="rail-label">标定模块</div>
-      <button
-        type="button"
-        class="sidebar-nav-item"
-        :class="{ active: activeTab === 'handeye' }"
-        @click="switchTab('handeye')"
-      >
-        <span class="nav-item-main">
-          <span class="nav-dot" :class="isHandeyeLocked ? 'ok' : (calib.calibrated ? 'warn' : 'idle')" />
-          <span class="nav-item-title">手眼标定</span>
-        </span>
-        <span class="status-text" :class="isHandeyeLocked ? 'ok' : (calib.calibrated ? 'warn' : 'idle')">
-          {{ isHandeyeLocked ? '已完成' : (calib.calibrated ? '待确认' : '未标定') }}
-        </span>
-      </button>
-
+      <div class="rail-label">标定顺序</div>
       <button
         type="button"
         class="sidebar-nav-item"
@@ -29,11 +14,26 @@
         @click="switchTab('end-effector')"
       >
         <span class="nav-item-main">
-          <span class="nav-dot" :class="eeStatus.finalized ? 'ok' : (eeStatus.calibrated ? 'warn' : 'idle')" />
+          <span class="nav-step-num" :class="eeStatus.finalized ? 'ok' : (eeStatus.calibrated ? 'warn' : 'idle')">1</span>
           <span class="nav-item-title">末端标定</span>
         </span>
         <span class="status-text" :class="eeStatus.finalized ? 'ok' : (eeStatus.calibrated ? 'warn' : 'idle')">
           {{ eeStatus.finalized ? '已完成' : (eeStatus.calibrated ? '进行中' : '未标定') }}
+        </span>
+      </button>
+
+      <button
+        type="button"
+        class="sidebar-nav-item"
+        :class="{ active: activeTab === 'handeye' }"
+        @click="switchTab('handeye')"
+      >
+        <span class="nav-item-main">
+          <span class="nav-step-num" :class="isHandeyeStale ? 'warn' : (isHandeyeLocked ? 'ok' : (calib.calibrated ? 'warn' : 'idle'))">2</span>
+          <span class="nav-item-title">手眼标定</span>
+        </span>
+        <span class="status-text" :class="isHandeyeStale ? 'warn' : (isHandeyeLocked ? 'ok' : (calib.calibrated ? 'warn' : 'idle'))">
+          {{ isHandeyeStale ? '需重标' : (isHandeyeLocked ? '已完成' : (calib.calibrated ? '待确认' : '未标定')) }}
         </span>
       </button>
 
@@ -107,8 +107,28 @@
         class="hidden-file-input"
         @change="onEeHeaderImportFileChange"
       >
-        <!-- 手眼标定：未锁定时展示 4 步引导，结束后锁定完成页 -->
-        <div v-if="activeTab === 'handeye'" class="calib-page">
+        <!-- 第 1 步：末端标定（3 步分步向导） -->
+        <EndEffectorCalibPanel
+          v-if="activeTab === 'end-effector'"
+          ref="eePanelRef"
+          @status-change="onEndEffectorStatusChange"
+          @go-handeye="switchToHandeye"
+        />
+
+        <!-- 第 2 步：手眼标定（未锁定时展示 4 步引导，结束后锁定完成页） -->
+        <div v-else class="calib-page">
+          <div v-if="isHandeyeStale" class="order-alert warn">
+            <span class="order-alert-text">
+              检测到「末端标定」更新时间（{{ eeStatus.updated_at }}）晚于「手眼标定」（{{ calib.updated_at }}），当前手眼参数基于旧指尖 TCP，建议清空后重新标定手眼。
+            </span>
+          </div>
+          <div v-else-if="!eeStatus.calibrated" class="order-alert">
+            <span class="order-alert-text">
+              建议先完成第 1 步「末端标定」确定夹爪行程与指尖 TCP，再进行手眼标定以保证全桌面抓取精度。
+            </span>
+            <a-button size="small" type="link" @click="switchTab('end-effector')">前往末端标定</a-button>
+          </div>
+
           <a-card v-if="!isHandeyeLocked" :bordered="false" size="small" class="step-card">
             <a-steps
               :current="handeyeStep"
@@ -300,7 +320,7 @@
                   <div class="action-item">
                     <div class="action-meta">
                       <strong>② 拍摄标定图</strong>
-                      <span class="live-tcp">{{ hasSnapshot ? `${calib.image_width}×${calib.image_height} px` : '确保桌面 4 个角点完整入镜' }}</span>
+                      <span class="live-tcp">{{ hasSnapshot ? `${calib.image_width}×${calib.image_height} px` : '标定板尽量近处偏左覆盖常用抓取区，4 角完整入镜' }}</span>
                     </div>
                     <a-button
                       size="small"
@@ -766,14 +786,6 @@
             </aside>
           </div>
         </div>
-
-        <!-- 末端标定：3 步分步向导 -->
-        <EndEffectorCalibPanel
-          v-else
-          ref="eePanelRef"
-          @status-change="onEndEffectorStatusChange"
-          @go-handeye="switchToHandeye"
-        />
     </div>
   </main>
 </template>
@@ -829,12 +841,17 @@ const router = useRouter()
 const { message, modal } = AntApp.useApp()
 const { setTeachModeLocal } = useTeachMode()
 
-const activeTab = ref<CalibTab>(route.query.tab === 'end-effector' ? 'end-effector' : 'handeye')
+const activeTab = ref<CalibTab>(route.query.tab === 'handeye' ? 'handeye' : 'end-effector')
 const eePanelRef = ref<InstanceType<typeof EndEffectorCalibPanel> | null>(null)
 const handeyeImportInput = ref<HTMLInputElement | null>(null)
 const eeHeaderImportInput = ref<HTMLInputElement | null>(null)
 const eeBusy = ref<string | null>(null)
-const eeStatus = reactive({ connected: false, calibrated: false, finalized: false })
+const eeStatus = reactive({
+  connected: false,
+  calibrated: false,
+  finalized: false,
+  updated_at: null as string | null,
+})
 
 const handeyeStep = ref(0)
 const showLive = ref(true)
@@ -935,6 +952,20 @@ const recordedPointsCount = computed(() =>
 
 const isHandeyeLocked = computed(() => Boolean(calib.finalized && calib.calibrated))
 
+function parseCalibStamp(ts: string | null | undefined): number | null {
+  if (!ts) return null
+  const normalized = ts.includes('T') ? ts : ts.replace(' ', 'T')
+  const ms = Date.parse(normalized)
+  return Number.isFinite(ms) ? ms : null
+}
+
+const isHandeyeStale = computed(() => {
+  if (!calib.calibrated || !eeStatus.calibrated) return false
+  const eeMs = parseCalibStamp(eeStatus.updated_at)
+  const heMs = parseCalibStamp(calib.updated_at)
+  return eeMs !== null && heMs !== null && eeMs > heMs + 5000
+})
+
 const hasExistingHandeyeData = computed(() =>
   Boolean(
     calib.calibrated
@@ -991,7 +1022,7 @@ function onHandeyeStepChange(step: number): void {
 
 function switchTab(tab: CalibTab): void {
   activeTab.value = tab
-  void router.replace({ path: '/calibration', query: tab === 'handeye' ? {} : { tab } })
+  void router.replace({ path: '/calibration', query: tab === 'end-effector' ? {} : { tab } })
 }
 
 function switchToHandeye(): void {
@@ -1002,10 +1033,14 @@ function onEndEffectorStatusChange(payload: {
   connected: boolean
   calibrated: boolean
   finalized?: boolean
+  updated_at?: string | null
 }): void {
   eeStatus.connected = payload.connected
   eeStatus.calibrated = payload.calibrated
   eeStatus.finalized = Boolean(payload.finalized && payload.calibrated)
+  if (payload.updated_at !== undefined) {
+    eeStatus.updated_at = payload.updated_at
+  }
 }
 
 function triggerEeImportFromHeader(): void {
@@ -1139,7 +1174,7 @@ function resetEndEffector(): void {
 watch(
   () => route.query.tab,
   (tab) => {
-    activeTab.value = tab === 'end-effector' ? 'end-effector' : 'handeye'
+    activeTab.value = tab === 'handeye' ? 'handeye' : 'end-effector'
   },
 )
 
@@ -1381,6 +1416,7 @@ onMounted(async () => {
           connected: Boolean(res.robot?.connected),
           calibrated: Boolean(res.calibration.calibrated),
           finalized: Boolean(res.calibration.finalized),
+          updated_at: res.calibration.updated_at ?? null,
         })
       }
     })
@@ -1475,15 +1511,55 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
-.nav-dot {
-  width: 6px;
-  height: 6px;
+.nav-step-num {
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
-  background: #cbd5e1;
+  background: #e2e8f0;
+  color: #475569;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
-.nav-dot.ok { background: #10b981; }
-.nav-dot.warn { background: #f59e0b; }
+.nav-step-num.ok {
+  background: #dcfce7;
+  color: #059669;
+}
+
+.nav-step-num.warn {
+  background: #fef3c7;
+  color: #d97706;
+}
+
+.order-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: #f8fafc;
+  color: #475569;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.order-alert.warn {
+  border-color: rgba(217, 119, 6, 0.25);
+  background: #fffbeb;
+  color: #92400e;
+}
+
+.order-alert-text {
+  flex: 1;
+  min-width: 0;
+}
 
 .nav-item-title {
   font-size: 13.5px;
