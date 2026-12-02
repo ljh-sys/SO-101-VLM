@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from so101.core.app_config import DEFAULT_CONFIG_YAML, get_app_config
 from so101.repositories import settings_repo
 
 logger = logging.getLogger(__name__)
@@ -14,7 +15,10 @@ logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[3]
 BACKEND_DIR = ROOT / "backend"
 FRONTEND_DIST = ROOT / "frontend" / "dist"
-SETTINGS_PATH = BACKEND_DIR / "settings.json"
+CONFIG_YAML_PATH = DEFAULT_CONFIG_YAML
+LEGACY_SETTINGS_PATH = BACKEND_DIR / "settings.json"
+
+_APP_CFG = get_app_config()
 
 CAMERA_DEVICE_RE = re.compile(
     r"^(?:/dev/video\d+|/dev/v4l/by-id/[A-Za-z0-9._:@+-]+)$"
@@ -23,18 +27,11 @@ SERIAL_PORT_RE = re.compile(
     r"^(?:/dev/(?:ttyUSB|ttyACM)\d+|/dev/serial/by-id/[A-Za-z0-9._:@+-]+)$"
 )
 
-DEFAULT_SERIAL_PORT = ""
-DEFAULT_SERIAL_BAUD = 1_000_000
+DEFAULT_SERIAL_PORT = _APP_CFG.hardware.serial_port
+DEFAULT_SERIAL_BAUD = _APP_CFG.hardware.serial_baud
+DEFAULT_SPEED_PERCENT = max(1, min(100, int(_APP_CFG.hardware.default_speed_percent)))
 
-LLM_DEFAULTS: dict[str, Any] = {
-    "provider": "anthropic",
-    "model": "claude-sonnet-5-5",
-    "base_url": "https://api.anthropic.com",
-    "temperature": 0.7,
-    "max_tokens": 4096,
-    "system_prompt": "你是一个机械臂控制助手,负责理解用户指令并生成动作序列。",
-    "enabled": True,
-}
+LLM_DEFAULTS: dict[str, Any] = _APP_CFG.llm.model_dump()
 
 LLM_SETTING_KEYS: dict[str, str] = {
     "provider": "llm_provider",
@@ -49,47 +46,14 @@ LLM_SETTING_KEYS: dict[str, str] = {
 
 
 def migrate_legacy_settings() -> None:
-    """首次启动时迁移旧 settings.json。"""
-    old_root_path = ROOT / "settings.json"
-    if old_root_path.is_file() and not SETTINGS_PATH.is_file():
-        try:
-            old_root_path.replace(SETTINGS_PATH)
-        except OSError:
-            pass
-
-    if not SETTINGS_PATH.is_file():
-        return
-
-    try:
-        data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise TypeError("settings.json 顶层不是对象")
-        if settings_repo.get("speed_percent") is None and "speed_percent" in data:
-            percent = int(data["speed_percent"])
-            if 1 <= percent <= 100:
-                settings_repo.set("speed_percent", str(percent))
-        if settings_repo.get("serial_port") is None:
-            port = data.get("serial_port")
-            if isinstance(port, str) and SERIAL_PORT_RE.fullmatch(port):
-                settings_repo.set("serial_port", port)
-        if settings_repo.get("serial_baud") is None:
-            baud = int(data.get("serial_baud", DEFAULT_SERIAL_BAUD))
-            if baud > 0:
-                settings_repo.set("serial_baud", str(baud))
-    except (OSError, ValueError, TypeError) as exc:
-        logger.warning("迁移旧配置文件失败: %s", exc)
-        return
-
-    try:
-        SETTINGS_PATH.replace(SETTINGS_PATH.with_name(SETTINGS_PATH.name + ".migrated"))
-    except OSError as exc:
-        logger.warning("旧配置文件重命名失败: %s", exc)
+    """历史 settings.json 迁移占位（已全面切换云端 PostgreSQL + YAML 配置）。"""
+    return None
 
 
 def load_settings() -> dict[str, Any]:
     """读取速度与串口配置。"""
     settings: dict[str, Any] = {
-        "speed_percent": 100,
+        "speed_percent": DEFAULT_SPEED_PERCENT,
         "serial_port": DEFAULT_SERIAL_PORT,
         "serial_baud": DEFAULT_SERIAL_BAUD,
     }
@@ -100,15 +64,15 @@ def load_settings() -> dict[str, Any]:
             if 1 <= percent <= 100:
                 settings["speed_percent"] = percent
             else:
-                logger.warning("SQLite speed_percent=%s 超出 1-100,使用 100", percent)
+                logger.warning("数据库 speed_percent=%s 超出 1-100,使用 %s", percent, DEFAULT_SPEED_PERCENT)
         except ValueError:
-            logger.warning("SQLite speed_percent 非法: %s", percent_raw)
+            logger.warning("数据库 speed_percent 非法: %s", percent_raw)
 
     port = settings_repo.get("serial_port")
     if port and SERIAL_PORT_RE.fullmatch(port):
         settings["serial_port"] = port
     elif port:
-        logger.warning("SQLite serial_port 非法: %s", port)
+        logger.warning("数据库 serial_port 非法: %s", port)
 
     baud_raw = settings_repo.get("serial_baud")
     if baud_raw is not None:
@@ -117,9 +81,9 @@ def load_settings() -> dict[str, Any]:
             if baud > 0:
                 settings["serial_baud"] = baud
             else:
-                logger.warning("SQLite serial_baud=%s 非法,使用 %s", baud, DEFAULT_SERIAL_BAUD)
+                logger.warning("数据库 serial_baud=%s 非法,使用 %s", baud, DEFAULT_SERIAL_BAUD)
         except ValueError:
-            logger.warning("SQLite serial_baud 非法: %s", baud_raw)
+            logger.warning("数据库 serial_baud 非法: %s", baud_raw)
     return settings
 
 

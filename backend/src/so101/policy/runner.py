@@ -12,6 +12,8 @@ import numpy as np
 
 from so101 import kinematics
 from so101.agent.state import state as agent_state
+from so101.core.app_config import get_app_config
+from so101.core.auth import get_current_user_id, get_current_username, run_in_user_context
 from so101.dataset.recorder import dataset_collector
 from so101.dataset.schema import DEFAULT_FPS, state_vec_to_ticks, ticks_to_state_vec
 from so101.domain.vision import load_handeye_calibration
@@ -31,13 +33,16 @@ MAX_STEP_TICKS_ARM = 65
 MAX_STEP_TICKS_GRIPPER = 110
 
 
+_POLICY_CFG = get_app_config().policy
+
+
 @dataclass(frozen=True)
 class PolicyRunSpec:
     model_id: str
-    fps: int = DEFAULT_FPS
-    n_action_steps: int = 25  # 每次推理执行的动作步数（<= chunk_size）；25 步 ≈ 0.83s 闭环重规划
-    max_duration_s: float = 20.0
-    speed_scale: float = 0.85  # 0.3..1.0，硬件速度安全系数
+    fps: int = _POLICY_CFG.default_fps
+    n_action_steps: int = _POLICY_CFG.default_n_action_steps  # 每次推理执行的动作步数（<= chunk_size）
+    max_duration_s: float = _POLICY_CFG.default_max_duration_s
+    speed_scale: float = _POLICY_CFG.default_speed_scale  # 0.3..1.0，硬件速度安全系数
     auto_scan_start: bool = True  # 启动前先平滑归标定扫描位（对齐训练集首帧分布）
     stop_on_hold: bool = True  # 抓稳并抬离稳定后自动收口（夹爪泄压防过热）
 
@@ -78,6 +83,12 @@ class ACTPolicyRunner:
             self._cached_model_id = model_id
             self._cached_runtime = rt
         return rt
+
+    def invalidate_model_cache(self, model_id: str | None = None) -> None:
+        with self._lock:
+            if model_id is None or self._cached_model_id == model_id:
+                self._cached_model_id = None
+                self._cached_runtime = None
 
     def _update(self, **kwargs: Any) -> None:
         with self._lock:
@@ -138,9 +149,11 @@ class ACTPolicyRunner:
                 }
             )
 
+        req_uid = get_current_user_id()
+        req_uname = get_current_username()
         threading.Thread(
-            target=self._run_loop,
-            args=(spec, bus, primary_cam),
+            target=run_in_user_context,
+            args=(req_uid, req_uname, self._run_loop, spec, bus, primary_cam),
             daemon=True,
             name=f"act-{spec.model_id}",
         ).start()

@@ -1,0 +1,171 @@
+"""多账号鉴权（一账号一套设备）与数据隔离单元测试。"""
+from __future__ import annotations
+
+import uuid
+
+from so101.agent.state import AgentRunState
+from so101.core.auth import (
+    DEFAULT_PRIMARY_USER_ID,
+    LoginRateLimiter,
+    create_access_token,
+    hash_password,
+    reset_request_user,
+    set_request_user,
+    verify_access_token,
+    verify_password,
+    verify_token_for_user,
+)
+from so101.core.crypto import decrypt_secret, encrypt_secret, is_encrypted_secret
+from so101.dataset.store import DatasetStore
+from so101.repositories.agent_repo import AgentRepository
+from so101.repositories.database import Database
+from so101.repositories.dataset_repo import DatasetRepository
+from so101.repositories.policy_repo import PolicyRepository
+from so101.repositories.settings_repo import SettingsRepository
+from so101.repositories.teach_repo import TeachRepository
+from so101.repositories.user_repo import UserRepository
+from so101.repositories.vertical_repo import VerticalRepository
+from tests.unit.test_cloud_storage import FakeS3Storage
+
+
+def test_password_hash_and_signed_token() -> None:
+    h = hash_password("vlm123321")
+    assert verify_password("vlm123321", h)
+    assert not verify_password("wrong_pwd", h)
+
+    # 默认 30 天长登录 Token（含 token_version）
+    long_tok = create_access_token("u_vlm123", "vlm123", token_version=2)
+    claims = verify_access_token(long_tok)
+    assert claims is not None
+    assert claims["user_id"] == "u_vlm123"
+    assert claims["username"] == "vlm123"
+    assert claims["token_version"] == 2
+    assert claims["exp"] > 0
+    assert verify_access_token(long_tok + "tampered") is None
+
+    # ttl_s=0 支持永不超时模式
+    perm_tok = create_access_token("u_vlm123", "vlm123", ttl_s=0)
+    perm_claims = verify_access_token(perm_tok)
+    assert perm_claims is not None and perm_claims["exp"] == 0
+
+    # 显式传入过期 TTL 时按预期拒绝
+    expired_tok = create_access_token("u_vlm123", "vlm123", ttl_s=-10)
+    assert verify_access_token(expired_tok) is None
+
+
+def test_rate_limiter_secret_crypto_and_agent_state_isolation() -> None:
+    # 1. 登录防爆破限流
+    rl = LoginRateLimiter(max_attempts=3, window_s=60, lockout_s=120)
+    assert rl.check("10.0.0.1", "vlm123") == (True, 0)
+    assert rl.record_failure("10.0.0.1", "vlm123") == (False, 2)
+    assert rl.record_failure("10.0.0.1", "vlm123") == (False, 1)
+    locked, sec = rl.record_failure("10.0.0.1", "vlm123")
+    assert locked is True and sec == 120
+    allowed, rem = rl.check("10.0.0.1", "vlm123")
+    assert allowed is False and rem > 0
+    rl.record_success("10.0.0.1", "vlm123")
+    assert rl.check("10.0.0.1", "vlm123") == (True, 0)
+
+    # 2. 敏感密钥 Fernet 加密落库与明文向后兼容
+    enc = encrypt_secret("sk-test-secret-999")
+    assert is_encrypted_secret(enc)
+    assert "sk-test-secret-999" not in enc
+    assert decrypt_secret(enc) == "sk-test-secret-999"
+    assert encrypt_secret(enc) == enc  # 幂等不重复加密
+    assert decrypt_secret("legacy-plaintext-key") == "legacy-plaintext-key"
+
+    # 3. AgentRunState 内存态与截图多账号隔离
+    st = AgentRunState()
+    st.begin("sess_a", "抓取网球", False, 30.0, owner_user_id="u_a")
+    st.append_step("sess_a", {"step": 1, "tool": "move"}, images={"primary": b"jpeg_a"})
+    assert st.snapshot(user_id="u_a")["session_id"] == "sess_a"
+    assert st.snapshot(user_id="u_b")["session_id"] is None
+    assert st.image("sess_a", 1, "primary", user_id="u_a") == b"jpeg_a"
+    assert st.image("sess_a", 1, "primary", user_id="u_b") is None
+    st.finish("success", "done", session_id="sess_a")
+    st.clear_if_idle_for_other_user("u_b")
+    assert st.image("sess_a", 1, "primary", user_id="u_a") is None
+
+
+def test_multi_account_complete_device_isolation() -> None:
+    db = Database(schema=f"test_auth_{uuid.uuid4().hex[:10]}")
+    try:
+        users = UserRepository(db)
+        settings = SettingsRepository(db)
+        teach = TeachRepository(db)
+        vertical = VerticalRepository(db, settings)
+        agent = AgentRepository(db)
+        ds_repo = DatasetRepository(db)
+        pol_repo = PolicyRepository(db)
+        fake_s3 = FakeS3Storage("so-101-vlm")
+        ds_store = DatasetStore(repo=ds_repo, storage=fake_s3)
+
+        u1 = users.create_user(username="vlm123", password="vlm123321", device_label="1号设备")
+        u2 = users.create_user(username="colleague01", password="secret123", device_label="2号设备")
+        assert u1["id"] == DEFAULT_PRIMARY_USER_ID
+        assert u2["id"] != u1["id"]
+        assert users.authenticate("vlm123", "vlm123321") is not None
+        assert users.authenticate("vlm123", "wrong") is None
+
+        # 账号 1 写入一套完整设备数据
+        t1 = set_request_user(u1["id"], u1["username"])
+        try:
+            settings.set("serial_port", "/dev/ttyACM0")
+            teach.ensure_home([1, 2, 3, 4, 5, 6])
+            teach.create_action("取网球点", {"1": 2000, "2": 1800})
+            vertical.add_sample(1800, 2200, 2600, 2048)
+            agent.create_session("sess_u1", "抓小球", "qwen-vl")
+            ds_store.create_dataset(name="网球1号", task="抓小球", slug="tennis_demo")
+            pol_repo.upsert(
+                {
+                    "id": "act_v1",
+                    "name": "act_v1",
+                    "created_at": "2026-12-02 10:00:00",
+                    "updated_at": "2026-12-02 10:00:00",
+                }
+            )
+            assert ds_store.dataset_prefix("tennis_demo") == "datasets/tennis_demo"
+        finally:
+            reset_request_user(t1)
+
+        # 账号 2 完全看不到账号 1 的任何数据，且可独立建同名数据集/模型，OSS 路径独立隔离
+        t2 = set_request_user(u2["id"], u2["username"])
+        try:
+            assert settings.get("serial_port") is None
+            assert teach.list_actions() == []
+            assert vertical.get_samples() == []
+            assert agent.recent_sessions() == []
+            assert ds_store.list_datasets() == []
+            assert pol_repo.list_all() == []
+
+            settings.set("serial_port", "/dev/ttyUSB0")
+            teach.ensure_home([1, 2, 3, 4, 5, 6])
+            ds2 = ds_store.create_dataset(name="同事数据集", task="叠方块", slug="tennis_demo")
+            assert ds2["path"].startswith(f"oss://so-101-vlm/users/{u2['id']}/datasets/tennis_demo")
+        finally:
+            reset_request_user(t2)
+
+        # 回到账号 1 核对配置毫发无损
+        t1_again = set_request_user(u1["id"], u1["username"])
+        try:
+            assert settings.get("serial_port") == "/dev/ttyACM0"
+            assert len(teach.list_actions()) == 2
+            assert len(ds_store.list_datasets()) == 1
+            assert ds_store.get_dataset("tennis_demo")["name"] == "网球1号"
+        finally:
+            reset_request_user(t1_again)
+
+        # 修改密码后 token_version 递增，旧 Token 立即失效，新 Token 正常生效
+        old_tok = create_access_token(u2["id"], u2["username"], token_version=u2["token_version"])
+        assert verify_token_for_user(old_tok, users, use_cache=True)[1] is not None
+        new_ver = users.change_password(u2["id"], old_password="secret123", new_password="newpass456")
+        assert new_ver == u2["token_version"] + 1
+        assert verify_token_for_user(old_tok, users, use_cache=True)[1] is None
+        new_tok = create_access_token(u2["id"], u2["username"], token_version=new_ver)
+        assert verify_token_for_user(new_tok, users, use_cache=True)[1] is not None
+        users.bump_token_version(u2["id"])
+        assert verify_token_for_user(new_tok, users, use_cache=True)[1] is None
+        assert users.authenticate("colleague01", "secret123") is None
+        assert users.authenticate("colleague01", "newpass456") is not None
+    finally:
+        db.drop_schema()

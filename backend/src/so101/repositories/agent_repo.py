@@ -1,29 +1,65 @@
-"""智能体会话与步骤持久化。"""
+"""按账号隔离的智能体会话与步骤持久化（PostgreSQL 16 原生 BOOLEAN/JSONB/TIMESTAMPTZ）。"""
 from __future__ import annotations
 
+import json
 from typing import Any
 
-from so101.repositories.database import Database
+from psycopg.types.json import Jsonb
+
+from so101.core.auth import get_current_user_id
+from so101.repositories.database import Database, format_ts
+
+
+def _parse_json_value(val: Any, fallback: Any) -> Any:
+    if isinstance(val, (dict, list)):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s:
+            try:
+                return json.loads(s)
+            except Exception:
+                pass
+    return fallback
+
+
+def _norm_row(r: Any) -> dict[str, Any]:
+    out = dict(r)
+    for k in ("started_at", "ended_at", "created_at"):
+        if k in out and out[k] is not None:
+            out[k] = format_ts(out[k])
+    for k in ("tool_args", "result"):
+        if k in out and isinstance(out[k], (dict, list)):
+            out[k] = json.dumps(out[k], ensure_ascii=False)
+    return out
 
 
 class AgentRepository:
     def __init__(self, db: Database) -> None:
         self._db = db
 
-    def create_session(self, session_id: str, instruction: str, model_name: str, dry_run: bool = False) -> None:
-        conn = self._db.connect()
-        with self._db.lock, conn:
+    def create_session(
+        self,
+        session_id: str,
+        instruction: str,
+        model_name: str,
+        dry_run: bool = False,
+        *,
+        user_id: str | None = None,
+    ) -> None:
+        uid = user_id or get_current_user_id()
+        with self._db.connection() as conn:
             conn.execute(
-                "INSERT INTO agent_sessions (id, instruction, model_name, dry_run, status) VALUES (?, ?, ?, ?, 'running')",
-                (session_id, instruction, model_name, 1 if dry_run else 0),
+                "INSERT INTO agent_sessions (id, user_id, instruction, model_name, dry_run, status) "
+                "VALUES (?, ?, ?, ?, ?, 'running')",
+                (session_id, uid, instruction, model_name, bool(dry_run)),
             )
 
     def finish_session(self, session_id: str, status: str, summary: str, total_steps: int) -> None:
-        conn = self._db.connect()
-        with self._db.lock, conn:
+        with self._db.connection() as conn:
             conn.execute(
-                "UPDATE agent_sessions SET status = ?, summary = ?, total_steps = ?, ended_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (status, summary, int(total_steps), session_id),
+                "UPDATE agent_sessions SET status = ?, summary = ?, total_steps = ?, ended_at = NOW() WHERE id = ?",
+                (status, summary or "", max(0, int(total_steps)), session_id),
             )
 
     def add_step(
@@ -31,53 +67,54 @@ class AgentRepository:
         session_id: str,
         step_index: int,
         tool_name: str,
-        tool_args_json: str,
+        tool_args_json: str | dict[str, Any],
         thought: str,
-        result_json: str,
+        result_json: str | dict[str, Any],
         tcp_xyz: tuple[float, float, float],
         holding: bool = False,
         blocked: bool = False,
         latency_ms: int = 0,
     ) -> None:
-        conn = self._db.connect()
-        with self._db.lock, conn:
+        args_obj = _parse_json_value(tool_args_json, {})
+        res_obj = _parse_json_value(result_json, {})
+        with self._db.connection() as conn:
             conn.execute(
                 "INSERT INTO agent_steps "
                 "(session_id, step_index, tool_name, tool_args, thought, result, tcp_x, tcp_y, tcp_z, holding, blocked, latency_ms) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     session_id,
-                    int(step_index),
+                    max(0, int(step_index)),
                     tool_name,
-                    tool_args_json,
+                    Jsonb(args_obj),
                     thought or "",
-                    result_json,
+                    Jsonb(res_obj),
                     float(tcp_xyz[0]),
                     float(tcp_xyz[1]),
                     float(tcp_xyz[2]),
-                    1 if holding else 0,
-                    1 if blocked else 0,
-                    int(latency_ms),
+                    bool(holding),
+                    bool(blocked),
+                    max(0, int(latency_ms)),
                 ),
             )
 
-    def recent_sessions(self, limit: int = 10) -> list[dict[str, Any]]:
-        conn = self._db.connect()
-        with self._db.lock:
+    def recent_sessions(self, limit: int = 10, *, user_id: str | None = None) -> list[dict[str, Any]]:
+        uid = user_id or get_current_user_id()
+        with self._db.connection() as conn:
             rows = conn.execute(
                 "SELECT id, instruction, model_name, dry_run, status, summary, total_steps, started_at, ended_at "
-                "FROM agent_sessions ORDER BY rowid DESC LIMIT ?",
-                (limit,),
+                "FROM agent_sessions WHERE user_id = ? ORDER BY started_at DESC, id DESC LIMIT ?",
+                (uid, int(limit)),
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [_norm_row(r) for r in rows]
 
-    def session_detail(self, session_id: str) -> dict[str, Any] | None:
-        conn = self._db.connect()
-        with self._db.lock:
+    def session_detail(self, session_id: str, *, user_id: str | None = None) -> dict[str, Any] | None:
+        uid = user_id or get_current_user_id()
+        with self._db.connection() as conn:
             s_row = conn.execute(
                 "SELECT id, instruction, model_name, dry_run, status, summary, total_steps, started_at, ended_at "
-                "FROM agent_sessions WHERE id = ?",
-                (session_id,),
+                "FROM agent_sessions WHERE id = ? AND user_id = ?",
+                (session_id, uid),
             ).fetchone()
             if s_row is None:
                 return None
@@ -87,6 +124,6 @@ class AgentRepository:
                 (session_id,),
             ).fetchall()
         return {
-            "session": dict(s_row),
-            "steps": [dict(r) for r in step_rows],
+            "session": _norm_row(s_row),
+            "steps": [_norm_row(r) for r in step_rows],
         }

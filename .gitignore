@@ -1,16 +1,25 @@
-# Python
+# ============================================================
+# SO-101-VLM .gitignore
+# ============================================================
+
+# --- Python / 虚拟环境 / 测试与构建产物 ---
 __pycache__/
 *.py[cod]
 *$py.class
 .venv/
 venv/
+ENV/
+build/
+*.egg-info/
+.eggs/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-*.egg-info/
-*.pid
+.coverage
+coverage.xml
+htmlcov/
 
-# Node / Frontend
+# --- Frontend / Node / Vite / TypeScript ---
 node_modules/
 dist/
 .toolchain/
@@ -22,28 +31,62 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
-# Runtime & DB
-*.log
-*.tmp
-*.bak
-*.swp
-*.swo
-*~
-run.pid
-settings.json.tmp
+# --- 敏感密钥与本地覆写配置（绝不提交至 Git） ---
+.env
+.env.*
+!.env.example
+config/config.local.yaml
+config/*.local.yaml
+config/*.secret.yaml
+mcp_config.json
+credentials.json
+secrets.yaml
+*.pem
+*.key
+settings.json
+settings.json.*
+
+# --- 本地临时数据库与大数据 / 模型权重（数据统一走云端 PostgreSQL + OSS） ---
 backend/database/
 backend/datasets/
 backend/models/
 *.db
 *.db-shm
 *.db-wal
-robot.tar.gz
+*.parquet
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.h5
 *.tar.gz
+*.tgz
 *.zip
+*.7z
+*.rar
+# 防止误提交采集视频，同时保留 README 演示视频
+*.mp4
+!docs/media/*.mp4
 
-# Editor & OS
+# --- 运行时日志与临时文件 ---
+logs/
+*.log
+*.pid
+*.tmp
+*.bak
+*.orig
+*.swp
+*.swo
+*~
+run.pid
+
+# --- 编辑器 / IDE / 操作系统 ---
 .vscode/
 .idea/
 .zed/
+.cursor/
 .DS_Store
+.AppleDouble
 Thumbs.db
+Desktop.ini

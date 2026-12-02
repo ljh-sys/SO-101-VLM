@@ -200,7 +200,7 @@ docs/                           技术文档、实机录像与界面截图
 
 ## 技术文档
 
-前端使用 Vue 3 和 TypeScript，通过 REST 和 WebSocket 与 FastAPI 通信。Three.js 显示关节姿态，示教动作、配置与智能体会话保存在本地 SQLite 数据库 `backend/database/teach.db`。
+前端使用 Vue 3 和 TypeScript，通过 REST 和 WebSocket 与 FastAPI 通信。Three.js 显示关节姿态，云端 PostgreSQL 与对象存储（OSS/S3）保存多账号配置、示教动作、智能体会话、数采数据集与 ACT 策略模型。
 
 - [系统架构与核心技术](./docs/系统架构与核心技术文档.md) 介绍运动学、舵机控制、相机推流和 VLM 工具调用。
 - [产品设计与接口文档](./docs/产品设计与接口文档.md) 收录控制台操作流程、数据模型和 API 接口。

@@ -89,6 +89,10 @@
           <CameraPanel :index="1" title="腕部相机" />
         </template>
 
+        <template v-else-if="activeSection === 'storage'">
+          <CloudStoragePanel />
+        </template>
+
         <template v-else>
           <header class="section-header">
             <div class="section-title-group">
@@ -291,7 +295,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Alert as AAlert,
@@ -319,7 +323,9 @@ import {
 } from '@ant-design/icons-vue'
 import AppHeader from '../components/AppHeader.vue'
 import CameraPanel from '../components/CameraPanel.vue'
+import CloudStoragePanel from '../components/CloudStoragePanel.vue'
 import { api, errorMessage } from '../api'
+import { useRobotStatus } from '../composables/useRobotStatus'
 import type {
   ConnectResponse,
   LlmProfile,
@@ -327,7 +333,6 @@ import type {
   PortsResponse,
   SerialSettingsResponse,
   SettingsResponse,
-  StatusResponse,
 } from '../types'
 
 interface ProviderPreset {
@@ -381,12 +386,13 @@ const SECTION_ITEMS = [
   { key: 'serial', label: '机械臂串口' },
   { key: 'camera', label: '腕部相机' },
   { key: 'llm', label: '大模型接入' },
+  { key: 'storage', label: '云端存储' },
 ] as const
 
 type SectionKey = (typeof SECTION_ITEMS)[number]['key']
 
 function normalizeSection(tab: unknown): SectionKey {
-  if (tab === 'camera' || tab === 'llm' || tab === 'serial') return tab
+  if (tab === 'camera' || tab === 'llm' || tab === 'serial' || tab === 'storage') return tab
   return 'serial'
 }
 
@@ -413,8 +419,7 @@ const connecting = ref(false)
 const connected = ref(false)
 const activePort = ref<string | null>(null)
 const servoIds = ref<number[]>([])
-
-let statusTimer: ReturnType<typeof setInterval> | null = null
+const { snapshot: sharedStatus, refreshSharedRobotStatus } = useRobotStatus()
 
 const portOptions = computed(() => {
   const options = ports.value.map((port) => ({ label: port, value: port }))
@@ -452,15 +457,20 @@ async function loadSerialSettings(): Promise<void> {
   }
 }
 
+function applySharedStatus(status: { connected: boolean; port?: string; ids?: number[] }): void {
+  if (connecting.value) return
+  connected.value = status.connected
+  activePort.value = status.port ?? null
+  servoIds.value = status.ids || []
+}
+
+watch(sharedStatus, (st) => {
+  if (st) applySharedStatus(st)
+})
+
 async function refreshStatus(): Promise<void> {
-  try {
-    const status = await api<StatusResponse>('/api/status')
-    connected.value = status.connected
-    activePort.value = status.port
-    servoIds.value = status.ids || []
-  } catch (err) {
-    console.warn('读取串口状态失败', err)
-  }
+  const st = await refreshSharedRobotStatus(true)
+  if (st) applySharedStatus(st)
 }
 
 async function connectSerial(): Promise<void> {
@@ -754,16 +764,6 @@ function confirmDeleteProfile(item: LlmProfile): void {
 
 onMounted(async () => {
   await Promise.all([loadProfiles(), loadSerialSettings(), refreshPorts(), refreshStatus()])
-  statusTimer = setInterval(async () => {
-    if (connecting.value) return
-    if (activeSection.value === 'serial') {
-      await refreshStatus()
-    }
-  }, 2500)
-})
-
-onBeforeUnmount(() => {
-  if (statusTimer) clearInterval(statusTimer)
 })
 </script>
 

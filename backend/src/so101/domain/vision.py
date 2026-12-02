@@ -18,7 +18,7 @@ VLM_DEFAULT_JPEG_QUALITY = 80
 
 
 def load_handeye_calibration() -> dict[str, Any] | None:
-    """从 SQLite 读取已生效的手眼标定数据。"""
+    """从云端 PostgreSQL 读取已生效的手眼标定数据。"""
     raw = settings_repo.get(CALIB_SETTING_KEY)
     if not raw:
         return None

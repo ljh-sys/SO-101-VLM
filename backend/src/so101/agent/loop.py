@@ -535,6 +535,7 @@ def run_closed_loop(
                 last_motion_alert=last_motion_alert,
                 has_initial_empty_scan=ctx.has_initial_empty_scan,
                 saved_place_uv=ctx.saved_place_uv,
+                last_holding=ctx.last_holding,
             )
             last_seq_primary = obs.seq_primary
             # 缓存最新标定扫描位原图供 place_pixel 局部 3x 放大精读（优先永久保留空爪无遮挡扫描图）

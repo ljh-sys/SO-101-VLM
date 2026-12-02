@@ -27,6 +27,16 @@ DEFAULT_TIP_X_MM = round(_FIXED_TIP_XYZ[0] * 1000.0, 2)
 DEFAULT_TIP_Y_MM = round(_FIXED_TIP_XYZ[1] * 1000.0, 2)
 DEFAULT_TIP_Z_MM = round(_FIXED_TIP_XYZ[2] * 1000.0, 2)
 
+# 细物体灰区双因子判定参数：
+# 当闭爪刻度位于空闭位外侧 >= 16 ticks（避开机械空闭漂移）且 6 号舵机持续堵转负载 >= 180 时，判定为有效持物
+GRIPPER_HOLD_LOAD_THRESHOLD = 180
+GRIPPER_THIN_OBJECT_MIN_DELTA_TICKS = 16
+
+
+def default_hold_min_margin(span_ticks: int) -> int:
+    """基于夹爪总行程计算默认持物下限裕量（配合收紧后的闭爪收敛容差，约 30~40 ticks）。"""
+    return max(30, min(40, int(max(1, int(span_ticks)) * 0.025)))
+
 _lock = threading.Lock()
 _cache: dict[str, Any] | None = None
 _tip_tf_cache: list[list[float]] | None = None
@@ -81,8 +91,8 @@ def _sanitize_calib(raw_dict: dict[str, Any] | None) -> dict[str, Any]:
 
     lo_t, hi_t = (close_tick, open_tick) if close_tick <= open_tick else (open_tick, close_tick)
     span_t = max(1, hi_t - lo_t)
-    # 实机空闭波动约 ±20~24 ticks；默认下限取 4%（45~60 ticks ≈ 4mm），既杜绝空爪误判又能可靠识别细笔/薄工具
-    default_hmin = min(hi_t - 20, lo_t + max(45, min(60, int(span_t * 0.04))))
+    # 配合闭爪收敛容差收紧（<=8 ticks），默认下限取 2.5%（30~40 ticks），既避开空闭噪声又能识别细笔/薄工具
+    default_hmin = min(hi_t - 20, lo_t + default_hold_min_margin(span_t))
     default_hmax = max(lo_t + 20, hi_t - max(220, int(span_t * 0.28)))
     hold_min = _int_clamped("hold_min_tick", default_hmin, lo_t, hi_t)
     hold_max = _int_clamped("hold_max_tick", default_hmax, lo_t, hi_t)
@@ -304,11 +314,29 @@ def check_gripper_stroke_health(open_tick: int, close_tick: int) -> dict[str, An
     }
 
 
-def is_gripper_holding(tick: int | float) -> bool:
-    """判断给定夹爪刻度是否处于有效持物区间。"""
+def is_gripper_holding(tick: int | float, *, load: int | float | None = None) -> bool:
+    """判断给定夹爪刻度（及可选舵机负载）是否处于有效持物状态。
+
+    1. 位置主判定：刻度落在 [hold_min_tick, hold_max_tick] 内直接判持物。
+    2. 细物体双因子补判（仅在传入 load 时生效）：当细长/薄物体导致刻度位于空闭外侧
+       >= GRIPPER_THIN_OBJECT_MIN_DELTA_TICKS 但尚未达到 hold_min_tick 的灰区，且 6 号舵机
+       负载 >= GRIPPER_HOLD_LOAD_THRESHOLD 时，判定为有效持物。
+    """
     hmin, hmax = gripper_hold_range()
     t = float(tick)
-    return float(hmin) <= t <= float(hmax)
+    if float(hmin) <= t <= float(hmax):
+        return True
+    if load is None or float(load) < float(GRIPPER_HOLD_LOAD_THRESHOLD):
+        return False
+    close_t = float(gripper_close_tick())
+    open_t = float(gripper_open_tick())
+    if open_t >= close_t:
+        delta_from_close = t - close_t
+        within_open_bound = t <= float(hmax)
+    else:
+        delta_from_close = close_t - t
+        within_open_bound = t >= float(hmin)
+    return within_open_bound and delta_from_close >= float(GRIPPER_THIN_OBJECT_MIN_DELTA_TICKS)
 
 
 def gripper_tick_to_pct(tick: int | float) -> float:

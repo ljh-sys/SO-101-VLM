@@ -248,7 +248,7 @@
           <a-tooltip :title="activeDataset.path">
             <button type="button" class="path-copy-btn" @click="copyDatasetPath">
               <CopyOutlined />
-              <span>复制目录</span>
+              <span>{{ activeDataset.path.startsWith('oss://') ? '复制 OSS 路径' : '复制目录' }}</span>
             </button>
           </a-tooltip>
         </section>

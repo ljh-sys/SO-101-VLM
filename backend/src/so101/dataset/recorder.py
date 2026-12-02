@@ -215,7 +215,16 @@ class EpisodeRecorderHook:
                 logger.warning("数采预热相机失败: %s", exc)
         self._stop_ev.clear()
         self._set_phase("waiting_vlm", "扫描位就绪，等待智能体规划首步动作（VLM 思考期自动暂停录帧）")
-        self._thread = threading.Thread(target=self._sample_loop, daemon=True, name=f"rec-{self.session_id}")
+        from so101.core.auth import get_current_user_id, get_current_username, run_in_user_context
+
+        req_uid = get_current_user_id()
+        req_uname = get_current_username()
+        self._thread = threading.Thread(
+            target=run_in_user_context,
+            args=(req_uid, req_uname, self._sample_loop),
+            daemon=True,
+            name=f"rec-{self.session_id}",
+        )
         self._thread.start()
 
     def _sample_once(self) -> None:

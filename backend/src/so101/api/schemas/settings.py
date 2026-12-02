@@ -90,3 +90,17 @@ class ArmViewCalibrationRequest(BaseModel):
         if set(self.joints) != {str(sid) for sid in range(1, 6)}:
             raise ValueError("joints 必须且仅包含 1-5 号关节标定")
         return self
+
+
+class CloudStorageSettingsRequest(BaseModel):
+    enabled: bool = True
+    provider: str = Field(default="aliyun_oss", max_length=32)
+    endpoint: str = Field(default="", max_length=256)
+    region: str = Field(default="cn-beijing", max_length=64)
+    bucket: str = Field(default="", max_length=128)
+    access_key_id: str = Field(default="", max_length=128)
+    access_key_secret: str | None = Field(default=None, max_length=256)
+    prefix: str = Field(default="", max_length=128)
+    addressing_style: str = Field(default="virtual", max_length=16)
+    presign_expires_s: int = Field(default=900, ge=60, le=86400)
+    configure_cors: bool = True

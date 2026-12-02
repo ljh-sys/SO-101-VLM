@@ -12,6 +12,7 @@ from so101 import config, kinematics
 from so101.api.schemas import (
     ArmViewCalibrationRequest,
     CameraSettingsRequest,
+    CloudStorageSettingsRequest,
     LlmConfigRequest,
     LlmModelsRequest,
     LlmProfileRequest,
@@ -20,12 +21,21 @@ from so101.api.schemas import (
     SpeedSettingsRequest,
     VerticalModeRequest,
 )
+from so101.core.crypto import decrypt_secret, encrypt_secret
 from so101.domain import llm_profiles
 from so101.domain.calibration import fit_vertical_model
 from so101.hardware.runtime import runtime
 from so101.hardware.servo_bus import goal_speed_limit
 from so101.integrations.llm import fetch_available_models, test_vlm_connectivity
 from so101.repositories import settings_repo, vertical_repo
+from so101.storage import (
+    S3ObjectStorage,
+    get_object_storage,
+    invalidate_storage_client,
+    load_storage_config,
+    public_storage_config,
+    save_storage_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,13 +49,16 @@ def _camera_key(slot: int, field: str) -> str:
 
 
 def _read_camera(slot: int) -> dict[str, Any]:
+    from so101.core.app_config import get_app_config
+
+    cam_cfg = get_app_config().camera
     device = settings_repo.get(_camera_key(slot, "device")) or ""
-    resolution = settings_repo.get(_camera_key(slot, "resolution")) or "1280x720"
-    rotation_raw = settings_repo.get(_camera_key(slot, "rotation")) or "0"
+    resolution = settings_repo.get(_camera_key(slot, "resolution")) or cam_cfg.default_resolution
+    rotation_raw = settings_repo.get(_camera_key(slot, "rotation")) or str(cam_cfg.default_rotation)
     try:
         rotation = int(rotation_raw)
     except ValueError:
-        rotation = 0
+        rotation = cam_cfg.default_rotation
     if rotation not in (0, 90, 180, 270):
         rotation = 0
     return {"device": device, "resolution": resolution, "rotation": rotation}
@@ -290,7 +303,7 @@ def update_llm_config(req: LlmConfigRequest) -> dict[str, Any]:
     settings_repo.set("llm_system_prompt", req.system_prompt)
     settings_repo.set("llm_enabled", "1" if req.enabled else "0")
     if req.api_key.strip():
-        settings_repo.set("llm_api_key", req.api_key.strip())
+        settings_repo.set("llm_api_key", encrypt_secret(req.api_key.strip()))
     return config.read_llm_config()
 
 
@@ -369,7 +382,7 @@ def _resolve_llm_credentials(
     resolved_model = model.strip() or (str(saved.get("model") or "") if saved else "")
     if not resolved_key and not profile_id.strip():
         # 未指定 profile_id 时可回退到当前已保存的全局 llm_api_key
-        resolved_key = (settings_repo.get("llm_api_key") or "").strip()
+        resolved_key = decrypt_secret(settings_repo.get("llm_api_key") or "")
     if not resolved_base:
         resolved_base = (settings_repo.get("llm_base_url") or config.LLM_DEFAULTS["base_url"]).strip()
     return resolved_base, resolved_key, resolved_model
@@ -404,3 +417,41 @@ def test_llm_connection(req: LlmTestRequest) -> dict[str, Any]:
         model=model,
         check_vision=req.check_vision,
     )
+
+
+@router.get("/api/settings/storage")
+def get_cloud_storage_settings() -> dict[str, Any]:
+    return {"ok": True, "storage": public_storage_config()}
+
+
+@router.post("/api/settings/storage")
+def update_cloud_storage_settings(req: CloudStorageSettingsRequest) -> dict[str, Any]:
+    cfg = save_storage_config(req.model_dump(exclude={"configure_cors"}))
+    invalidate_storage_client()
+    cors_res: dict[str, Any] | None = None
+    if req.configure_cors:
+        client = get_object_storage(cfg)
+        if client is not None:
+            cors_res = client.ensure_cors_for_browser()
+    return {"ok": True, "storage": public_storage_config(cfg), "cors": cors_res}
+
+
+@router.post("/api/settings/storage/test")
+def test_cloud_storage_settings(req: CloudStorageSettingsRequest | None = None) -> dict[str, Any]:
+    merged = load_storage_config()
+    if req is not None:
+        patch = req.model_dump(exclude={"configure_cors"})
+        for k, v in patch.items():
+            if k == "access_key_secret":
+                if v is not None:
+                    s = str(v).strip()
+                    if s and "*" not in s:
+                        merged[k] = s
+            elif v is not None:
+                merged[k] = v
+    if not (merged.get("endpoint") and merged.get("bucket") and merged.get("access_key_id") and merged.get("access_key_secret")):
+        return {
+            "ok": False,
+            "error": "请先完整填写 Endpoint、Bucket、AccessKey ID 与 AccessKey Secret",
+        }
+    return S3ObjectStorage(merged).test_connection()

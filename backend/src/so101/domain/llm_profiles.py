@@ -6,6 +6,7 @@ import uuid
 from typing import Any
 
 from so101 import config
+from so101.core.crypto import decrypt_secret, encrypt_secret
 from so101.repositories import settings_repo
 
 PROFILES_SETTING_KEY = "llm_profiles_json"
@@ -40,7 +41,7 @@ def _sync_active_to_legacy(profile: dict[str, Any] | None) -> None:
     settings_repo.set("llm_enabled", "1" if profile.get("enabled", True) else "0")
     api_key = str(profile.get("api_key") or "").strip()
     if api_key:
-        settings_repo.set("llm_api_key", api_key)
+        settings_repo.set("llm_api_key", encrypt_secret(api_key))
     else:
         settings_repo.delete("llm_api_key")
 
@@ -51,9 +52,15 @@ def _load_store() -> dict[str, Any]:
         try:
             data = json.loads(raw)
             if isinstance(data, dict) and isinstance(data.get("profiles"), list):
+                decrypted_profiles: list[dict[str, Any]] = []
+                for p in data["profiles"]:
+                    if isinstance(p, dict):
+                        item = dict(p)
+                        item["api_key"] = decrypt_secret(str(item.get("api_key") or ""))
+                        decrypted_profiles.append(item)
                 return {
                     "active_id": data.get("active_id") or "",
-                    "profiles": data["profiles"],
+                    "profiles": decrypted_profiles,
                 }
         except Exception:
             pass
@@ -82,7 +89,7 @@ def _load_store() -> dict[str, Any]:
                 "provider": provider,
                 "model": model,
                 "base_url": base_url,
-                "api_key": (legacy.get("llm_api_key") or "").strip(),
+                "api_key": decrypt_secret(legacy.get("llm_api_key") or ""),
                 "temperature": temp,
                 "max_tokens": max_tok,
                 "system_prompt": legacy.get("llm_system_prompt") or "",
@@ -95,7 +102,14 @@ def _load_store() -> dict[str, Any]:
 
 
 def _save_store(store: dict[str, Any]) -> None:
-    settings_repo.set(PROFILES_SETTING_KEY, json.dumps(store, ensure_ascii=False))
+    encrypted_profiles: list[dict[str, Any]] = []
+    for p in store.get("profiles") or []:
+        if isinstance(p, dict):
+            item = dict(p)
+            item["api_key"] = encrypt_secret(str(item.get("api_key") or ""))
+            encrypted_profiles.append(item)
+    payload = {"active_id": store.get("active_id") or "", "profiles": encrypted_profiles}
+    settings_repo.set(PROFILES_SETTING_KEY, json.dumps(payload, ensure_ascii=False))
 
 
 def _public_profile(p: dict[str, Any], active_id: str) -> dict[str, Any]:

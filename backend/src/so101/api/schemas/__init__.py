@@ -9,6 +9,7 @@ from so101.api.schemas.servo import (
 from so101.api.schemas.settings import (
     ArmViewCalibrationRequest,
     CameraSettingsRequest,
+    CloudStorageSettingsRequest,
     GripperViewCalibration,
     JointViewCalibration,
     LlmConfigRequest,

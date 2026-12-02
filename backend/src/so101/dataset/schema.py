@@ -5,11 +5,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from so101 import config, kinematics
+from so101.core.app_config import get_app_config
 from so101.domain.servo import POSITION_CENTER, POSITION_MAX, POSITION_MIN
 
-LEROBOT_CODEBASE_VERSION = "v2.1"
+_DATASET_CFG = get_app_config().dataset
+LEROBOT_CODEBASE_VERSION = _DATASET_CFG.codebase_version
 ROBOT_TYPE = "so101"
-DEFAULT_FPS = 30
+DEFAULT_FPS = int(_DATASET_CFG.fps)
 IMAGE_WIDTH = 640
 IMAGE_HEIGHT = 480
 IMAGE_CHANNELS = 3

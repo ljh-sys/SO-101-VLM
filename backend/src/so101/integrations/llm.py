@@ -13,6 +13,7 @@ from typing import Any
 
 from PIL import Image
 
+from so101.core.crypto import decrypt_secret
 from so101.core.errors import ConfigurationError
 from so101.repositories import settings_repo
 
@@ -30,6 +31,8 @@ _LLM_SETTING_KEYS = (
 
 def load_config() -> dict[str, str]:
     cfg = settings_repo.get_many(_LLM_SETTING_KEYS)
+    if cfg.get("llm_api_key"):
+        cfg["llm_api_key"] = decrypt_secret(cfg["llm_api_key"])
     if not cfg.get("llm_api_key"):
         raise ConfigurationError("未配置大模型 API Key，请先到「设置」页面配置")
     return cfg

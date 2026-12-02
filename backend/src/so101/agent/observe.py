@@ -90,6 +90,7 @@ def build_observation(
     last_motion_alert: str,
     has_initial_empty_scan: bool = False,
     saved_place_uv: tuple[float, float] | None = None,
+    last_holding: bool = False,
 ) -> ObservationFrame:
     """采集新鲜观测帧，叠加参考网格与压缩，并组装发给 VLM 的多模态上下文。"""
     raw_primary = capture_fresh_frame(
@@ -114,9 +115,13 @@ def build_observation(
     img_secondary: bytes | None = None
     new_seq_secondary = last_seq_secondary
 
-    holding_est = (
-        close_commanded
-        and kinematics.is_gripper_holding(curr_ticks.get(6, kinematics.gripper_open_tick()))
+    g_tick = curr_ticks.get(6, kinematics.gripper_open_tick())
+    holding_est = close_commanded and (
+        kinematics.is_gripper_holding(g_tick)
+        or (
+            last_holding
+            and kinematics.is_gripper_holding(g_tick, load=kinematics.GRIPPER_HOLD_LOAD_THRESHOLD)
+        )
     )
     local_table_z = (
         round(eval_table_z(table_plane, curr_pose["x_mm"], curr_pose["y_mm"], surface_z_mm), 1)

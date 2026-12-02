@@ -1,10 +1,9 @@
-"""LeRobot Dataset v2.1 本地存储、Parquet/MP4 写入、删除重排、体检与打包导出。"""
+"""LeRobot Dataset v2.1 仓库管理：PostgreSQL 结构化元数据 + S3/OSS 对象存储（保留显式本地目录模式供单元测试）。"""
 from __future__ import annotations
 
 import io
 import json
 import logging
-import math
 import re
 import shutil
 import subprocess
@@ -30,19 +29,20 @@ from so101.dataset.schema import (
     IMAGE_WIDTH,
     JOINT_NAMES,
     LEROBOT_CODEBASE_VERSION,
-    REGISTRY_ROOT,
     ROBOT_TYPE,
     RecordedFrame,
     build_lerobot_info,
     compute_actions,
 )
-from so101.repositories import settings_repo
+from so101.core.auth import DEFAULT_PRIMARY_USER_ID, get_current_user_id
+from so101.repositories import DatasetRepository, dataset_repo, settings_repo
+from so101.storage import ObjectStorageError, get_object_storage, load_storage_config
 
 logger = logging.getLogger(__name__)
 
 _SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 
-    
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -120,7 +120,6 @@ def _encode_mp4_from_jpegs(
     ]
 
     n = len(jpeg_frames)
-    # 最多均匀抽 64 帧计算图像归一化统计量，兼顾速度与精度
     stat_step = max(1, n // 64)
     sampled_pixels: list[np.ndarray] = []
 
@@ -153,7 +152,7 @@ def _encode_mp4_from_jpegs(
             tmp_out.unlink(missing_ok=True)
         raise
 
-    stack = np.stack(sampled_pixels, axis=0)  # (S, H', W', 3)
+    stack = np.stack(sampled_pixels, axis=0)
     c_min = stack.min(axis=(0, 1, 2))
     c_max = stack.max(axis=(0, 1, 2))
     c_mean = stack.mean(axis=(0, 1, 2))
@@ -172,7 +171,6 @@ def _encode_mp4_from_jpegs(
 
 
 def _vector_stats(arr: np.ndarray) -> dict[str, Any]:
-    """计算 (N, D) 或 (N,) 数值特征的 LeRobot stats。"""
     if arr.ndim == 1:
         arr = arr[:, None]
     return {
@@ -198,8 +196,13 @@ def _parquet_schema() -> pa.Schema:
     )
 
 
+def _table_to_parquet_bytes(table: pa.Table) -> bytes:
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink)
+    return sink.getvalue().to_pybytes()
+
+
 def _export_calibration_snapshot() -> dict[str, Any]:
-    """导出当前标定参数快照，随数据集一并交付。"""
     snapshot: dict[str, Any] = {
         "captured_at": _utc_now_iso(),
         "robot_type": ROBOT_TYPE,
@@ -209,7 +212,12 @@ def _export_calibration_snapshot() -> dict[str, Any]:
             "gripper": "percent [0=closed, 100=open]",
         },
     }
-    for key in ("arm_view_calibration", "end_effector_calibration_json", "handeye_calibration_json", "camera_lock_controls_json"):
+    for key in (
+        "arm_view_calibration",
+        "end_effector_calibration_json",
+        "handeye_calibration_json",
+        "camera_lock_controls_json",
+    ):
         raw = settings_repo.get(key)
         if raw:
             try:
@@ -219,19 +227,127 @@ def _export_calibration_snapshot() -> dict[str, Any]:
     return snapshot
 
 
-class DatasetStore:
-    """线程安全的 LeRobot Dataset v2.1 本地仓库管理器。"""
+def _render_dataset_readme(slug: str, reg: dict[str, Any]) -> str:
+    eps = reg.get("episodes", [])
+    total_frames = sum(int(e.get("length", 0)) for e in eps)
+    fps = int(reg.get("fps", DEFAULT_FPS))
+    lines = [
+        f"# {reg['name']} ({slug})",
+        "",
+        f"- **Format**: LeRobot Dataset `{LEROBOT_CODEBASE_VERSION}` (ACT ready)",
+        f"- **Robot**: `{ROBOT_TYPE}` (6-DOF: `{', '.join(JOINT_NAMES)}`)",
+        f"- **Task**: `{reg['task']}`",
+        f"- **Camera**: Single wrist RGB (`{CAMERA_KEY}`, `{IMAGE_WIDTH}x{IMAGE_HEIGHT}` @ `{fps}fps`, H.264 `yuv420p`)",
+        f"- **Episodes**: `{len(eps)}` (`{total_frames}` frames, `{total_frames / max(fps, 1):.1f}s` active motion)",
+        f"- **Updated**: `{reg['updated_at']}`",
+        "",
+        "## Training with LeRobot ACT",
+        "```bash",
+        "lerobot-train \\",
+        f"  --dataset.repo_id=local/{slug} \\",
+        f"  --dataset.root=./{slug} \\",
+        "  --policy.type=act \\",
+        "  --policy.device=cuda",
+        "```",
+        "",
+        "## Notes",
+        "- VLM thinking pauses are gated out; only active motion & grasp execution frames are recorded at 30 Hz.",
+        "- `observation.state` & `action`: J1..J5 in calibrated degrees (`deg`), J6 gripper in `[0, 100]`%.",
+        "- Gripper `action` preserves commanded closing/holding force target to ensure firm grasps.",
+        "- Calibration snapshot is included in `calibration_snapshot.json`.",
+        "",
+    ]
+    return "\n".join(lines)
 
-    def __init__(self, root: Path | None = None) -> None:
+
+def _render_lerobot_meta_files(slug: str, reg: dict[str, Any]) -> dict[str, str]:
+    """生成完整 LeRobot v2.1 meta + calibration_snapshot + README 文本映射（相对数据集根路径）。"""
+    eps = reg.get("episodes", [])
+    fps = int(reg.get("fps", DEFAULT_FPS))
+    task_text = str(reg["task"])
+    total_frames = sum(int(e["length"]) for e in eps)
+
+    info = build_lerobot_info(
+        total_episodes=len(eps),
+        total_frames=total_frames,
+        total_tasks=1,
+        fps=fps,
+        width=IMAGE_WIDTH,
+        height=IMAGE_HEIGHT,
+    )
+    ep_lines = [
+        json.dumps(
+            {
+                "episode_index": int(e["episode_index"]),
+                "tasks": [task_text],
+                "length": int(e["length"]),
+            },
+            ensure_ascii=False,
+        )
+        for e in eps
+    ]
+    stats_lines = [
+        json.dumps(
+            {
+                "episode_index": int(e["episode_index"]),
+                "stats": e["stats"],
+            },
+            ensure_ascii=False,
+        )
+        for e in eps
+        if "stats" in e
+    ]
+    return {
+        "meta/info.json": json.dumps(info, ensure_ascii=False, indent=2),
+        "meta/tasks.jsonl": json.dumps({"task_index": 0, "task": task_text}, ensure_ascii=False) + "\n",
+        "meta/episodes.jsonl": ("\n".join(ep_lines) + "\n") if ep_lines else "",
+        "meta/episodes_stats.jsonl": ("\n".join(stats_lines) + "\n") if stats_lines else "",
+        "calibration_snapshot.json": json.dumps(_export_calibration_snapshot(), ensure_ascii=False, indent=2),
+        "README.md": _render_dataset_readme(slug, reg),
+    }
+
+
+class DatasetStore:
+    """线程安全的 LeRobot Dataset v2.1 仓库管理器（生产环境默认 PostgreSQL + 云端 OSS/S3）。"""
+
+    def __init__(
+        self,
+        root: Path | None = None,
+        *,
+        repo: DatasetRepository | None = None,
+        storage: Any | None = None,
+    ) -> None:
+        self._explicit_local = root is not None and repo is None and storage is None
         self._root = Path(root) if root is not None else DATASETS_ROOT
         self._registry_root = self._root / ".registry"
+        self._repo = repo
+        self._storage_override = storage
         self._lock = threading.RLock()
 
     @property
     def root(self) -> Path:
         return self._root
 
-    def _ensure_roots(self) -> None:
+    def _use_db(self) -> bool:
+        return not self._explicit_local
+
+    def _db_repo(self) -> DatasetRepository:
+        return self._repo if self._repo is not None else dataset_repo
+
+    def _cloud(self) -> Any | None:
+        if self._explicit_local:
+            return None
+        if self._storage_override is not None:
+            return self._storage_override
+        return get_object_storage()
+
+    def _require_cloud(self) -> Any:
+        cli = self._cloud()
+        if cli is None:
+            raise ObjectStorageError("云端存储未启用，请先前往「设置 → 云端存储」配置并启用 OSS/S3")
+        return cli
+
+    def _ensure_local_roots(self) -> None:
         self._root.mkdir(parents=True, exist_ok=True)
         self._registry_root.mkdir(parents=True, exist_ok=True)
 
@@ -243,21 +359,15 @@ class DatasetStore:
     def dataset_dir(self, slug: str) -> Path:
         return self._root / self._validate_slug(slug)
 
+    def dataset_prefix(self, slug: str) -> str:
+        clean = self._validate_slug(slug)
+        uid = get_current_user_id()
+        if uid and uid != DEFAULT_PRIMARY_USER_ID:
+            return f"users/{uid}/datasets/{clean}"
+        return f"datasets/{clean}"
+
     def _registry_path(self, slug: str) -> Path:
         return self._registry_root / f"{self._validate_slug(slug)}.json"
-
-    def _read_registry(self, slug: str) -> dict[str, Any]:
-        p = self._registry_path(slug)
-        if not p.is_file():
-            raise FileNotFoundError(f"数据集 {slug} 不存在")
-        return json.loads(p.read_text(encoding="utf-8"))
-
-    def _write_registry(self, slug: str, reg: dict[str, Any]) -> None:
-        self._ensure_roots()
-        p = self._registry_path(slug)
-        tmp = p.with_suffix(".tmp.json")
-        tmp.write_text(json.dumps(reg, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(p)
 
     def _episode_chunk(self, episode_index: int) -> int:
         return episode_index // CHUNKS_SIZE
@@ -276,100 +386,61 @@ class DatasetStore:
             / f"episode_{episode_index:06d}.mp4"
         )
 
-    def _write_dataset_readme(self, slug: str, reg: dict[str, Any]) -> None:
-        ds_dir = self.dataset_dir(slug)
-        eps = reg.get("episodes", [])
-        total_frames = sum(int(e.get("length", 0)) for e in eps)
-        fps = int(reg.get("fps", DEFAULT_FPS))
-        lines = [
-            f"# {reg['name']} ({slug})",
-            "",
-            f"- **Format**: LeRobot Dataset `{LEROBOT_CODEBASE_VERSION}` (ACT ready)",
-            f"- **Robot**: `{ROBOT_TYPE}` (6-DOF: `{', '.join(JOINT_NAMES)}`)",
-            f"- **Task**: `{reg['task']}`",
-            f"- **Camera**: Single wrist RGB (`{CAMERA_KEY}`, `{IMAGE_WIDTH}x{IMAGE_HEIGHT}` @ `{fps}fps`, H.264 `yuv420p`)",
-            f"- **Episodes**: `{len(eps)}` (`{total_frames}` frames, `{total_frames / max(fps, 1):.1f}s` active motion)",
-            f"- **Updated**: `{reg['updated_at']}`",
-            "",
-            "## Training with LeRobot ACT",
-            "```bash",
-            "lerobot-train \\",
-            f"  --dataset.repo_id=local/{slug} \\",
-            f"  --dataset.root=./{slug} \\",
-            "  --policy.type=act \\",
-            "  --policy.device=cuda",
-            "```",
-            "",
-            "## Notes",
-            "- VLM thinking pauses are gated out; only active motion & grasp execution frames are recorded at 30 Hz.",
-            "- `observation.state` & `action`: J1..J5 in calibrated degrees (`deg`), J6 gripper in `[0, 100]`%.",
-            "- Gripper `action` preserves commanded closing/holding force target to ensure firm grasps.",
-            "- Calibration snapshot is included in `calibration_snapshot.json`.",
-            "",
-        ]
-        (ds_dir / "README.md").write_text("\n".join(lines), encoding="utf-8")
+    def episode_parquet_rel(self, slug: str, episode_index: int) -> str:
+        chunk = self._episode_chunk(episode_index)
+        return f"{self.dataset_prefix(slug)}/data/chunk-{chunk:03d}/episode_{episode_index:06d}.parquet"
+
+    def episode_video_rel(self, slug: str, episode_index: int) -> str:
+        chunk = self._episode_chunk(episode_index)
+        return f"{self.dataset_prefix(slug)}/videos/chunk-{chunk:03d}/{CAMERA_KEY}/episode_{episode_index:06d}.mp4"
+
+    def _read_registry(self, slug: str) -> dict[str, Any]:
+        clean = self._validate_slug(slug)
+        if self._use_db():
+            reg = self._db_repo().get(clean)
+            if reg is None:
+                raise FileNotFoundError(f"数据集 {clean} 不存在")
+            return reg
+        p = self._registry_path(clean)
+        if not p.is_file():
+            raise FileNotFoundError(f"数据集 {clean} 不存在")
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def _write_registry(self, slug: str, reg: dict[str, Any]) -> None:
+        clean = self._validate_slug(slug)
+        if self._use_db():
+            self._db_repo().upsert_dataset(reg)
+            return
+        self._ensure_local_roots()
+        p = self._registry_path(clean)
+        tmp = p.with_suffix(".tmp.json")
+        tmp.write_text(json.dumps(reg, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(p)
 
     def _sync_lerobot_meta(self, slug: str, reg: dict[str, Any]) -> None:
-        """根据 registry 重写全部 LeRobot v2.1 meta 文件，确保完全自洽。"""
+        files = _render_lerobot_meta_files(slug, reg)
+        if self._use_db():
+            cli = self._require_cloud()
+            prefix = self.dataset_prefix(slug)
+            for rel, content in files.items():
+                cli.put_text(f"{prefix}/{rel}", content)
+            return
         ds_dir = self.dataset_dir(slug)
-        meta_dir = ds_dir / "meta"
-        meta_dir.mkdir(parents=True, exist_ok=True)
-        eps = reg.get("episodes", [])
-        fps = int(reg.get("fps", DEFAULT_FPS))
-        task_text = str(reg["task"])
-        total_frames = sum(int(e["length"]) for e in eps)
+        for rel, content in files.items():
+            target = ds_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
 
-        info = build_lerobot_info(
-            total_episodes=len(eps),
-            total_frames=total_frames,
-            total_tasks=1,
-            fps=fps,
-            width=IMAGE_WIDTH,
-            height=IMAGE_HEIGHT,
-        )
-        (meta_dir / "info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
-        (meta_dir / "tasks.jsonl").write_text(
-            json.dumps({"task_index": 0, "task": task_text}, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-
-        ep_lines = [
-            json.dumps(
-                {
-                    "episode_index": int(e["episode_index"]),
-                    "tasks": [task_text],
-                    "length": int(e["length"]),
-                },
-                ensure_ascii=False,
-            )
-            for e in eps
-        ]
-        (meta_dir / "episodes.jsonl").write_text(
-            ("\n".join(ep_lines) + "\n") if ep_lines else "",
-            encoding="utf-8",
-        )
-
-        stats_lines = [
-            json.dumps(
-                {
-                    "episode_index": int(e["episode_index"]),
-                    "stats": e["stats"],
-                },
-                ensure_ascii=False,
-            )
-            for e in eps
-            if "stats" in e
-        ]
-        (meta_dir / "episodes_stats.jsonl").write_text(
-            ("\n".join(stats_lines) + "\n") if stats_lines else "",
-            encoding="utf-8",
-        )
-
-        (ds_dir / "calibration_snapshot.json").write_text(
-            json.dumps(_export_calibration_snapshot(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        self._write_dataset_readme(slug, reg)
+    def _display_path(self, reg: dict[str, Any]) -> str:
+        if self._use_db():
+            prefix = str(reg.get("storage_prefix") or self.dataset_prefix(reg["slug"]))
+            cli = self._cloud()
+            if cli is not None:
+                return f"oss://{cli.bucket}/{cli.full_key(prefix)}"
+            cfg = load_storage_config()
+            bucket = cfg.get("bucket") or "oss"
+            return f"oss://{bucket}/{prefix}"
+        return str(self.dataset_dir(reg["slug"]))
 
     def _public_summary(self, reg: dict[str, Any], *, include_episodes: bool = False) -> dict[str, Any]:
         eps = reg.get("episodes", [])
@@ -389,7 +460,8 @@ class DatasetStore:
             "total_duration_s": round(total_frames / max(fps, 1), 1),
             "created_at": reg.get("created_at", ""),
             "updated_at": reg.get("updated_at", ""),
-            "path": str(self.dataset_dir(reg["slug"])),
+            "path": self._display_path(reg),
+            "storage_backend": "oss" if self._use_db() else "local",
             "codebase_version": LEROBOT_CODEBASE_VERSION,
         }
         if include_episodes:
@@ -410,7 +482,12 @@ class DatasetStore:
 
     def list_datasets(self) -> list[dict[str, Any]]:
         with self._lock:
-            self._ensure_roots()
+            if self._use_db():
+                return [
+                    self._public_summary(reg, include_episodes=False)
+                    for reg in self._db_repo().list_all()
+                ]
+            self._ensure_local_roots()
             items: list[dict[str, Any]] = []
             for p in sorted(self._registry_root.glob("*.json")):
                 try:
@@ -447,9 +524,14 @@ class DatasetStore:
         final_slug = self._validate_slug(slug.strip()) if slug and slug.strip() else _slugify(clean_name)
 
         with self._lock:
-            self._ensure_roots()
-            if self._registry_path(final_slug).exists():
-                # 若自动生成同名，追加时间戳防冲突
+            if self._use_db():
+                self._require_cloud()
+                exists = self._db_repo().exists(final_slug)
+            else:
+                self._ensure_local_roots()
+                exists = self._registry_path(final_slug).exists()
+
+            if exists:
                 if not slug:
                     final_slug = f"{final_slug[:50]}_{int(time.time()) % 100000}"
                 else:
@@ -465,15 +547,18 @@ class DatasetStore:
                 "only_clean_success": bool(only_clean_success),
                 "auto_return_scan": bool(auto_return_scan),
                 "max_clean_steps": max(2, min(20, int(max_clean_steps))),
+                "storage_backend": "oss" if self._use_db() else "local",
+                "storage_prefix": self.dataset_prefix(final_slug),
                 "created_at": now,
                 "updated_at": now,
                 "episodes": [],
             }
-            ds_dir = self.dataset_dir(final_slug)
-            (ds_dir / "data" / "chunk-000").mkdir(parents=True, exist_ok=True)
-            (ds_dir / "videos" / "chunk-000" / CAMERA_KEY).mkdir(parents=True, exist_ok=True)
-            self._write_registry(final_slug, reg)
+            if not self._use_db():
+                ds_dir = self.dataset_dir(final_slug)
+                (ds_dir / "data" / "chunk-000").mkdir(parents=True, exist_ok=True)
+                (ds_dir / "videos" / "chunk-000" / CAMERA_KEY).mkdir(parents=True, exist_ok=True)
             self._sync_lerobot_meta(final_slug, reg)
+            self._write_registry(final_slug, reg)
             return self._public_summary(reg, include_episodes=True)
 
     def update_dataset(
@@ -502,17 +587,25 @@ class DatasetStore:
             if max_clean_steps is not None:
                 reg["max_clean_steps"] = max(2, min(20, int(max_clean_steps)))
             reg["updated_at"] = _utc_now_iso()
-            self._write_registry(slug, reg)
             self._sync_lerobot_meta(slug, reg)
+            self._write_registry(slug, reg)
             return self._public_summary(reg, include_episodes=True)
 
     def delete_dataset(self, slug: str) -> None:
         with self._lock:
-            self._validate_slug(slug)
-            reg_p = self._registry_path(slug)
-            ds_dir = self.dataset_dir(slug)
+            clean = self._validate_slug(slug)
+            if self._use_db():
+                if not self._db_repo().exists(clean):
+                    raise FileNotFoundError(f"数据集 {clean} 不存在")
+                cli = self._cloud()
+                if cli is not None:
+                    cli.delete_prefix(self.dataset_prefix(clean))
+                self._db_repo().delete(clean)
+                return
+            reg_p = self._registry_path(clean)
+            ds_dir = self.dataset_dir(clean)
             if not reg_p.exists() and not ds_dir.exists():
-                raise FileNotFoundError(f"数据集 {slug} 不存在")
+                raise FileNotFoundError(f"数据集 {clean} 不存在")
             if reg_p.exists():
                 reg_p.unlink()
             if ds_dir.exists():
@@ -527,14 +620,14 @@ class DatasetStore:
         steps: int = 0,
         summary: str = "",
     ) -> dict[str, Any]:
-        """将通过门禁审核的成功 Episode 原子落盘为标准 LeRobot v2.1 Parquet + MP4 + Meta。"""
+        """将通过门禁审核的成功 Episode 原子写入标准 LeRobot v2.1 Parquet + MP4 + Meta。"""
         if not frames:
             raise ValueError("无法入库空帧列表")
 
         with self._lock:
             reg = self._read_registry(slug)
             fps = int(reg.get("fps", DEFAULT_FPS))
-            eps: list[dict[str, Any]] = reg.get("episodes", [])
+            eps: list[dict[str, Any]] = list(reg.get("episodes", []))
             ep_idx = len(eps)
             global_start = sum(int(e["length"]) for e in eps)
             n = len(frames)
@@ -543,26 +636,12 @@ class DatasetStore:
             g_goals = [f.gripper_goal_pct for f in frames]
             actions = compute_actions(states, g_goals)
 
-            # 严格等间隔时间戳（与 30fps 视频帧一一对应）
             timestamps = [np.float32(i / float(fps)) for i in range(n)]
             frame_indices = list(range(n))
             episode_indices = [ep_idx] * n
             global_indices = list(range(global_start, global_start + n))
             task_indices = [0] * n
 
-            # 1. 编码标准 H.264 MP4 并计算图像统计量
-            video_path = self.episode_video_path(slug, ep_idx)
-            img_stats = _encode_mp4_from_jpegs(
-                [f.jpeg_bytes for f in frames],
-                video_path,
-                fps=fps,
-                width=IMAGE_WIDTH,
-                height=IMAGE_HEIGHT,
-            )
-
-            # 2. 写入标准 LeRobot Parquet
-            parquet_path = self.episode_parquet_path(slug, ep_idx)
-            parquet_path.parent.mkdir(parents=True, exist_ok=True)
             table = pa.table(
                 {
                     "observation.state": pa.array(
@@ -581,11 +660,38 @@ class DatasetStore:
                 },
                 schema=_parquet_schema(),
             )
-            tmp_pq = parquet_path.with_suffix(".tmp.parquet")
-            pq.write_table(table, tmp_pq)
-            tmp_pq.replace(parquet_path)
 
-            # 3. 计算 episode_stats（LeRobot v2.1 ACT 归一化必需）
+            pq_rel = self.episode_parquet_rel(slug, ep_idx)
+            vid_rel = self.episode_video_rel(slug, ep_idx)
+
+            if self._use_db():
+                cli = self._require_cloud()
+                with tempfile.TemporaryDirectory(prefix="so101_ep_") as tmp_dir:
+                    tmp_mp4 = Path(tmp_dir) / f"episode_{ep_idx:06d}.mp4"
+                    img_stats = _encode_mp4_from_jpegs(
+                        [f.jpeg_bytes for f in frames],
+                        tmp_mp4,
+                        fps=fps,
+                        width=IMAGE_WIDTH,
+                        height=IMAGE_HEIGHT,
+                    )
+                    cli.put_file(vid_rel, tmp_mp4, content_type="video/mp4")
+                cli.put_bytes(pq_rel, _table_to_parquet_bytes(table), content_type="application/octet-stream")
+            else:
+                video_path = self.episode_video_path(slug, ep_idx)
+                img_stats = _encode_mp4_from_jpegs(
+                    [f.jpeg_bytes for f in frames],
+                    video_path,
+                    fps=fps,
+                    width=IMAGE_WIDTH,
+                    height=IMAGE_HEIGHT,
+                )
+                parquet_path = self.episode_parquet_path(slug, ep_idx)
+                parquet_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_pq = parquet_path.with_suffix(".tmp.parquet")
+                pq.write_table(table, tmp_pq)
+                tmp_pq.replace(parquet_path)
+
             states_np = np.asarray(states, dtype=np.float32)
             actions_np = np.asarray(actions, dtype=np.float32)
             ep_stats = {
@@ -605,14 +711,16 @@ class DatasetStore:
                 "session_id": session_id,
                 "steps": int(steps),
                 "summary": summary,
+                "parquet_key": pq_rel,
+                "video_key": vid_rel,
                 "created_at": _utc_now_iso(),
                 "stats": ep_stats,
             }
             eps.append(ep_entry)
             reg["episodes"] = eps
             reg["updated_at"] = _utc_now_iso()
-            self._write_registry(slug, reg)
             self._sync_lerobot_meta(slug, reg)
+            self._write_registry(slug, reg)
 
             return {
                 "episode_index": ep_idx,
@@ -629,40 +737,64 @@ class DatasetStore:
             if episode_index < 0 or episode_index >= len(eps):
                 raise IndexError(f"Episode #{episode_index} 不存在")
 
-            # 先删除目标文件
-            pq_target = self.episode_parquet_path(slug, episode_index)
-            vid_target = self.episode_video_path(slug, episode_index)
-            pq_target.unlink(missing_ok=True)
-            vid_target.unlink(missing_ok=True)
+            use_db = self._use_db()
+            cli = self._require_cloud() if use_db else None
 
-            # 后续 Episode 顺序前移 1 位并重写 Parquet 内的 episode_index / index 列
+            if use_db:
+                cli.delete(self.episode_parquet_rel(slug, episode_index))
+                cli.delete(self.episode_video_rel(slug, episode_index))
+            else:
+                self.episode_parquet_path(slug, episode_index).unlink(missing_ok=True)
+                self.episode_video_path(slug, episode_index).unlink(missing_ok=True)
+
             running_index = sum(int(e["length"]) for e in eps[:episode_index])
             new_eps = list(eps[:episode_index])
             for old_idx in range(episode_index + 1, len(eps)):
                 new_idx = old_idx - 1
                 entry = dict(eps[old_idx])
                 length = int(entry["length"])
+                new_ep_col = pa.array([new_idx] * length, type=pa.int64())
+                new_global_col = pa.array(list(range(running_index, running_index + length)), type=pa.int64())
 
-                old_pq = self.episode_parquet_path(slug, old_idx)
-                new_pq = self.episode_parquet_path(slug, new_idx)
-                new_pq.parent.mkdir(parents=True, exist_ok=True)
-                if old_pq.is_file():
-                    tbl = pq.read_table(old_pq)
-                    new_ep_col = pa.array([new_idx] * length, type=pa.int64())
-                    new_global_col = pa.array(list(range(running_index, running_index + length)), type=pa.int64())
-                    tbl = tbl.set_column(tbl.schema.get_field_index("episode_index"), "episode_index", new_ep_col)
-                    tbl = tbl.set_column(tbl.schema.get_field_index("index"), "index", new_global_col)
-                    tmp_pq = new_pq.with_suffix(".tmp.parquet")
-                    pq.write_table(tbl, tmp_pq)
-                    tmp_pq.replace(new_pq)
-                    if old_pq != new_pq:
-                        old_pq.unlink(missing_ok=True)
+                if use_db:
+                    old_pq_rel = self.episode_parquet_rel(slug, old_idx)
+                    new_pq_rel = self.episode_parquet_rel(slug, new_idx)
+                    if cli.exists(old_pq_rel):
+                        raw = cli.get_bytes(old_pq_rel)
+                        tbl = pq.read_table(pa.BufferReader(raw))
+                        tbl = tbl.set_column(tbl.schema.get_field_index("episode_index"), "episode_index", new_ep_col)
+                        tbl = tbl.set_column(tbl.schema.get_field_index("index"), "index", new_global_col)
+                        cli.put_bytes(new_pq_rel, _table_to_parquet_bytes(tbl))
+                        if old_pq_rel != new_pq_rel:
+                            cli.delete(old_pq_rel)
 
-                old_vid = self.episode_video_path(slug, old_idx)
-                new_vid = self.episode_video_path(slug, new_idx)
-                new_vid.parent.mkdir(parents=True, exist_ok=True)
-                if old_vid.is_file() and old_vid != new_vid:
-                    old_vid.replace(new_vid)
+                    old_vid_rel = self.episode_video_rel(slug, old_idx)
+                    new_vid_rel = self.episode_video_rel(slug, new_idx)
+                    if old_vid_rel != new_vid_rel and cli.exists(old_vid_rel):
+                        cli.copy_object(old_vid_rel, new_vid_rel)
+                        cli.delete(old_vid_rel)
+
+                    entry["parquet_key"] = new_pq_rel
+                    entry["video_key"] = new_vid_rel
+                else:
+                    old_pq = self.episode_parquet_path(slug, old_idx)
+                    new_pq = self.episode_parquet_path(slug, new_idx)
+                    new_pq.parent.mkdir(parents=True, exist_ok=True)
+                    if old_pq.is_file():
+                        tbl = pq.read_table(old_pq)
+                        tbl = tbl.set_column(tbl.schema.get_field_index("episode_index"), "episode_index", new_ep_col)
+                        tbl = tbl.set_column(tbl.schema.get_field_index("index"), "index", new_global_col)
+                        tmp_pq = new_pq.with_suffix(".tmp.parquet")
+                        pq.write_table(tbl, tmp_pq)
+                        tmp_pq.replace(new_pq)
+                        if old_pq != new_pq:
+                            old_pq.unlink(missing_ok=True)
+
+                    old_vid = self.episode_video_path(slug, old_idx)
+                    new_vid = self.episode_video_path(slug, new_idx)
+                    new_vid.parent.mkdir(parents=True, exist_ok=True)
+                    if old_vid.is_file() and old_vid != new_vid:
+                        old_vid.replace(new_vid)
 
                 entry["episode_index"] = new_idx
                 if isinstance(entry.get("stats"), dict):
@@ -676,19 +808,44 @@ class DatasetStore:
 
             reg["episodes"] = new_eps
             reg["updated_at"] = _utc_now_iso()
-            self._write_registry(slug, reg)
             self._sync_lerobot_meta(slug, reg)
+            self._write_registry(slug, reg)
             return self._public_summary(reg, include_episodes=True)
+
+    def get_episode_video_target(self, slug: str, episode_index: int) -> dict[str, Any]:
+        """返回视频播放目标：云端模式返回签名直链 URL，本地测试模式返回文件路径。"""
+        clean = self._validate_slug(slug)
+        if self._use_db():
+            reg = self._read_registry(clean)
+            eps = reg.get("episodes", [])
+            if episode_index < 0 or episode_index >= len(eps):
+                raise FileNotFoundError(f"Episode #{episode_index} 视频不存在")
+            cli = self._require_cloud()
+            vid_rel = self.episode_video_rel(clean, episode_index)
+            if not cli.exists(vid_rel):
+                raise FileNotFoundError(f"云端未找到 Episode #{episode_index} 视频文件")
+            url = cli.presign_get_url(vid_rel)
+            return {"mode": "url", "url": url}
+        vid_path = self.episode_video_path(clean, episode_index)
+        if not vid_path.is_file():
+            raise FileNotFoundError(f"Episode #{episode_index} 视频不存在")
+        return {"mode": "file", "path": vid_path}
 
     def read_episode_trajectory(self, slug: str, episode_index: int) -> dict[str, Any]:
         """读取指定 Episode 的 state / action 序列与 fps（供真机开环 Replay 与抽检）。"""
         with self._lock:
             reg = self._read_registry(slug)
             fps = int(reg.get("fps", DEFAULT_FPS))
-            pq_path = self.episode_parquet_path(slug, episode_index)
-            if not pq_path.is_file():
-                raise FileNotFoundError(f"未找到 Episode #{episode_index} 轨迹文件")
-            tbl = pq.read_table(pq_path)
+            if self._use_db():
+                cli = self._require_cloud()
+                pq_rel = self.episode_parquet_rel(slug, episode_index)
+                raw = cli.get_bytes(pq_rel)
+                tbl = pq.read_table(pa.BufferReader(raw))
+            else:
+                pq_path = self.episode_parquet_path(slug, episode_index)
+                if not pq_path.is_file():
+                    raise FileNotFoundError(f"未找到 Episode #{episode_index} 轨迹文件")
+                tbl = pq.read_table(pq_path)
             states = tbl.column("observation.state").to_pylist()
             actions = tbl.column("action").to_pylist()
             timestamps = tbl.column("timestamp").to_pylist()
@@ -706,23 +863,33 @@ class DatasetStore:
         """自动化体检：校验 LeRobot v2.1 元数据、Parquet 数值合法性、索引连续性与 MP4 完整性。"""
         with self._lock:
             reg = self._read_registry(slug)
+            use_db = self._use_db()
+            cli = self._require_cloud() if use_db else None
+            prefix = self.dataset_prefix(slug)
             ds_dir = self.dataset_dir(slug)
             meta_dir = ds_dir / "meta"
             issues: list[str] = []
             warnings: list[str] = []
 
             for req_file in ("info.json", "tasks.jsonl", "episodes.jsonl", "episodes_stats.jsonl"):
-                if not (meta_dir / req_file).is_file():
+                ok = cli.exists(f"{prefix}/meta/{req_file}") if use_db else (meta_dir / req_file).is_file()
+                if not ok:
                     issues.append(f"缺少元数据文件 meta/{req_file}")
 
             info: dict[str, Any] = {}
-            if (meta_dir / "info.json").is_file():
-                try:
-                    info = json.loads((meta_dir / "info.json").read_text(encoding="utf-8"))
-                    if info.get("codebase_version") != LEROBOT_CODEBASE_VERSION:
-                        warnings.append(f"codebase_version={info.get('codebase_version')} 与期望 v2.1 不一致")
-                except Exception as exc:
-                    issues.append(f"meta/info.json 解析失败: {exc}")
+            try:
+                info_raw = (
+                    cli.get_text(f"{prefix}/meta/info.json")
+                    if use_db
+                    else (meta_dir / "info.json").read_text(encoding="utf-8")
+                )
+                info = json.loads(info_raw)
+                if info.get("codebase_version") != LEROBOT_CODEBASE_VERSION:
+                    warnings.append(f"codebase_version={info.get('codebase_version')} 与期望 v2.1 不一致")
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                issues.append(f"meta/info.json 解析失败: {exc}")
 
             eps = reg.get("episodes", [])
             if not eps:
@@ -740,16 +907,31 @@ class DatasetStore:
                 "task_index",
             }
             for idx, entry in enumerate(eps):
-                pq_p = self.episode_parquet_path(slug, idx)
-                vid_p = self.episode_video_path(slug, idx)
-                if not pq_p.is_file():
-                    issues.append(f"Episode #{idx:03d} 缺少 Parquet 文件")
-                    continue
-                if not vid_p.is_file() or vid_p.stat().st_size < 1024:
-                    issues.append(f"Episode #{idx:03d} 缺少有效 MP4 视频文件")
+                if use_db:
+                    pq_rel = self.episode_parquet_rel(slug, idx)
+                    vid_rel = self.episode_video_rel(slug, idx)
+                    pq_head = cli.head(pq_rel)
+                    vid_head = cli.head(vid_rel)
+                    if pq_head is None:
+                        issues.append(f"Episode #{idx:03d} 缺少 Parquet 文件")
+                        continue
+                    if vid_head is None or int(vid_head.get("size", 0)) < 1024:
+                        issues.append(f"Episode #{idx:03d} 缺少有效 MP4 视频文件")
+                else:
+                    pq_p = self.episode_parquet_path(slug, idx)
+                    vid_p = self.episode_video_path(slug, idx)
+                    if not pq_p.is_file():
+                        issues.append(f"Episode #{idx:03d} 缺少 Parquet 文件")
+                        continue
+                    if not vid_p.is_file() or vid_p.stat().st_size < 1024:
+                        issues.append(f"Episode #{idx:03d} 缺少有效 MP4 视频文件")
 
                 try:
-                    tbl = pq.read_table(pq_p)
+                    if use_db:
+                        raw = cli.get_bytes(self.episode_parquet_rel(slug, idx))
+                        tbl = pq.read_table(pa.BufferReader(raw))
+                    else:
+                        tbl = pq.read_table(self.episode_parquet_path(slug, idx))
                     cols = set(tbl.column_names)
                     missing = required_cols - cols
                     if missing:
@@ -797,18 +979,36 @@ class DatasetStore:
             }
 
     def build_export_tar_gz(self, slug: str) -> Path:
-        """将纯 LeRobot v2.1 目录打包为临时 .tar.gz 归档文件以供下载交付。"""
+        """将纯 LeRobot v2.1 数据集打包为一次性临时 .tar.gz（调用方下载后自动清理）。"""
         with self._lock:
             self._read_registry(slug)
-            ds_dir = self.dataset_dir(slug)
-            if not ds_dir.is_dir():
-                raise FileNotFoundError(f"数据集目录不存在: {ds_dir}")
             export_dir = Path(tempfile.gettempdir()) / "so101_dataset_exports"
             export_dir.mkdir(parents=True, exist_ok=True)
-            archive_path = export_dir / f"{slug}_lerobot_v2.1.tar.gz"
+            archive_path = export_dir / f"{slug}_{int(time.time() * 1000)}_lerobot_v2.1.tar.gz"
             tmp_archive = archive_path.with_suffix(".tmp.tar.gz")
-            with tarfile.open(tmp_archive, "w:gz") as tar:
-                tar.add(ds_dir, arcname=slug)
+
+            if self._use_db():
+                cli = self._require_cloud()
+                prefix = self.dataset_prefix(slug)
+                objs = cli.list_objects(prefix)
+                if not objs:
+                    raise FileNotFoundError(f"云端数据集 {slug} 不存在任何文件")
+                with tarfile.open(tmp_archive, "w:gz") as tar:
+                    for obj in objs:
+                        rel_path = str(obj["rel_path"])
+                        inner = rel_path[len(prefix) + 1 :] if rel_path.startswith(prefix + "/") else rel_path
+                        data = cli.get_bytes(rel_path)
+                        ti = tarfile.TarInfo(name=f"{slug}/{inner}")
+                        ti.size = len(data)
+                        ti.mtime = int(time.time())
+                        tar.addfile(ti, io.BytesIO(data))
+            else:
+                ds_dir = self.dataset_dir(slug)
+                if not ds_dir.is_dir():
+                    raise FileNotFoundError(f"数据集目录不存在: {ds_dir}")
+                with tarfile.open(tmp_archive, "w:gz") as tar:
+                    tar.add(ds_dir, arcname=slug)
+
             tmp_archive.replace(archive_path)
             return archive_path
 

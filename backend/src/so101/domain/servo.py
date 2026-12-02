@@ -35,7 +35,7 @@ CLAMP_TICKS = 60          # 每拍最小步长（约 5.3 度）
 LEAD_TICKS = 240          # 允许领先实际位置的最大刻度（约 21 度）
 CONTROL_HZ = 25.0
 
-# 默认高度与步长（存 SQLite）
+# 默认高度与步长（存云端 PostgreSQL）
 DEFAULT_CRUISE_Z = 70.0
 DEFAULT_GRASP_Z = 12.0
 DEFAULT_STEP_MM = 20.0

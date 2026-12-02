@@ -3,9 +3,9 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "so101-console"
+name = "so-101-vlm"
 version = "1.0.0"
-description = "SO-101 servo control console and multimodal visual closed-loop grasping service"
+description = "SO-101-VLM embodied vision control, LeRobot dataset collection, and ACT policy console"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.165,<0.166",
@@ -13,6 +13,12 @@ dependencies = [
     "pyserial>=3.5,<4.0",
     "numpy>=1.26",
     "pillow>=10.0",
+    "boto3>=1.36",
+    "python-multipart>=0.0.9",
+    "pyyaml>=6.0",
+    "psycopg[binary]>=3.2",
+    "psycopg-pool>=3.2",
+    "cryptography>=42.0",
 ]
 
 [project.optional-dependencies]

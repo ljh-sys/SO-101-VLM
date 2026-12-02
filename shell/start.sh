@@ -11,6 +11,11 @@ rm -f "$PIDFILE" "$OLD_ROOT_PIDFILE"
 sleep 0.5
 
 cd "$ROOT/backend"
-setsid "$ROOT/.venv/bin/python" -m uvicorn so101.main:app --app-dir "$ROOT/backend/src" --host 0.0.0.0 --port 8000 > /tmp/robot_ljh.log 2>&1 &
+read -r APP_HOST APP_PORT APP_LOG_LEVEL < <(
+  PYTHONPATH="$ROOT/backend/src" "$ROOT/.venv/bin/python" -c \
+    "from so101.core.app_config import get_app_config; c = get_app_config().app; print(c.host, c.port, c.log_level)" \
+    2>/dev/null || echo "0.0.0.0 8000 info"
+)
+setsid "$ROOT/.venv/bin/python" -m uvicorn so101.main:app --app-dir "$ROOT/backend/src" --host "$APP_HOST" --port "$APP_PORT" --log-level "$APP_LOG_LEVEL" > /tmp/robot_ljh.log 2>&1 &
 echo $! > "$PIDFILE"
-echo "started pid=$(cat "$PIDFILE")"
+echo "started pid=$(cat "$PIDFILE") on ${APP_HOST}:${APP_PORT}"

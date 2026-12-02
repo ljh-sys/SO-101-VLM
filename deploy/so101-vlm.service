@@ -1,0 +1,20 @@
+[Unit]
+Description=SO-101-VLM Embodied Vision & Manipulation Console
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ljh
+WorkingDirectory=/home/ljh/robot_ljh/backend
+Environment=PYTHONPATH=/home/ljh/robot_ljh/backend/src
+Environment=SO101_LOG_FILE=/tmp/so101-vlm.log
+ExecStart=/home/ljh/robot_ljh/.venv/bin/python -m uvicorn so101.main:app --app-dir /home/ljh/robot_ljh/backend/src --host 0.0.0.0 --port 8000
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

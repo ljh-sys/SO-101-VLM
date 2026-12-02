@@ -1,8 +1,16 @@
 import { translateHardwareError } from './servoError'
 
+type UnauthorizedHandler = () => void
+let unauthorizedHandler: UnauthorizedHandler | null = null
+
+export function setUnauthorizedHandler(fn: UnauthorizedHandler): void {
+  unauthorizedHandler = fn
+}
+
 export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const res = await fetch(path, {
     method,
+    credentials: 'same-origin',
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
@@ -25,7 +33,10 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
           .join('；') || detail
       }
     } catch {
-      // 非 JSON 错误体,保留 statusText
+      // 非 JSON 错误体，保留 statusText
+    }
+    if (res.status === 401 && !path.startsWith('/api/auth/')) {
+      unauthorizedHandler?.()
     }
     throw new Error(detail)
   }

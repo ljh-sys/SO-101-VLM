@@ -762,7 +762,7 @@ def record_end_effector_gripper(req: EndEffectorRecordGripperRequest) -> dict[st
                     detail=f"当前夹爪刻度 {g_tick} 过接近空闭({close_t})或全开({open_t})，请先夹住目标物体再录",
                 )
             gap = abs(int(g_tick) - close_t)
-            margin = max(45, min(int(gap * 0.45), 140))
+            margin = max(25, min(int(gap * 0.45), 140))
             if open_t >= close_t:
                 calib["hold_min_tick"] = min(int(g_tick) - 15, close_t + margin)
                 calib["hold_max_tick"] = max(calib["hold_min_tick"] + 40, open_t - max(220, int(abs(open_t - close_t) * 0.28)))
@@ -775,7 +775,7 @@ def record_end_effector_gripper(req: EndEffectorRecordGripperRequest) -> dict[st
             close_t = int(calib["close_tick"])
             span = abs(open_t - close_t)
             if span >= 80:
-                margin_close = max(45, min(60, int(span * 0.04)))
+                margin_close = kinematics.default_hold_min_margin(span)
                 # 张开端留出约 28% 余量，避免 6 号舵机张爪微欠程（如 2880 tick）落入持物区间造成误判
                 margin_open = max(220, int(span * 0.28))
                 if open_t >= close_t:

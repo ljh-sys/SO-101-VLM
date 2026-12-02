@@ -1,0 +1,62 @@
+# SO-101-VLM 全局应用配置（YAML 标准格式）
+# 优先级：本文件 < config/config.local.yaml（可选） < .env / 系统环境变量 < 网页「设置」动态配置
+# 安全约定：数据库连接串（SO101_DATABASE_URL）、鉴权密钥（SO101_AUTH_SECRET）及各类 API/OSS 密钥
+#          统一在项目根目录 .env 中配置，禁止写入本文件。
+
+app:
+  name: SO-101-VLM
+  host: 0.0.0.0
+  port: 8000
+  log_level: info
+
+auth:
+  # 登录有效期（天）：默认 30 天长登录，设为 0 表示永不超时
+  token_ttl_days: 30
+  login_max_attempts: 5
+  login_window_s: 300
+  login_lockout_s: 300
+
+hardware:
+  serial_port: ""
+  serial_baud: 1000000
+  default_speed_percent: 100
+
+camera:
+  default_resolution: 640x480
+  default_fps: 30
+  default_rotation: 0
+
+storage:
+  provider: aliyun_oss
+  endpoint: https://oss-cn-beijing.aliyuncs.com
+  region: cn-beijing
+  bucket: so-101-vlm
+  prefix: ""
+  addressing_style: virtual
+  presign_expires_s: 900
+
+dataset:
+  codebase_version: v2.1
+  fps: 30
+  default_target_episodes: 50
+  only_clean_success: true
+  auto_return_scan: true
+  max_clean_steps: 8
+
+policy:
+  default_fps: 30
+  default_n_action_steps: 25
+  default_speed_scale: 0.85
+  default_max_duration_s: 20.0
+  tmp_cache_dir: /tmp/so101_model_cache
+  max_upload_mb: 1024
+  max_cache_mb: 2048
+
+llm:
+  provider: anthropic
+  model: claude-sonnet-5-5
+  base_url: https://api.anthropic.com
+  temperature: 0.7
+  max_tokens: 4096
+  system_prompt: 你是一个机械臂控制助手,负责理解用户指令并生成动作序列。
+  enabled: true

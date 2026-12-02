@@ -1210,9 +1210,13 @@ def _dispatch_inner(
             mr = ctx.run_ticks(curr_ticks, target_ticks)
             total_elapsed = mr.elapsed_s
 
-    holding_now = (
-        ctx.close_commanded
-        and kinematics.is_gripper_holding(mr.achieved_ticks.get(6, kinematics.gripper_open_tick()))
+    g_after = mr.achieved_ticks.get(6, kinematics.gripper_open_tick())
+    holding_now = ctx.close_commanded and (
+        kinematics.is_gripper_holding(g_after)
+        or (
+            ctx.last_holding
+            and kinematics.is_gripper_holding(g_after, load=kinematics.GRIPPER_HOLD_LOAD_THRESHOLD)
+        )
     )
     ctx.last_holding = holding_now
     ctx.ever_held = ctx.ever_held or holding_now

@@ -1,6 +1,6 @@
 <template>
   <header class="app-header">
-    <RouterLink to="/" class="brand" title="SO-101 VLM 具身视觉控制台" aria-label="SO-101 VLM 具身视觉控制台">
+    <RouterLink to="/" class="brand" title="SO-101-VLM 具身视觉控制台" aria-label="SO-101-VLM 具身视觉控制台">
       <RobotLogo :size="34" />
     </RouterLink>
 
@@ -11,20 +11,18 @@
         :to="tab.to"
         class="app-tab"
         :class="{ active: isTabActive(tab.to) }"
+        :aria-current="isTabActive(tab.to) ? 'page' : undefined"
       >
-        <span class="tab-inner">
-          <svg class="tab-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path
-              :d="tab.icon"
-              stroke="currentColor"
-              stroke-width="1.45"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-          <span class="tab-label">{{ tab.label }}</span>
-        </span>
-        <span class="tab-indicator" />
+        <svg class="tab-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path
+            :d="tab.icon"
+            stroke="currentColor"
+            :stroke-width="isTabActive(tab.to) ? '1.65' : '1.45'"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <span class="tab-label" :data-label="tab.label">{{ tab.label }}</span>
       </RouterLink>
     </nav>
 
@@ -61,18 +59,77 @@
         <span class="estop-dot" />
         <span>{{ stopping ? '急停中' : '急停' }}</span>
       </button>
+
+      <a-dropdown v-if="authUser" placement="bottomRight" :trigger="['click']">
+        <button type="button" class="hdr-btn account-btn" :title="authUser.device_label || authUser.username">
+          <UserOutlined />
+          <span class="account-name">{{ authUser.username }}</span>
+        </button>
+        <template #overlay>
+          <a-menu class="account-menu">
+            <div class="account-menu-head">
+              <strong>{{ authUser.display_name || authUser.username }}</strong>
+              <span>{{ authUser.device_label || '独立设备账号' }}</span>
+            </div>
+            <a-menu-divider />
+            <a-menu-item key="password" @click="openPasswordModal">
+              修改密码
+            </a-menu-item>
+            <a-menu-item key="logout-all" @click="onLogoutAll">
+              下线全部设备
+            </a-menu-item>
+            <a-menu-item key="logout" danger @click="onLogout">
+              退出 / 切换账号
+            </a-menu-item>
+          </a-menu>
+        </template>
+      </a-dropdown>
     </div>
+
+    <a-modal
+      v-model:open="pwdModalOpen"
+      title="修改账号密码"
+      :confirm-loading="savingPwd"
+      ok-text="确认修改"
+      cancel-text="取消"
+      @ok="submitChangePassword"
+    >
+      <div class="pwd-form">
+        <div class="pwd-field">
+          <label>原密码</label>
+          <a-input-password v-model:value="oldPassword" placeholder="请输入原密码" autocomplete="current-password" />
+        </div>
+        <div class="pwd-field">
+          <label>新密码</label>
+          <a-input-password v-model:value="newPassword" placeholder="至少 6 位字符" autocomplete="new-password" />
+        </div>
+        <div class="pwd-field">
+          <label>确认新密码</label>
+          <a-input-password v-model:value="confirmNewPassword" placeholder="再次输入新密码" autocomplete="new-password" />
+        </div>
+      </div>
+    </a-modal>
   </header>
 </template>
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { App as AntApp, Tooltip as ATooltip } from 'ant-design-vue'
+import {
+  App as AntApp,
+  Dropdown as ADropdown,
+  InputPassword as AInputPassword,
+  Menu as AMenu,
+  MenuDivider as AMenuDivider,
+  MenuItem as AMenuItem,
+  Modal as AModal,
+  Tooltip as ATooltip,
+} from 'ant-design-vue'
+import { UserOutlined } from '@ant-design/icons-vue'
 import { useRoute } from 'vue-router'
 import { api, errorMessage } from '../api'
+import { useAuth } from '../composables/useAuth'
+import { useRobotStatus } from '../composables/useRobotStatus'
 import { useTeachMode } from '../composables/useTeachMode'
-import { isServoCommError } from '../servoError'
-import type { ServoState } from '../types'
 import RobotLogo from './RobotLogo.vue'
 
 interface NavTab {
@@ -90,28 +147,85 @@ const NAV_TABS: NavTab[] = [
   { to: '/settings', label: '设置', icon: 'M8 10.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4Zm5.2-2.2-1.1-.6a4.4 4.4 0 0 0-.4-1l.4-1.2-1.2-1.2-1.2.4a4.4 4.4 0 0 0-1-.4L8 2.8 7.4 3.9a4.4 4.4 0 0 0-1 .4l-1.2-.4L4 5.1l.4 1.2a4.4 4.4 0 0 0-.4 1L2.8 8l1.1.6c.1.35.24.68.4 1l-.4 1.2L5.1 12l1.2-.4c.32.16.65.3 1 .4L8 13.2l.6-1.1c.35-.1.68-.24 1-.4l1.2.4 1.2-1.2-.4-1.2c.16-.32.3-.65.4-1l1.2-.7Z' },
 ]
 
-interface StatusHealth {
-  ok: boolean
-  level: 'ok' | 'warn' | 'critical'
-  alerts: string[]
-  min_voltage: number | null
-  max_temperature: number | null
-}
-
-interface GlobalStatusResp {
-  connected: boolean
-  servos?: Record<string, ServoState>
-  health?: StatusHealth
-}
-
-interface AgentRunStatusResp {
-  running?: boolean
-  dry_run?: boolean
-}
-
 const route = useRoute()
-const { message } = AntApp.useApp()
+const { message, modal } = AntApp.useApp()
+const { user: authUser, logoutAccount, logoutAllDevices } = useAuth()
 const { teachMode, armConnected, togglingTeachMode, syncTeachModeState, toggleTeachMode } = useTeachMode()
+const {
+  liveConnected,
+  busOffline,
+  agentRunning,
+  agentDryRun,
+  healthLevel,
+  healthAlertText,
+  healthTelemetry,
+  retainRobotStatusPolling,
+  releaseRobotStatusPolling,
+} = useRobotStatus()
+
+const pwdModalOpen = ref(false)
+const savingPwd = ref(false)
+const oldPassword = ref('')
+const newPassword = ref('')
+const confirmNewPassword = ref('')
+
+function openPasswordModal(): void {
+  oldPassword.value = ''
+  newPassword.value = ''
+  confirmNewPassword.value = ''
+  pwdModalOpen.value = true
+}
+
+async function submitChangePassword(): Promise<void> {
+  if (!oldPassword.value || !newPassword.value) {
+    message.warning('请填写原密码与新密码')
+    return
+  }
+  if (newPassword.value.length < 6) {
+    message.warning('新密码长度不能少于 6 位')
+    return
+  }
+  if (newPassword.value !== confirmNewPassword.value) {
+    message.warning('两次输入的新密码不一致')
+    return
+  }
+  savingPwd.value = true
+  try {
+    await api('/api/auth/password', 'POST', {
+      old_password: oldPassword.value,
+      new_password: newPassword.value,
+    })
+    message.success('密码已更新')
+    pwdModalOpen.value = false
+  } catch (err) {
+    message.error(errorMessage(err))
+  } finally {
+    savingPwd.value = false
+  }
+}
+
+async function onLogout(): Promise<void> {
+  await logoutAccount()
+  window.location.href = '/login'
+}
+
+function onLogoutAll(): void {
+  modal.confirm({
+    title: '强制下线全部设备',
+    content: '将立即吊销该账号在所有浏览器和设备上的登录凭证，需要重新登录。确定继续吗？',
+    okText: '确认下线',
+    okType: 'danger',
+    cancelText: '取消',
+    async onOk() {
+      try {
+        await logoutAllDevices()
+        window.location.href = '/login'
+      } catch (err) {
+        message.error(errorMessage(err))
+      }
+    },
+  })
+}
 
 const props = withDefaults(defineProps<{
   connected?: boolean
@@ -121,15 +235,7 @@ const props = withDefaults(defineProps<{
   statusText: '',
 })
 
-const liveConnected = ref(false)
-const busOffline = ref(false)
-const agentRunning = ref(false)
-const agentDryRun = ref(false)
-const healthLevel = ref<'ok' | 'warn' | 'critical'>('ok')
-const healthAlertText = ref('')
-const healthTelemetry = ref('')
 const stopping = ref(false)
-let pollTimer: ReturnType<typeof setInterval> | null = null
 
 const effectiveConnected = computed(() => !busOffline.value && (props.connected || armConnected.value || liveConnected.value))
 
@@ -160,40 +266,6 @@ function isTabActive(to: string): boolean {
   return route.path === to
 }
 
-async function pollGlobalSafetyState(): Promise<void> {
-  try {
-    const [st, ag] = await Promise.all([
-      api<GlobalStatusResp>('/api/status'),
-      api<AgentRunStatusResp>('/api/agent/run/status').catch(() => ({} as AgentRunStatusResp)),
-    ])
-    liveConnected.value = Boolean(st.connected)
-    const servoEntries = Object.values(st.servos || {})
-    const allLost =
-      Boolean(st.connected) &&
-      servoEntries.length > 0 &&
-      servoEntries.every((s) => s.position == null && isServoCommError(s.error))
-    busOffline.value = allLost
-    agentRunning.value = Boolean(ag.running)
-    agentDryRun.value = Boolean(ag.dry_run)
-    const h = st.health
-    if (h) {
-      const tele: string[] = []
-      if (typeof h.min_voltage === 'number') tele.push(`${h.min_voltage.toFixed(1)}V`)
-      if (typeof h.max_temperature === 'number') tele.push(`${h.max_temperature}°C`)
-      healthTelemetry.value = tele.join(' / ')
-      if (h.level && h.level !== 'ok' && Array.isArray(h.alerts) && h.alerts.length > 0) {
-        healthLevel.value = h.level
-        healthAlertText.value = h.alerts.join('；')
-      } else {
-        healthLevel.value = 'ok'
-        healthAlertText.value = ''
-      }
-    }
-  } catch {
-    // 静默忽略单次轮询失败，避免打扰当前页面操作
-  }
-}
-
 async function onEmergencyStop(): Promise<void> {
   stopping.value = true
   try {
@@ -217,17 +289,11 @@ async function onToggleTeachMode(): Promise<void> {
 
 onMounted(() => {
   void syncTeachModeState()
-  void pollGlobalSafetyState()
-  pollTimer = setInterval(() => {
-    void pollGlobalSafetyState()
-  }, 2500)
+  retainRobotStatusPolling()
 })
 
 onUnmounted(() => {
-  if (pollTimer !== null) {
-    clearInterval(pollTimer)
-    pollTimer = null
-  }
+  releaseRobotStatusPolling()
 })
 </script>
 
@@ -289,14 +355,20 @@ onUnmounted(() => {
   letter-spacing: 0.03em;
 }
 
-/* 顶部极简齐底导航栏（三栏网格锁死居中，切换页面绝不抖动） */
+/* 顶部悬浮分段胶囊导航（选中白卡浮起 + 零宽度抖动，与右侧胶囊操作区视觉统一） */
 .app-tabs {
   justify-self: center;
   display: inline-flex;
-  align-items: stretch;
-  gap: 6px;
-  height: 100%;
+  align-items: center;
+  gap: 3px;
+  height: 40px;
+  padding: 3px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.045);
+  border: 1px solid rgba(15, 23, 42, 0.055);
+  box-shadow: inset 0 1px 1.5px rgba(15, 23, 42, 0.03);
   min-width: 0;
+  max-width: 100%;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -309,75 +381,83 @@ onUnmounted(() => {
   position: relative;
   display: inline-flex;
   align-items: center;
-  height: 100%;
-  padding: 0 2px;
+  justify-content: center;
+  gap: 6.5px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 9px;
   color: #64748b;
   font-family: var(--font-sans);
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 500;
   letter-spacing: 0.015em;
   text-decoration: none;
   white-space: nowrap;
   flex-shrink: 0;
   user-select: none;
-  transition: color 0.16s ease;
-}
-
-.tab-inner {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 36px;
-  padding: 0 14px;
-  border-radius: 9px;
-  transition: background-color 0.16s ease, color 0.16s ease;
+  transition:
+    background-color 0.18s cubic-bezier(0.22, 1, 0.36, 1),
+    color 0.16s ease,
+    box-shadow 0.18s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.12s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .app-tab:hover {
   color: #0f172a;
+  background: rgba(255, 255, 255, 0.62);
 }
 
-.app-tab:hover .tab-inner {
-  background: rgba(15, 23, 42, 0.045);
+.app-tab:active {
+  transform: scale(0.97);
+}
+
+.app-tab:focus-visible {
+  outline: 2px solid #0f172a;
+  outline-offset: -1px;
 }
 
 .app-tab.active {
   color: #0f172a;
   font-weight: 600;
+  background: #ffffff;
+  box-shadow:
+    0 1px 3px rgba(15, 23, 42, 0.09),
+    0 0.5px 1px rgba(15, 23, 42, 0.05),
+    0 0 0 0.5px rgba(15, 23, 42, 0.05);
 }
 
-.app-tab.active:hover .tab-inner {
-  background: transparent;
+.app-tab.active:hover {
+  background: #ffffff;
+}
+
+.tab-label {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  line-height: 1.15;
+}
+
+/* 隐藏加粗占位文本，彻底杜绝切换标签时的水平微抖 */
+.tab-label::after {
+  content: attr(data-label);
+  font-weight: 600;
+  height: 0;
+  visibility: hidden;
+  overflow: hidden;
+  user-select: none;
+  pointer-events: none;
 }
 
 .tab-icon {
-  width: 15.5px;
-  height: 15.5px;
+  width: 15px;
+  height: 15px;
   flex-shrink: 0;
-  opacity: 0.7;
-  transition: opacity 0.16s ease;
+  opacity: 0.68;
+  transition: opacity 0.16s ease, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .app-tab:hover .tab-icon,
 .app-tab.active .tab-icon {
-  opacity: 1;
-}
-
-.tab-indicator {
-  position: absolute;
-  left: 14px;
-  right: 14px;
-  bottom: 0;
-  height: 2.5px;
-  border-radius: 99px 99px 0 0;
-  background: #0f172a;
-  transform: scaleX(0);
-  opacity: 0;
-  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease;
-}
-
-.app-tab.active .tab-indicator {
-  transform: scaleX(1);
   opacity: 1;
 }
 
@@ -575,11 +655,74 @@ onUnmounted(() => {
   background: rgba(255, 255, 255, 0.92);
 }
 
+.account-btn {
+  padding: 0 10px;
+  color: #334155;
+  background: #f8fafc;
+}
+
+.account-name {
+  max-width: 84px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-menu-head {
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 168px;
+}
+
+.account-menu-head strong {
+  font-size: 13px;
+  color: #0f172a;
+}
+
+.account-menu-head span {
+  font-size: 11.5px;
+  color: #64748b;
+}
+
+.pwd-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 4px;
+}
+
+.pwd-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.pwd-field label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #475569;
+}
+
+@media (max-width: 1260px) {
+  .app-header {
+    grid-template-columns: auto 1fr auto;
+    gap: 12px;
+    padding: 0 16px;
+  }
+  .app-tab {
+    padding: 0 11px;
+    font-size: 13.5px;
+  }
+}
+
 @media (max-width: 1024px) {
   .brand :deep(.robot-logo) { height: 28px !important; }
   .brand-subtitle { display: none; }
-  .app-tab { font-size: 14px; }
-  .tab-inner { padding: 0 10px; }
+  .app-tabs { height: 36px; padding: 2.5px; border-radius: 10px; }
+  .app-tab { height: 29px; padding: 0 9px; font-size: 13px; border-radius: 7.5px; gap: 5px; }
+  .tab-icon { width: 14px; height: 14px; }
 }
 
 @media (max-width: 768px) {
@@ -588,5 +731,6 @@ onUnmounted(() => {
   .tab-icon { display: none; }
   .status-pill-text { display: none; }
   .status-pill { padding: 0 8px; }
+  .account-name { display: none; }
 }
 </style>

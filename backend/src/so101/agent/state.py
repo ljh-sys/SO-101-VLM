@@ -1,4 +1,4 @@
-"""智能体运行状态。"""
+"""智能体运行状态（含多账号内存态与截图访问隔离）。"""
 from __future__ import annotations
 
 import copy
@@ -7,30 +7,36 @@ import time
 from typing import Any
 
 
+def _empty_snapshot() -> dict[str, Any]:
+    return {
+        "session_id": None,
+        "running": False,
+        "status": "idle",
+        "instruction": "",
+        "dry_run": False,
+        "step_count": 0,
+        "motion_s": 0.0,
+        "max_motion_s": 45.0,
+        "started_at": 0.0,
+        "elapsed_s": 0.0,
+        "summary": "",
+        "error": "",
+        "steps": [],
+        "plan": [],
+    }
+
+
 class AgentRunState:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.running = False
+        self.owner_user_id: str | None = None
         self.abort_event = threading.Event()
         self._idle_event = threading.Event()
         self._idle_event.set()
         self.images: dict[str, dict[int, dict[str, bytes]]] = {}
-        self.data: dict[str, Any] = {
-            "session_id": None,
-            "running": False,
-            "status": "idle",
-            "instruction": "",
-            "dry_run": False,
-            "step_count": 0,
-            "motion_s": 0.0,
-            "max_motion_s": 45.0,
-            "started_at": 0.0,
-            "elapsed_s": 0.0,
-            "summary": "",
-            "error": "",
-            "steps": [],
-            "plan": [],
-        }
+        self.image_owners: dict[str, str] = {}
+        self.data: dict[str, Any] = _empty_snapshot()
 
     def begin(
         self,
@@ -38,19 +44,25 @@ class AgentRunState:
         instruction: str,
         dry_run: bool,
         max_motion_s: float,
+        *,
+        owner_user_id: str | None = None,
     ) -> None:
         with self.lock:
             # 每次会话分配独立 Event，避免新会话 clear() 误解除旧线程的急停信号
             self.abort_event = threading.Event()
             self._idle_event.clear()
             self.running = True
+            self.owner_user_id = owner_user_id
             self.images[session_id] = {}
+            if owner_user_id:
+                self.image_owners[session_id] = owner_user_id
             # 最多保留 5 个会话的图像缓存
             while len(self.images) > 5:
                 oldest = next(iter(self.images))
                 if oldest == session_id:
                     break
                 self.images.pop(oldest, None)
+                self.image_owners.pop(oldest, None)
             self.data.update(
                 {
                     "session_id": session_id,
@@ -70,6 +82,19 @@ class AgentRunState:
                 }
             )
 
+    def clear_if_idle_for_other_user(self, user_id: str) -> None:
+        """同机切换账号时，若当前无运行中任务，立即清空上一账号残留的内存状态与截图。"""
+        with self.lock:
+            if self.running:
+                return
+            if self.owner_user_id and self.owner_user_id != user_id:
+                self.owner_user_id = None
+                self.data = _empty_snapshot()
+            for sid, owner in list(self.image_owners.items()):
+                if owner != user_id:
+                    self.images.pop(sid, None)
+                    self.image_owners.pop(sid, None)
+
     def set_plan(self, plan: list[dict[str, Any]]) -> None:
         with self.lock:
             self.data["plan"] = copy.deepcopy(plan)
@@ -85,8 +110,10 @@ class AgentRunState:
             self.data["step_count"] = idx
             self.data["elapsed_s"] = round(time.monotonic() - self.data["started_at"], 1)
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, *, user_id: str | None = None) -> dict[str, Any]:
         with self.lock:
+            if user_id and self.owner_user_id and self.owner_user_id != user_id:
+                return _empty_snapshot()
             snap = copy.deepcopy(self.data)
             if snap["running"] and snap["started_at"]:
                 snap["elapsed_s"] = round(time.monotonic() - snap["started_at"], 1)
@@ -118,8 +145,19 @@ class AgentRunState:
                 self.data["status"] = "aborted"
                 self.data["summary"] = "收到急停指令，已中断"
 
-    def image(self, session_id: str, step_idx: int, camera: str = "primary") -> bytes | None:
-        return self.images.get(session_id, {}).get(step_idx, {}).get(camera)
+    def image(
+        self,
+        session_id: str,
+        step_idx: int,
+        camera: str = "primary",
+        *,
+        user_id: str | None = None,
+    ) -> bytes | None:
+        with self.lock:
+            owner = self.image_owners.get(session_id)
+            if user_id and owner and owner != user_id:
+                return None
+            return self.images.get(session_id, {}).get(step_idx, {}).get(camera)
 
 
 state = AgentRunState()

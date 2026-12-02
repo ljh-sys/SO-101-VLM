@@ -1,108 +1,1073 @@
-"""SQLite 连接与建表。"""
+"""云端 PostgreSQL 16 连接池、标准表结构定义与版本化增量迁移管理。"""
 from __future__ import annotations
 
-import sqlite3
+import atexit
+import logging
+import re
 import threading
-from pathlib import Path
+import time
+import weakref
+from contextlib import contextmanager
+from datetime import datetime
+from typing import Any, Iterable, Iterator, Sequence
 
-DB_PATH = Path(__file__).resolve().parents[3] / "database" / "teach.db"
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS actions (
-    id          TEXT PRIMARY KEY,
-    name        TEXT NOT NULL,
-    locked      INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1)),
-    duration_ms INTEGER NOT NULL DEFAULT 1200,
-    sort_order  INTEGER NOT NULL DEFAULT 0
-);
+from so101.core.app_config import get_app_config
 
-CREATE TABLE IF NOT EXISTS action_positions (
-    action_id TEXT NOT NULL REFERENCES actions(id) ON DELETE CASCADE,
-    servo_id  INTEGER NOT NULL,
-    position  INTEGER NOT NULL CHECK (position BETWEEN 0 AND 4095),
-    PRIMARY KEY (action_id, servo_id)
-);
+logger = logging.getLogger(__name__)
 
-CREATE INDEX IF NOT EXISTS idx_action_positions_servo ON action_positions(servo_id);
+_SAFE_SCHEMA_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
 
-CREATE TABLE IF NOT EXISTS settings (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
 
-CREATE TABLE IF NOT EXISTS vertical_samples (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    t2         INTEGER NOT NULL,
-    t3         INTEGER NOT NULL,
-    t4         INTEGER NOT NULL,
-    t5         INTEGER NOT NULL DEFAULT 2048,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
+def format_ts(value: Any) -> str:
+    """将 PostgreSQL TIMESTAMPTZ / datetime 统一格式化为本地 YYYY-MM-DD HH:MM:SS 字符串。"""
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        dt = value.astimezone() if value.tzinfo is not None else value
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    return str(value)
 
-CREATE TABLE IF NOT EXISTS agent_sessions (
-    id          TEXT PRIMARY KEY,
-    instruction TEXT NOT NULL,
-    model_name  TEXT NOT NULL,
-    dry_run     INTEGER NOT NULL DEFAULT 0,
-    status      TEXT NOT NULL DEFAULT 'running',
-    summary     TEXT DEFAULT '',
-    total_steps INTEGER NOT NULL DEFAULT 0,
-    started_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    ended_at    TIMESTAMP
-);
 
-CREATE TABLE IF NOT EXISTS agent_steps (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
-    step_index INTEGER NOT NULL,
-    tool_name  TEXT NOT NULL,
-    tool_args  TEXT NOT NULL DEFAULT '{}',
-    thought    TEXT DEFAULT '',
-    result     TEXT NOT NULL DEFAULT '{}',
-    tcp_x      REAL NOT NULL DEFAULT 0.0,
-    tcp_y      REAL NOT NULL DEFAULT 0.0,
-    tcp_z      REAL NOT NULL DEFAULT 0.0,
-    holding    INTEGER NOT NULL DEFAULT 0,
-    blocked    INTEGER NOT NULL DEFAULT 0,
-    latency_ms INTEGER NOT NULL DEFAULT 0,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
+# PostgreSQL 16 标准 DDL（全新环境初始化使用：原生 BOOLEAN / TIMESTAMPTZ / JSONB / BIGINT IDENTITY / 外键级联）
+PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        id            TEXT PRIMARY KEY,
+        username      TEXT NOT NULL UNIQUE CHECK (BTRIM(username) <> '' AND username = LOWER(BTRIM(username))),
+        display_name  TEXT NOT NULL DEFAULT '',
+        device_label  TEXT NOT NULL DEFAULT '',
+        password_hash TEXT NOT NULL,
+        is_admin      BOOLEAN NOT NULL DEFAULT FALSE,
+        token_version INTEGER NOT NULL DEFAULT 1 CHECK (token_version >= 1),
+        created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS settings (
+        user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        key        TEXT NOT NULL,
+        value      TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (user_id, key)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS actions (
+        user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        id          TEXT NOT NULL,
+        name        TEXT NOT NULL,
+        locked      BOOLEAN NOT NULL DEFAULT FALSE,
+        duration_ms INTEGER NOT NULL DEFAULT 1200 CHECK (duration_ms > 0),
+        sort_order  INTEGER NOT NULL DEFAULT 0,
+        updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (user_id, id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_actions_user_order ON actions(user_id, sort_order, id)",
+    """
+    CREATE TABLE IF NOT EXISTS action_positions (
+        user_id   TEXT NOT NULL,
+        action_id TEXT NOT NULL,
+        servo_id  SMALLINT NOT NULL CHECK (servo_id BETWEEN 1 AND 32),
+        position  SMALLINT NOT NULL CHECK (position BETWEEN 0 AND 4095),
+        PRIMARY KEY (user_id, action_id, servo_id),
+        FOREIGN KEY (user_id, action_id) REFERENCES actions(user_id, id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS vertical_samples (
+        id         BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        t2         SMALLINT NOT NULL CHECK (t2 BETWEEN 0 AND 4095),
+        t3         SMALLINT NOT NULL CHECK (t3 BETWEEN 0 AND 4095),
+        t4         SMALLINT NOT NULL CHECK (t4 BETWEEN 0 AND 4095),
+        t5         SMALLINT NOT NULL DEFAULT 2048 CHECK (t5 BETWEEN 0 AND 4095),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_vertical_samples_user ON vertical_samples(user_id, id)",
+    """
+    CREATE TABLE IF NOT EXISTS agent_sessions (
+        id          TEXT PRIMARY KEY,
+        user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        instruction TEXT NOT NULL,
+        model_name  TEXT NOT NULL,
+        dry_run     BOOLEAN NOT NULL DEFAULT FALSE,
+        status      TEXT NOT NULL DEFAULT 'running',
+        summary     TEXT NOT NULL DEFAULT '',
+        total_steps INTEGER NOT NULL DEFAULT 0 CHECK (total_steps >= 0),
+        started_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        ended_at    TIMESTAMPTZ
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_agent_sessions_user_started ON agent_sessions(user_id, started_at DESC, id DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS agent_steps (
+        id         BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+        step_index INTEGER NOT NULL CHECK (step_index >= 0),
+        tool_name  TEXT NOT NULL,
+        tool_args  JSONB NOT NULL DEFAULT '{}'::jsonb,
+        thought    TEXT NOT NULL DEFAULT '',
+        result     JSONB NOT NULL DEFAULT '{}'::jsonb,
+        tcp_x      DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        tcp_y      DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        tcp_z      DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        holding    BOOLEAN NOT NULL DEFAULT FALSE,
+        blocked    BOOLEAN NOT NULL DEFAULT FALSE,
+        latency_ms INTEGER NOT NULL DEFAULT 0 CHECK (latency_ms >= 0),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_agent_steps_session_step ON agent_steps(session_id, step_index, id)",
+    """
+    CREATE TABLE IF NOT EXISTS datasets (
+        user_id            TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        slug               TEXT NOT NULL,
+        name               TEXT NOT NULL,
+        task               TEXT NOT NULL,
+        target_episodes    INTEGER NOT NULL DEFAULT 50 CHECK (target_episodes > 0),
+        fps                SMALLINT NOT NULL DEFAULT 30 CHECK (fps BETWEEN 1 AND 240),
+        only_clean_success BOOLEAN NOT NULL DEFAULT TRUE,
+        auto_return_scan   BOOLEAN NOT NULL DEFAULT TRUE,
+        max_clean_steps    SMALLINT NOT NULL DEFAULT 8 CHECK (max_clean_steps > 0),
+        storage_backend    TEXT NOT NULL DEFAULT 'oss',
+        storage_prefix     TEXT NOT NULL DEFAULT '',
+        created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (user_id, slug)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_datasets_user_updated ON datasets(user_id, updated_at DESC, created_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS dataset_episodes (
+        user_id       TEXT NOT NULL,
+        slug          TEXT NOT NULL,
+        episode_index INTEGER NOT NULL CHECK (episode_index >= 0),
+        length        INTEGER NOT NULL DEFAULT 0 CHECK (length >= 0),
+        session_id    TEXT NOT NULL DEFAULT '',
+        steps         INTEGER NOT NULL DEFAULT 0 CHECK (steps >= 0),
+        summary       TEXT NOT NULL DEFAULT '',
+        parquet_key   TEXT NOT NULL DEFAULT '',
+        video_key     TEXT NOT NULL DEFAULT '',
+        stats         JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (user_id, slug, episode_index),
+        FOREIGN KEY (user_id, slug) REFERENCES datasets(user_id, slug) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_dataset_episodes_session ON dataset_episodes(user_id, session_id) WHERE session_id <> ''",
+    """
+    CREATE TABLE IF NOT EXISTS policy_models (
+        user_id         TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        id              TEXT NOT NULL,
+        name            TEXT NOT NULL DEFAULT '',
+        model_type      TEXT NOT NULL DEFAULT 'act',
+        vision_backbone TEXT NOT NULL DEFAULT 'resnet18',
+        chunk_size      INTEGER NOT NULL DEFAULT 50 CHECK (chunk_size > 0),
+        n_action_steps  INTEGER NOT NULL DEFAULT 50 CHECK (n_action_steps > 0),
+        camera_keys     JSONB NOT NULL DEFAULT '[]'::jsonb,
+        image_shape     JSONB NOT NULL DEFAULT '[]'::jsonb,
+        state_dim       SMALLINT NOT NULL DEFAULT 6 CHECK (state_dim > 0),
+        action_dim      SMALLINT NOT NULL DEFAULT 6 CHECK (action_dim > 0),
+        size_mb         DOUBLE PRECISION NOT NULL DEFAULT 0.0 CHECK (size_mb >= 0),
+        storage_backend TEXT NOT NULL DEFAULT 'oss',
+        storage_prefix  TEXT NOT NULL DEFAULT '',
+        weights_etag    TEXT NOT NULL DEFAULT '',
+        readme          TEXT NOT NULL DEFAULT '',
+        files           JSONB NOT NULL DEFAULT '[]'::jsonb,
+        created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (user_id, id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_policy_models_user_updated ON policy_models(user_id, updated_at DESC, id)",
+)
 
-CREATE INDEX IF NOT EXISTS idx_agent_steps_session ON agent_steps(session_id);
-"""
+# 003 幂等无损迁移：将旧版兼容表结构原地升级为 PostgreSQL 16 标准类型、约束、外键与索引
+_MIGRATION_003_STATEMENTS: tuple[str, ...] = (
+    # 1. users: is_admin BOOLEAN, created_at/updated_at TIMESTAMPTZ, CHECK 约束
+    """
+    DO $$
+    BEGIN
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'users'
+              AND column_name = 'is_admin' AND data_type <> 'boolean'
+        ) THEN
+            ALTER TABLE users ALTER COLUMN is_admin DROP DEFAULT;
+            ALTER TABLE users ALTER COLUMN is_admin TYPE BOOLEAN USING (is_admin <> 0);
+            ALTER TABLE users ALTER COLUMN is_admin SET DEFAULT FALSE;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'users'
+              AND column_name = 'created_at' AND data_type <> 'timestamp with time zone'
+        ) THEN
+            ALTER TABLE users ALTER COLUMN created_at DROP DEFAULT;
+            ALTER TABLE users ALTER COLUMN created_at TYPE TIMESTAMPTZ
+                USING COALESCE(NULLIF(BTRIM(created_at::text), '')::timestamptz, NOW());
+            ALTER TABLE users ALTER COLUMN created_at SET DEFAULT NOW();
+            ALTER TABLE users ALTER COLUMN created_at SET NOT NULL;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'users'
+              AND column_name = 'updated_at' AND data_type <> 'timestamp with time zone'
+        ) THEN
+            ALTER TABLE users ALTER COLUMN updated_at DROP DEFAULT;
+            ALTER TABLE users ALTER COLUMN updated_at TYPE TIMESTAMPTZ
+                USING COALESCE(NULLIF(BTRIM(updated_at::text), '')::timestamptz, NOW());
+            ALTER TABLE users ALTER COLUMN updated_at SET DEFAULT NOW();
+            ALTER TABLE users ALTER COLUMN updated_at SET NOT NULL;
+        END IF;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'chk_users_token_version' AND conrelid = 'users'::regclass
+        ) THEN
+            ALTER TABLE users ADD CONSTRAINT chk_users_token_version CHECK (token_version >= 1);
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'chk_users_username_nonempty' AND conrelid = 'users'::regclass
+        ) THEN
+            ALTER TABLE users ADD CONSTRAINT chk_users_username_nonempty CHECK (BTRIM(username) <> '');
+        END IF;
+    END $$;
+    """,
+    # 2. settings: 移除硬编码默认 user_id + 外键级联 + updated_at TIMESTAMPTZ
+    """
+    DO $$
+    BEGIN
+        ALTER TABLE settings ALTER COLUMN user_id DROP DEFAULT;
+        ALTER TABLE settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'fk_settings_user' AND conrelid = 'settings'::regclass
+        ) THEN
+            ALTER TABLE settings ADD CONSTRAINT fk_settings_user
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+        END IF;
+    END $$;
+    """,
+    # 3. actions & action_positions: locked BOOLEAN, duration_ms CHECK, updated_at, SMALLINT, 外键与索引
+    """
+    DO $$
+    DECLARE
+        c_name TEXT;
+    BEGIN
+        ALTER TABLE actions ALTER COLUMN user_id DROP DEFAULT;
+        ALTER TABLE actions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'actions'
+              AND column_name = 'locked' AND data_type <> 'boolean'
+        ) THEN
+            FOR c_name IN
+                SELECT conname FROM pg_constraint
+                WHERE conrelid = 'actions'::regclass AND contype = 'c'
+                  AND pg_get_constraintdef(oid) ILIKE '%locked%'
+            LOOP
+                EXECUTE format('ALTER TABLE actions DROP CONSTRAINT %I', c_name);
+            END LOOP;
+            ALTER TABLE actions ALTER COLUMN locked DROP DEFAULT;
+            ALTER TABLE actions ALTER COLUMN locked TYPE BOOLEAN USING (locked <> 0);
+            ALTER TABLE actions ALTER COLUMN locked SET DEFAULT FALSE;
+        END IF;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'chk_actions_duration_pos' AND conrelid = 'actions'::regclass
+        ) THEN
+            ALTER TABLE actions ADD CONSTRAINT chk_actions_duration_pos CHECK (duration_ms > 0);
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'fk_actions_user' AND conrelid = 'actions'::regclass
+        ) THEN
+            ALTER TABLE actions ADD CONSTRAINT fk_actions_user
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+        END IF;
+
+        ALTER TABLE action_positions ALTER COLUMN user_id DROP DEFAULT;
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'action_positions'
+              AND column_name = 'servo_id' AND data_type <> 'smallint'
+        ) THEN
+            ALTER TABLE action_positions ALTER COLUMN servo_id TYPE SMALLINT;
+            ALTER TABLE action_positions ALTER COLUMN position TYPE SMALLINT;
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'chk_action_positions_servo_id' AND conrelid = 'action_positions'::regclass
+        ) THEN
+            ALTER TABLE action_positions ADD CONSTRAINT chk_action_positions_servo_id CHECK (servo_id BETWEEN 1 AND 32);
+        END IF;
+    END $$;
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_actions_user_order ON actions(user_id, sort_order, id)",
+    # 4. vertical_samples: BIGINT IDENTITY, SMALLINT ticks + CHECK, TIMESTAMPTZ, 外键
+    """
+    DO $$
+    DECLARE
+        next_id BIGINT;
+    BEGIN
+        ALTER TABLE vertical_samples ALTER COLUMN user_id DROP DEFAULT;
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'vertical_samples'
+              AND column_name = 'id' AND is_identity = 'NO'
+        ) THEN
+            ALTER TABLE vertical_samples ALTER COLUMN id DROP DEFAULT;
+            DROP SEQUENCE IF EXISTS vertical_samples_id_seq;
+            ALTER TABLE vertical_samples ALTER COLUMN id TYPE BIGINT;
+            SELECT COALESCE(MAX(id), 0) + 1 INTO next_id FROM vertical_samples;
+            EXECUTE format('ALTER TABLE vertical_samples ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (START WITH %s)', next_id);
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'vertical_samples'
+              AND column_name = 't2' AND data_type <> 'smallint'
+        ) THEN
+            ALTER TABLE vertical_samples ALTER COLUMN t2 TYPE SMALLINT;
+            ALTER TABLE vertical_samples ALTER COLUMN t3 TYPE SMALLINT;
+            ALTER TABLE vertical_samples ALTER COLUMN t4 TYPE SMALLINT;
+            ALTER TABLE vertical_samples ALTER COLUMN t5 DROP DEFAULT;
+            ALTER TABLE vertical_samples ALTER COLUMN t5 TYPE SMALLINT;
+            ALTER TABLE vertical_samples ALTER COLUMN t5 SET DEFAULT 2048;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'vertical_samples'
+              AND column_name = 'created_at' AND data_type <> 'timestamp with time zone'
+        ) THEN
+            ALTER TABLE vertical_samples ALTER COLUMN created_at DROP DEFAULT;
+            ALTER TABLE vertical_samples ALTER COLUMN created_at TYPE TIMESTAMPTZ
+                USING COALESCE(created_at, NOW());
+            ALTER TABLE vertical_samples ALTER COLUMN created_at SET DEFAULT NOW();
+            ALTER TABLE vertical_samples ALTER COLUMN created_at SET NOT NULL;
+        END IF;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'fk_vertical_samples_user' AND conrelid = 'vertical_samples'::regclass
+        ) THEN
+            ALTER TABLE vertical_samples ADD CONSTRAINT fk_vertical_samples_user
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'chk_vertical_ticks' AND conrelid = 'vertical_samples'::regclass
+        ) THEN
+            ALTER TABLE vertical_samples ADD CONSTRAINT chk_vertical_ticks CHECK (
+                t2 BETWEEN 0 AND 4095 AND t3 BETWEEN 0 AND 4095
+                AND t4 BETWEEN 0 AND 4095 AND t5 BETWEEN 0 AND 4095
+            );
+        END IF;
+    END $$;
+    """,
+    "DROP INDEX IF EXISTS idx_vertical_samples_user",
+    "CREATE INDEX IF NOT EXISTS idx_vertical_samples_user ON vertical_samples(user_id, id)",
+    # 5. agent_sessions: dry_run BOOLEAN, summary NOT NULL, TIMESTAMPTZ, 外键与倒序索引
+    """
+    DO $$
+    BEGIN
+        ALTER TABLE agent_sessions ALTER COLUMN user_id DROP DEFAULT;
+        UPDATE agent_sessions SET summary = '' WHERE summary IS NULL;
+        ALTER TABLE agent_sessions ALTER COLUMN summary SET DEFAULT '';
+        ALTER TABLE agent_sessions ALTER COLUMN summary SET NOT NULL;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'agent_sessions'
+              AND column_name = 'dry_run' AND data_type <> 'boolean'
+        ) THEN
+            ALTER TABLE agent_sessions ALTER COLUMN dry_run DROP DEFAULT;
+            ALTER TABLE agent_sessions ALTER COLUMN dry_run TYPE BOOLEAN USING (dry_run <> 0);
+            ALTER TABLE agent_sessions ALTER COLUMN dry_run SET DEFAULT FALSE;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'agent_sessions'
+              AND column_name = 'started_at' AND data_type <> 'timestamp with time zone'
+        ) THEN
+            ALTER TABLE agent_sessions ALTER COLUMN started_at DROP DEFAULT;
+            ALTER TABLE agent_sessions ALTER COLUMN started_at TYPE TIMESTAMPTZ
+                USING COALESCE(started_at, NOW());
+            ALTER TABLE agent_sessions ALTER COLUMN started_at SET DEFAULT NOW();
+            ALTER TABLE agent_sessions ALTER COLUMN started_at SET NOT NULL;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'agent_sessions'
+              AND column_name = 'ended_at' AND data_type <> 'timestamp with time zone'
+        ) THEN
+            ALTER TABLE agent_sessions ALTER COLUMN ended_at TYPE TIMESTAMPTZ USING ended_at;
+        END IF;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'fk_agent_sessions_user' AND conrelid = 'agent_sessions'::regclass
+        ) THEN
+            ALTER TABLE agent_sessions ADD CONSTRAINT fk_agent_sessions_user
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'chk_agent_sessions_steps_nonneg' AND conrelid = 'agent_sessions'::regclass
+        ) THEN
+            ALTER TABLE agent_sessions ADD CONSTRAINT chk_agent_sessions_steps_nonneg CHECK (total_steps >= 0);
+        END IF;
+    END $$;
+    """,
+    "DROP INDEX IF EXISTS idx_agent_sessions_user",
+    "CREATE INDEX IF NOT EXISTS idx_agent_sessions_user_started ON agent_sessions(user_id, started_at DESC, id DESC)",
+    # 6. agent_steps: BIGINT IDENTITY, tool_args/result JSONB, holding/blocked BOOLEAN, TIMESTAMPTZ, 复合索引
+    """
+    DO $$
+    DECLARE
+        next_id BIGINT;
+    BEGIN
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'agent_steps'
+              AND column_name = 'id' AND is_identity = 'NO'
+        ) THEN
+            ALTER TABLE agent_steps ALTER COLUMN id DROP DEFAULT;
+            DROP SEQUENCE IF EXISTS agent_steps_id_seq;
+            ALTER TABLE agent_steps ALTER COLUMN id TYPE BIGINT;
+            SELECT COALESCE(MAX(id), 0) + 1 INTO next_id FROM agent_steps;
+            EXECUTE format('ALTER TABLE agent_steps ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (START WITH %s)', next_id);
+        END IF;
+
+        UPDATE agent_steps SET thought = '' WHERE thought IS NULL;
+        ALTER TABLE agent_steps ALTER COLUMN thought SET DEFAULT '';
+        ALTER TABLE agent_steps ALTER COLUMN thought SET NOT NULL;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'agent_steps'
+              AND column_name = 'tool_args' AND data_type <> 'jsonb'
+        ) THEN
+            ALTER TABLE agent_steps ALTER COLUMN tool_args DROP DEFAULT;
+            ALTER TABLE agent_steps ALTER COLUMN tool_args TYPE JSONB
+                USING COALESCE(NULLIF(BTRIM(tool_args), ''), '{}')::jsonb;
+            ALTER TABLE agent_steps ALTER COLUMN tool_args SET DEFAULT '{}'::jsonb;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'agent_steps'
+              AND column_name = 'result' AND data_type <> 'jsonb'
+        ) THEN
+            ALTER TABLE agent_steps ALTER COLUMN result DROP DEFAULT;
+            ALTER TABLE agent_steps ALTER COLUMN result TYPE JSONB
+                USING COALESCE(NULLIF(BTRIM(result), ''), '{}')::jsonb;
+            ALTER TABLE agent_steps ALTER COLUMN result SET DEFAULT '{}'::jsonb;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'agent_steps'
+              AND column_name = 'holding' AND data_type <> 'boolean'
+        ) THEN
+            ALTER TABLE agent_steps ALTER COLUMN holding DROP DEFAULT;
+            ALTER TABLE agent_steps ALTER COLUMN holding TYPE BOOLEAN USING (holding <> 0);
+            ALTER TABLE agent_steps ALTER COLUMN holding SET DEFAULT FALSE;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'agent_steps'
+              AND column_name = 'blocked' AND data_type <> 'boolean'
+        ) THEN
+            ALTER TABLE agent_steps ALTER COLUMN blocked DROP DEFAULT;
+            ALTER TABLE agent_steps ALTER COLUMN blocked TYPE BOOLEAN USING (blocked <> 0);
+            ALTER TABLE agent_steps ALTER COLUMN blocked SET DEFAULT FALSE;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'agent_steps'
+              AND column_name = 'created_at' AND data_type <> 'timestamp with time zone'
+        ) THEN
+            ALTER TABLE agent_steps ALTER COLUMN created_at DROP DEFAULT;
+            ALTER TABLE agent_steps ALTER COLUMN created_at TYPE TIMESTAMPTZ
+                USING COALESCE(created_at, NOW());
+            ALTER TABLE agent_steps ALTER COLUMN created_at SET DEFAULT NOW();
+            ALTER TABLE agent_steps ALTER COLUMN created_at SET NOT NULL;
+        END IF;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'chk_agent_steps_nonneg' AND conrelid = 'agent_steps'::regclass
+        ) THEN
+            ALTER TABLE agent_steps ADD CONSTRAINT chk_agent_steps_nonneg CHECK (step_index >= 0 AND latency_ms >= 0);
+        END IF;
+    END $$;
+    """,
+    "DROP INDEX IF EXISTS idx_agent_steps_session",
+    "CREATE INDEX IF NOT EXISTS idx_agent_steps_session_step ON agent_steps(session_id, step_index, id)",
+    # 7. datasets & dataset_episodes: BOOLEAN, SMALLINT, JSONB (stats_json -> stats), TIMESTAMPTZ, 外键与约束
+    """
+    DO $$
+    BEGIN
+        ALTER TABLE datasets ALTER COLUMN user_id DROP DEFAULT;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'datasets'
+              AND column_name = 'only_clean_success' AND data_type <> 'boolean'
+        ) THEN
+            ALTER TABLE datasets ALTER COLUMN only_clean_success DROP DEFAULT;
+            ALTER TABLE datasets ALTER COLUMN only_clean_success TYPE BOOLEAN USING (only_clean_success <> 0);
+            ALTER TABLE datasets ALTER COLUMN only_clean_success SET DEFAULT TRUE;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'datasets'
+              AND column_name = 'auto_return_scan' AND data_type <> 'boolean'
+        ) THEN
+            ALTER TABLE datasets ALTER COLUMN auto_return_scan DROP DEFAULT;
+            ALTER TABLE datasets ALTER COLUMN auto_return_scan TYPE BOOLEAN USING (auto_return_scan <> 0);
+            ALTER TABLE datasets ALTER COLUMN auto_return_scan SET DEFAULT TRUE;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'datasets'
+              AND column_name = 'fps' AND data_type <> 'smallint'
+        ) THEN
+            ALTER TABLE datasets ALTER COLUMN fps DROP DEFAULT;
+            ALTER TABLE datasets ALTER COLUMN fps TYPE SMALLINT;
+            ALTER TABLE datasets ALTER COLUMN fps SET DEFAULT 30;
+            ALTER TABLE datasets ALTER COLUMN max_clean_steps DROP DEFAULT;
+            ALTER TABLE datasets ALTER COLUMN max_clean_steps TYPE SMALLINT;
+            ALTER TABLE datasets ALTER COLUMN max_clean_steps SET DEFAULT 8;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'datasets'
+              AND column_name = 'created_at' AND data_type <> 'timestamp with time zone'
+        ) THEN
+            ALTER TABLE datasets ALTER COLUMN created_at DROP DEFAULT;
+            ALTER TABLE datasets ALTER COLUMN created_at TYPE TIMESTAMPTZ
+                USING COALESCE(NULLIF(BTRIM(created_at::text), '')::timestamptz, NOW());
+            ALTER TABLE datasets ALTER COLUMN created_at SET DEFAULT NOW();
+            ALTER TABLE datasets ALTER COLUMN created_at SET NOT NULL;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'datasets'
+              AND column_name = 'updated_at' AND data_type <> 'timestamp with time zone'
+        ) THEN
+            ALTER TABLE datasets ALTER COLUMN updated_at DROP DEFAULT;
+            ALTER TABLE datasets ALTER COLUMN updated_at TYPE TIMESTAMPTZ
+                USING COALESCE(NULLIF(BTRIM(updated_at::text), '')::timestamptz, NOW());
+            ALTER TABLE datasets ALTER COLUMN updated_at SET DEFAULT NOW();
+            ALTER TABLE datasets ALTER COLUMN updated_at SET NOT NULL;
+        END IF;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'fk_datasets_user' AND conrelid = 'datasets'::regclass
+        ) THEN
+            ALTER TABLE datasets ADD CONSTRAINT fk_datasets_user
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'chk_datasets_bounds' AND conrelid = 'datasets'::regclass
+        ) THEN
+            ALTER TABLE datasets ADD CONSTRAINT chk_datasets_bounds CHECK (
+                target_episodes > 0 AND fps BETWEEN 1 AND 240 AND max_clean_steps > 0
+            );
+        END IF;
+
+        ALTER TABLE dataset_episodes ALTER COLUMN user_id DROP DEFAULT;
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'dataset_episodes'
+              AND column_name = 'stats_json'
+        ) THEN
+            ALTER TABLE dataset_episodes RENAME COLUMN stats_json TO stats;
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'dataset_episodes'
+              AND column_name = 'stats' AND data_type <> 'jsonb'
+        ) THEN
+            ALTER TABLE dataset_episodes ALTER COLUMN stats DROP DEFAULT;
+            ALTER TABLE dataset_episodes ALTER COLUMN stats TYPE JSONB
+                USING COALESCE(NULLIF(BTRIM(stats), ''), '{}')::jsonb;
+            ALTER TABLE dataset_episodes ALTER COLUMN stats SET DEFAULT '{}'::jsonb;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'dataset_episodes'
+              AND column_name = 'created_at' AND data_type <> 'timestamp with time zone'
+        ) THEN
+            ALTER TABLE dataset_episodes ALTER COLUMN created_at DROP DEFAULT;
+            ALTER TABLE dataset_episodes ALTER COLUMN created_at TYPE TIMESTAMPTZ
+                USING COALESCE(NULLIF(BTRIM(created_at::text), '')::timestamptz, NOW());
+            ALTER TABLE dataset_episodes ALTER COLUMN created_at SET DEFAULT NOW();
+            ALTER TABLE dataset_episodes ALTER COLUMN created_at SET NOT NULL;
+        END IF;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'chk_dataset_episodes_nonneg' AND conrelid = 'dataset_episodes'::regclass
+        ) THEN
+            ALTER TABLE dataset_episodes ADD CONSTRAINT chk_dataset_episodes_nonneg CHECK (
+                episode_index >= 0 AND length >= 0 AND steps >= 0
+            );
+        END IF;
+    END $$;
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_datasets_user_updated ON datasets(user_id, updated_at DESC, created_at DESC)",
+    # 8. policy_models: JSONB (camera_keys, image_shape, files_json -> files), SMALLINT, TIMESTAMPTZ, 外键与索引
+    """
+    DO $$
+    BEGIN
+        ALTER TABLE policy_models ALTER COLUMN user_id DROP DEFAULT;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'policy_models'
+              AND column_name = 'files_json'
+        ) THEN
+            ALTER TABLE policy_models RENAME COLUMN files_json TO files;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'policy_models'
+              AND column_name = 'camera_keys' AND data_type <> 'jsonb'
+        ) THEN
+            ALTER TABLE policy_models ALTER COLUMN camera_keys DROP DEFAULT;
+            ALTER TABLE policy_models ALTER COLUMN camera_keys TYPE JSONB
+                USING COALESCE(NULLIF(BTRIM(camera_keys), ''), '[]')::jsonb;
+            ALTER TABLE policy_models ALTER COLUMN camera_keys SET DEFAULT '[]'::jsonb;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'policy_models'
+              AND column_name = 'image_shape' AND data_type <> 'jsonb'
+        ) THEN
+            ALTER TABLE policy_models ALTER COLUMN image_shape DROP DEFAULT;
+            ALTER TABLE policy_models ALTER COLUMN image_shape TYPE JSONB
+                USING COALESCE(NULLIF(BTRIM(image_shape), ''), '[]')::jsonb;
+            ALTER TABLE policy_models ALTER COLUMN image_shape SET DEFAULT '[]'::jsonb;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'policy_models'
+              AND column_name = 'files' AND data_type <> 'jsonb'
+        ) THEN
+            ALTER TABLE policy_models ALTER COLUMN files DROP DEFAULT;
+            ALTER TABLE policy_models ALTER COLUMN files TYPE JSONB
+                USING COALESCE(NULLIF(BTRIM(files), ''), '[]')::jsonb;
+            ALTER TABLE policy_models ALTER COLUMN files SET DEFAULT '[]'::jsonb;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'policy_models'
+              AND column_name = 'state_dim' AND data_type <> 'smallint'
+        ) THEN
+            ALTER TABLE policy_models ALTER COLUMN state_dim DROP DEFAULT;
+            ALTER TABLE policy_models ALTER COLUMN state_dim TYPE SMALLINT;
+            ALTER TABLE policy_models ALTER COLUMN state_dim SET DEFAULT 6;
+            ALTER TABLE policy_models ALTER COLUMN action_dim DROP DEFAULT;
+            ALTER TABLE policy_models ALTER COLUMN action_dim TYPE SMALLINT;
+            ALTER TABLE policy_models ALTER COLUMN action_dim SET DEFAULT 6;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'policy_models'
+              AND column_name = 'created_at' AND data_type <> 'timestamp with time zone'
+        ) THEN
+            ALTER TABLE policy_models ALTER COLUMN created_at DROP DEFAULT;
+            ALTER TABLE policy_models ALTER COLUMN created_at TYPE TIMESTAMPTZ
+                USING COALESCE(NULLIF(BTRIM(created_at::text), '')::timestamptz, NOW());
+            ALTER TABLE policy_models ALTER COLUMN created_at SET DEFAULT NOW();
+            ALTER TABLE policy_models ALTER COLUMN created_at SET NOT NULL;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'policy_models'
+              AND column_name = 'updated_at' AND data_type <> 'timestamp with time zone'
+        ) THEN
+            ALTER TABLE policy_models ALTER COLUMN updated_at DROP DEFAULT;
+            ALTER TABLE policy_models ALTER COLUMN updated_at TYPE TIMESTAMPTZ
+                USING COALESCE(NULLIF(BTRIM(updated_at::text), '')::timestamptz, NOW());
+            ALTER TABLE policy_models ALTER COLUMN updated_at SET DEFAULT NOW();
+            ALTER TABLE policy_models ALTER COLUMN updated_at SET NOT NULL;
+        END IF;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'fk_policy_models_user' AND conrelid = 'policy_models'::regclass
+        ) THEN
+            ALTER TABLE policy_models ADD CONSTRAINT fk_policy_models_user
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'chk_policy_models_bounds' AND conrelid = 'policy_models'::regclass
+        ) THEN
+            ALTER TABLE policy_models ADD CONSTRAINT chk_policy_models_bounds CHECK (
+                chunk_size > 0 AND n_action_steps > 0 AND state_dim > 0 AND action_dim > 0 AND size_mb >= 0
+            );
+        END IF;
+    END $$;
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_policy_models_user_updated ON policy_models(user_id, updated_at DESC, id)",
+    # 9. schema_migrations.applied_at -> TIMESTAMPTZ
+    """
+    DO $$
+    BEGIN
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'schema_migrations'
+              AND column_name = 'applied_at' AND data_type <> 'timestamp with time zone'
+        ) THEN
+            ALTER TABLE schema_migrations ALTER COLUMN applied_at DROP DEFAULT;
+            ALTER TABLE schema_migrations ALTER COLUMN applied_at TYPE TIMESTAMPTZ
+                USING COALESCE(applied_at, NOW());
+            ALTER TABLE schema_migrations ALTER COLUMN applied_at SET DEFAULT NOW();
+            ALTER TABLE schema_migrations ALTER COLUMN applied_at SET NOT NULL;
+        END IF;
+    END $$;
+    """,
+)
+
+# 004 主键与索引精细化：清理冗余/无用索引、强约束用户名小写唯一、补齐部分索引与统计信息
+_MIGRATION_004_STATEMENTS: tuple[str, ...] = (
+    # 1. 删除与主键完全重复或实际无查询的冗余索引
+    "DROP INDEX IF EXISTS idx_dataset_episodes_slug",
+    "DROP INDEX IF EXISTS idx_action_positions_servo",
+    # 2. 数据库级强制 username 去空格全小写，配合 users_username_key 保证不区分大小写唯一（零额外索引）
+    """
+    DO $$
+    BEGIN
+        UPDATE users SET username = LOWER(BTRIM(username)) WHERE username <> LOWER(BTRIM(username));
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'chk_users_username_lower' AND conrelid = 'users'::regclass
+        ) THEN
+            ALTER TABLE users ADD CONSTRAINT chk_users_username_lower CHECK (username = LOWER(BTRIM(username)));
+        END IF;
+    END $$;
+    """,
+    # 3. 补齐按智能体会话反查录制 Episode 的轻量部分索引（仅索引非空 session_id）
+    "CREATE INDEX IF NOT EXISTS idx_dataset_episodes_session ON dataset_episodes(user_id, session_id) WHERE session_id <> ''",
+    # 4. 刷新优化器统计信息
+    "ANALYZE users",
+    "ANALYZE settings",
+    "ANALYZE actions",
+    "ANALYZE action_positions",
+    "ANALYZE vertical_samples",
+    "ANALYZE agent_sessions",
+    "ANALYZE agent_steps",
+    "ANALYZE datasets",
+    "ANALYZE dataset_episodes",
+    "ANALYZE policy_models",
+)
+
+# 版本化增量迁移清单（幂等、按序执行并记录在 schema_migrations 表）
+PG_MIGRATIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("001_initial_schema", "初始化 PostgreSQL 16 标准多账号核心业务表与索引", PG_SCHEMA_STATEMENTS),
+    (
+        "002_users_token_version",
+        "为 users 表增加 token_version 支持服务端吊销会话",
+        ("ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1",),
+    ),
+    (
+        "003_standardize_pg16_schema",
+        "全面规范化 PostgreSQL 16 表结构（BOOLEAN/TIMESTAMPTZ/JSONB/BIGINT IDENTITY/外键级联/CHECK与复合索引）",
+        _MIGRATION_003_STATEMENTS,
+    ),
+    (
+        "004_optimize_keys_and_indexes",
+        "优化主键与索引规划（移除冗余索引、强约束用户名小写唯一、补齐部分索引并刷新统计信息）",
+        _MIGRATION_004_STATEMENTS,
+    ),
+)
+
+
+def _qmark_to_percent_s(sql: str) -> str:
+    """将 `?` 占位符安全转换为 PostgreSQL `%s`（跳过单引号字符串字面量，并转义字面量 `%`）。"""
+    out: list[str] = []
+    in_quote = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_quote and i + 1 < n and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_quote = not in_quote
+        elif ch == "?" and not in_quote:
+            out.append("%s")
+        elif ch == "%":
+            out.append("%%")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class DbConnectionAdapter:
+    """PostgreSQL 连接适配器（上下文事务 + 统一占位符 + dict-like 行访问）。"""
+
+    def __init__(self, raw: Any) -> None:
+        self._raw = raw
+        self.is_postgres = True
+
+    @property
+    def closed(self) -> bool:
+        return bool(getattr(self._raw, "closed", False))
+
+    def execute(self, sql: str, params: Sequence[Any] | None = None) -> Any:
+        pg_sql = _qmark_to_percent_s(sql)
+        cur = self._raw.cursor()
+        cur.execute(pg_sql, tuple(params) if params is not None else ())
+        return cur
+
+    def executemany(self, sql: str, seq_of_params: Iterable[Sequence[Any]]) -> Any:
+        rows = [tuple(p) for p in seq_of_params]
+        if not rows:
+            return None
+        pg_sql = _qmark_to_percent_s(sql)
+        cur = self._raw.cursor()
+        cur.executemany(pg_sql, rows)
+        return cur
+
+    def commit(self) -> None:
+        self._raw.commit()
+
+    def rollback(self) -> None:
+        self._raw.rollback()
+
+    def close(self) -> None:
+        self._raw.close()
+
+    def __enter__(self) -> "DbConnectionAdapter":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        if exc_type is None:
+            self._raw.commit()
+        else:
+            self._raw.rollback()
+        return False
 
 
 class Database:
-    """延迟打开、线程安全的 SQLite 连接。"""
+    """延迟初始化、并发安全的 PostgreSQL 连接池管理器（支持独立测试 Schema 与版本化迁移）。"""
 
-    def __init__(self, path: Path = DB_PATH) -> None:
-        self._path = path
-        self._conn: sqlite3.Connection | None = None
+    def __init__(
+        self,
+        *,
+        dsn: str | None = None,
+        schema: str | None = None,
+        min_size: int | None = None,
+        max_size: int | None = None,
+    ) -> None:
+        if dsn is not None:
+            self._dsn = dsn.strip()
+        else:
+            self._dsn = str(get_app_config().database.url or "").strip()
+        if schema is not None:
+            s = schema.strip()
+            if not _SAFE_SCHEMA_RE.fullmatch(s):
+                raise ValueError(f"非法 PostgreSQL schema 名称: {schema!r}")
+            self._schema: str | None = s
+        else:
+            self._schema = None
+        self._min_size = min_size if min_size is not None else 1
+        self._max_size = max_size if max_size is not None else (2 if self._schema else 8)
+        self._pool: ConnectionPool | None = None
+        self._schema_ready = False
         self.lock = threading.RLock()
 
-    def connect(self) -> sqlite3.Connection:
-        with self.lock:
-            if self._conn is not None:
-                return self._conn
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(self._path, check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            # 旧表缺少新列时重建
-            existing_cols = {
-                r["name"] for r in conn.execute("PRAGMA table_info(agent_sessions)").fetchall()
+    @property
+    def is_postgres(self) -> bool:
+        return True
+
+    @property
+    def driver_name(self) -> str:
+        return "postgresql"
+
+    def _configure_raw_connection(self, raw_conn: Any) -> None:
+        if self._schema:
+            with raw_conn.cursor() as cur:
+                cur.execute(f'SET search_path TO "{self._schema}"')
+            raw_conn.commit()
+
+    def _run_migrations(self, raw_conn: Any) -> None:
+        adapter = DbConnectionAdapter(raw_conn)
+        with adapter:
+            adapter.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version     TEXT PRIMARY KEY,
+                    description TEXT NOT NULL DEFAULT '',
+                    applied_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+            applied = {
+                str(r["version"])
+                for r in adapter.execute("SELECT version FROM schema_migrations").fetchall()
             }
-            if existing_cols and "instruction" not in existing_cols:
-                conn.execute("DROP TABLE IF EXISTS agent_steps")
-                conn.execute("DROP TABLE IF EXISTS agent_sessions")
-            conn.executescript(SCHEMA)
-            conn.commit()
-            self._conn = conn
-            return conn
+            for version, desc, stmts in PG_MIGRATIONS:
+                if version in applied:
+                    continue
+                for stmt in stmts:
+                    adapter.execute(stmt)
+                adapter.execute(
+                    "INSERT INTO schema_migrations (version, description) VALUES (?, ?) ON CONFLICT(version) DO NOTHING",
+                    (version, desc),
+                )
+                logger.info("已执行数据库迁移 %s: %s", version, desc)
+
+    def _ensure_pool(self) -> ConnectionPool:
+        with self.lock:
+            if self._pool is not None:
+                return self._pool
+            if not self._dsn.startswith(("postgres://", "postgresql://")):
+                raise RuntimeError(
+                    "未配置云端 PostgreSQL 连接串，请在项目根目录 .env 中设置 SO101_DATABASE_URL"
+                )
+            if self._schema:
+                import psycopg
+
+                with psycopg.connect(self._dsn, connect_timeout=8) as init_conn:
+                    init_conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{self._schema}"')
+                    init_conn.commit()
+            pool = ConnectionPool(
+                conninfo=self._dsn,
+                min_size=self._min_size,
+                max_size=self._max_size,
+                timeout=12.0,
+                max_idle=300.0,
+                open=True,
+                configure=self._configure_raw_connection,
+                kwargs={
+                    "row_factory": dict_row,
+                    "connect_timeout": 8,
+                    "keepalives": 1,
+                    "keepalives_idle": 30,
+                    "keepalives_interval": 10,
+                    "keepalives_count": 3,
+                },
+            )
+            try:
+                with pool.connection(timeout=12.0) as raw:
+                    self._run_migrations(raw)
+            except Exception:
+                pool.close()
+                raise
+            self._pool = pool
+            self._schema_ready = True
+            self_ref = weakref.ref(self)
+
+            def _close_on_exit() -> None:
+                inst = self_ref()
+                if inst is not None:
+                    inst.close()
+
+            atexit.register(_close_on_exit)
+            logger.info(
+                "已初始化云端 PostgreSQL 连接池 (min=%d, max=%d%s)",
+                self._min_size,
+                self._max_size,
+                f", schema={self._schema}" if self._schema else "",
+            )
+            return self._pool
+
+    @contextmanager
+    def connection(self) -> Iterator[DbConnectionAdapter]:
+        """从连接池借出独立连接与事务上下文，退出时自动提交或回滚并归还连接。"""
+        pool = self._ensure_pool()
+        with pool.connection(timeout=12.0) as raw:
+            adapter = DbConnectionAdapter(raw)
+            try:
+                yield adapter
+                raw.commit()
+            except Exception:
+                try:
+                    raw.rollback()
+                except Exception:
+                    pass
+                raise
+
+    def ping(self) -> tuple[bool, float]:
+        """健康探针：返回 (是否连通, 耗时 ms)。"""
+        t0 = time.perf_counter()
+        try:
+            with self.connection() as conn:
+                conn.execute("SELECT 1").fetchone()
+            return True, round((time.perf_counter() - t0) * 1000.0, 1)
+        except Exception as exc:
+            logger.warning("PostgreSQL 健康检查失败: %s", exc)
+            return False, round((time.perf_counter() - t0) * 1000.0, 1)
+
+    def pool_stats(self) -> dict[str, Any]:
+        with self.lock:
+            if self._pool is None:
+                return {"initialized": False, "min_size": self._min_size, "max_size": self._max_size}
+            stats = self._pool.get_stats()
+            return {
+                "initialized": True,
+                "pool_size": stats.get("pool_size", 0),
+                "pool_available": stats.get("pool_available", 0),
+                "requests_waiting": stats.get("requests_waiting", 0),
+                "min_size": self._min_size,
+                "max_size": self._max_size,
+            }
+
+    def drop_schema(self) -> None:
+        """销毁测试专用独立 schema 并关闭连接池（禁止用于 public）。"""
+        if not self._schema or self._schema.lower() == "public":
+            return
+        try:
+            with self.connection() as conn:
+                conn.execute(f'DROP SCHEMA IF EXISTS "{self._schema}" CASCADE')
+        finally:
+            self.close()
 
     def close(self) -> None:
         with self.lock:
-            if self._conn is not None:
-                self._conn.close()
-                self._conn = None
+            if self._pool is not None:
+                try:
+                    self._pool.close()
+                finally:
+                    self._pool = None
+                    self._schema_ready = False

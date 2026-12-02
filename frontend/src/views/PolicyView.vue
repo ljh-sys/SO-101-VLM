@@ -13,11 +13,18 @@
       <div class="rail-models">
         <header class="rail-head">
           <span class="rail-label">策略模型</span>
-          <a-tooltip title="刷新模型列表">
-            <button type="button" class="rail-icon-btn" aria-label="刷新模型" @click="loadPolicies">
-              <ReloadOutlined />
-            </button>
-          </a-tooltip>
+          <div class="rail-head-actions">
+            <a-tooltip title="上传 ACT 模型 (.zip)">
+              <button type="button" class="rail-icon-btn" aria-label="上传模型" @click="openUploadModal">
+                <PlusOutlined />
+              </button>
+            </a-tooltip>
+            <a-tooltip title="刷新模型列表">
+              <button type="button" class="rail-icon-btn" aria-label="刷新模型" @click="loadPolicies">
+                <ReloadOutlined />
+              </button>
+            </a-tooltip>
+          </div>
         </header>
 
         <div v-if="models.length" class="model-list">
@@ -44,7 +51,7 @@
         </div>
 
         <div v-else class="rail-empty">
-          未在 backend/models/ 发现模型
+          暂无策略模型，点右上角「+」上传
         </div>
       </div>
     </aside>
@@ -58,7 +65,7 @@
             <div class="title-line">
               <h1 class="policy-title">{{ activeModel.id }}</h1>
               <span class="spec-pill">{{ activeModel.type.toUpperCase() }}</span>
-              <span class="spec-pill subtle">CPU 闭环</span>
+              <span class="spec-pill subtle">{{ activeModel.path.startsWith('oss://') ? '云端 OSS' : 'CPU 闭环' }}</span>
             </div>
             <div class="meta-line">
               <span>{{ activeModel.vision_backbone }}</span>
@@ -83,6 +90,22 @@
               <HomeOutlined />
               <span>{{ resetting ? '归位中...' : '安全归位' }}</span>
             </button>
+            <a-popconfirm
+              title="确定从云端 OSS 与数据库彻底删除该模型？"
+              ok-text="确认删除"
+              cancel-text="取消"
+              ok-type="danger"
+              @confirm="removeActiveModel"
+            >
+              <button
+                type="button"
+                class="ghost-btn danger"
+                :disabled="runner.running"
+              >
+                <DeleteOutlined />
+                <span>删除</span>
+              </button>
+            </a-popconfirm>
           </div>
         </header>
 
@@ -258,18 +281,73 @@
 
       <div v-else class="empty-workspace">
         <h2>ACT 策略部署</h2>
-        <p>请将训练好的 LeRobot ACT 模型放入 <code>backend/models/</code> 后刷新。</p>
+        <p>上传训练好的 LeRobot ACT 压缩包 (.zip)，系统将自动存入云端 OSS 并注册。</p>
+        <button type="button" class="cta-btn start empty-upload-btn" @click="openUploadModal">
+          <CloudUploadOutlined />
+          <span>上传 ACT 模型 (.zip)</span>
+        </button>
       </div>
     </section>
+
+    <!-- 上传策略模型弹窗 -->
+    <a-modal
+      v-model:open="uploadOpen"
+      title="上传 ACT 策略模型 (.zip)"
+      :confirm-loading="uploading"
+      :mask-closable="!uploading"
+      ok-text="上传至云端 OSS"
+      cancel-text="取消"
+      @ok="submitUpload"
+    >
+      <div class="upload-modal-body">
+        <label class="zip-dropzone" :class="{ selected: Boolean(uploadFile) }">
+          <input
+            ref="fileInputRef"
+            type="file"
+            accept=".zip"
+            class="zip-hidden-input"
+            @change="onFilePicked"
+          />
+          <CloudUploadOutlined class="dropzone-icon" />
+          <div v-if="uploadFile" class="dropzone-selected">
+            <strong>{{ uploadFile.name }}</strong>
+            <span>{{ (uploadFile.size / (1024 * 1024)).toFixed(1) }} MB · 点击重新选择</span>
+          </div>
+          <div v-else class="dropzone-placeholder">
+            <strong>点击选择 .zip 模型压缩包</strong>
+            <span>需包含 config.json 与 model.safetensors（LeRobot ACT 导出包）</span>
+          </div>
+        </label>
+
+        <div class="upload-field">
+          <label class="upload-label">模型标识（可选，默认取压缩包名）</label>
+          <a-input
+            v-model:value="uploadModelId"
+            placeholder="例如 tennis_pick_act_v2"
+            :disabled="uploading"
+          />
+        </div>
+      </div>
+    </a-modal>
   </main>
 </template>
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
-import { App as AntApp, Switch as ASwitch, Tooltip as ATooltip } from 'ant-design-vue'
 import {
+  App as AntApp,
+  Input as AInput,
+  Modal as AModal,
+  Popconfirm as APopconfirm,
+  Switch as ASwitch,
+  Tooltip as ATooltip,
+} from 'ant-design-vue'
+import {
+  CloudUploadOutlined,
+  DeleteOutlined,
   HomeOutlined,
   PlayCircleOutlined,
+  PlusOutlined,
   ReloadOutlined,
   StopOutlined,
 } from '@ant-design/icons-vue'
@@ -288,6 +366,11 @@ const activeModelId = ref<string | null>(null)
 const starting = ref(false)
 const resetting = ref(false)
 const readmeExpanded = ref(false)
+const uploadOpen = ref(false)
+const uploading = ref(false)
+const uploadFile = ref<File | null>(null)
+const uploadModelId = ref('')
+const fileInputRef = ref<HTMLInputElement | null>(null)
 
 const opts = reactive({
   auto_scan_start: true,
@@ -429,6 +512,63 @@ async function safeResetArm() {
     message.error(errorMessage(err))
   } finally {
     resetting.value = false
+  }
+}
+
+function openUploadModal() {
+  uploadFile.value = null
+  uploadModelId.value = ''
+  if (fileInputRef.value) fileInputRef.value.value = ''
+  uploadOpen.value = true
+}
+
+function onFilePicked(e: Event) {
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0] || null
+  uploadFile.value = f
+  if (f && !uploadModelId.value.trim()) {
+    uploadModelId.value = f.name.replace(/\.zip$/i, '').replace(/[^a-zA-Z0-9_.-]+/g, '_')
+  }
+}
+
+async function submitUpload() {
+  if (!uploadFile.value) {
+    message.warning('请先选择 .zip 模型压缩包')
+    return
+  }
+  uploading.value = true
+  try {
+    const fd = new FormData()
+    fd.append('file', uploadFile.value)
+    if (uploadModelId.value.trim()) {
+      fd.append('model_id', uploadModelId.value.trim())
+    }
+    const resp = await fetch('/api/policies/upload', { method: 'POST', body: fd })
+    const data = await resp.json().catch(() => ({}))
+    if (!resp.ok) {
+      throw new Error(typeof data.detail === 'string' ? data.detail : `HTTP ${resp.status}`)
+    }
+    message.success(`模型 ${data.model?.id || ''} 已上传至云端 OSS`)
+    uploadOpen.value = false
+    await loadPolicies()
+    if (data.model?.id) activeModelId.value = data.model.id
+  } catch (err) {
+    message.error(`上传失败：${errorMessage(err)}`)
+  } finally {
+    uploading.value = false
+  }
+}
+
+async function removeActiveModel() {
+  if (!activeModelId.value) return
+  const targetId = activeModelId.value
+  try {
+    await api(`/api/policies/${encodeURIComponent(targetId)}`, 'DELETE')
+    message.success(`已删除模型 ${targetId}`)
+    activeModelId.value = null
+    await loadPolicies()
+  } catch (err) {
+    message.error(`删除失败：${errorMessage(err)}`)
   }
 }
 
@@ -1100,5 +1240,93 @@ onUnmounted(() => {
   margin: 96px auto 0;
   text-align: center;
   color: #64748b;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.empty-upload-btn {
+  margin-top: 8px;
+}
+
+.rail-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ghost-btn.danger:hover:not(:disabled) {
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.25);
+  background: #fef2f2;
+}
+
+.upload-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-top: 4px;
+}
+
+.zip-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px 16px;
+  border-radius: 12px;
+  border: 1.5px dashed rgba(15, 23, 42, 0.16);
+  background: #f8fafc;
+  cursor: pointer;
+  text-align: center;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.zip-dropzone:hover,
+.zip-dropzone.selected {
+  border-color: #0f172a;
+  background: #f1f5f9;
+}
+
+.zip-hidden-input {
+  display: none;
+}
+
+.dropzone-icon {
+  font-size: 26px;
+  color: #0f172a;
+}
+
+.dropzone-selected,
+.dropzone-placeholder {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.dropzone-selected strong,
+.dropzone-placeholder strong {
+  font-size: 13.5px;
+  color: #0f172a;
+}
+
+.dropzone-selected span,
+.dropzone-placeholder span {
+  font-size: 12px;
+  color: #64748b;
+}
+
+.upload-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.upload-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #475569;
 }
 </style>

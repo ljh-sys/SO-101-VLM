@@ -506,6 +506,8 @@ import {
 import AppHeader from '../components/AppHeader.vue'
 import ManualJogDrawer from '../components/ManualJogDrawer.vue'
 import RobotViewer from '../components/RobotViewer.vue'
+import { clearAuthState } from '../composables/useAuth'
+import { useRobotStatus } from '../composables/useRobotStatus'
 import { useTeachMode } from '../composables/useTeachMode'
 import { api, errorMessage } from '../api'
 import {
@@ -623,7 +625,6 @@ const dialogName = ref('')
 
 let socket: WebSocket | null = null
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
-let statusTimer: ReturnType<typeof setInterval> | null = null
 let playTimer: ReturnType<typeof setInterval> | null = null
 
 const headerStatus = computed(() => {
@@ -901,9 +902,14 @@ function openSocket(): void {
       // ignore malformed frame
     }
   }
-  ws.onclose = () => {
+  ws.onclose = (ev: CloseEvent) => {
     if (socket === ws) socket = null
     socketState.value = 'closed'
+    if (ev.code === 4401) {
+      clearAuthState()
+      void router.replace({ path: '/login', query: { redirect: router.currentRoute.value.fullPath } })
+      return
+    }
     scheduleReconnect()
   }
 }
@@ -940,22 +946,34 @@ async function disconnect(): Promise<void> {
   }
 }
 
-async function refreshStatus(): Promise<void> {
-  try {
-    const status = await api<StatusResponse>('/api/status')
-    connected.value = status.connected
-    if (status.port) port.value = status.port
-    if (status.baud) baud.value = status.baud
-    setTeachModeLocal(status.teach_mode, status.connected)
-    if (!status.connected) {
-      servos.value = {}
-      tcp.value = null
-    } else if (!socket || socket.readyState === WebSocket.CLOSED) {
-      servos.value = status.servos || {}
-    }
-  } catch {
-    // ignore
+const { snapshot: sharedStatus, refreshSharedRobotStatus } = useRobotStatus()
+
+function applySharedStatus(status: {
+  connected: boolean
+  port?: string
+  baud?: number
+  teach_mode?: boolean
+  servos?: Record<string, ServoState>
+}): void {
+  connected.value = status.connected
+  if (status.port) port.value = status.port
+  if (status.baud) baud.value = status.baud
+  if (status.teach_mode !== undefined) setTeachModeLocal(status.teach_mode, status.connected)
+  if (!status.connected) {
+    servos.value = {}
+    tcp.value = null
+  } else if (!socket || socket.readyState === WebSocket.CLOSED) {
+    servos.value = status.servos || {}
   }
+}
+
+watch(sharedStatus, (st) => {
+  if (st) applySharedStatus(st)
+})
+
+async function refreshStatus(): Promise<void> {
+  const st = await refreshSharedRobotStatus(true)
+  if (st) applySharedStatus(st)
 }
 
 // ── 示教动作与播放控制 ───────────────────────────────────────────────────────
@@ -1183,12 +1201,10 @@ watch(viewMode, (mode) => {
 onMounted(async () => {
   openSocket()
   await Promise.all([loadSettings(), loadCalibration(true), refreshStatus(), loadActions()])
-  statusTimer = setInterval(refreshStatus, 2500)
   await tryAutoConnect()
 })
 
 onBeforeUnmount(() => {
-  if (statusTimer) clearInterval(statusTimer)
   stopPlayPolling()
   closeSocket()
 })
@@ -1670,6 +1686,45 @@ onBeforeUnmount(() => {
   height: 16px;
   background: rgba(15, 23, 42, 0.1);
   flex-shrink: 0;
+}
+
+.dock-views {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.06);
+}
+
+.dock-views :deep(.ant-radio-button-wrapper) {
+  height: 24px;
+  line-height: 22px;
+  padding: 0 9px;
+  border: none !important;
+  border-radius: 6px !important;
+  background: transparent;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: none !important;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.dock-views :deep(.ant-radio-button-wrapper::before) {
+  display: none !important;
+}
+
+.dock-views :deep(.ant-radio-button-wrapper:hover) {
+  color: #0f172a;
+  background: rgba(255, 255, 255, 0.6);
+}
+
+.dock-views :deep(.ant-radio-button-wrapper-checked) {
+  background: #0f172a !important;
+  color: #ffffff !important;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.2) !important;
 }
 
 .dock-check {

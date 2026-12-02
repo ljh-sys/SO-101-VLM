@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from so101 import kinematics, motion
 from so101.agent.state import state
 from so101.agent.worker import run_closed_loop
+from so101.core.auth import get_current_user_id, get_current_username, run_in_user_context
 from so101.domain.agent import AgentRunSpec
 from so101.hardware.servo_bus import ServoBus
 from so101.integrations.llm import load_config
@@ -89,13 +90,15 @@ class AgentService:
             except Exception:
                 pass
             sid = session_id or uuid.uuid4().hex[:12]
-            state.begin(sid, spec.instruction, spec.dry_run, spec.max_motion_s)
+            req_uid = get_current_user_id()
+            req_uname = get_current_username()
+            state.begin(sid, spec.instruction, spec.dry_run, spec.max_motion_s, owner_user_id=req_uid)
 
         try:
-            agent_repo.create_session(sid, spec.instruction, cfg["llm_model"], dry_run=spec.dry_run)
+            agent_repo.create_session(sid, spec.instruction, cfg["llm_model"], dry_run=spec.dry_run, user_id=req_uid)
             thread = threading.Thread(
-                target=run_closed_loop,
-                args=(sid, spec, cfg),
+                target=run_in_user_context,
+                args=(req_uid, req_uname, run_closed_loop, sid, spec, cfg),
                 kwargs={
                     "get_bus": self._get_bus,
                     "get_ticks": self._current_ticks,
@@ -112,10 +115,10 @@ class AgentService:
         return {"ok": True, "session_id": sid}
 
     def status(self) -> dict[str, Any]:
-        return state.snapshot()
+        return state.snapshot(user_id=get_current_user_id())
 
     def step_image(self, session_id: str, step_idx: int, camera: str = "primary") -> bytes:
-        img = state.image(session_id, step_idx, camera)
+        img = state.image(session_id, step_idx, camera, user_id=get_current_user_id())
         if img is None:
             raise HTTPException(status_code=404, detail="该步图像已过期或不存在")
         return img

@@ -217,6 +217,127 @@ def test_post_lift_secondary_grasp_verification_detects_slip(monkeypatch):
     assert "滑落" in res["reason"]
 
 
+def test_thin_pen_dual_factor_holding_and_tight_close_tol(monkeypatch):
+    # 模拟用户库里仍保留旧阈值 hold_min_tick=1649（open=3065, close=1590）的场景
+    monkeypatch.setattr("so101.kinematics.gripper.gripper_open_tick", lambda: 3065)
+    monkeypatch.setattr("so101.kinematics.gripper.gripper_close_tick", lambda: 1590)
+    monkeypatch.setattr("so101.kinematics.gripper.gripper_hold_range", lambda: (1649, 2652))
+    monkeypatch.setattr("so101.motion.gripper.gripper_open_tick", lambda: 3065)
+    monkeypatch.setattr("so101.motion.gripper.gripper_close_tick", lambda: 1590)
+    monkeypatch.setattr("so101.motion.gripper.gripper_relief_ticks", lambda: 40)
+
+    # 1. 位置+负载双因子判定边界校验
+    assert kinematics.is_gripper_holding(1644) is False  # 仅位置未到旧下限 1649
+    assert kinematics.is_gripper_holding(1644, load=260) is True  # 细笔灰区 + 有效堵转负载
+    assert kinematics.is_gripper_holding(1609, load=240) is True  # 笔尖位置 (+19 ticks) + 有效负载
+    assert kinematics.is_gripper_holding(1614, load=60) is False  # 低负载不误判
+    assert kinematics.is_gripper_holding(1598, load=450) is False  # 空闭硬顶 (+8 ticks < 16) 绝不误判
+    assert kinematics.is_gripper_holding(2900, load=600) is False  # 接近全开不误判
+
+    # 2. execute_gripper 闭爪夹细笔（即使高负载 >=550 也不得反向张爪泄压）
+    pen_goals: list[int] = []
+    pen_seq = iter([2400, 1900, 1650, 1644, 1644, 1644, 1644, 1644, 1644])
+
+    class ThinPenBus:
+        def set_torque(self, *a, **kw):
+            pass
+
+        def set_goal(self, sid, pos, **kw):
+            pen_goals.append(pos)
+
+        def read_status(self, sid):
+            return SimpleNamespace(position=next(pen_seq, 1644), load=580)
+
+    monkeypatch.setattr("so101.motion.gripper.time.sleep", lambda _s: None)
+    pen_res = execute_gripper(ThinPenBus(), open_gripper=False, timeout_s=1.0)
+    assert pen_res["holding"] is True
+    assert pen_res["gripper_tick"] == 1644
+    assert pen_res["load"] == 580
+    # 初次目标 1590，收敛后持物微泄压目标为 max(1590, 1644-40)=1604，绝不会出现反向张开(>1644)
+    assert pen_goals == [1590, 1604]
+
+    # 3. 空爪闭合：tol=8 不会在 1614 提前退出，会继续走到 1595 收敛并判 holding=False
+    empty_seq = iter([2500, 1900, 1614, 1605, 1595])
+
+    class EmptyCloseBus(ThinPenBus):
+        def read_status(self, sid):
+            return SimpleNamespace(position=next(empty_seq, 1595), load=40)
+
+    empty_res = execute_gripper(EmptyCloseBus(), open_gripper=False, timeout_s=1.0)
+    assert empty_res["holding"] is False
+    assert empty_res["gripper_tick"] == 1595
+
+
+def test_descend_and_pick_thin_pen_post_lift_and_empty_pct(monkeypatch):
+    monkeypatch.setattr("so101.kinematics.gripper.gripper_open_tick", lambda: 3065)
+    monkeypatch.setattr("so101.kinematics.gripper.gripper_close_tick", lambda: 1590)
+    monkeypatch.setattr("so101.kinematics.gripper.gripper_hold_range", lambda: (1649, 2652))
+
+    hover_ticks = {
+        1: kinematics.joint_deg_to_tick(1, -10.0),
+        2: kinematics.joint_deg_to_tick(2, 0.0),
+        3: kinematics.joint_deg_to_tick(3, 10.0),
+        4: kinematics.joint_deg_to_tick(4, 80.0),
+        5: kinematics.joint_deg_to_tick(5, -90.0),
+        6: 3065,
+    }
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick._move_cartesian_linear",
+        lambda bus, ticks, **kw: (
+            {**ticks, 6: ticks.get(6, 3065) if kw.get("keep_grip") else 3051},
+            0.1,
+            False,
+            False,
+            0.1,
+        ),
+    )
+    monkeypatch.setattr("so101.motion.calibrated_pick.time.sleep", lambda _s: None)
+
+    # 场景 A：细笔在 1644 tick + 负载 260 下，抬起后二次复核仍保持夹持
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick.motion.execute_gripper",
+        lambda bus, open_gripper, **kw: {
+            "open": False,
+            "elapsed_s": 0.1,
+            "aborted": False,
+            "holding": True,
+            "gripper_tick": 1644,
+            "gripper_pct": 3.7,
+            "load": 260,
+        },
+    )
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick.motion.read_arm_ticks",
+        lambda bus, fallback: {**fallback, 6: 1644},
+    )
+    pen_bus = MagicMock()
+    pen_bus.read_status.return_value = SimpleNamespace(position=1644, load=260)
+    res_pen = execute_descend_and_pick(pen_bus, hover_ticks, surface_z_mm=-5.0, object_height_mm=12.0)
+    assert res_pen["holding"] is True
+    assert res_pen["slipped_after_lift"] is False
+    assert res_pen["gripper_tick"] == 1644
+    assert res_pen["gripper_load"] == 260
+
+    # 场景 B：空抓失败时，gripper_pct 应对应闭爪刻度（1602 → ~0.8%），而非抬升张开后的 3051（~99%）
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick.motion.execute_gripper",
+        lambda bus, open_gripper, **kw: {
+            "open": False,
+            "elapsed_s": 0.1,
+            "aborted": False,
+            "holding": False,
+            "gripper_tick": 1602,
+            "gripper_pct": 0.8,
+            "load": 35,
+        },
+    )
+    res_empty = execute_descend_and_pick(MagicMock(), hover_ticks, surface_z_mm=-5.0, object_height_mm=12.0)
+    assert res_empty["holding"] is False
+    assert res_empty["gripper_tick"] == 1602
+    assert res_empty["gripper_pct"] < 5.0
+    assert res_empty["gripper_load"] == 35
+
+
 def test_camera_hub_rejects_stale_frame():
     w = _StreamWorker("/dev/video99", 640, 480, 30, 0)
     w.ensure_started = lambda *a, **kw: None  # type: ignore[method-assign]

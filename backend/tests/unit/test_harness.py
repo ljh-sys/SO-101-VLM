@@ -243,11 +243,11 @@ class TestVerifierAndPrompt(unittest.TestCase):
         self.assertEqual(compute_fixed_jaw_clearance_mm(25.0, 105.0), 18.0)
         self.assertEqual(compute_fixed_jaw_clearance_mm(65.0, 105.0), 7.0)
 
-        # 4% 持物下限既高于实机空闭上限（1614），又能识别 1671 tick 的细长物体
+        # 2.5% 持物下限（30~40 ticks）既高于旧空闭上限（1614），又能直接识别 1644 tick 的细笔
         san = _sanitize_calib({"open_tick": 3065, "close_tick": 1590})
-        self.assertEqual(san["hold_min_tick"], 1649)
+        self.assertEqual(san["hold_min_tick"], 1626)
         self.assertGreater(san["hold_min_tick"], 1614)
-        self.assertLess(san["hold_min_tick"], 1671)
+        self.assertLess(san["hold_min_tick"], 1644)
 
 
 class TestResponsesApiAdapter(unittest.TestCase):

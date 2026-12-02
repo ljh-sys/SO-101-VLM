@@ -371,20 +371,32 @@ def execute_descend_and_pick(
     )
     total_s += dt
 
-    # 5. 抬起后二次持物复核：复用抬升尾段静置（零静置接力时仅微停 60ms），复读 6 号舵机拦截抬升滑落
+    # 5. 抬起后二次持物复核：复用抬升尾段静置（零静置接力时仅微停 60ms），复读 6 号舵机位置+负载拦截抬升滑落
     slipped_after_lift = False
     holding = holding_pre_lift
     post_lift_tick = ticks.get(6, g_close.get("gripper_tick"))
+    post_lift_load: int | None = None
     if holding_pre_lift and not aborted:
         if settle_after_lift_s <= 0.0:
             time.sleep(0.06)
         ticks = motion.read_arm_ticks(bus, ticks)
         post_lift_tick = ticks.get(6, post_lift_tick)
-        holding_post_lift = kinematics.is_gripper_holding(post_lift_tick)
+        try:
+            r6 = bus.read_status(6)
+            raw_load = getattr(r6, "load", None)
+            if isinstance(raw_load, (int, float)) and not isinstance(raw_load, bool):
+                post_lift_load = int(raw_load)
+        except Exception:
+            pass
+        holding_post_lift = kinematics.is_gripper_holding(post_lift_tick, load=post_lift_load)
         if not holding_post_lift:
             holding = False
             slipped_after_lift = True
-            logger.warning("抬起后二次持物复核失败：tick=%s，判定抬升滑落", post_lift_tick)
+            logger.warning(
+                "抬起后二次持物复核失败：tick=%s, load=%s，判定抬升滑落",
+                post_lift_tick,
+                post_lift_load,
+            )
 
     achieved = kinematics.fk_ticks(ticks)
     # 若已稳稳夹起且抬升至安全净空（抬起后二次复核通过），下探接触软物时的瞬时载荷告警不再视为失败阻挡
@@ -396,6 +408,17 @@ def execute_descend_and_pick(
         reason = f"闭爪时曾夹住但抬升过程中物体滑落（抬起后二次复核 tick={post_lift_tick}, holding=false），请重新对准抓取"
     else:
         reason = "闭爪后未检测到夹持物体（holding=false），已安全抬回悬停位"
+    reported_tick = post_lift_tick if holding_pre_lift else g_close.get("gripper_tick")
+    reported_pct = (
+        kinematics.gripper_tick_to_pct(reported_tick)
+        if reported_tick is not None
+        else g_close.get("gripper_pct")
+    )
+    reported_load = (
+        post_lift_load
+        if (holding_pre_lift and post_lift_load is not None)
+        else g_close.get("load")
+    )
     return {
         "ok": holding and not aborted,
         "aborted": aborted,
@@ -404,8 +427,9 @@ def execute_descend_and_pick(
         "holding": holding,
         "holding_pre_lift": holding_pre_lift,
         "slipped_after_lift": slipped_after_lift,
-        "gripper_tick": post_lift_tick if holding_pre_lift else g_close.get("gripper_tick"),
-        "gripper_pct": kinematics.gripper_tick_to_pct(post_lift_tick) if post_lift_tick is not None else g_close.get("gripper_pct"),
+        "gripper_tick": reported_tick,
+        "gripper_pct": reported_pct,
+        "gripper_load": reported_load,
         "grasp_z_mm": grasp_z,
         "local_table_z_mm": round(local_z, 1),
         "reason": reason,

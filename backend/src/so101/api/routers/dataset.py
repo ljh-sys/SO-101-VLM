@@ -6,10 +6,13 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from so101.agent.state import state as agent_state
+from so101.core.app_config import get_app_config
+from so101.core.auth import get_current_user_id, get_current_username, run_in_user_context
 from so101.dataset.recorder import dataset_collector
 from so101.dataset.replay import replay_episode_open_loop
 from so101.dataset.store import dataset_store
@@ -17,17 +20,20 @@ from so101.domain.agent import AgentRunSpec
 from so101.hardware.camera_hub import load_camera_lock_config
 from so101.hardware.runtime import runtime
 from so101.services.agent_service import AgentService
+from so101.storage import ObjectStorageError
+
+_DS_CFG = get_app_config().dataset
 
 
 class DatasetCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     task: str = Field(..., min_length=1, max_length=300)
     slug: str | None = Field(default=None, max_length=64)
-    target_episodes: int = Field(default=50, ge=1, le=10000)
-    only_clean_success: bool = True
-    auto_return_scan: bool = True
-    max_clean_steps: int = Field(default=8, ge=2, le=20)
-    fps: int = Field(default=30, ge=10, le=60)
+    target_episodes: int = Field(default=_DS_CFG.default_target_episodes, ge=1, le=10000)
+    only_clean_success: bool = _DS_CFG.only_clean_success
+    auto_return_scan: bool = _DS_CFG.auto_return_scan
+    max_clean_steps: int = Field(default=_DS_CFG.max_clean_steps, ge=2, le=20)
+    fps: int = Field(default=_DS_CFG.fps, ge=10, le=60)
 
 
 class DatasetUpdateRequest(BaseModel):
@@ -74,6 +80,8 @@ def create_router(agent_service: AgentService) -> APIRouter:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ObjectStorageError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.get("/collect/status")
     def get_collect_status() -> dict[str, Any]:
@@ -178,15 +186,24 @@ def create_router(agent_service: AgentService) -> APIRouter:
         return {"ok": True, "session_id": res["session_id"], "slug": slug}
 
     @router.get("/{slug}/episodes/{episode_index}/video")
-    def stream_episode_video(slug: str, episode_index: int) -> FileResponse:
+    def stream_episode_video(slug: str, episode_index: int) -> Response:
         try:
-            vid_path = dataset_store.episode_video_path(slug, episode_index)
+            target = dataset_store.get_episode_video_target(slug, episode_index)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if not vid_path.is_file():
-            raise HTTPException(status_code=404, detail=f"Episode #{episode_index} 视频不存在")
+        except ObjectStorageError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        if target["mode"] == "url":
+            return RedirectResponse(
+                url=str(target["url"]),
+                status_code=307,
+                headers={"Cache-Control": "no-store"},
+            )
         return FileResponse(
-            vid_path,
+            target["path"],
             media_type="video/mp4",
             filename=f"{slug}_episode_{episode_index:06d}.mp4",
             headers={"Cache-Control": "no-store"},
@@ -258,7 +275,14 @@ def create_router(agent_service: AgentService) -> APIRouter:
                     },
                 )
 
-        threading.Thread(target=_worker, daemon=True, name=f"replay-{slug}-{episode_index}").start()
+        req_uid = get_current_user_id()
+        req_uname = get_current_username()
+        threading.Thread(
+            target=run_in_user_context,
+            args=(req_uid, req_uname, _worker),
+            daemon=True,
+            name=f"replay-{slug}-{episode_index}",
+        ).start()
         return {"ok": True, "message": f"已启动 Episode #{episode_index:03d} 真机开环回放"}
 
     @router.post("/{slug}/validate")
@@ -269,6 +293,8 @@ def create_router(agent_service: AgentService) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ObjectStorageError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.get("/{slug}/export")
     def export_dataset(slug: str) -> FileResponse:
@@ -278,11 +304,14 @@ def create_router(agent_service: AgentService) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ObjectStorageError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return FileResponse(
             archive_path,
             media_type="application/gzip",
-            filename=archive_path.name,
+            filename=f"{slug}_lerobot_v2.1.tar.gz",
             headers={"Cache-Control": "no-store"},
+            background=BackgroundTask(archive_path.unlink, missing_ok=True),
         )
 
     return router

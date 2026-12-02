@@ -1,10 +1,11 @@
 <template>
   <a-config-provider :locale="zhCN" :theme="theme">
     <a-app :message="messageConfig">
-      <router-view v-slot="{ Component }">
-        <keep-alive>
+      <router-view v-slot="{ Component, route }">
+        <keep-alive v-if="!route.meta.public">
           <component :is="Component" />
         </keep-alive>
+        <component :is="Component" v-else />
       </router-view>
     </a-app>
   </a-config-provider>
