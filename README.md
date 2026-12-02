@@ -12,12 +12,12 @@ SO-101 VLM connects a wrist camera, a physical arm and a vision-language model i
 
 <a name="capabilities"></a>
 
-## ✨ Highlights
+## Highlights
 
-- 🦾 **Teach and replay.** Guide the arm through a sequence of poses, then set the speed, interval and repeat count for playback.
-- 👁️ **Locate visual targets.** Scan the tabletop from a calibrated pose and map a target in the wrist image into the arm’s base coordinates.
-- 🧭 **Compose a task.** The model can combine scans, relative moves, grasping, placement and homing. The local controller handles inverse kinematics, joint trajectories and servo feedback.
-- 🔎 **Review a run.** Inspect the image, tool arguments and result for each step to see where a request was rejected, motion was blocked or a grasp slipped.
+- **Teach and replay.** Guide the arm through a sequence of poses, then set the speed, interval and repeat count for playback.
+- **Locate visual targets.** Scan the tabletop from a calibrated pose and map a target in the wrist image into the arm’s base coordinates.
+- **Compose a task.** The model can combine scans, relative moves, grasping, placement and homing. The local controller handles inverse kinematics, joint trajectories and servo feedback.
+- **Review a run.** Inspect the image, tool arguments and result for each step to see where a request was rejected, motion was blocked or a grasp slipped.
 
 <p align="center">
   <a href="./docs/media/so101-console-home-light.png"><img src="./docs/media/so101-console-home-light.png" width="1100" alt="Connected SO-101 home screen showing tool pose and six joint readings on the left, the 3D arm in the center, and one home pose in the teaching sequence on the right."></a>
@@ -25,7 +25,7 @@ SO-101 VLM connects a wrist camera, a physical arm and a vision-language model i
 
 <a name="framework-overview"></a>
 
-## 🧩 Framework overview
+## Framework overview
 
 <p align="center">
   <a href="./docs/media/framework-overview-en.webp"><img src="./docs/media/framework-overview-en.webp" width="1100" alt="Control loop from wrist observations through the VLM and agent harness to servo motion. Measured pose and gripper opening feed the next observation. A second path replays taught poses."></a>
@@ -34,7 +34,7 @@ SO-101 VLM connects a wrist camera, a physical arm and a vision-language model i
 Wrist images and joint readings guide each tool call. The harness checks the request. After an approved motion, the controller returns the measured result for the next decision. In teach mode, the arm can also replay a saved pose sequence.
 
 <details>
-<summary>🔍 Inside the agent harness</summary>
+<summary>Inside the agent harness</summary>
 
 | Question at runtime | How the backend answers it |
 |---|---|
@@ -49,19 +49,19 @@ The hardware-free integration test demonstrates recovery. A scripted model reque
 
 <a name="task-demos"></a>
 
-## 🎬 Task demos
+## Task demos
 
-### 🤖 Tasks driven by vision-language models
+### Tasks driven by vision-language models
 
 <a name="cover-object-demo"></a>
 
-#### 🫙 Cover an object with a cup · Qwen 3.8 Flash
+#### Cover an object with a cup · Qwen 3.8 Flash
 
 The SO-101 grips an upside-down cup, moves it over the small white object and lowers it to cover the object. The gripper opens and withdraws, leaving the cup on the table. The preview shows the pickup and placement from the `qwen3.8-flash` run. [Watch the full 57-second recording](./docs/media/qwen3.8-flash-cover-object.mp4?raw=1)
 
 <a href="./docs/media/qwen3.8-flash-cover-object.mp4?raw=1"><img src="./docs/media/qwen3.8-flash-cover-object.webp" width="512" alt="The SO-101 lifts an inverted red cup and sets it down over the white object."></a>
 
-#### 🥤 Place a ball in a cup
+#### Place a ball in a cup
 
 The SO-101 picks up the yellow ball, carries it over the red cup and opens its gripper to drop the ball inside. The preview shows the final grasp and release. [Watch the full 51-second recording](./docs/media/so101-ball-in-cup.mp4?raw=1).
 
@@ -70,7 +70,7 @@ The SO-101 picks up the yellow ball, carries it over the red cup and opens its g
 <a name="ball-to-cup-workflow"></a>
 
 <details>
-<summary>🔍 How scanning, grip checks and placement work in this demo</summary>
+<summary>How scanning, grip checks and placement work in this demo</summary>
 
 <img src="./docs/media/so101-wrist-grasp-overview.webp" width="760" alt="Illustration of the wrist view of a ball and cup and the gripper carrying the ball above the rim">
 
@@ -80,7 +80,7 @@ The SO-101 picks up the yellow ball, carries it over the red cup and opens its g
 
 </details>
 
-#### 🎾 Tennis ball pickup
+#### Tennis ball pickup
 
 Two recordings of the physical SO-101 grasping a tennis ball and lifting it clear of the table. Select a preview to open the full recording. The `deepseek-flash` recording also shows the agent’s execution log.
 
@@ -91,22 +91,22 @@ Two recordings of the physical SO-101 grasping a tennis ball and lifting it clea
 
 <a name="act-tennis-pick"></a>
 
-### 🎾 Training ACT on VLM demonstrations to pick up a tennis ball
+### Training ACT on VLM demonstrations to pick up a tennis ball
 
 **We trained ACT on tennis ball pickups that our VLM agent performed on the physical SO-101.** As the agent guided the arm through each grasp, the framework paired wrist-camera frames with measured joint positions and gripper opening to build the demonstration trajectories. The video below shows the trained policy performing the same task on the arm. [Demonstration recorder](./backend/src/so101/dataset/recorder.py)
 
-During deployment, the local Action Chunking Transformer (ACT) predicts 50 action steps from the wrist image and measured arm and gripper state. In this run it executed up to 25 steps, then observed the scene again before predicting the next chunk. [Policy runner](./backend/src/so101/policy/runner.py)
+During deployment, the local Action Chunking Transformer (ACT) predicts 50 action steps from the wrist image and measured arm and gripper state. With the replan interval set to 25, the arm executes up to 25 steps before using a new observation to predict the next chunk. [Policy runner](./backend/src/so101/policy/runner.py)
 
 | [Watch the 8.5-second recording](./docs/media/act-tennis-pick.mp4?raw=1) | [Open the policy console screenshot](./docs/media/act-tennis-pick-console.png) |
 |:---:|:---:|
-| <a href="./docs/media/act-tennis-pick.mp4?raw=1"><img src="./docs/media/act-tennis-pick.webp" width="480" alt="The gripper approaches the yellow tennis ball on the table, closes around it and lifts it."></a> | <a href="./docs/media/act-tennis-pick-console.png"><img src="./docs/media/act-tennis-pick-console.png" width="560" alt="The policy console shows the ball between the gripper fingers and reports a completed run of 216 steps."></a> |
+| <a href="./docs/media/act-tennis-pick.mp4?raw=1"><img src="./docs/media/act-tennis-pick.webp" width="480" alt="The gripper approaches the yellow tennis ball on the table, closes around it and lifts it."></a> | <a href="./docs/media/act-tennis-pick-console.png"><img src="./docs/media/act-tennis-pick-console.png" width="560" alt="The wrist camera shows the tennis ball between the fingers. The ACT console reports 215 steps and a stable grasp."></a> |
 
 - **Training and validation.** The `tennis_pick_act` policy trained on 50 trajectories. Its best checkpoint at step 30,000 reached a normalized action L1 error of **0.1280** on 10 held-out trajectories.
-- **This hardware run.** The console recorded **10.0 s** from start to finish, with **9 action chunks** and **216 executed steps**. CPU inference averaged **78 ms per chunk**. The run ended when the controller detected a steady grasp above the table.
+- **Run shown in the screenshot.** The arm executed **215 steps** across **9 action chunks** in **9.1 s**. CPU inference averaged **34 ms per chunk**. The run ended when the controller detected a steady grasp above the table.
 
 <a name="quick-start"></a>
 
-## 🚀 Quick start
+## Quick start
 
 **1. Install and build.** On Linux, use Python 3.12 and Node.js 24 with npm.
 
@@ -128,7 +128,7 @@ npm --prefix frontend run build
 **3. Connect the arm.** Open `http://127.0.0.1:8000`. In **Settings → Arm Serial Port**, select the serial port and click **Connect**. On **Home**, look for the green **Robot Connected** badge and readings for all six joints. For visual grasping, select the color feed under **Settings → Wrist Camera**, then add and activate a model profile under **Settings → Model Connections**.
 
 <details>
-<summary>🛠️ Background service and frontend development</summary>
+<summary>Background service and frontend development</summary>
 
 To run the built console in the background, use `./shell/start.sh`. Diagnostics go to `/tmp/robot_ljh.log` and the process ID is stored in `/tmp/robot_ljh.pid`. Use `./shell/stop.sh` to stop it.
 
@@ -138,29 +138,29 @@ For frontend changes, keep the backend running on port 8000 and run `npm --prefi
 
 <a name="console-guide"></a>
 
-## 🎛️ Console guide
+## Console guide
 
-### 🏠 Home · `/`
+### Home · `/`
 
 On Home, the 3D arm sits beside live joint angles, temperatures and voltages for J1–J6. The upper-left panel shows the tool pose and gripper ticks. To record a motion, select **Teach Mode**, guide the arm to a pose and select the **+** button in the sequence on the right. Leave teach mode to set the speed, interval and repeat count and play back the sequence.
 
-### 🤖 Agent · `/agent`
+### Agent · `/agent`
 
 Check the wrist view on the left to see whether the target is in frame. Select a suggested task, such as “Put the ball in the cup,” to fill the input, then press Enter to send it. Each conversation runs one task. Select a recent run in the sidebar to review its images, tool calls and execution results step by step.
 
 <p align="center">
-  <a href="./docs/media/so101-console-agent.png"><img src="./docs/media/so101-console-agent.png" width="1100" alt="Agent screen with a tennis ball and two colored blocks in the wrist view, recent runs below, and suggested instructions above the task input."></a>
+  <a href="./docs/media/so101-console-agent.png"><img src="./docs/media/so101-console-agent.png" width="1100" alt="Qwen 3.8 Flash tennis ball pickup. The wrist view shows the grasped ball, and the timeline shows alignment, grasp and completion in three steps over 19.2 seconds."></a>
 </p>
 
-### 📐 Calibration · `/calibration`
+### Calibration · `/calibration`
 
 Hand–eye calibration pairs image points P1–P4 with tabletop coordinates and checks the mapping at P0. The saved calibration shown below has a table height of −5.08 mm and a mean fit error of 1.32 mm. End-effector calibration sets the gripper travel and tool center point (TCP) offset. Select either module to import or export its calibration as JSON.
 
 <p align="center">
-  <a href="./docs/media/so101-console-calibration.png"><img src="./docs/media/so101-console-calibration.png" width="1100" alt="Completed hand–eye calibration with a live wrist view, table height and fit error. Both calibration modules are marked complete in the sidebar."></a>
+  <a href="./docs/media/so101-console-calibration.png"><img src="./docs/media/so101-console-calibration.png" width="1100" alt="The wrist camera shows the five targets on the calibration mat. Both calibrations are marked complete, with a table height of −5.08 mm and a fit error of 1.32 mm."></a>
 </p>
 
-### ⚙️ Settings · `/settings`
+### Settings · `/settings`
 
 Use **Arm Serial Port** to connect the arm and **Wrist Camera** to select the camera, resolution and rotation. For an Intel RealSense D405, choose the color interface marked **[RGB]**. Under **Model Connections**, save model profiles, test image-input connectivity and select the profile the agent should use. The active profile has a green **In Use** label.
 
@@ -170,7 +170,7 @@ Use **Arm Serial Port** to connect the arm and **Wrist Camera** to select the ca
 
 <a name="hardware"></a>
 
-## 🔧 Hardware
+## Hardware
 
 The SO-101 has five positioning joints and one actuated gripper. The backend drives six Feetech STS3215 servos over a 1 Mbps serial bus. For live vision on Linux, connect a UVC camera and install GStreamer with `gst-launch-1.0`.
 
@@ -178,7 +178,7 @@ Before the first playback, record a home pose with sufficient clearance, clear t
 
 <a name="repository-structure"></a>
 
-## 🗂️ Repository structure
+## Repository structure
 
 ```text
 backend/src/so101/agent/        Observations, tool dispatch, loop guards and completion checks
@@ -192,13 +192,13 @@ docs/                           Technical documentation, real-arm videos and con
 
 <a name="model-integration"></a>
 
-## 🔌 Model integration
+## Model integration
 
 In **Settings → Model Connections**, enter the service URL, model ID and API key. Test image input, then activate the profile. The backend supports compatible Chat Completions and Responses endpoints. Each model receives the same tool definitions, so you can compare its choices in the task timeline. [Model client](./backend/src/so101/integrations/llm.py) · [Tool definitions](./backend/src/so101/agent/tools.py)
 
 <a name="documentation"></a>
 
-## 📚 Documentation
+## Documentation
 
 The Vue 3 and TypeScript frontend talks to FastAPI over REST and WebSocket. Three.js displays joint poses, and SQLite stores taught motions, settings and agent sessions in `backend/database/teach.db`.
 

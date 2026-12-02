@@ -12,12 +12,12 @@ SO-101 VLM 把腕部相机、机械臂和视觉语言模型接入同一个浏览
 
 <a name="项目能做什么"></a>
 
-## ✨ 项目亮点
+## 项目亮点
 
-- 🦾 **示教与回放**　用手引导机械臂记录位姿，设置速度、间隔和循环次数，重复一段操作。
-- 👁️ **视觉定位**　在标定扫描位观察桌面，用手眼标定把图像中的目标换算到机械臂基座坐标。
-- 🧭 **任务执行**　模型可组合扫描、相对移动、抓放和归位工具。本地控制器负责逆运动学、关节轨迹和舵机反馈。
-- 🔎 **执行复盘**　按步骤对照腕部图像、工具参数与结果，查看哪一步被拦截、发生受阻或检测到滑落。
+- **示教与回放**　用手引导机械臂记录位姿，设置速度、间隔和循环次数，重复一段操作。
+- **视觉定位**　在标定扫描位观察桌面，用手眼标定把图像中的目标换算到机械臂基座坐标。
+- **任务执行**　模型可组合扫描、相对移动、抓放和归位工具。本地控制器负责逆运动学、关节轨迹和舵机反馈。
+- **执行复盘**　按步骤对照腕部图像、工具参数与结果，查看哪一步被拦截、发生受阻或检测到滑落。
 
 <p align="center">
   <a href="./docs/media/so101-console-home-light.png"><img src="./docs/media/so101-console-home-light.png" width="1100" alt="真机已连接的 SO-101 主页。左栏显示末端坐标和六个关节的遥测，中间显示机械臂的三维姿态，右栏示教序列中有一条初始位姿。"></a>
@@ -25,7 +25,7 @@ SO-101 VLM 把腕部相机、机械臂和视觉语言模型接入同一个浏览
 
 <a name="框架概览"></a>
 
-## 🧩 框架概览
+## 框架概览
 
 <p align="center">
   <a href="./docs/media/framework-overview-zh.webp"><img src="./docs/media/framework-overview-zh.webp" width="1100" alt="腕部观测经过视觉语言模型和 Agent harness 转成真机动作，实测位姿和夹爪开度回到下一轮观测。下方另示手动示教和位姿回放路径。"></a>
@@ -34,7 +34,7 @@ SO-101 VLM 把腕部相机、机械臂和视觉语言模型接入同一个浏览
 每一轮，模型根据腕部画面和关节读数选择工具。Agent harness 校验请求，运动控制器执行获准的动作，再把实测结果交回下一轮。切换到示教模式，也可以直接回放已保存的位姿序列。
 
 <details>
-<summary>🔍 展开看 Agent harness 每一步检查什么</summary>
+<summary>展开看 Agent harness 每一步检查什么</summary>
 
 | 执行时的问题 | 后端如何处理 |
 |---|---|
@@ -49,19 +49,19 @@ SO-101 VLM 把腕部相机、机械臂和视觉语言模型接入同一个浏览
 
 <a name="任务演示"></a>
 
-## 🎬 任务演示
+## 任务演示
 
-### 🤖 大模型直接驱动的真机任务
+### 大模型直接驱动的真机任务
 
 <a name="cover-object-demo"></a>
 
-#### 🫙 用杯子盖住桌面物体 · 千问 3.8 Flash
+#### 用杯子盖住桌面物体 · 千问 3.8 Flash
 
 机械臂夹起倒扣的杯子，移到白色物体上方，放下杯子将物体盖住，再松爪撤离。下方动图节选了 `qwen3.8-flash` 执行这次任务时的拿杯和落杯动作。 [观看完整录像（57 秒）](./docs/media/qwen3.8-flash-cover-object.mp4?raw=1)
 
 <a href="./docs/media/qwen3.8-flash-cover-object.mp4?raw=1"><img src="./docs/media/qwen3.8-flash-cover-object.webp" width="512" alt="SO-101 夹起倒扣的红杯，再将杯子放到白色物体上方把它盖住。"></a>
 
-#### 🥤 把小球放进杯子
+#### 把小球放进杯子
 
 SO-101 从桌面夹起黄色小球，移到红色杯子上方，松开夹爪让球落入杯中。下方动图截取了从抓取到松爪的片段。[观看完整录像（51 秒）](./docs/media/so101-ball-in-cup.mp4?raw=1)
 
@@ -70,7 +70,7 @@ SO-101 从桌面夹起黄色小球，移到红色杯子上方，松开夹爪让�
 <a name="抓球入杯的工作流"></a>
 
 <details>
-<summary>🔍 展开看本例的扫描、夹持与放置检查</summary>
+<summary>展开看本例的扫描、夹持与放置检查</summary>
 
 <img src="./docs/media/so101-wrist-grasp-overview.webp" width="760" alt="示意图展示腕部相机中的球和杯口，以及夹爪把球移到杯口上方的过程">
 
@@ -80,7 +80,7 @@ SO-101 从桌面夹起黄色小球，移到红色杯子上方，松开夹爪让�
 
 </details>
 
-#### 🎾 桌面网球抓取
+#### 桌面网球抓取
 
 两段实拍记录了 SO-101 在不同模型控制下夹住网球、将球提离桌面的过程。点击动图可查看完整录像。`deepseek-flash` 的录像还拍到了智能体的执行记录，可以对照工具调用和随后的真机动作。
 
@@ -91,22 +91,22 @@ SO-101 从桌面夹起黄色小球，移到红色杯子上方，松开夹爪让�
 
 <a name="act-tennis-pick"></a>
 
-### 🎾 用大模型抓取示范训练 ACT，实现真机闭环抓球
+### 用大模型抓取示范训练 ACT，实现真机闭环抓球
 
 **ACT 的训练数据来自我们自己的框架。** 采集时，视觉语言模型通过这套框架驱动 SO-101 在桌面上抓取网球。每次抓取，框架把腕部画面与同期的关节角度、夹爪开度配成一条示范轨迹。下面的录像展示了用这些轨迹训练出的 ACT 策略在真机上完成同一任务。[示范轨迹采集代码](./backend/src/so101/dataset/recorder.py)
 
-部署时，本地 ACT（Action Chunking Transformer）根据腕部画面、实测关节角和夹爪开度预测接下来 50 步的动作。这次运行每执行最多 25 步，就重新观察并预测下一段动作。[策略执行代码](./backend/src/so101/policy/runner.py)
+部署时，本地 ACT（Action Chunking Transformer）根据腕部画面、实测关节角和夹爪开度预测接下来 50 步的动作。图中重规划周期设为 25 步。机械臂每段最多执行 25 步，随后重新观察并预测下一段动作。[策略执行代码](./backend/src/so101/policy/runner.py)
 
 | [观看 8.5 秒真机录像](./docs/media/act-tennis-pick.mp4?raw=1) | [查看策略页原图](./docs/media/act-tennis-pick-console.png) |
 |:---:|:---:|
-| <a href="./docs/media/act-tennis-pick.mp4?raw=1"><img src="./docs/media/act-tennis-pick.webp" width="480" alt="夹爪靠近桌上的黄色网球，合拢并把球提起。"></a> | <a href="./docs/media/act-tennis-pick-console.png"><img src="./docs/media/act-tennis-pick-console.png" width="560" alt="策略页显示腕部相机中的网球位于两指之间，本次执行 216 步，状态为已完成。"></a> |
+| <a href="./docs/media/act-tennis-pick.mp4?raw=1"><img src="./docs/media/act-tennis-pick.webp" width="480" alt="夹爪靠近桌上的黄色网球，合拢并把球提起。"></a> | <a href="./docs/media/act-tennis-pick-console.png"><img src="./docs/media/act-tennis-pick-console.png" width="560" alt="腕部画面中网球位于两指之间。策略页显示已稳定夹持，本次共执行 215 步。"></a> |
 
 - **训练与验证。** `tennis_pick_act` 使用 50 条轨迹训练。在独立的 10 条验证轨迹上，第 30,000 步的检查点取得最低归一化动作 L1 误差 **0.1280**。
-- **本次真机结果。** 控制台记录总耗时 **10.0 秒**，共推理 **9 个动作块**、执行 **216 步**，CPU 平均每块推理 **78 毫秒**。控制器检测到夹爪稳定持球并抬离桌面后，结束运行。
+- **截图中的真机结果。** 机械臂在 **9.1 秒**内执行了 **9 个动作块**，共 **215 步**，CPU 平均每块推理 **34 毫秒**。控制器检测到夹爪稳定持球并抬离桌面后，结束运行。
 
 <a name="快速开始"></a>
 
-## 🚀 快速开始
+## 快速开始
 
 **1. 安装依赖并构建前端。** 在 Linux 上准备 Python 3.12、Node.js 24 和 npm。
 
@@ -128,7 +128,7 @@ npm --prefix frontend run build
 **3. 连接真机。** 浏览器打开 `http://127.0.0.1:8000`，在 **设置 → 机械臂串口** 中选择设备并点击「连接」。回到主页，确认右上角显示「真机已连接」，左栏能读到六个关节。使用视觉抓取前，在 **设置 → 腕部相机** 选择彩色画面，在 **设置 → 大模型接入** 添加并启用模型配置。
 
 <details>
-<summary>🛠️ 后台服务与前端开发</summary>
+<summary>后台服务与前端开发</summary>
 
 需要后台运行时，执行 `./shell/start.sh`。日志位于 `/tmp/robot_ljh.log`，进程号保存在 `/tmp/robot_ljh.pid`。执行 `./shell/stop.sh` 可停止服务。
 
@@ -138,29 +138,29 @@ npm --prefix frontend run build
 
 <a name="控制台指南"></a>
 
-## 🎛️ 控制台指南
+## 控制台指南
 
-### 🏠 主页 · `/`
+### 主页 · `/`
 
 主页把 J1–J6 的角度、温度和电压列在三维模型旁，左上角显示末端坐标和夹爪刻度。要记录动作，进入「示教模式」，用手引导机械臂到目标位姿，点右侧 **＋** 加入序列。退出示教模式后，可调节速度、间隔和循环次数，再回放整段动作。
 
-### 🤖 智能体 · `/agent`
+### 智能体 · `/agent`
 
 先看左侧腕部画面，确认目标在视野里。点击「把桌上的小球放到杯子里」可以填入示例指令，按 Enter 发送。每次对话执行一个任务。要复盘某次抓取，点左侧「最近记录」，即可逐步对照当时的图像、工具调用和执行结果。
 
 <p align="center">
-  <a href="./docs/media/so101-console-agent.png"><img src="./docs/media/so101-console-agent.png" width="1100" alt="智能体页面。左侧腕部画面中有网球和红、黄方块，下方列出最近任务；右侧可选择示例指令或输入任务。"></a>
+  <a href="./docs/media/so101-console-agent.png"><img src="./docs/media/so101-console-agent.png" width="1100" alt="千问 3.8 Flash 抓球记录。腕部画面显示夹住的网球，右侧依次列出悬停对准、垂降抓取和任务收尾，共 3 步，耗时 19.2 秒。"></a>
 </p>
 
-### 📐 标定 · `/calibration`
+### 标定 · `/calibration`
 
 「手眼标定」用 P1–P4 建立图像与桌面坐标的对应关系，再用 P0 检验。图中这套标定已锁定生效，桌面高度为 −5.08 mm，拟合误差为 1.32 mm。「末端标定」用于校准夹爪行程和工具中心点（TCP）偏置。选中相应模块后，可在左下角导入或导出标定 JSON。
 
 <p align="center">
-  <a href="./docs/media/so101-console-calibration.png"><img src="./docs/media/so101-console-calibration.png" width="1100" alt="手眼标定完成页。腕部实时画面旁显示桌面高度和标定精度，左侧分别列出手眼标定和末端标定的完成状态。"></a>
+  <a href="./docs/media/so101-console-calibration.png"><img src="./docs/media/so101-console-calibration.png" width="1100" alt="腕部相机拍到标定纸上的五个靶点，手眼标定和末端标定均已完成。结果区显示桌面高度 −5.08 mm、拟合误差 1.32 mm。"></a>
 </p>
 
-### ⚙️ 设置 · `/settings`
+### 设置 · `/settings`
 
 在「机械臂串口」连接真机，在「腕部相机」选择设备、分辨率和旋转角度。使用 Intel RealSense D405 时，选择标有 **[RGB]** 的彩色接口。「大模型接入」支持保存多组配置、测试多模态连通性和切换模型；绿色的「当前使用」标记指明智能体将调用哪一组。
 
@@ -170,7 +170,7 @@ npm --prefix frontend run build
 
 <a name="真机接入"></a>
 
-## 🔧 真机接入
+## 真机接入
 
 SO-101 包含五个定位关节和一个主动夹爪。后端以 1 Mbps 通过串口总线驱动六个 Feetech STS3215 舵机。Linux 下使用实物相机时，接入 UVC 摄像头并安装包含 `gst-launch-1.0` 的 GStreamer。
 
@@ -178,7 +178,7 @@ SO-101 包含五个定位关节和一个主动夹爪。后端以 1 Mbps 通过�
 
 <a name="仓库结构"></a>
 
-## 🗂️ 仓库结构
+## 仓库结构
 
 ```text
 backend/src/so101/agent/        观测、工具调度、循环守卫与完成验收
@@ -192,13 +192,13 @@ docs/                           技术文档、实机录像与界面截图
 
 <a name="模型接入"></a>
 
-## 🔌 模型接入
+## 模型接入
 
 在「设置 → 大模型接入」填写服务地址、模型 ID 和 API Key，测试图像输入后启用配置。后端适配兼容的 Chat Completions 和 Responses API。模型通过同一套工具描述请求动作，切换模型后可以在任务时间线对照它们的选择。[模型客户端](./backend/src/so101/integrations/llm.py) · [工具定义](./backend/src/so101/agent/tools.py)
 
 <a name="技术文档"></a>
 
-## 📚 技术文档
+## 技术文档
 
 前端使用 Vue 3 和 TypeScript，通过 REST 和 WebSocket 与 FastAPI 通信。Three.js 显示关节姿态，示教动作、配置与智能体会话保存在本地 SQLite 数据库 `backend/database/teach.db`。
 
