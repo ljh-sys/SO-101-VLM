@@ -81,15 +81,43 @@
           <SafetyCertificateOutlined />
           <span>{{ validating ? '校验中...' : '数据质检' }}</span>
         </button>
-        <button
-          type="button"
-          class="rail-footer-btn primary"
+        <a-dropdown
+          v-model:open="exportMenuOpen"
+          placement="topRight"
+          :trigger="['click']"
           :disabled="activeDataset.total_episodes === 0 || isCollecting"
-          @click="downloadExport"
         >
-          <DownloadOutlined />
-          <span>导出数据包</span>
-        </button>
+          <button
+            type="button"
+            class="rail-footer-btn primary"
+            :disabled="activeDataset.total_episodes === 0 || isCollecting"
+          >
+            <DownloadOutlined />
+            <span>导出数据包</span>
+            <svg class="export-caret" :class="{ open: exportMenuOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M3 7.2 6 4.2 9 7.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <template #overlay>
+            <div class="so101-export-popover" role="menu">
+              <div class="so101-export-title">选择导出格式</div>
+              <button type="button" class="so101-export-item" role="menuitem" @click="downloadExport('v3.0')">
+                <div class="so101-export-head">
+                  <strong>LeRobot v3.0</strong>
+                  <span class="so101-export-badge is-new">最新 · 推荐</span>
+                </div>
+                <span class="so101-export-desc">兼容 lerobot 0.4+，分片合并、解压即训</span>
+              </button>
+              <button type="button" class="so101-export-item" role="menuitem" @click="downloadExport('v2.1')">
+                <div class="so101-export-head">
+                  <strong>LeRobot v2.1</strong>
+                  <span class="so101-export-badge">经典格式</span>
+                </div>
+                <span class="so101-export-desc">单条独立文件，兼容旧版 lerobot 0.3</span>
+              </button>
+            </div>
+          </template>
+        </a-dropdown>
       </footer>
     </aside>
 
@@ -288,7 +316,7 @@
             <span class="phase-dot" :class="collector.replaying ? 'recording_motion' : 'committed'" />
             <span class="phase-label">{{ collector.replaying ? '开环回放中' : '回放完成' }}</span>
             <span class="status-detail">
-              #{{ String(collector.replay_info.episode_index).padStart(3, '0') }} · {{ collector.replay_info.message }}
+              {{ formatEpisodeNo(collector.replay_info.episode_index) }} · {{ collector.replay_info.message }}
             </span>
           </div>
           <button
@@ -353,7 +381,7 @@
                 title="点击回看视频"
                 @click="openVideoPreview(ep.episode_index)"
               >
-                #{{ String(ep.episode_index).padStart(3, '0') }}
+                {{ formatEpisodeNo(ep.episode_index) }}
               </button>
               <span class="ep-mono">
                 <strong>{{ ep.length }}</strong>
@@ -481,7 +509,7 @@
   >
     <template #title>
       <div class="video-modal-title">
-        <span>Episode #{{ String(videoPreviewIndex).padStart(3, '0') }}</span>
+        <span>Episode {{ formatEpisodeNo(videoPreviewIndex) }}</span>
         <span v-if="previewEpisodeMeta" class="video-modal-meta">
           {{ previewEpisodeMeta.length }} 帧 · {{ previewEpisodeMeta.duration_s.toFixed(1) }}s · {{ previewEpisodeMeta.steps }} 步
         </span>
@@ -529,6 +557,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import {
   App as AntApp,
+  Dropdown as ADropdown,
   Form as AForm,
   FormItem as AFormItem,
   Input as AInput,
@@ -914,6 +943,10 @@ function stepVideo(delta: number) {
   }
 }
 
+function formatEpisodeNo(episodeIndex: number): string {
+  return `#${String(episodeIndex + 1).padStart(3, '0')}`
+}
+
 async function removeEpisode(episodeIndex: number) {
   if (!activeSlug.value) return
   try {
@@ -922,7 +955,7 @@ async function removeEpisode(episodeIndex: number) {
       'DELETE'
     )
     activeDataset.value = res.dataset
-    message.success(`已删除 #${String(episodeIndex).padStart(3, '0')} 并完成重排`)
+    message.success(`已删除 ${formatEpisodeNo(episodeIndex)} 并完成重排`)
     await loadDatasets()
   } catch (err) {
     message.error(errorMessage(err))
@@ -965,16 +998,19 @@ async function runValidate() {
   }
 }
 
-function downloadExport() {
+const exportMenuOpen = ref(false)
+
+function downloadExport(version: 'v2.1' | 'v3.0' = 'v3.0') {
   if (!activeSlug.value) return
-  const url = `/api/datasets/${encodeURIComponent(activeSlug.value)}/export`
+  exportMenuOpen.value = false
+  const url = `/api/datasets/${encodeURIComponent(activeSlug.value)}/export?version=${encodeURIComponent(version)}`
   const a = document.createElement('a')
   a.href = url
-  a.download = `${activeSlug.value}_lerobot_v2.1.tar.gz`
+  a.download = `${activeSlug.value}_lerobot_${version}.tar.gz`
   document.body.appendChild(a)
   a.click()
   a.remove()
-  message.success('正在打包下载 LeRobot v2.1 数据包')
+  message.success(`正在打包下载 LeRobot ${version} 数据包`)
 }
 
 onMounted(async () => {
@@ -1174,6 +1210,7 @@ onUnmounted(() => {
 }
 
 .rail-footer-btn {
+  width: 100%;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1187,6 +1224,17 @@ onUnmounted(() => {
   font-weight: 500;
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s;
+}
+
+.export-caret {
+  width: 11px;
+  height: 11px;
+  opacity: 0.78;
+  transition: transform 0.16s ease;
+}
+
+.export-caret.open {
+  transform: rotate(180deg);
 }
 
 .rail-footer-btn:hover:not(:disabled) {
@@ -1982,5 +2030,87 @@ onUnmounted(() => {
 .nav-step-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
+}
+</style>
+
+<style>
+.so101-export-popover {
+  width: 244px;
+  padding: 6px;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.97);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  box-shadow:
+    0 12px 32px -4px rgba(15, 23, 42, 0.14),
+    0 4px 10px -2px rgba(15, 23, 42, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+}
+
+.so101-export-title {
+  padding: 4px 9px 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #94a3b8;
+  letter-spacing: 0.02em;
+}
+
+.so101-export-item {
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.so101-export-item:hover {
+  background: #f8fafc;
+  border-color: #e2e8f0;
+}
+
+.so101-export-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.so101-export-head strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.so101-export-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: #f1f5f9;
+  color: #64748b;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.so101-export-badge.is-new {
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.so101-export-desc {
+  font-size: 11.5px;
+  color: #64748b;
+  line-height: 1.4;
 }
 </style>

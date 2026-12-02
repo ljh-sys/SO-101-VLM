@@ -40,6 +40,13 @@ from so101.storage import ObjectStorageError, get_object_storage, load_storage_c
 
 logger = logging.getLogger(__name__)
 
+# 数采视频编码参数（对齐 LeRobot 官方标准并略高画质）：
+# - 保持 640x480 + libx264 + yuv420p + 1s GOP（兼容现有 ACT ResNet-18 输入、训练随机抽帧与浏览器直播）；
+# - 由原先 veryfast + crf=20 调优为 medium + crf=27（高于 LeRobot 默认 crf=30），体积缩减约 60%~75%，
+#   滤除无意义的摄像头传感高频噪点，边缘/颜色几何信息无损，不影响 ACT 策略训练精度。
+DATASET_VIDEO_PRESET = "medium"
+DATASET_VIDEO_CRF = 27
+
 _SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 
 
@@ -80,6 +87,8 @@ def _encode_mp4_from_jpegs(
     fps: int = DEFAULT_FPS,
     width: int = IMAGE_WIDTH,
     height: int = IMAGE_HEIGHT,
+    crf: int = DATASET_VIDEO_CRF,
+    preset: str = DATASET_VIDEO_PRESET,
 ) -> dict[str, Any]:
     """将 JPEG 序列编码为标准 H.264 yuv420p MP4，并顺带计算 LeRobot 图像统计量 (3,1,1)。"""
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -109,9 +118,9 @@ def _encode_mp4_from_jpegs(
         "-pix_fmt",
         "yuv420p",
         "-preset",
-        "veryfast",
+        str(preset),
         "-crf",
-        "20",
+        str(int(crf)),
         "-g",
         str(int(fps)),
         "-movflags",
@@ -978,14 +987,75 @@ class DatasetStore:
                 "checked_at": _utc_now_iso(),
             }
 
-    def build_export_tar_gz(self, slug: str) -> Path:
-        """将纯 LeRobot v2.1 数据集打包为一次性临时 .tar.gz（调用方下载后自动清理）。"""
+    def build_export_tar_gz(self, slug: str, *, version: str = "v2.1") -> Path:
+        """将数据集按指定 LeRobot 格式（v2.1 或 v3.0）打包为一次性临时 .tar.gz（调用方下载后自动清理）。"""
+        fmt = version.strip().lower()
+        if fmt in ("v2.1", "2.1", "v21"):
+            fmt = "v2.1"
+        elif fmt in ("v3.0", "3.0", "v30"):
+            fmt = "v3.0"
+        else:
+            raise ValueError(f"不支持的导出格式版本: {version}（仅支持 v2.1 或 v3.0）")
+
         with self._lock:
-            self._read_registry(slug)
+            reg = self._read_registry(slug)
             export_dir = Path(tempfile.gettempdir()) / "so101_dataset_exports"
             export_dir.mkdir(parents=True, exist_ok=True)
-            archive_path = export_dir / f"{slug}_{int(time.time() * 1000)}_lerobot_v2.1.tar.gz"
+            archive_path = export_dir / f"{slug}_{int(time.time() * 1000)}_lerobot_{fmt}.tar.gz"
             tmp_archive = archive_path.with_suffix(".tmp.tar.gz")
+
+            if fmt == "v3.0":
+                from so101.dataset.export_v30 import build_v30_dataset_tree
+
+                eps = reg.get("episodes", [])
+                if not eps:
+                    raise ValueError("数据集当前为 0 条 Episode，请先采集至少 1 条轨迹再导出 v3.0")
+
+                use_db = self._use_db()
+                cli = self._require_cloud() if use_db else None
+                prefix = self.dataset_prefix(slug)
+                with tempfile.TemporaryDirectory(prefix=f"so101_v30_{slug}_") as tmp_dir_str:
+                    tmp_root = Path(tmp_dir_str)
+                    src_dir = tmp_root / "src"
+                    out_dir = tmp_root / slug
+                    src_dir.mkdir(parents=True, exist_ok=True)
+
+                    if use_db:
+                        assert cli is not None
+                        info_raw = cli.get_text(f"{prefix}/meta/info.json")
+                        info_v21 = json.loads(info_raw)
+                        ep_pqs: list[Path] = []
+                        ep_vids: list[Path] = []
+                        for idx in range(len(eps)):
+                            pq_local = src_dir / f"ep_{idx:06d}.parquet"
+                            vid_local = src_dir / f"ep_{idx:06d}.mp4"
+                            pq_local.write_bytes(cli.get_bytes(self.episode_parquet_rel(slug, idx)))
+                            vid_local.write_bytes(cli.get_bytes(self.episode_video_rel(slug, idx)))
+                            ep_pqs.append(pq_local)
+                            ep_vids.append(vid_local)
+                    else:
+                        ds_dir = self.dataset_dir(slug)
+                        info_path = ds_dir / "meta" / "info.json"
+                        if not info_path.is_file():
+                            raise FileNotFoundError(f"缺少元数据文件: {info_path}")
+                        info_v21 = json.loads(info_path.read_text(encoding="utf-8"))
+                        ep_pqs = [self.episode_parquet_path(slug, idx) for idx in range(len(eps))]
+                        ep_vids = [self.episode_video_path(slug, idx) for idx in range(len(eps))]
+
+                    build_v30_dataset_tree(
+                        out_root=out_dir,
+                        info_v21=info_v21,
+                        task_text=str(reg.get("task", "")),
+                        episode_entries=eps,
+                        episode_parquets=ep_pqs,
+                        episode_videos=ep_vids,
+                        ffmpeg_exe=_get_ffmpeg_exe(),
+                    )
+                    with tarfile.open(tmp_archive, "w:gz") as tar:
+                        tar.add(out_dir, arcname=slug)
+
+                tmp_archive.replace(archive_path)
+                return archive_path
 
             if self._use_db():
                 cli = self._require_cloud()

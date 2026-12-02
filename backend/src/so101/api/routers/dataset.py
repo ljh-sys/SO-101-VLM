@@ -295,9 +295,10 @@ def create_router(agent_service: AgentService) -> APIRouter:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.get("/{slug}/export")
-    def export_dataset(slug: str) -> FileResponse:
+    def export_dataset(slug: str, version: str = "v2.1") -> FileResponse:
+        fmt = "v3.0" if version.strip().lower() in ("v3.0", "3.0", "v30") else "v2.1"
         try:
-            archive_path = dataset_store.build_export_tar_gz(slug)
+            archive_path = dataset_store.build_export_tar_gz(slug, version=version)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -307,7 +308,7 @@ def create_router(agent_service: AgentService) -> APIRouter:
         return FileResponse(
             archive_path,
             media_type="application/gzip",
-            filename=f"{slug}_lerobot_v2.1.tar.gz",
+            filename=f"{slug}_lerobot_{fmt}.tar.gz",
             headers={"Cache-Control": "no-store"},
             background=BackgroundTask(archive_path.unlink, missing_ok=True),
         )

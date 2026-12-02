@@ -150,6 +150,53 @@ def test_dataset_store_postgres_plus_oss_full_lifecycle() -> None:
         assert val["checked_episodes"] == 2
         assert val["checked_frames"] == 44
 
+        # 导出 LeRobot v3.0 分片压缩包（验证多条拼接 MP4、分片 Parquet、tasks.parquet、episodes parquet 与 stats.json）
+        import tarfile
+        import pyarrow.parquet as pq
+
+        tar_v30 = store.build_export_tar_gz("cloud_tennis", version="v3.0")
+        try:
+            assert tar_v30.is_file() and tar_v30.stat().st_size > 1024
+            with tempfile.TemporaryDirectory() as ext_dir:
+                with tarfile.open(tar_v30, "r:gz") as tf:
+                    tf.extractall(ext_dir)
+                root_v30 = Path(ext_dir) / "cloud_tennis"
+                info_v30 = json.loads((root_v30 / "meta/info.json").read_text(encoding="utf-8"))
+                assert info_v30["codebase_version"] == "v3.0"
+                assert info_v30["total_episodes"] == 2
+                assert info_v30["total_frames"] == 44
+                assert info_v30["data_path"] == "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
+                assert info_v30["video_path"] == "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"
+
+                stats_v30 = json.loads((root_v30 / "meta/stats.json").read_text(encoding="utf-8"))
+                assert stats_v30["action"]["count"] == [44]
+                assert stats_v30["observation.state"]["count"] == [44]
+                assert "observation.images.wrist" in stats_v30
+
+                tasks_tbl = pq.read_table(root_v30 / "meta/tasks.parquet")
+                assert tasks_tbl.column("task_index").to_pylist() == [0]
+                assert tasks_tbl.column("task").to_pylist() == ["把小球拿起来"]
+                assert b"pandas" in (tasks_tbl.schema.metadata or {})
+
+                ep_tbl = pq.read_table(root_v30 / "meta/episodes/chunk-000/file-000.parquet")
+                assert ep_tbl.num_rows == 2
+                assert ep_tbl.column("dataset_from_index").to_pylist() == [0, 20]
+                assert ep_tbl.column("dataset_to_index").to_pylist() == [20, 44]
+                from_ts = ep_tbl.column("videos/observation.images.wrist/from_timestamp").to_pylist()
+                to_ts = ep_tbl.column("videos/observation.images.wrist/to_timestamp").to_pylist()
+                assert from_ts[0] == 0.0 and to_ts[0] > 0.0
+                assert abs(from_ts[1] - to_ts[0]) < 1e-5
+                assert to_ts[1] > from_ts[1]
+
+                data_tbl = pq.read_table(root_v30 / "data/chunk-000/file-000.parquet")
+                assert data_tbl.num_rows == 44
+                assert data_tbl.column("index").to_pylist() == list(range(44))
+
+                vid_v30 = root_v30 / "videos/observation.images.wrist/chunk-000/file-000.mp4"
+                assert vid_v30.is_file() and vid_v30.stat().st_size > 1024
+        finally:
+            tar_v30.unlink(missing_ok=True)
+
         # 删除第 0 条后自动重排并保持云端体检通过
         after_del = store.delete_episode("cloud_tennis", 0)
         assert after_del["total_episodes"] == 1
@@ -157,8 +204,8 @@ def test_dataset_store_postgres_plus_oss_full_lifecycle() -> None:
         val2 = store.validate_dataset("cloud_tennis")
         assert val2["ok"], f"unexpected issues after delete: {val2}"
 
-        # 导出压缩包包含标准 LeRobot 结构
-        tar_path = store.build_export_tar_gz("cloud_tennis")
+        # 导出压缩包包含标准 LeRobot v2.1 结构
+        tar_path = store.build_export_tar_gz("cloud_tennis", version="v2.1")
         try:
             assert tar_path.is_file() and tar_path.stat().st_size > 1024
         finally:
