@@ -85,7 +85,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
 import {
   App as AntApp,
   Select as ASelect,
@@ -139,13 +139,26 @@ const STALL_TIMEOUT_MS = 4000
 const MAX_BUFFER_BYTES = 4 * 1024 * 1024
 
 let abortCtrl: AbortController | null = null
+let activeWs: WebSocket | null = null
+let wsSupported = true
 let streamSessionId = 0
 let watchdogTimer: ReturnType<typeof setInterval> | null = null
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
 let lastFrameAt = 0
 let painting = false
 let pendingJpeg: Uint8Array | null = null
+let cachedCtx: CanvasRenderingContext2D | null = null
+let cachedCanvasEl: HTMLCanvasElement | null = null
 let unmounted = false
+let isActiveView = true
+let pausedByVisibility = false
+
+function isRemoteAccessHost(): boolean {
+  const host = location.hostname
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return false
+  if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) return false
+  return true
+}
 
 const deviceOptions = computed(() => {
   const opts = devices.value.map((item) => ({
@@ -230,6 +243,18 @@ function clearTimers(): void {
 }
 
 function abortActiveStream(): void {
+  if (activeWs) {
+    activeWs.onopen = null
+    activeWs.onmessage = null
+    activeWs.onerror = null
+    activeWs.onclose = null
+    try {
+      activeWs.close()
+    } catch {
+      // ignore
+    }
+    activeWs = null
+  }
   if (abortCtrl) {
     abortCtrl.abort()
     abortCtrl = null
@@ -237,39 +262,50 @@ function abortActiveStream(): void {
   pendingJpeg = null
 }
 
+async function drawJpegBytes(jpeg: Uint8Array, sessionId: number): Promise<boolean> {
+  const blob = new Blob([jpeg as BlobPart], { type: 'image/jpeg' })
+  let bitmap: ImageBitmap | null = null
+  try {
+    bitmap = await createImageBitmap(blob)
+    if (sessionId !== streamSessionId || unmounted || !isActiveView || mode.value !== 'server') {
+      return false
+    }
+    const canvas = canvasEl.value
+    if (canvas) {
+      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+        canvas.width = bitmap.width
+        canvas.height = bitmap.height
+      }
+      if (cachedCanvasEl !== canvas) {
+        cachedCanvasEl = canvas
+        cachedCtx = canvas.getContext('2d', { alpha: false, desynchronized: true })
+      }
+      if (cachedCtx) {
+        cachedCtx.imageSmoothingEnabled = true
+        cachedCtx.imageSmoothingQuality = 'high'
+        cachedCtx.drawImage(bitmap, 0, 0)
+      }
+    }
+    const nextRes = `${bitmap.width} × ${bitmap.height}`
+    if (resolutionText.value !== nextRes) resolutionText.value = nextRes
+    if (!hasFrame.value) hasFrame.value = true
+    if (error.value) error.value = ''
+    return true
+  } catch {
+    return false
+  } finally {
+    bitmap?.close()
+  }
+}
+
 async function paintLatestFrame(sessionId: number): Promise<void> {
   if (painting) return
   painting = true
   try {
-    while (pendingJpeg && sessionId === streamSessionId && !unmounted) {
+    while (pendingJpeg && sessionId === streamSessionId && !unmounted && isActiveView) {
       const jpeg = pendingJpeg
       pendingJpeg = null
-      const blob = new Blob([jpeg.slice().buffer], { type: 'image/jpeg' })
-      let bitmap: ImageBitmap | null = null
-      try {
-        bitmap = await createImageBitmap(blob)
-        if (sessionId !== streamSessionId || unmounted || mode.value !== 'server') {
-          continue
-        }
-        const canvas = canvasEl.value
-        if (canvas) {
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width
-            canvas.height = bitmap.height
-          }
-          const ctx = canvas.getContext('2d')
-          if (ctx) {
-            ctx.drawImage(bitmap, 0, 0)
-          }
-        }
-        resolutionText.value = `${bitmap.width} × ${bitmap.height}`
-        hasFrame.value = true
-        error.value = ''
-      } catch {
-        // 单帧解码异常直接跳过，等待下一帧
-      } finally {
-        bitmap?.close()
-      }
+      await drawJpegBytes(jpeg, sessionId)
     }
   } finally {
     painting = false
@@ -293,15 +329,82 @@ function scheduleReconnect(sessionId: number, delayMs: number): void {
   }, delayMs)
 }
 
-async function connectStream(sessionId: number): Promise<void> {
+function connectWsStream(sessionId: number): void {
+  if (unmounted || sessionId !== streamSessionId || !selectedDevice.value) return
+  abortActiveStream()
+  const { width, height } = currentSize()
+  const remote = isRemoteAccessHost()
+  // 远程访问自动启用轻量重压（quality=72，小窗限宽 480px）与 Pull-ACK 流控，彻底消除代理/弱网延迟积压
+  const maxFps = remote ? (props.compact ? 16 : 20) : FPS
+  const quality = remote ? (props.compact ? 68 : 74) : 0
+  const maxWidth = remote && props.compact && width > 480 ? 480 : 0
+  const protocol = location.protocol === 'https:' ? 'wss' : 'ws'
+  const url = (
+    `${protocol}://${location.host}/ws/camera?device=${encodeURIComponent(selectedDevice.value)}`
+    + `&width=${width}&height=${height}&fps=${FPS}&rotate=${rotation.value}`
+    + `&max_fps=${maxFps}&quality=${quality}&max_width=${maxWidth}`
+  )
+  lastFrameAt = performance.now()
+  let receivedAny = false
+  let opened = false
+  const ws = new WebSocket(url)
+  ws.binaryType = 'arraybuffer'
+  activeWs = ws
+
+  ws.onopen = () => {
+    opened = true
+    lastFrameAt = performance.now()
+  }
+
+  ws.onmessage = async (event: MessageEvent) => {
+    if (unmounted || sessionId !== streamSessionId || activeWs !== ws) return
+    if (!(event.data instanceof ArrayBuffer)) return
+    receivedAny = true
+    lastFrameAt = performance.now()
+    await drawJpegBytes(new Uint8Array(event.data), sessionId)
+    // 渲染完当前帧后立即回传 1 字节 ACK，通知后端发送“此时此刻”的最新一帧（杜绝陈旧帧堆积）
+    if (activeWs === ws && ws.readyState === WebSocket.OPEN && sessionId === streamSessionId && !unmounted && isActiveView) {
+      try {
+        ws.send('n')
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  ws.onerror = () => {
+    if (!opened && !receivedAny && activeWs === ws) {
+      // 旧后端尚未重启或代理未开放 /ws/camera 时，自动无感降级到 MJPEG
+      wsSupported = false
+      abortActiveStream()
+      void connectMjpegStream(sessionId)
+    }
+  }
+
+  ws.onclose = (ev: CloseEvent) => {
+    if (activeWs !== ws) return
+    activeWs = null
+    if (unmounted || sessionId !== streamSessionId || mode.value !== 'server') return
+    if (!receivedAny && !opened && ev.code !== 4401) {
+      wsSupported = false
+      void connectMjpegStream(sessionId)
+      return
+    }
+    scheduleReconnect(sessionId, 450)
+  }
+}
+
+async function connectMjpegStream(sessionId: number): Promise<void> {
   if (unmounted || sessionId !== streamSessionId || !selectedDevice.value) return
   abortActiveStream()
   const ctrl = new AbortController()
   abortCtrl = ctrl
   const { width, height } = currentSize()
+  const remote = isRemoteAccessHost()
+  const maxFps = remote ? (props.compact ? 12 : 16) : FPS
   const url = (
     `/api/camera/stream?device=${encodeURIComponent(selectedDevice.value)}`
-    + `&width=${width}&height=${height}&fps=${FPS}&rotate=${rotation.value}&t=${Date.now()}`
+    + `&width=${width}&height=${height}&fps=${FPS}&max_fps=${maxFps}&rotate=${rotation.value}&t=${Date.now()}`
   )
   lastFrameAt = performance.now()
   try {
@@ -371,6 +474,14 @@ async function connectStream(sessionId: number): Promise<void> {
     }
     scheduleReconnect(sessionId, 800)
   }
+}
+
+async function connectStream(sessionId: number): Promise<void> {
+  if (wsSupported && typeof WebSocket !== 'undefined') {
+    connectWsStream(sessionId)
+    return
+  }
+  await connectMjpegStream(sessionId)
 }
 
 async function loadSettings(): Promise<void> {
@@ -449,8 +560,31 @@ function closePreview(): void {
   resolutionText.value = ''
 }
 
+function pauseStreamKeepFrame(): void {
+  if (mode.value !== 'server') return
+  pausedByVisibility = true
+  streamSessionId += 1
+  clearTimers()
+  abortActiveStream()
+}
+
+function resumeStreamIfPaused(): void {
+  if (!pausedByVisibility || unmounted || !isActiveView || document.visibilityState === 'hidden') return
+  pausedByVisibility = false
+  if (selectedDevice.value) {
+    openCamera()
+  }
+}
+
 function onVisibilityChange(): void {
-  if (document.visibilityState !== 'visible') return
+  if (document.visibilityState === 'hidden') {
+    pauseStreamKeepFrame()
+    return
+  }
+  if (pausedByVisibility) {
+    resumeStreamIfPaused()
+    return
+  }
   if (mode.value === 'server' && selectedDevice.value && performance.now() - lastFrameAt > STALL_TIMEOUT_MS) {
     const sid = streamSessionId
     lastFrameAt = performance.now()
@@ -538,8 +672,7 @@ function takeSnapshot(): void {
 }
 
 async function reload(): Promise<void> {
-  await loadSettings()
-  await loadDevices()
+  await Promise.all([loadSettings(), loadDevices()])
   if (selectedDevice.value && devices.value.some((item) => item.device === selectedDevice.value)) {
     openCamera()
   } else {
@@ -548,18 +681,37 @@ async function reload(): Promise<void> {
 }
 
 onMounted(async () => {
+  isActiveView = true
   document.addEventListener('visibilitychange', onVisibilityChange)
-  await loadSettings()
-  await loadDevices()
+  await Promise.all([loadSettings(), loadDevices()])
+  if (unmounted) return
   if (selectedDevice.value && devices.value.some((item) => item.device === selectedDevice.value)) {
-    openCamera()
+    if (isActiveView && document.visibilityState !== 'hidden') {
+      openCamera()
+    } else {
+      mode.value = 'server'
+      pausedByVisibility = true
+    }
   } else {
     closePreview()
   }
 })
 
+onActivated(() => {
+  isActiveView = true
+  resumeStreamIfPaused()
+})
+
+onDeactivated(() => {
+  isActiveView = false
+  pauseStreamKeepFrame()
+})
+
 onBeforeUnmount(() => {
   unmounted = true
+  isActiveView = false
+  cachedCtx = null
+  cachedCanvasEl = null
   document.removeEventListener('visibilitychange', onVisibilityChange)
   closePreview()
 })
@@ -778,6 +930,7 @@ onBeforeUnmount(() => {
 .camera-panel.compact .camera-panel-head {
   padding: 0 2px;
   border-bottom: none;
+  flex-wrap: nowrap;
 }
 
 .camera-panel.compact .camera-panel-title {
@@ -796,6 +949,6 @@ onBeforeUnmount(() => {
   .device-select,
   .resolution-select,
   .rotation-select { width: 100%; }
-  .camera-panel-actions { width: 100%; }
+  .camera-panel:not(.compact) .camera-panel-actions { width: 100%; }
 }
 </style>

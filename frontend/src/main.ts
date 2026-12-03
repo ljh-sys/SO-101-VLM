@@ -4,4 +4,7 @@ import router from './router'
 import 'ant-design-vue/dist/reset.css'
 import './styles.css'
 
-createApp(App).use(router).mount('#app')
+const app = createApp(App).use(router)
+void router.isReady().then(() => {
+  app.mount('#app')
+})

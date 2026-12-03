@@ -1192,6 +1192,9 @@ onMounted(async () => {
 @media (max-width: 900px) {
   .settings-workspace {
     grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+    align-content: start;
+    min-height: calc(100dvh - var(--header-height, 96px));
   }
   .settings-sidebar {
     position: static;
@@ -1199,18 +1202,37 @@ onMounted(async () => {
     border-right: none;
     border-bottom: 1px solid rgba(15, 23, 42, 0.065);
     flex-direction: row;
-    padding: 12px 16px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 4px;
+    padding: 8px 12px;
+  }
+  .settings-sidebar::-webkit-scrollbar {
+    display: none;
+  }
+  .rail-nav-item {
+    width: auto;
+    flex: 0 0 auto;
+    white-space: nowrap;
+    padding: 7px 12px;
+    font-size: 13px;
   }
   .rail-label {
     display: none;
   }
   .settings-canvas {
-    padding: 20px 16px 32px;
+    padding: 16px 14px 28px;
+  }
+  .section-header {
+    padding-bottom: 12px;
+    margin-bottom: 16px;
   }
   .setting-row {
     flex-direction: column;
     align-items: stretch;
-    gap: 12px;
+    gap: 10px;
   }
   .setting-row-control {
     justify-content: flex-start;

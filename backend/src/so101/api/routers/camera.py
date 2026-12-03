@@ -1,14 +1,17 @@
 """相机路由。"""
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import glob
+import io
 import os
 import struct
+import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
@@ -132,6 +135,122 @@ def camera_devices() -> dict[str, Any]:
     return {"devices": devices}
 
 
+def _transcode_preview_jpeg(raw_jpg: bytes, quality: int, max_width: int = 0) -> bytes:
+    """远程弱网预览按需轻量重压缩（不改动原始 30fps 录制管线），单帧压缩后可缩小 3~4 倍带宽。"""
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw_jpg)) as im:
+            if max_width > 0 and im.width > max_width:
+                ratio = max_width / float(im.width)
+                im = im.resize((max_width, max(1, int(round(im.height * ratio)))), Image.Resampling.BILINEAR)
+            out = io.BytesIO()
+            im.save(out, format="JPEG", quality=quality, optimize=False)
+            return out.getvalue()
+    except Exception:
+        return raw_jpg
+
+
+@router.websocket("/ws/camera")
+async def camera_ws_stream(
+    ws: WebSocket,
+    device: str = Query(""),
+    width: int = Query(640, ge=160, le=1920),
+    height: int = Query(480, ge=120, le=1080),
+    fps: int = Query(30, ge=1, le=60),
+    rotate: int = Query(0, ge=0, le=270),
+    max_fps: int = Query(30, ge=1, le=60),
+    quality: int = Query(0, ge=0, le=95),
+    max_width: int = Query(0, ge=0, le=1920),
+) -> None:
+    """拉取确认（Pull-ACK）零积压实时相机流：在途永远最多 1 帧，彻底根治远程代理/弱网下的 TCP 缓冲延迟漂移。"""
+    from so101.core.auth import AUTH_COOKIE_NAME, verify_token_for_user
+    from so101.repositories import user_repo
+
+    token = (ws.cookies.get(AUTH_COOKIE_NAME) or ws.query_params.get("token") or "").strip()
+    _, user = verify_token_for_user(token, user_repo, use_cache=True)
+    if user is None:
+        await ws.close(code=4401)
+        return
+    if CAMERA_GST is None or not device.strip() or rotate not in (0, 90, 180, 270):
+        await ws.close(code=1008)
+        return
+    if not config.CAMERA_DEVICE_RE.fullmatch(device) or not Path(device).exists():
+        await ws.close(code=1008)
+        return
+
+    await ws.accept()
+    worker = camera_hub.get_worker(device, width, height, fps, rotate)
+    try:
+        await asyncio.to_thread(worker.ensure_started)
+    except Exception:
+        await ws.close(code=1011)
+        return
+
+    worker.add_client()
+    min_interval = 1.0 / float(max(1, min(60, max_fps)))
+    eff_quality = int(quality) if 35 <= int(quality) <= 88 else 0
+    eff_max_w = int(max_width) if 160 <= int(max_width) < width else 0
+    last_sent_seq = max(0, worker.current_seq() - 1)
+    last_sent_ts = 0.0
+    try:
+        while True:
+            # 1. 等待最新一帧（跳过客户端消费期间产生的所有陈旧中间帧）
+            jpg: bytes | None = None
+            seq = last_sent_seq
+            while True:
+                now = time.monotonic()
+                wait_left = min_interval - (now - last_sent_ts)
+                if wait_left > 0.002:
+                    await asyncio.sleep(min(wait_left, 0.03))
+                    continue
+                s, frame, closed, needs_restart = worker.peek_state(last_sent_seq, stall_s=3.5)
+                if closed:
+                    next_worker = camera_hub.get_active_worker(device)
+                    if next_worker is None:
+                        next_worker = camera_hub.get_worker(device, width, height, fps, rotate)
+                    worker.remove_client()
+                    worker = next_worker
+                    worker.add_client()
+                    try:
+                        await asyncio.to_thread(worker.ensure_started)
+                    except Exception:
+                        await asyncio.sleep(0.5)
+                    last_sent_seq = min(last_sent_seq, max(0, worker.current_seq() - 1))
+                    continue
+                if frame is not None:
+                    seq = s
+                    jpg = frame
+                    break
+                if needs_restart:
+                    try:
+                        await asyncio.to_thread(worker.ensure_started, None, stall_s=3.5)
+                    except Exception:
+                        await asyncio.sleep(0.5)
+                        continue
+                await asyncio.sleep(0.012)
+
+            last_sent_seq = seq
+            last_sent_ts = time.monotonic()
+            out_bytes = (
+                await asyncio.to_thread(_transcode_preview_jpeg, jpg, eff_quality, eff_max_w)
+                if (eff_quality > 0 or eff_max_w > 0)
+                else jpg
+            )
+            await ws.send_bytes(out_bytes)
+            # 2. 等待客户端渲染完本帧并回传 1 字节 ACK，再取下一帧最新画面（杜绝远程缓冲积压不同步）
+            try:
+                await asyncio.wait_for(ws.receive_text(), timeout=8.0)
+            except asyncio.TimeoutError:
+                break
+    except WebSocketDisconnect:
+        return
+    except Exception:
+        return
+    finally:
+        worker.remove_client()
+
+
 @router.get("/api/camera/stream")
 async def camera_stream(
     request: Request,
@@ -140,6 +259,7 @@ async def camera_stream(
     height: int = Query(480, ge=120, le=1080),
     fps: int = Query(30, ge=1, le=60),
     rotate: int = Query(180, ge=0, le=270),
+    max_fps: int = Query(30, ge=1, le=60),
 ) -> StreamingResponse:
     if CAMERA_GST is None:
         raise HTTPException(status_code=503, detail="主机未安装 GStreamer(gst-launch-1.0)")
@@ -155,6 +275,7 @@ async def camera_stream(
             height,
             fps,
             rotate,
+            max_fps=max_fps,
             is_disconnected=request.is_disconnected,
         ),
         media_type="multipart/x-mixed-replace; boundary=frame",

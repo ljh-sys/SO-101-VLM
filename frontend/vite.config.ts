@@ -4,13 +4,15 @@ import vue from '@vitejs/plugin-vue'
 export default defineConfig({
   plugins: [vue()],
   build: {
-    chunkSizeWarningLimit: 600,
+    target: 'es2022',
+    cssMinify: true,
+    chunkSizeWarningLimit: 650,
     rolldownOptions: {
       output: {
         codeSplitting: {
           groups: [
+            { name: 'vendor-vue', test: /[\\/]node_modules[\\/](vue|vue-router|@vue)[\\/]/ },
             { name: 'vendor-three', test: /[\\/]node_modules[\\/](three|urdf-loader)[\\/]/ },
-            { name: 'vendor-antd', test: /[\\/]node_modules[\\/](ant-design-vue|@ant-design)[\\/]/ },
           ],
         },
       },

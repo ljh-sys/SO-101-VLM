@@ -443,7 +443,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   App as AntApp,
   Button as AButton,
@@ -462,7 +462,7 @@ import {
   PushpinOutlined,
   ShrinkOutlined,
 } from '@ant-design/icons-vue'
-import RobotViewer from './RobotViewer.vue'
+const RobotViewer = defineAsyncComponent(() => import('./RobotViewer.vue'))
 import { api, errorMessage } from '../api'
 import { defaultArmViewCalibration, normalizeArmViewCalibration } from '../armCalibration'
 import type { ArmViewCalibration } from '../armCalibration'

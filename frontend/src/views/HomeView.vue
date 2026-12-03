@@ -190,10 +190,6 @@
 
         <span class="freeze-label">预览</span>
         <a-switch v-model:checked="freeze" size="small" aria-label="姿态拖拽预览" />
-
-        <a-button size="small" type="text" shape="circle" class="flat-icon-btn" aria-label="三维姿态校准" @click="openCalibration">
-          <template #icon><SlidersOutlined /></template>
-        </a-button>
       </div>
     </section>
 
@@ -356,131 +352,15 @@
   >
     <a-input v-model:value="dialogName" :maxlength="60" placeholder="例如: 抓取预备位" @press-enter="confirmDialog" />
   </a-modal>
-
-  <!-- 无遮罩姿态校准抽屉（打开后仍可旋转 3D 模型） -->
-  <a-drawer
-    v-model:open="calibOpen"
-    title="姿态校准"
-    placement="right"
-    :width="440"
-    :mask="false"
-    :content-wrapper-style="{ maxWidth: '100vw' }"
-    destroy-on-close
-  >
-    <div class="calib-rows">
-      <div v-for="row in calibRows" :key="row.sid" class="calib-row">
-        <div class="calib-row-head">
-          <span class="joint-name"><span class="joint-id">{{ row.sid }}</span>{{ row.label }}</span>
-          <span class="calib-live">
-            实时 {{ liveTicks[String(row.sid)] ?? '—' }} tick · 当前 {{ currentCalibratedDeg(row.sid) }}
-          </span>
-        </div>
-        <div class="calib-controls">
-          <a-switch
-            size="small"
-            :checked="calibration.joints[String(row.sid)].sign === -1"
-            checked-children="反向"
-            un-checked-children="正向"
-            @change="(v) => setCalibSign(row.sid, v === true)"
-          />
-          <a-input-number
-            size="small"
-            :value="calibration.joints[String(row.sid)].offset_deg"
-            :min="-180"
-            :max="180"
-            :step="0.1"
-            @change="(v) => setCalibOffset(row.sid, v)"
-          />
-          <span class="calib-unit">° 零位偏移</span>
-        </div>
-        <a-slider
-          :value="calibration.joints[String(row.sid)].offset_deg"
-          :min="-180"
-          :max="180"
-          :step="0.5"
-          @change="(v) => setCalibOffset(row.sid, v)"
-        />
-        <div v-if="row.sid === 5" class="calib-quick">
-          <span>腕翻常见 90° 安装偏差：</span>
-          <a-button size="small" @click="nudgeCalibOffset(5, -90)">-90°</a-button>
-          <a-button size="small" @click="nudgeCalibOffset(5, 90)">+90°</a-button>
-        </div>
-      </div>
-
-      <div class="calib-row">
-        <div class="calib-row-head">
-          <span class="joint-name"><span class="joint-id">6</span>末端夹爪</span>
-          <span class="calib-live">
-            实时 {{ liveTicks['6'] ?? '—' }} tick · 当前 {{ currentCalibratedDeg(6) }}
-          </span>
-        </div>
-        <div class="calib-gripper">
-          <span>闭合端点</span>
-          <a-input-number
-            size="small"
-            :value="calibration.gripper.closed_tick"
-            :min="0"
-            :max="4095"
-            :step="1"
-            :precision="0"
-            @change="(v) => setGripperTick('closed_tick', v)"
-          />
-          <span class="calib-unit">tick</span>
-          <span class="calib-arrow">→</span>
-          <a-input-number
-            size="small"
-            :value="calibration.gripper.closed_deg"
-            :min="-180"
-            :max="180"
-            :step="0.1"
-            @change="(v) => setGripperAngle('closed_deg', v)"
-          />
-          <span class="calib-unit">°</span>
-          <a-button size="small" @click="captureGripperTick('closed_tick')">取当前</a-button>
-        </div>
-        <div class="calib-gripper">
-          <span>张开端点</span>
-          <a-input-number
-            size="small"
-            :value="calibration.gripper.open_tick"
-            :min="0"
-            :max="4095"
-            :step="1"
-            :precision="0"
-            @change="(v) => setGripperTick('open_tick', v)"
-          />
-          <span class="calib-unit">tick</span>
-          <span class="calib-arrow">→</span>
-          <a-input-number
-            size="small"
-            :value="calibration.gripper.open_deg"
-            :min="-180"
-            :max="180"
-            :step="0.1"
-            @change="(v) => setGripperAngle('open_deg', v)"
-          />
-          <span class="calib-unit">°</span>
-          <a-button size="small" @click="captureGripperTick('open_tick')">取当前</a-button>
-        </div>
-      </div>
-    </div>
-
-    <div class="calib-actions">
-      <a-button :loading="calibLoading" @click="loadCalibration(false)">重新读取</a-button>
-      <a-button @click="resetCalibration">恢复默认</a-button>
-      <a-button type="primary" :loading="calibSaving" @click="saveCalibration">保存标定</a-button>
-    </div>
-  </a-drawer>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   App as AntApp,
   Button as AButton,
   Checkbox as ACheckbox,
-  Drawer as ADrawer,
   Input as AInput,
   InputNumber as AInputNumber,
   Modal as AModal,
@@ -501,12 +381,13 @@ import {
   PauseOutlined,
   PlusOutlined,
   ReloadOutlined,
-  SlidersOutlined,
 } from '@ant-design/icons-vue'
 import AppHeader from '../components/AppHeader.vue'
-import ManualJogDrawer from '../components/ManualJogDrawer.vue'
-import RobotViewer from '../components/RobotViewer.vue'
+import type RobotViewerType from '../components/RobotViewer.vue'
 import { clearAuthState } from '../composables/useAuth'
+
+const ManualJogDrawer = defineAsyncComponent(() => import('../components/ManualJogDrawer.vue'))
+const RobotViewer = defineAsyncComponent(() => import('../components/RobotViewer.vue'))
 import { useRobotStatus } from '../composables/useRobotStatus'
 import { useTeachMode } from '../composables/useTeachMode'
 import { api, errorMessage } from '../api'
@@ -536,7 +417,6 @@ import type {
 type ViewMode = 'iso' | 'front' | 'side' | 'top'
 type SocketState = 'connecting' | 'open' | 'closed'
 type DialogMode = 'record' | 'rename'
-type NumberInput = number | string | null | [number, number]
 
 interface CalibrationResponse {
   ok: boolean
@@ -558,7 +438,7 @@ const router = useRouter()
 const { teachMode, setTeachModeLocal } = useTeachMode()
 
 // ── 3D 视口与姿态校准状态 ────────────────────────────────────────────────────
-const viewerRef = ref<InstanceType<typeof RobotViewer> | null>(null)
+const viewerRef = ref<InstanceType<typeof RobotViewerType> | null>(null)
 const viewMode = ref<ViewMode>('iso')
 const showGrid = ref(true)
 const showAxes = ref(true)
@@ -570,12 +450,12 @@ const port = ref('')
 const baud = ref<number | null>(1_000_000)
 const autoConnectAttempted = ref(false)
 
-const servos = ref<Record<string, ServoState>>({})
-const tcp = ref<TcpPose | null>(null)
+const servos = shallowRef<Record<string, ServoState>>({})
+const tcp = shallowRef<TcpPose | null>(null)
 const showManualJog = ref(false)
 const jogAction = ref<string | null>(null)
 const previewTicks = ref<Record<string, number>>({ ...FALLBACK_TICKS })
-const stableTicks = ref<Record<string, number>>({})
+const stableTicks = shallowRef<Record<string, number>>({})
 
 async function homeManualMove(action: string, stepMm = 15, silent = false): Promise<boolean> {
   if (jogAction.value !== null || !connected.value) return false
@@ -597,13 +477,6 @@ async function homeManualMove(action: string, stepMm = 15, silent = false): Prom
 }
 
 const calibration = ref<ArmViewCalibration>(defaultArmViewCalibration())
-const calibOpen = ref(false)
-const calibLoading = ref(false)
-const calibSaving = ref(false)
-const calibRows = JOINT_IDS.filter((sid) => sid <= 5).map((sid) => ({
-  sid,
-  label: JOINT_LABELS[sid] || `ID ${sid}`,
-}))
 
 // ── 示教动作与播放状态 ───────────────────────────────────────────────────────
 const actions = ref<ActionRecord[]>([])
@@ -754,97 +627,14 @@ function fitView(): void {
   viewerRef.value?.fitView()
 }
 
-// ── 姿态校准方法 ─────────────────────────────────────────────────────────────
-function toFiniteNumber(value: NumberInput): number | null {
-  const raw = Array.isArray(value) ? value[0] : value
-  const numeric = typeof raw === 'number' ? raw : Number(raw)
-  return Number.isFinite(numeric) ? numeric : null
-}
-
-function setCalibSign(sid: number, reversed: boolean): void {
-  calibration.value.joints[String(sid)].sign = reversed ? -1 : 1
-}
-
-function setCalibOffset(sid: number, value: NumberInput): void {
-  const numeric = toFiniteNumber(value)
-  if (numeric === null) return
-  calibration.value.joints[String(sid)].offset_deg = Math.max(-180, Math.min(180, numeric))
-}
-
-function nudgeCalibOffset(sid: number, delta: number): void {
-  const joint = calibration.value.joints[String(sid)]
-  let next = joint.offset_deg + delta
-  if (next > 180) next -= 360
-  if (next < -180) next += 360
-  joint.offset_deg = Math.round(next * 10) / 10
-}
-
-function setGripperAngle(key: 'closed_deg' | 'open_deg', value: NumberInput): void {
-  const numeric = toFiniteNumber(value)
-  if (numeric === null) return
-  calibration.value.gripper[key] = Math.max(-180, Math.min(180, numeric))
-}
-
-function setGripperTick(key: 'closed_tick' | 'open_tick', value: NumberInput): void {
-  const numeric = toFiniteNumber(value)
-  if (numeric === null) return
-  calibration.value.gripper[key] = Math.round(Math.max(0, Math.min(4095, numeric)))
-}
-
-function captureGripperTick(key: 'closed_tick' | 'open_tick'): void {
-  const tick = liveTicks.value['6']
-  if (tick === undefined) {
-    message.warning('未读取到夹爪实时刻度')
-    return
-  }
-  setGripperTick(key, tick)
-  message.success(`已取当前刻度 ${tick}`)
-}
-
-function currentCalibratedDeg(sid: number): string {
-  const tick = liveTicks.value[String(sid)]
-  if (tick === undefined) return '—'
-  return `${calibratedDegFromTick(sid, tick, calibration.value).toFixed(1)}°`
-}
-
-function openCalibration(): void {
-  calibOpen.value = true
-}
-
-async function loadCalibration(silent = false): Promise<void> {
-  calibLoading.value = true
+// ── 读取云端姿态校准（供 3D 视图同步渲染，修改入口统一在「标定 → 姿态校准」）──
+async function loadCalibration(): Promise<void> {
   try {
     const res = await api<CalibrationResponse>('/api/settings/arm-view')
     calibration.value = normalizeArmViewCalibration(res.calibration)
-    if (!silent) message.success('已读取姿态校准')
-  } catch (err) {
-    if (!silent) message.error(`读取姿态校准失败: ${errorMessage(err)}`)
-  } finally {
-    calibLoading.value = false
+  } catch {
+    // 读取失败时保留默认映射
   }
-}
-
-async function saveCalibration(): Promise<void> {
-  const g = calibration.value.gripper
-  if (g.closed_tick === g.open_tick) {
-    message.error('夹爪闭合与张开刻度不能相同')
-    return
-  }
-  calibSaving.value = true
-  try {
-    const res = await api<CalibrationResponse>('/api/settings/arm-view', 'POST', calibration.value)
-    calibration.value = normalizeArmViewCalibration(res.calibration)
-    message.success('姿态校准已保存并生效')
-  } catch (err) {
-    message.error(`保存姿态校准失败: ${errorMessage(err)}`)
-  } finally {
-    calibSaving.value = false
-  }
-}
-
-function resetCalibration(): void {
-  calibration.value = defaultArmViewCalibration()
-  message.info('已恢复默认映射，点击保存后持久化')
 }
 
 // ── 串口连接与 WebSocket ─────────────────────────────────────────────────────
@@ -868,6 +658,88 @@ function closeSocket(): void {
   }
 }
 
+let isPageActive = true
+let pendingWsMsg: SocketMessage | null = null
+let wsFlushRaf = 0
+
+function sameTicksMap(a: Record<string, number>, b: Record<string, number>): boolean {
+  const keys = Object.keys(b)
+  if (keys.length !== Object.keys(a).length) return false
+  for (const k of keys) {
+    if (a[k] !== b[k]) return false
+  }
+  return true
+}
+
+function sameTcpPose(a: TcpPose | null, b: TcpPose | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return (
+    a.x_mm === b.x_mm
+    && a.y_mm === b.y_mm
+    && a.z_mm === b.z_mm
+    && a.pitch_deg === b.pitch_deg
+    && a.roll_deg === b.roll_deg
+    && a.gripper_pct === b.gripper_pct
+    && a.gripper_tick === b.gripper_tick
+  )
+}
+
+function sameServosSnapshot(a: Record<string, ServoState>, b: Record<string, ServoState>): boolean {
+  const keys = Object.keys(b)
+  if (keys.length !== Object.keys(a).length) return false
+  for (const k of keys) {
+    const sa = a[k]
+    const sb = b[k]
+    if (!sa || !sb) return false
+    if (
+      sa.position !== sb.position
+      || sa.temperature !== sb.temperature
+      || sa.voltage !== sb.voltage
+      || sa.torque !== sb.torque
+      || sa.error !== sb.error
+      || sa.moving !== sb.moving
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function commitWsMessage(msg: SocketMessage): void {
+  if (msg.connected !== undefined && connected.value !== msg.connected) {
+    connected.value = msg.connected
+    if (!msg.connected) {
+      if (Object.keys(servos.value).length) servos.value = {}
+      if (tcp.value !== null) tcp.value = null
+    }
+  }
+  if (msg.servos && connected.value) {
+    if (!sameServosSnapshot(servos.value, msg.servos)) {
+      servos.value = msg.servos
+    }
+    const next: Record<string, number> = {}
+    for (const [sid, servo] of Object.entries(msg.servos)) {
+      if (servo.position !== null && servo.position !== undefined) next[sid] = servo.position
+    }
+    if (JOINT_IDS.every((sid) => next[String(sid)] !== undefined) && !sameTicksMap(stableTicks.value, next)) {
+      stableTicks.value = next
+    }
+  }
+  const nextTcp = connected.value ? (msg.pose ?? null) : null
+  if (!sameTcpPose(tcp.value, nextTcp)) {
+    tcp.value = nextTcp
+  }
+}
+
+function flushPendingWs(): void {
+  wsFlushRaf = 0
+  if (!isPageActive || document.visibilityState === 'hidden' || !pendingWsMsg) return
+  const msg = pendingWsMsg
+  pendingWsMsg = null
+  commitWsMessage(msg)
+}
+
 function openSocket(): void {
   closeSocket()
   socketState.value = 'connecting'
@@ -882,22 +754,12 @@ function openSocket(): void {
     try {
       const msg = JSON.parse(event.data as string) as SocketMessage
       if (msg.type !== 'state') return
-      if (msg.connected !== undefined) {
-        connected.value = msg.connected
-        if (!msg.connected) {
-          servos.value = {}
-          tcp.value = null
-        }
+      pendingWsMsg = msg
+      // 页面切走或标签页隐藏时仅缓存最新一帧，跳过 DOM Diff 与 3D 更新
+      if (!isPageActive || document.visibilityState === 'hidden') return
+      if (wsFlushRaf === 0) {
+        wsFlushRaf = requestAnimationFrame(flushPendingWs)
       }
-      if (msg.servos && connected.value) {
-        servos.value = msg.servos
-        const next: Record<string, number> = {}
-        for (const [sid, servo] of Object.entries(msg.servos)) {
-          if (servo.position !== null && servo.position !== undefined) next[sid] = servo.position
-        }
-        if (JOINT_IDS.every((sid) => next[String(sid)] !== undefined)) stableTicks.value = next
-      }
-      tcp.value = connected.value ? (msg.pose ?? null) : null
     } catch {
       // ignore malformed frame
     }
@@ -1198,13 +1060,43 @@ watch(viewMode, (mode) => {
   viewerRef.value?.setView(mode)
 })
 
+function onPageVisibilityChange(): void {
+  if (document.visibilityState === 'visible' && isPageActive && pendingWsMsg && wsFlushRaf === 0) {
+    wsFlushRaf = requestAnimationFrame(flushPendingWs)
+  }
+}
+
 onMounted(async () => {
+  isPageActive = true
+  document.addEventListener('visibilitychange', onPageVisibilityChange)
   openSocket()
-  await Promise.all([loadSettings(), loadCalibration(true), refreshStatus(), loadActions()])
+  await Promise.all([loadSettings(), loadCalibration(), refreshStatus(), loadActions()])
   await tryAutoConnect()
 })
 
+onActivated(() => {
+  isPageActive = true
+  void loadCalibration()
+  if (pendingWsMsg && wsFlushRaf === 0) {
+    wsFlushRaf = requestAnimationFrame(flushPendingWs)
+  }
+})
+
+onDeactivated(() => {
+  isPageActive = false
+  if (wsFlushRaf !== 0) {
+    cancelAnimationFrame(wsFlushRaf)
+    wsFlushRaf = 0
+  }
+})
+
 onBeforeUnmount(() => {
+  isPageActive = false
+  document.removeEventListener('visibilitychange', onPageVisibilityChange)
+  if (wsFlushRaf !== 0) {
+    cancelAnimationFrame(wsFlushRaf)
+    wsFlushRaf = 0
+  }
   stopPlayPolling()
   closeSocket()
 })
@@ -1937,135 +1829,6 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-/* 姿态校准抽屉 */
-.calib-camera {
-  margin-bottom: 12px;
-}
-
-.calib-camera img,
-.calib-camera-empty {
-  display: block;
-  width: 100%;
-  aspect-ratio: 4 / 3;
-  object-fit: cover;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: #111;
-}
-
-.calib-camera-empty {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #64748b;
-  font-size: 12px;
-}
-
-.calib-camera-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-top: 6px;
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.calib-rows {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.calib-row {
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface-muted);
-}
-
-.calib-row .joint-name {
-  color: var(--text);
-}
-
-.calib-row .joint-id {
-  background: #e8f0fe;
-  color: var(--primary);
-}
-
-.calib-row-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 6px;
-  font-size: 12px;
-}
-
-.calib-live {
-  font-size: 11px;
-  color: var(--text-tertiary);
-  font-variant-numeric: tabular-nums;
-  text-align: right;
-}
-
-.calib-controls {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-}
-
-.calib-controls :deep(.ant-input-number) {
-  width: 88px;
-}
-
-.calib-unit {
-  color: var(--text-secondary);
-}
-
-.calib-row :deep(.ant-slider) {
-  margin: 6px 4px 2px;
-}
-
-.calib-quick {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 2px;
-  font-size: 11px;
-  color: var(--text-tertiary);
-}
-
-.calib-gripper {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 6px;
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.calib-gripper :deep(.ant-input-number) {
-  width: 78px;
-}
-
-.calib-arrow {
-  color: var(--text-tertiary);
-}
-
-.calib-actions {
-  position: sticky;
-  bottom: 0;
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 16px;
-  padding-top: 10px;
-  background: var(--surface);
-  border-top: 1px solid var(--border);
-}
-
 @media (max-width: 1100px) {
   .home-workbench {
     grid-template-columns: 244px minmax(0, 1fr) 276px;
@@ -2074,10 +1837,38 @@ onBeforeUnmount(() => {
 
 @media (max-width: 820px) {
   .home-workbench {
-    grid-template-columns: 1fr;
+    display: flex;
+    flex-direction: column;
+    height: auto;
+    min-height: calc(100dvh - var(--header-height, 96px));
+    overflow: visible;
   }
+  .viewport-col {
+    order: 1;
+    height: 46vh;
+    min-height: 270px;
+    max-height: 420px;
+    flex-shrink: 0;
+  }
+  .hud-dock {
+    bottom: 10px;
+    max-width: calc(100% - 14px);
+    padding: 4px 6px;
+    gap: 5px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .hud-dock::-webkit-scrollbar { display: none; }
   .inspector-col {
-    display: none;
+    display: flex;
+    border-right: none;
+    border-left: none;
+    border-top: 1px solid rgba(15, 23, 42, 0.085);
+  }
+  .inspector-col.left { order: 2; }
+  .inspector-col.right { order: 3; }
+  .scroll-area {
+    overflow-y: visible;
   }
 }
 </style>

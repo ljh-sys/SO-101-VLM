@@ -925,17 +925,25 @@ class CameraHub:
         height: int = DEFAULT_HEIGHT,
         fps: int = 30,
         rotate: int = 0,
+        max_fps: int | None = None,
         is_disconnected: Callable[[], Awaitable[bool]] | None = None,
     ) -> AsyncIterator[bytes]:
-        """异步低延迟 MJPEG 流：不占用 FastAPI 线程池，支持管线自愈重启与热切 worker。"""
+        """异步低延迟 MJPEG 流：不占用 FastAPI 线程池，支持管线自愈重启、帧率节流与热切 worker。"""
         worker = self.get_worker(device, width, height, fps, rotate)
         await asyncio.to_thread(worker.ensure_started)
         worker.add_client()
         last_sent_seq = max(0, worker.current_seq() - 1)
+        min_interval = (1.0 / float(max(1, min(60, max_fps)))) if (max_fps and max_fps < fps) else 0.0
+        last_sent_ts = 0.0
         try:
             while not self._shutdown:
                 if is_disconnected is not None and await is_disconnected():
                     break
+                if min_interval > 0.0:
+                    wait_left = min_interval - (time.monotonic() - last_sent_ts)
+                    if wait_left > 0.002:
+                        await asyncio.sleep(min(wait_left, 0.03))
+                        continue
                 seq, jpg, closed, needs_restart = worker.peek_state(last_sent_seq, stall_s=3.5)
                 if closed:
                     if self._shutdown:
@@ -955,6 +963,7 @@ class CameraHub:
                     continue
                 if jpg is not None:
                     last_sent_seq = seq
+                    last_sent_ts = time.monotonic()
                     header = (
                         b"--frame\r\n"
                         b"Content-Type: image/jpeg\r\n"

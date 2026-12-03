@@ -1329,4 +1329,89 @@ onUnmounted(() => {
   font-weight: 500;
   color: #475569;
 }
+
+@media (max-width: 900px) {
+  .policy-workspace {
+    grid-template-columns: 1fr;
+    height: auto;
+    min-height: calc(100dvh - var(--header-height, 96px));
+    overflow: visible;
+  }
+  .sidebar-rail {
+    border-right: none;
+    border-bottom: 1px solid var(--sidebar-rail-border, rgba(15, 23, 42, 0.065));
+    overflow: visible;
+  }
+  .rail-vision {
+    padding: 10px 12px 8px;
+  }
+  .rail-vision :deep(.camera-stage) {
+    aspect-ratio: 16 / 10;
+    max-height: 190px;
+  }
+  .rail-models {
+    overflow: visible;
+    padding: 10px 10px 8px;
+  }
+  .policy-canvas {
+    height: auto;
+    overflow: visible;
+    padding: 0 14px 28px;
+  }
+  .canvas-header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 16px 0 14px;
+  }
+  .title-line,
+  .meta-line {
+    flex-wrap: wrap;
+  }
+  .spec-pill {
+    white-space: nowrap;
+  }
+  .header-actions {
+    width: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .ghost-btn {
+    white-space: nowrap;
+  }
+  .hero-strip {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 14px;
+    padding: 16px 0;
+  }
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 16px;
+  }
+  .kpi-sep {
+    display: none;
+  }
+  .kpi-value,
+  .kpi-label {
+    white-space: nowrap;
+  }
+  .cta-btn {
+    width: 100%;
+    justify-content: center;
+  }
+  .control-surface {
+    padding: 12px;
+    gap: 12px;
+  }
+  .control-toggles,
+  .control-segments {
+    gap: 10px 14px;
+  }
+  .joint-action-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  }
+}
 </style>

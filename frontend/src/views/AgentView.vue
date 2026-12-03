@@ -1833,24 +1833,35 @@ onBeforeUnmount(() => {
   .agent-workspace {
     grid-template-columns: 1fr;
     height: auto;
-    min-height: calc(100vh - 58px);
+    min-height: calc(100dvh - var(--header-height, 96px));
     overflow: visible;
   }
   .sidebar-rail {
     border-right: none;
     border-bottom: 1px solid rgba(15, 23, 42, 0.065);
+    overflow: visible;
+  }
+  .rail-vision {
+    padding: 10px 12px 8px;
+  }
+  .rail-vision :deep(.camera-stage) {
+    aspect-ratio: 16 / 10;
+    max-height: 188px;
+  }
+  .rail-sessions {
+    padding: 8px 10px 6px;
   }
   .session-list {
-    max-height: 220px;
+    max-height: 132px;
   }
   .chat-canvas {
-    min-height: 540px;
+    min-height: 480px;
   }
   .chat-header,
   .chat-inner,
   .chat-composer-wrap {
-    padding-left: 16px;
-    padding-right: 16px;
+    padding-left: 12px;
+    padding-right: 12px;
   }
 }
 </style>

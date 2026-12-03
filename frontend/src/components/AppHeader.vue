@@ -833,13 +833,51 @@ onUnmounted(() => {
 }
 
 @media (max-width: 768px) {
-  .app-header { gap: 8px; padding: 0 12px; }
+  .app-header {
+    height: auto;
+    min-height: var(--header-height, 96px);
+    grid-template-columns: auto 1fr;
+    grid-template-rows: 46px 42px;
+    row-gap: 4px;
+    column-gap: 8px;
+    padding: 4px 10px 6px;
+  }
+  .brand {
+    grid-column: 1;
+    grid-row: 1;
+  }
   .brand :deep(.robot-logo) { height: 24px !important; }
+  .header-right {
+    grid-column: 2;
+    grid-row: 1;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .app-tabs {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    width: 100%;
+    height: 36px;
+    justify-content: flex-start;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .app-tabs::-webkit-scrollbar { display: none; }
+  .app-tab {
+    flex: 1 0 auto;
+    justify-content: center;
+    padding: 0 10px;
+    font-size: 13px;
+  }
   .tab-icon, .btn-icon, .account-chevron { display: none; }
   .status-pill-text { display: none; }
-  .status-pill { padding: 0 8px; }
+  .status-pill { padding: 0 7px; }
+  .ctrl-dock { height: 34px; gap: 3px; }
+  .dock-btn { height: 28px; padding: 0 9px; font-size: 12px; }
   .account-name { display: none; }
-  .account-btn { padding: 0 9px; }
+  .account-btn { height: 34px; padding: 0 8px; }
 }
 </style>
 

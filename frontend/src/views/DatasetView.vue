@@ -2031,6 +2031,86 @@ onUnmounted(() => {
   opacity: 0.4;
   cursor: not-allowed;
 }
+
+@media (max-width: 900px) {
+  .dataset-workspace {
+    grid-template-columns: 1fr;
+    height: auto;
+    min-height: calc(100dvh - var(--header-height, 96px));
+    overflow: visible;
+  }
+  .sidebar-rail {
+    border-right: none;
+    border-bottom: 1px solid var(--sidebar-rail-border, rgba(15, 23, 42, 0.065));
+    overflow: visible;
+  }
+  .rail-vision {
+    padding: 10px 12px 8px;
+  }
+  .rail-vision :deep(.camera-stage) {
+    aspect-ratio: 16 / 10;
+    max-height: 190px;
+  }
+  .rail-datasets {
+    overflow: visible;
+    padding: 10px 10px 6px;
+  }
+  .dataset-list {
+    max-height: 180px;
+    overflow-y: auto;
+  }
+  .dataset-canvas {
+    height: auto;
+    overflow: visible;
+    padding: 0 14px 28px;
+  }
+  .canvas-header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 16px 0 14px;
+  }
+  .title-line {
+    flex-wrap: wrap;
+  }
+  .header-actions {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+  .ghost-btn {
+    white-space: nowrap;
+  }
+  .hero-strip {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 14px;
+    padding: 16px 0;
+  }
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .kpi-sep {
+    display: none;
+  }
+  .cta-btn {
+    width: 100%;
+    justify-content: center;
+  }
+  .episodes-table {
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x pan-y;
+  }
+  .ep-row {
+    min-width: 680px;
+  }
+  .ep-header {
+    position: static;
+  }
+}
 </style>
 
 <style>

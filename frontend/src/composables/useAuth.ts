@@ -36,12 +36,25 @@ const inviteRequired = ref(false)
 
 let inflightCheck: Promise<boolean> | null = null
 
+interface BootWindow extends Window {
+  __so101AuthBoot?: Promise<AuthStatusResp | null>
+}
+
 export async function ensureAuthChecked(force = false): Promise<boolean> {
   if (checked.value && !force) return authenticated.value
   if (inflightCheck && !force) return inflightCheck
   inflightCheck = (async () => {
     try {
-      const res = await api<AuthStatusResp>('/api/auth/status')
+      let res: AuthStatusResp | null = null
+      const bootWin = typeof window !== 'undefined' ? (window as BootWindow) : null
+      if (!force && bootWin?.__so101AuthBoot) {
+        const bootPromise = bootWin.__so101AuthBoot
+        bootWin.__so101AuthBoot = undefined
+        res = await bootPromise
+      }
+      if (!res) {
+        res = await api<AuthStatusResp>('/api/auth/status')
+      }
       authenticated.value = Boolean(res.authenticated && res.user)
       user.value = res.user || null
       if (res.db_driver) dbDriver.value = res.db_driver

@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -81,11 +82,108 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         database.close()
 
 
+class _SelectiveGZipMiddleware:
+    """对静态资源与常规 JSON 响应启用 GZip 压缩（静态资源自动内存缓存 level-9 压缩体），跳过实时视频流/SSE 避免缓冲延迟。"""
+
+    _SKIP_PREFIXES = ("/api/camera/stream", "/api/agent/stream", "/api/dataset/stream")
+    _CACHE_PREFIXES = ("/assets/", "/robot/")
+    _CACHE_MAX_BYTES = 2 * 1024 * 1024  # 单文件 <= 2MB 才缓存压缩体（涵盖全部 JS/CSS 与 836KB 3D 合并包）
+
+    def __init__(self, app: Any, minimum_size: int = 1024, compresslevel: int = 6) -> None:
+        self._raw_app = app
+        self._gzip_app = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
+        # path -> (mtime_ns, content_type, gz_bytes)
+        self._static_gz_cache: dict[str, tuple[int, str, bytes]] = {}
+
+    def _try_get_cached_static_gz(self, path: str) -> tuple[str, bytes] | None:
+        import gzip
+        import mimetypes
+
+        if path.startswith("/assets/"):
+            rel = path[len("/assets/"):]
+            base = config.FRONTEND_DIST / "assets"
+        elif path.startswith("/robot/"):
+            rel = path[len("/robot/"):]
+            base = config.FRONTEND_DIST / "robot"
+        else:
+            return None
+        if not rel or ".." in rel or rel.startswith("/"):
+            return None
+        target = (base / rel).resolve()
+        try:
+            target.relative_to(base.resolve())
+        except ValueError:
+            return None
+        if not target.is_file():
+            return None
+        try:
+            st = target.stat()
+        except OSError:
+            return None
+        if st.st_size < 1024 or st.st_size > self._CACHE_MAX_BYTES:
+            return None
+        hit = self._static_gz_cache.get(path)
+        if hit is not None and hit[0] == st.st_mtime_ns:
+            return hit[1], hit[2]
+        try:
+            raw = target.read_bytes()
+        except OSError:
+            return None
+        gz = gzip.compress(raw, compresslevel=9)
+        ctype, _ = mimetypes.guess_type(str(target))
+        if not ctype:
+            ctype = "application/octet-stream"
+        if len(self._static_gz_cache) >= 96:
+            self._static_gz_cache.clear()
+        self._static_gz_cache[path] = (st.st_mtime_ns, ctype, gz)
+        return ctype, gz
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            path = str(scope.get("path") or "")
+            if any(path.startswith(prefix) for prefix in self._SKIP_PREFIXES):
+                await self._raw_app(scope, receive, send)
+                return
+            if scope.get("method") == "GET" and any(path.startswith(prefix) for prefix in self._CACHE_PREFIXES):
+                accept_enc = ""
+                for k, v in scope.get("headers") or ():
+                    if k.lower() == b"accept-encoding":
+                        accept_enc = v.decode("latin1").lower()
+                        break
+                if "gzip" in accept_enc:
+                    cached = self._try_get_cached_static_gz(path)
+                    if cached is not None:
+                        ctype, gz = cached
+                        cache_ctl = (
+                            "public, max-age=31536000, immutable"
+                            if path.startswith("/assets/")
+                            else "public, max-age=604800"
+                        )
+                        await send(
+                            {
+                                "type": "http.response.start",
+                                "status": 200,
+                                "headers": [
+                                    (b"content-type", ctype.encode("latin1")),
+                                    (b"content-encoding", b"gzip"),
+                                    (b"content-length", str(len(gz)).encode("ascii")),
+                                    (b"cache-control", cache_ctl.encode("ascii")),
+                                    (b"vary", b"Accept-Encoding"),
+                                ],
+                            }
+                        )
+                        await send({"type": "http.response.body", "body": gz, "more_body": False})
+                        return
+            await self._gzip_app(scope, receive, send)
+            return
+        await self._raw_app(scope, receive, send)
+
+
 def _spa_index() -> FileResponse:
     index = config.FRONTEND_DIST / "index.html"
     if not index.is_file():
         raise HTTPException(status_code=503, detail="前端未构建,请在 frontend 执行 npm run build")
-    return FileResponse(index)
+    return FileResponse(index, headers={"Cache-Control": "no-cache"})
 
 
 def _configure_logging(level_name: str) -> None:
@@ -118,7 +216,19 @@ def create_app() -> FastAPI:
     app_cfg = get_app_config().app
     _configure_logging(app_cfg.log_level)
     app = FastAPI(title=app_cfg.name, lifespan=_lifespan)
+    app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1024, compresslevel=5)
     container = build_container()
+
+    @app.middleware("http")
+    async def _static_cache_middleware(request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        if request.method == "GET" and response.status_code == 200 and "cache-control" not in response.headers:
+            path = request.url.path
+            if path.startswith("/assets/"):
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            elif path.startswith("/robot/") or path in ("/favicon.png", "/so101-vlm-logo.png"):
+                response.headers["Cache-Control"] = "public, max-age=604800"
+        return response
 
     @app.get("/healthz", include_in_schema=False)
     def healthz() -> JSONResponse:

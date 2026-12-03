@@ -933,7 +933,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   App as AntApp,
@@ -961,11 +961,14 @@ import {
   UploadOutlined,
 } from '@ant-design/icons-vue'
 import AppHeader from '../components/AppHeader.vue'
-import EndEffectorCalibPanel from '../components/EndEffectorCalibPanel.vue'
-import PostureCalibPanel from '../components/PostureCalibPanel.vue'
+import type EndEffectorCalibPanelType from '../components/EndEffectorCalibPanel.vue'
+import type PostureCalibPanelType from '../components/PostureCalibPanel.vue'
 import { useTeachMode } from '../composables/useTeachMode'
 import { api, errorMessage } from '../api'
 import type { CalibrationStateResponse, EndEffectorStateResponse, SettingsResponse } from '../types'
+
+const EndEffectorCalibPanel = defineAsyncComponent(() => import('../components/EndEffectorCalibPanel.vue'))
+const PostureCalibPanel = defineAsyncComponent(() => import('../components/PostureCalibPanel.vue'))
 
 type CalibTab = 'posture' | 'end-effector' | 'handeye'
 type PointId = 'P1' | 'P2' | 'P3' | 'P4' | 'P0'
@@ -990,8 +993,8 @@ function resolveTab(raw: unknown): CalibTab {
 }
 
 const activeTab = ref<CalibTab>(resolveTab(route.query.tab))
-const posturePanelRef = ref<InstanceType<typeof PostureCalibPanel> | null>(null)
-const eePanelRef = ref<InstanceType<typeof EndEffectorCalibPanel> | null>(null)
+const posturePanelRef = ref<InstanceType<typeof PostureCalibPanelType> | null>(null)
+const eePanelRef = ref<InstanceType<typeof EndEffectorCalibPanelType> | null>(null)
 const postureImportInput = ref<HTMLInputElement | null>(null)
 const handeyeImportInput = ref<HTMLInputElement | null>(null)
 const eeHeaderImportInput = ref<HTMLInputElement | null>(null)
@@ -1082,7 +1085,10 @@ const activeIoBusy = computed(() => {
 const liveStreamUrl = computed(() => {
   if (!cameraDevice.value) return ''
   const [w, h] = cameraResolution.value.split('x').map(Number)
-  return `/api/camera/stream?device=${encodeURIComponent(cameraDevice.value)}&width=${w || 640}&height=${h || 480}&fps=30&rotate=${cameraRotation.value}`
+  const isRemote = !['localhost', '127.0.0.1', '::1'].includes(location.hostname)
+    && !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(location.hostname)
+  const maxFps = isRemote ? 15 : 30
+  return `/api/camera/stream?device=${encodeURIComponent(cameraDevice.value)}&width=${w || 640}&height=${h || 480}&fps=30&max_fps=${maxFps}&rotate=${cameraRotation.value}`
 })
 
 const snapshotUrl = computed(() => `/api/calibration/snapshot?t=${snapshotTs.value}`)
@@ -2312,6 +2318,33 @@ onBeforeUnmount(() => {
   .calib-layout {
     grid-template-columns: 1fr;
     gap: 24px;
+  }
+}
+
+@media (max-width: 768px) {
+  .calib-sidebar {
+    gap: 6px;
+    padding: 10px 12px;
+  }
+  .sidebar-nav-item {
+    flex: 1 1 auto;
+    padding: 7px 10px;
+  }
+  .sidebar-footer {
+    width: 100%;
+    margin-left: 0;
+    justify-content: flex-end;
+    padding-top: 6px;
+    border-top: 1px solid rgba(15, 23, 42, 0.06);
+  }
+  .calib-shell-content {
+    padding: 14px 12px 24px;
+  }
+  .calib-layout {
+    gap: 14px;
+  }
+  .wizard-footer {
+    gap: 8px;
   }
 }
 </style>

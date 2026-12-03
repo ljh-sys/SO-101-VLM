@@ -122,16 +122,47 @@ def get_arm_view_calibration() -> dict[str, Any]:
     return {"ok": True, "configured": True, "calibration": calibration.model_dump()}
 
 
+def _arm_joints_equal(prev_joints: Any, next_joints: Any) -> bool:
+    """判断 J1~J5 运动学零位与方向是否实质变化（仅 J1~J5 变化才需要联动重标末端与手眼）。"""
+    if not isinstance(prev_joints, dict) or not isinstance(next_joints, dict):
+        return False
+    for sid in ("1", "2", "3", "4", "5"):
+        a = prev_joints.get(sid)
+        b = next_joints.get(sid)
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            return False
+        if int(a.get("sign", 1)) != int(b.get("sign", 1)):
+            return False
+        if abs(float(a.get("offset_deg", 0.0)) - float(b.get("offset_deg", 0.0))) > 1e-4:
+            return False
+    return True
+
+
 @router.post("/api/settings/arm-view")
 def update_arm_view_calibration(req: ArmViewCalibrationRequest) -> dict[str, Any]:
     payload = req.model_dump()
-    payload["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    prev_data: dict[str, Any] | None = None
+    raw_prev = settings_repo.get(ARM_VIEW_CALIBRATION_KEY)
+    if raw_prev:
+        try:
+            prev_data = ArmViewCalibrationRequest.model_validate_json(raw_prev).model_dump()
+        except ValidationError:
+            prev_data = None
+
+    joints_changed = prev_data is None or not _arm_joints_equal(prev_data.get("joints"), payload.get("joints"))
+    prev_updated_at = prev_data.get("updated_at") if isinstance(prev_data, dict) else None
+    if joints_changed or not prev_updated_at:
+        payload["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        # J1~J5 零位与方向未改动（误点保存或仅调整 3D 夹爪预览），保留原时间戳避免误把已完成的末端/手眼标定标为「需重标」
+        payload["updated_at"] = prev_updated_at
+
     try:
         settings_repo.set(ARM_VIEW_CALIBRATION_KEY, json.dumps(payload, ensure_ascii=False))
         kinematics.refresh_arm_calib()
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"保存姿态标定失败: {exc}") from exc
-    return {"ok": True, "configured": True, "calibration": payload}
+    return {"ok": True, "configured": True, "joints_changed": joints_changed, "calibration": payload}
 
 
 @router.post("/api/settings")

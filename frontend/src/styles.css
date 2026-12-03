@@ -36,8 +36,14 @@ body {
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.005em;
+  text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+img,
+canvas {
+  image-rendering: auto;
 }
 
 .page {
@@ -228,6 +234,28 @@ body {
   flex-shrink: 0;
 }
 
+@media (max-width: 900px) {
+  .ant-table-wrapper,
+  .ant-table-content,
+  .ant-table-container {
+    overflow-x: auto !important;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x pan-y;
+  }
+  .ant-table-wrapper table {
+    min-width: 560px;
+  }
+}
+
+@media (max-width: 768px) {
+  :root {
+    --header-height: 96px;
+  }
+  body {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}
+
 @media (max-width: 640px) {
-  .page { padding: 16px; }
+  .page { padding: 12px; }
 }
