@@ -150,11 +150,15 @@ def _refine_place_pixel_crop(
         return None
     try:
         crop_jpg, bounds = draw_local_zoom_crop(
-            raw_jpeg, u0, v0, half_span_norm=135.0, output_size=448, jpeg_quality=82
+            raw_jpeg, u0, v0, half_span_norm=135.0, output_size=384, jpeg_quality=80
         )
         b64 = base64.b64encode(crop_jpg).decode("ascii")
         is_elevated_opening = float(target_height_mm) > 15.0 or bool(
-            re.search(r"杯|盒|桶|碗|cup|box|bin|mug|bowl", instruction, re.IGNORECASE)
+            re.search(
+                r"杯|盒|桶|碗|框|篮|盘|碟|槽|袋|罐|cup|box|bin|mug|bowl|basket|plate|tray|jar|container",
+                instruction,
+                re.IGNORECASE,
+            )
         )
         if is_elevated_opening:
             target_rule = (
@@ -189,17 +193,17 @@ def _refine_place_pixel_crop(
                 ],
             },
         ]
-        # 448px + thinking_budget=640 + max_tokens=1280 + 强制 confirm_place_pixel + timeout=22s + max_retries=0：
-        # 既给足 640 token 精量椭圆边缘，又杜绝 no_tool_call 空返回（实测 5.5~11s 完整隐藏在抓取并行窗口内）
+        # 384px + thinking_budget=320 + max_tokens=640 + 强制 confirm_place_pixel + timeout=16s：
+        # 既保持 25/50 细网格清晰，又将精读耗时压至 ~4~5.5s，在悬停复核窗口内提前完成、实现零等待接力起飞
         res = _call_llm_abortable(
             cfg,
             messages,
             abort_event,
             tools=_REFINE_PLACE_TOOLS,
-            max_tokens=1280,
-            timeout_s=22.0,
+            max_tokens=640,
+            timeout_s=16.0,
             max_retries=0,
-            thinking_budget=640,
+            thinking_budget=320,
             tool_choice={"type": "function", "function": {"name": "confirm_place_pixel"}},
         )
         if abort_event.is_set() or res.get("aborted"):
@@ -238,6 +242,88 @@ def _refine_place_pixel_crop(
         return {"ok": False, "status": f"error:{type(exc).__name__}"}
 
 
+def _refine_pick_pixel_crop(
+    cfg: dict[str, str],
+    raw_jpeg: bytes,
+    u0: float,
+    v0: float,
+    why_text: str,
+    *,
+    instruction: str,
+    abort_event: threading.Event,
+    object_width_mm: float = 25.0,
+) -> dict[str, Any] | None:
+    """小物品抓空重定位时，围绕初估 (u0, v0) 局部 4x 放大 + 25/50 精细网格复读真实物体中心。"""
+    if abort_event.is_set() or not raw_jpeg:
+        return None
+    try:
+        crop_jpg, bounds = draw_local_zoom_crop(
+            raw_jpeg, u0, v0, half_span_norm=95.0, output_size=448, jpeg_quality=82
+        )
+        b64 = base64.b64encode(crop_jpg).decode("ascii")
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "你是高精度小物品抓取定位校验器。请根据局部 4x 放大图上的全局 0..1000 网格"
+                    "（细蓝线每 25 单位、黄线与数字每 50 单位，红色十字为初估点），"
+                    "精确量出目标小物品的真实几何中心（左/右边缘中点 u 与上/下边缘中点 v），"
+                    "并立即调用 `confirm_place_pixel` 输出修正坐标。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            f"当前子任务：{instruction}\n"
+                            f"初估目标中心：({u0:.0f}, {v0:.0f})（图中红色圆圈十字位置），估宽约 {object_width_mm:.0f}mm，初估理由：{why_text or '无'}\n"
+                            f"放大视窗范围：u∈[{bounds['u_min']:.0f},{bounds['u_max']:.0f}], v∈[{bounds['v_min']:.0f},{bounds['v_max']:.0f}]。\n"
+                            "请核对红色十字是否正落目标物体几何中心（不要偏移到阴影或邻近物体上），并立即调用 `confirm_place_pixel(u, v, why)`。"
+                        ),
+                    },
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                ],
+            },
+        ]
+        res = _call_llm_abortable(
+            cfg,
+            messages,
+            abort_event,
+            tools=_REFINE_PLACE_TOOLS,
+            max_tokens=960,
+            timeout_s=18.0,
+            max_retries=0,
+            thinking_budget=512,
+            tool_choice={"type": "function", "function": {"name": "confirm_place_pixel"}},
+        )
+        if abort_event.is_set() or res.get("aborted"):
+            return {"ok": False, "status": "aborted", "latency_ms": int(res.get("latency_ms", 0))}
+        if res.get("tool_name") != "confirm_place_pixel":
+            return {"ok": False, "status": "no_tool_call", "latency_ms": int(res.get("latency_ms", 0))}
+        targs = res.get("tool_args") or {}
+        u_ref = float(targs["u"])
+        v_ref = float(targs["v"])
+        if not (math.isfinite(u_ref) and math.isfinite(v_ref)):
+            return {"ok": False, "status": "invalid_uv", "latency_ms": int(res.get("latency_ms", 0))}
+        if not (0.0 <= u_ref <= 1000.0 and 0.0 <= v_ref <= 1000.0):
+            return {"ok": False, "status": "out_of_range", "latency_ms": int(res.get("latency_ms", 0))}
+        if abs(u_ref - u0) > 85.0 or abs(v_ref - v0) > 85.0:
+            return {"ok": False, "status": "rejected_far", "latency_ms": int(res.get("latency_ms", 0))}
+        return {
+            "ok": True,
+            "status": "ok",
+            "u": round(u_ref, 1),
+            "v": round(v_ref, 1),
+            "latency_ms": int(res.get("latency_ms", 0)),
+            "why": str(targs.get("why") or ""),
+        }
+    except Exception as exc:
+        logger.warning("小物品局部放大精读失败，回退初估坐标: %s", exc)
+        return {"ok": False, "status": f"error:{type(exc).__name__}"}
+
+
 def _call_llm_with_format_retry(
     cfg: dict[str, str],
     messages: list[dict[str, Any]],
@@ -245,11 +331,12 @@ def _call_llm_with_format_retry(
     surface_z_mm: float | None,
     keep_first_image: bool = False,
     keep_last_images: int = 1,
+    thinking_budget: int = 1536,
     abort_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """调用 VLM 决策；若出现无工具调用、JSON 解析失败或参数格式错误，不扣步数原地静默重试 1 次。"""
     ev = abort_event or state.abort_event
-    # 限制推理思考预算（1536 tokens）并调优读超时/重试（40s × 最多 1 次重试），防止推理模型陷入无休止思维链卡死 100s+
+    # 按场景动态收敛思考预算（扫描位全图定位 1536，悬停快速复核 512），加速闭环决策响应
     llm_res = _call_llm_abortable(
         cfg,
         prune_message_images(messages, keep_last=keep_last_images, keep_first=keep_first_image),
@@ -257,7 +344,7 @@ def _call_llm_with_format_retry(
         max_tokens=2048,
         timeout_s=40.0,
         max_retries=1,
-        thinking_budget=1536,
+        thinking_budget=thinking_budget,
     )
     if ev.is_set():
         return llm_res
@@ -387,7 +474,14 @@ def run_closed_loop(
                     scan_target = dict(scan_ticks_map)
                     scan_target[6] = init_g_tick
                     if bus is not None:
-                        _, mr_scan = safe_move_to_preset(bus, init_ticks, scan_target, abort_fn=abort_event.is_set)
+                        _, mr_scan = safe_move_to_preset(
+                            bus,
+                            init_ticks,
+                            scan_target,
+                            abort_fn=abort_event.is_set,
+                            enable_gravity_trim=True,
+                            settle_after_s=0.14,
+                        )
                         init_ticks = dict(mr_scan.achieved_ticks)
                         at_scan_pose = not mr_scan.aborted
                     elif dry_arm is not None:
@@ -403,6 +497,12 @@ def run_closed_loop(
         )
         is_pick_only = bool(re.search(r"抓|拿|夹|拾取|pick|grab|grasp", spec.instruction, re.IGNORECASE)) and not is_place_task
         wants_home = bool(re.search(r"初始|归位|回位|复位|原位|home|reset", spec.instruction, re.IGNORECASE))
+
+        subtask_runner = SubtaskRunner(spec.instruction)
+        needs_planner = is_complex_instruction(spec.instruction)
+        planner_checked = False
+        first_empty_scan_b64: str | None = None
+        effective_max_motion_s = float(spec.max_motion_s)
 
         ctx = SessionContext(
             spec=spec,
@@ -424,6 +524,7 @@ def run_closed_loop(
             held_object_width_mm=kinematics.estimate_jaw_opening_mm(init_g_tick) if init_holding else None,
             has_initial_empty_scan=bool(at_scan_pose and not init_holding),
             abort_event=abort_event,
+            active_instruction=spec.instruction,
             refine_pixel_fn=(
                 None
                 if spec.dry_run
@@ -434,9 +535,25 @@ def run_closed_loop(
                         u0,
                         v0,
                         why_txt,
-                        instruction=spec.instruction,
+                        instruction=subtask_runner.current_instruction(),
                         abort_event=abort_event,
                         target_height_mm=target_h,
+                    )
+                )
+            ),
+            refine_pick_fn=(
+                None
+                if spec.dry_run
+                else (
+                    lambda raw_jpg, u0, v0, why_txt, object_width_mm=25.0: _refine_pick_pixel_crop(
+                        cfg,
+                        raw_jpg,
+                        u0,
+                        v0,
+                        why_txt,
+                        instruction=subtask_runner.current_instruction(),
+                        abort_event=abort_event,
+                        object_width_mm=object_width_mm,
                     )
                 )
             ),
@@ -446,11 +563,6 @@ def run_closed_loop(
         if recorder_hook is not None:
             recorder_hook._read_ticks_fallback = ctx.read_ticks_now
             recorder_hook.start()
-
-        subtask_runner = SubtaskRunner(spec.instruction)
-        needs_planner = is_complex_instruction(spec.instruction)
-        planner_checked = False
-        first_empty_scan_b64: str | None = None
 
         def _make_system_prompt() -> str:
             return build_system_prompt(
@@ -499,9 +611,9 @@ def run_closed_loop(
             with state.lock:
                 motion_used = float(state.data["motion_s"])
                 recent_steps = list(state.data["steps"])
-            if motion_used >= spec.max_motion_s:
+            if motion_used >= effective_max_motion_s:
                 final_status = "failed"
-                final_summary = f"达到总运动时间预算上限 ({spec.max_motion_s:.0f}s)"
+                final_summary = f"达到总运动时间预算上限 ({effective_max_motion_s:.0f}s)"
                 break
 
             if step_idx > 0 and not spec.dry_run:
@@ -510,6 +622,7 @@ def run_closed_loop(
 
             active_instruction = subtask_runner.current_instruction()
             active_is_place = subtask_runner.current_is_place_phase(is_place_task)
+            ctx.active_instruction = active_instruction
 
             obs = build_observation(
                 step_idx=step_idx,
@@ -529,7 +642,7 @@ def run_closed_loop(
                 wants_home=wants_home,
                 at_home_after_task=ctx.at_home_after_task,
                 grasp_z=ctx.grasp_z,
-                max_motion_s=spec.max_motion_s,
+                max_motion_s=effective_max_motion_s,
                 motion_used=motion_used,
                 recent_steps=recent_steps,
                 last_motion_alert=last_motion_alert,
@@ -583,9 +696,17 @@ def run_closed_loop(
                     final_summary = f"无法执行：{plan.infeasible_reason}"
                     break
                 if subtask_runner.activate(plan):
+                    effective_max_motion_s = max(
+                        effective_max_motion_s,
+                        min(150.0, 35.0 * len(plan.subtasks)),
+                    )
+                    with state.lock:
+                        state.data["max_motion_s"] = effective_max_motion_s
                     state.set_plan(subtask_runner.ui_plan())
                     active_instruction = subtask_runner.current_instruction()
                     active_is_place = subtask_runner.current_is_place_phase(is_place_task)
+                    ctx.active_instruction = active_instruction
+                    ctx.next_subtask_needs_rescan = subtask_runner.next_needs_rescan()
                     messages[0] = {"role": "system", "content": _make_system_prompt()}
                     if isinstance(obs.content, list) and obs.content and isinstance(obs.content[0], dict):
                         obs.content[0] = {
@@ -596,14 +717,17 @@ def run_closed_loop(
             last_motion_alert = ""
             messages.append({"role": "user", "content": obs.content})
 
-            # 仅在持物且待放置时附带第 1 步空爪扫描原图；空爪悬停复核或已放完收尾时只需最新 1 张图，减少 50% 视觉 token 延迟
+            # 仅在持物且待放置时附带第 1 步空爪扫描原图；空爪悬停复核只需最新 1 张图且采用快速思考预算（512）提速响应
             need_first_scan = bool(active_is_place and ctx.has_initial_empty_scan and obs.holding_est and not ctx.placed_ok)
+            is_quick_hover_check = bool((not ctx.at_scan_pose) and (not obs.holding_est) and (not ctx.placed_ok))
+            ctx.next_subtask_needs_rescan = subtask_runner.next_needs_rescan()
             llm_res = _call_llm_with_format_retry(
                 cfg,
                 messages,
                 surface_z_mm=ctx.surface_z_mm,
                 keep_first_image=need_first_scan,
                 keep_last_images=1,
+                thinking_budget=512 if is_quick_hover_check else 1536,
                 abort_event=abort_event,
             )
 
@@ -684,8 +808,19 @@ def run_closed_loop(
                 and not holding_now
                 and not tool_out.get("placed")
             ):
+                grasp_rel = tool_out.get("grasp_height_above_table_mm")
+                small_hint = ""
+                if (
+                    isinstance(grasp_rel, (int, float))
+                    and float(grasp_rel) >= 10.0
+                    and not tool_out.get("descent_contact")
+                ):
+                    small_hint = (
+                        f"（本步下探高度距桌面约 {float(grasp_rel):.0f}mm 且未触桌，极可能估高擦过小物品顶部！"
+                        "若目标为小番茄/圣女果/积木/瓶盖等小物品，请务必将 `object_height_mm` 调低至 18~28mm 并结合画面微调对准）"
+                    )
                 last_motion_alert = (
-                    "【抓空重追告警】上一步未夹住物体（holding=false），物体仍在桌面或略有移位！"
+                    f"【抓空重追告警】上一步未夹住物体（holding=false），物体仍在桌面或略有移位！{small_hint}"
                     "绝对不要调用 place_pixel / place_here 飞向放置点！请观察最新画面微调对准后重抓，或先调用 `scan_tabletop` 重新定位。"
                 )
             elif tool_out.get("blocked"):
@@ -758,6 +893,7 @@ def run_closed_loop(
 
             # 复杂任务子阶段物理自动交接：当前子任务达成后清空冗余对话历史、切换到下一原子子指令
             if subtask_runner.active and subtask_runner.has_next:
+                prev_goal_type = subtask_runner.current.goal_type if subtask_runner.current else ""
                 handover = subtask_runner.evaluate_handover(
                     tool_name=tool_name,
                     tool_out=tool_out,
@@ -777,19 +913,44 @@ def run_closed_loop(
                         ctx.placed_ok = False
                         ctx.ever_held = False
                         ctx.saved_place_uv = None
+                        ctx.saved_place_target_height_mm = None
+                        ctx._place_prefetch = None
+                        ctx.last_hover_target_xy = None
+                        ctx.held_object_width_mm = None
+                        ctx.held_object_height_mm = None
+                        ctx.size_measured_by_homography = False
+                        ctx.consecutive_empty_grasps = 0
+                        ctx.last_grasp_height_mm = None
+                        ctx.last_descent_contact = False
+                        if prev_goal_type in ("move", "cover"):
+                            ctx._refined_place_cache.clear()
                         loop_guard = LoopGuard()
                         first_empty_scan_b64 = None
                     if handover.need_rescan and ctx.scan_ticks_map is not None and not abort_event.is_set():
-                        cur_t = ctx.read_ticks_now()
-                        rescan_tgt = dict(ctx.scan_ticks_map)
-                        rescan_tgt[6] = cur_t.get(6, kinematics.gripper_open_tick())
-                        if bus is not None:
-                            _, mr_rs = safe_move_to_preset(bus, cur_t, rescan_tgt, abort_fn=abort_event.is_set)
-                            ctx.at_scan_pose = not mr_rs.aborted
-                        elif dry_arm is not None:
-                            dry_arm.move_to_ticks(rescan_tgt)
-                            ctx.at_scan_pose = True
+                        ctx.scan_raw_primary = None
+                        # 若上一步 execute_place_xy 已在松爪后融合直返标定扫描位，则跳过重复回扫，直接拍新帧！
+                        if not ctx.at_scan_pose:
+                            cur_t = ctx.read_ticks_now()
+                            rescan_tgt = dict(ctx.scan_ticks_map)
+                            rescan_tgt[6] = cur_t.get(6, kinematics.gripper_open_tick())
+                            if bus is not None:
+                                _, mr_rs = safe_move_to_preset(
+                                    bus,
+                                    cur_t,
+                                    rescan_tgt,
+                                    abort_fn=abort_event.is_set,
+                                    enable_gravity_trim=True,
+                                    settle_after_s=0.14,
+                                )
+                                ctx.at_scan_pose = not mr_rs.aborted
+                                with state.lock:
+                                    state.data["motion_s"] = round(float(state.data["motion_s"]) + mr_rs.elapsed_s, 2)
+                            elif dry_arm is not None:
+                                dry_arm.move_to_ticks(rescan_tgt)
+                                ctx.at_scan_pose = True
                         ctx.has_initial_empty_scan = bool(ctx.at_scan_pose and not holding_now)
+                    ctx.active_instruction = subtask_runner.current_instruction()
+                    ctx.next_subtask_needs_rescan = subtask_runner.next_needs_rescan()
                     messages = [{"role": "system", "content": _make_system_prompt()}]
                     if (
                         first_empty_scan_b64
@@ -814,9 +975,22 @@ def run_closed_loop(
                     continue
 
             if is_done:
-                final_status = "success" if done_ok else "failed"
-                final_summary = str(tool_out.get("summary", ""))
-                break
+                if done_ok and subtask_runner.active and subtask_runner.has_next:
+                    # 仍有未执行的后续子任务，拦截提前结束并提醒继续完成当前阶段
+                    done_rejects += 1
+                    cur_sub = subtask_runner.current
+                    last_motion_alert = (
+                        f"【子任务未完拦截】当前仅处于阶段 {cur_sub.index if cur_sub else '?'}「{cur_sub.title if cur_sub else ''}」，"
+                        "后续子任务尚未执行，不能提前结束总任务！请继续完成本阶段动作。"
+                    )
+                    if done_rejects >= 2:
+                        final_status = "failed"
+                        final_summary = "子任务尚未完成但模型连续提前声明结束"
+                        break
+                else:
+                    final_status = "success" if done_ok else "failed"
+                    final_summary = str(tool_out.get("summary", ""))
+                    break
 
             # 连续抓取重试超限（3次）或原地卡死（连续3步位移<3mm）直接上报卡点中止
             if loop_guard.abort_reason:

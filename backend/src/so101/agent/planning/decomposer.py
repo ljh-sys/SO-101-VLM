@@ -16,7 +16,7 @@ PLANNER_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "submit_task_plan",
-            "description": "提交复杂任务的可行性评估与原子子任务拆解计划（2~4 步）。",
+            "description": "提交复杂任务的可行性评估与原子子任务拆解计划（2~6 步）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -30,26 +30,34 @@ PLANNER_TOOLS: list[dict[str, Any]] = [
                     },
                     "subtasks": {
                         "type": "array",
-                        "description": "当 feasible=true 时，拆解为 2~4 个极简、无歧义的原子子任务。",
+                        "description": "当 feasible=true 时，拆解为 2~6 个极简、无歧义的原子子任务。",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "title": {
                                     "type": "string",
-                                    "description": "4~12 字短标题，用于界面进度条展示（如“抓起倒扣纸杯”）。",
+                                    "description": "4~12 字短标题，用于界面进度条展示（如“熟番茄放入木框”）。",
                                 },
                                 "instruction": {
                                     "type": "string",
-                                    "description": "给底层视觉控制器的单步清晰指令（明确目标外观、抓取部位或放置高度）。",
+                                    "description": "给底层视觉控制器的单步清晰指令（明确当前目标的外观特征/相对方位、大致尺寸提示及目标容器）。",
                                 },
                                 "goal_type": {
                                     "type": "string",
-                                    "enum": ["pick", "place", "cover", "move", "home"],
-                                    "description": "本子任务的验收类型：pick=抓起抬离；place=放到目标处松爪；cover=罩盖到目标上方松爪；move=移开并放下；home=安全归位。",
+                                    "enum": ["pick", "place", "pick_place", "cover", "move", "home"],
+                                    "description": (
+                                        "本子任务的验收类型："
+                                        "pick_place=单物体抓起并放到指定目的地（多物体分类/搬运首选，可一次闭环无缝接力投放）；"
+                                        "pick=仅抓起抬离（用于后续需要精细罩盖/堆叠的前置抓取）；"
+                                        "place=将手中已持物体放到目标处松爪；"
+                                        "cover=将手中开口朝下容器罩盖到目标上方松爪；"
+                                        "move=移开障碍物体并放到空桌面；"
+                                        "home=安全归位。"
+                                    ),
                                 },
                                 "place_height_hint_mm": {
                                     "type": "number",
-                                    "description": "仅 place/cover 时可选：按现场物体真实尺寸估算的释放时指尖距桌面高度（mm），遵循通用几何：目标顶高 + 手持物体在指尖下方的悬垂半高（罩扣时略减 10~15mm 以便顺沿落罩）。",
+                                    "description": "仅 place/pick_place/cover 时可选：按现场物体真实尺寸估算的释放时指尖距桌面高度（mm），遵循通用几何：目标口沿/顶高 + 手持物体在指尖下方的悬垂半高（罩扣时略减 10~15mm 以便顺沿落罩）。",
                                 },
                             },
                             "required": ["title", "instruction", "goal_type"],
@@ -66,20 +74,26 @@ PLANNER_TOOLS: list[dict[str, Any]] = [
 def _planner_system_prompt() -> str:
     return (
         "你是 SO-101 单臂 6-DOF 平行夹爪机械臂的高层任务规划器（Planner）。\n"
-        "你的职责 ONLY 是：结合当前桌面全景图，基于通用物理与运动学规律判断可行性，再把复杂指令拆解为 2~4 条极简、单目标的原子子指令，"
+        "你的职责 ONLY 是：结合当前桌面全景图，基于通用物理与运动学规律判断可行性，再把复杂指令拆解为 2~6 条极简、无歧义的原子子任务，"
         "然后立即调用 `submit_task_plan` 工具。严禁输出像素坐标或长篇推导。\n\n"
         "【通用物理可行性原则（按画面实测判断，不假设固定物体）】\n"
-        "1. 硬件能力：单臂 6-DOF + 平行二指夹爪（最大张口 105mm），支持抓取、平移、垂直轻放、堆叠、直接罩扣、移开障碍、多目标依次操作。\n"
+        "1. 硬件能力：单臂 6-DOF + 平行二指夹爪（最大张口 105mm），支持抓取、平移、垂直轻放、堆叠、直接罩扣、移开障碍、多目标分类/依次搬运。\n"
         "2. 物理不可行情形（直接设 feasible=false 并简明说明）：\n"
-        "   - 需要单臂在空中对刚性容器/物体做 180° 翻转倒扣（例如目标要求倒扣罩住另一物体，但当前容器开口朝上正放）；\n"
-        "   - 需要双臂协同、拧旋螺纹、倾倒液体，或物体所有可抓方向宽度均明显超过 105mm。\n"
-        "3. 通用拆解与释放高度估算规律（严禁套用固定常数，必须按画面物体相对尺寸动态估算）：\n"
-        "   - 罩/盖类任务：若用于罩盖的容器当前开口已朝下且可抓取，拆为 ① `[pick]` 抓起并抬离该容器；② `[cover]` 移到被罩目标正上方垂直释放；"
+        "   - 需要单臂在空中对刚性容器/物体做 180° 翻转倒扣（例如目标要求倒扣罩住另一物体，但当前容器开口朝上正放或侧躺无法翻转）；\n"
+        "   - 需要双臂协同、拧旋螺纹、倾倒液体，或物体所有可抓方向宽度均明显超过 105mm，或画面中根本不存在指令提到的关键目标物体。\n"
+        "3. 通用拆解策略（优先高效、防错、顺序合理）：\n"
+        "   - **多物体分类 / 依次搬运任务**（如“把熟番茄放到框里，把生的放到杯子里”、“把笔和胶带放进框里”）：\n"
+        "     每个独立物体拆为 **1 条 `[pick_place]` 子任务**（例如 ① `[pick_place]` 把红色熟番茄抓起放到木框里 → ② `[pick_place]` 把青色生番茄抓起放到杯子里），"
+        "底层会自动利用空爪扫描预定位 + 无缝接力投放，完成第 1 个后自动回扫描位执行第 2 个，避免无谓拆碎！\n"
+        "     **顺序规划原则**：先抓无遮挡/靠前/易抓的目标；若有遮挡物或障碍物，先拆一条 `[move]` 把障碍移到空桌面再抓目标。\n"
+        "   - **罩/盖类任务**：若用于罩盖的容器当前开口已朝下且可抓取，拆为 ① `[pick]` 抓起并抬离该容器；② `[cover]` 移到被罩目标正上方垂直释放；"
         "`place_height_hint_mm` 按通用几何估算为 `被罩目标高度 + 容器半高 - 10mm`（让容器下沿刚好套住目标顶部后垂直自然落罩）。\n"
-        "   - 堆叠/置顶类任务：拆为 ① `[pick]` 抓起上方物体；② `[place]` 放到下方物体正上方；"
+        "   - **堆叠/置顶类任务**：拆为 ① `[pick]` 抓起上方物体；② `[place]` 放到下方物体正上方；"
         "`place_height_hint_mm` 按 `下方物体顶面高度 + 上方物体半高 + 5~10mm` 估算。\n"
-        "   - 多物体 / 先移障碍再抓取任务：拆成交替原子步骤（`[pick]` → `[place/cover/move]` → `[pick]` → `[place]`），最多 4 步。\n"
-        "4. 每条子指令必须独立、具体、精短（<= 45 字），只包含当前这一步的单一目标。"
+        "   - **归位要求**：若原始指令要求最后回到初始位置，在末尾追加 1 条 `[home]` 子任务。\n"
+        "4. 每条子指令必须独立、具体、精短（<= 50 字），只包含当前这一步的单一目标：\n"
+        "   - **同类多物体必须给出唯一方位与外观区分**（例如标题用“左青物放右框 / 右青物放右框”，指令写明“画面偏中下/偏右下的青色圆物”，严禁多条子任务使用完全相同的模糊标题）；\n"
+        "   - **严禁臆测毫米尺寸**，仅描述外观特征（如“小尺寸/细长/高容器”）并由底层通过网格跨度 `(span_u, span_v)` 实测真实尺寸。"
     )
 
 
@@ -121,7 +135,7 @@ def plan_complex_task(
             cfg,
             messages,
             PLANNER_TOOLS,
-            max_tokens=1024,
+            max_tokens=1536,
             timeout_s=35.0,
             max_retries=1,
             thinking_budget=1024,
@@ -156,14 +170,16 @@ def plan_complex_task(
         return TaskPlan(feasible=True, latency_ms=latency_ms, used_planner=False)
 
     subtasks: list[SubtaskItem] = []
-    for raw in raw_subtasks[:4]:
+    for raw in raw_subtasks[:6]:
         if not isinstance(raw, dict):
             continue
         title = str(raw.get("title") or "").strip()
         sub_inst = str(raw.get("instruction") or "").strip()
         gtype = str(raw.get("goal_type") or "pick").strip().lower()
         if gtype not in VALID_GOAL_TYPES:
-            gtype = "place" if re.search(r"放|盖|罩|扣|移", sub_inst) else "pick"
+            has_pick = bool(re.search(r"抓|拿|夹|拾", sub_inst))
+            has_place = bool(re.search(r"放|盖|罩|扣|移|入|进", sub_inst))
+            gtype = "pick_place" if (has_pick and has_place) else ("place" if has_place else "pick")
         if not sub_inst:
             continue
         if not title:

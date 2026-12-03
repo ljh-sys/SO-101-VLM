@@ -22,6 +22,10 @@ def test_fast_path_router_never_intercepts_simple_tasks() -> None:
         "把纸巾拿起来",
         "把黑色长物体拿起来",
         "把网球抓进纸杯里",
+        "把红色番茄拿起来放到一边",
+        "把橙子放框里",
+        "把笔竖着放到杯子里",
+        "把红白纸杯拿起来",
         "安全归位",
         "放下手中物体",
     ]
@@ -34,6 +38,10 @@ def test_fast_path_router_never_intercepts_simple_tasks() -> None:
         "先把红球移开再抓蓝球",
         "把桌上的两个物体依次放进盘子里",
         "把小方块叠到大方块上面",
+        "把熟番茄放到框里，把生的放到杯子里",
+        "红球放框里，绿球放杯子里",
+        "把笔和胶带放到框里",
+        "把桌上的水果分类放好",
     ]
     for inst in complex_cases:
         assert is_complex_instruction(inst) is True, f"复杂任务应触发拆解: {inst}"
@@ -309,4 +317,64 @@ def test_tall_held_cup_transit_clearance_lifts_high_above_ball() -> None:
     assert res_small["ok"] is True
     assert res_small["clear_z_mm"] <= 140.0
     assert res["clear_z_mm"] > res_small["clear_z_mm"] + 40.0
+
+
+def test_multi_object_pick_place_handover_and_six_subtask_cap() -> None:
+    """多物体分类任务支持 pick_place 一体阶段、最多 6 步拆解与自动回扫描位交接。"""
+    plan = plan_complex_task(
+        instruction="把熟番茄放到框里，把生的放到杯子里",
+        scan_image_b64="AAAA",
+        cfg={"llm_model": "qwen3.8-flash"},
+        llm_caller=lambda *a, **k: {
+            "tool_name": "submit_task_plan",
+            "tool_args": {
+                "feasible": True,
+                "subtasks": [
+                    {
+                        "title": "熟番茄入木框",
+                        "instruction": "把红色小番茄（约22mm）抓起放到木框里",
+                        "goal_type": "pick_place",
+                        "place_height_hint_mm": 65,
+                    },
+                    {
+                        "title": "生番茄入纸杯",
+                        "instruction": "把青色小番茄（约22mm）抓起放到纸杯里",
+                        "goal_type": "pick_place",
+                        "place_height_hint_mm": 100,
+                    },
+                ],
+            },
+            "latency_ms": 900,
+        },
+    )
+    assert plan.used_planner is True
+    assert len(plan.subtasks) == 2
+    assert plan.subtasks[0].goal_type == "pick_place"
+
+    runner = SubtaskRunner("把熟番茄放到框里，把生的放到杯子里")
+    assert runner.activate(plan) is True
+    assert runner.current_is_place_phase(False) is True
+    note1 = runner.build_subtask_prompt_note()
+    assert "熟番茄入木框" in note1 and "生番茄入纸杯" in note1
+    assert "切勿在此步提前宣布总任务完成" in note1
+
+    # 第 1 个物体接力放置完成 → 自动交接到第 2 个物体并触发回扫描位 + 重置放置标志
+    h = runner.evaluate_handover(
+        tool_name="descend_and_pick",
+        tool_out={"ok": True, "placed": True, "holding": False},
+        holding_now=False,
+        z_mm=80.0,
+        grasp_z=10.0,
+        blocked=False,
+        placed_ok=True,
+        is_done_called=False,
+        done_ok=False,
+    )
+    assert h.advanced is True
+    assert h.need_rescan is True
+    assert h.reset_place_flags is True
+    assert runner.current is not None and runner.current.index == 2
+    assert "[已完成] 1." in runner.build_subtask_prompt_note()
+    assert "[当前] 2." in runner.build_subtask_prompt_note()
+
 

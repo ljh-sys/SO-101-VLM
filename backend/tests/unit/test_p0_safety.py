@@ -397,3 +397,79 @@ def test_camera_hub_deduplicates_by_id_and_video_node():
         assert hub.get_active_worker(sym_dev) is w1
         assert hub.get_active_worker(real_dev) is w1
 
+
+def test_gripper_empty_close_locks_goal_in_place_to_prevent_idle_overheat(monkeypatch):
+    """空爪闭到底(如 1597 vs close_tick=1589 差 8 ticks)后应原地锁目标，既不反向张开也避免顶死限位发烫。"""
+    monkeypatch.setattr("so101.motion.gripper.gripper_open_tick", lambda: 3054)
+    monkeypatch.setattr("so101.motion.gripper.gripper_close_tick", lambda: 1589)
+    monkeypatch.setattr("so101.motion.gripper.is_gripper_holding", lambda tick, load=None: tick >= 1615)
+
+    goals: list[int] = []
+
+    class EmptyStopBus:
+        def set_torque(self, *a, **kw):
+            pass
+
+        def set_goal(self, sid, pos, **kw):
+            goals.append(pos)
+
+        def read_status(self, sid):
+            return SimpleNamespace(position=1597, load=45)
+
+    res = execute_gripper(EmptyStopBus(), open_gripper=False, timeout_s=0.5)
+    assert res["holding"] is False
+    assert res["timed_out"] is False
+    # 初次下发 1589，空闭收敛在 1597 后应锁至 1597 原地卸力
+    assert goals == [1589, 1597]
+
+
+def test_trajectory_open_stop_in_place_lock_prevents_idle_gripper_heat(monkeypatch):
+    """轨迹结束时若夹爪张开自然停在 open_tick 前 16 ticks（如 3038 vs 3054），应原地锁目标防 6 号舵机空闲发烫。"""
+    from so101.motion.trajectory import execute_safe_trajectory
+
+    monkeypatch.setattr("so101.motion.trajectory.gripper_open_tick", lambda: 3054)
+    pos = {1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048, 6: 2200}
+    target = {**pos, 6: 3054}
+    j6_locked: list[int] = []
+
+    class OpenStopBus:
+        def __init__(self):
+            self.goal = dict(pos)
+
+        def sync_set_torque(self, ids, en):
+            pass
+
+        def sync_set_acceleration(self, ids, accel):
+            pass
+
+        def sync_set_goal_speeds(self, speeds):
+            pass
+
+        def sync_set_goals(self, goals):
+            self.goal.update(goals)
+
+        def set_goal(self, sid, val, **kw):
+            if sid == 6:
+                j6_locked.append(int(val))
+
+        def read_status(self, sid):
+            if sid == 6:
+                pos[6] = min(3038, self.goal[6])
+            else:
+                pos[sid] = self.goal[sid]
+            return SimpleNamespace(position=pos[sid], load=35)
+
+    mr = execute_safe_trajectory(
+        OpenStopBus(),
+        dict(pos),
+        target,
+        timeout_s=2.0,
+        keep_vertical=False,
+        settle_after_s=0.0,
+        enable_gravity_trim=False,
+    )
+    assert not mr.aborted and not mr.blocked
+    assert j6_locked == [3038]
+
+
+

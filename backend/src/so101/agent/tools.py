@@ -38,11 +38,19 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     "v": {"type": "number", "description": "Vertical coordinate in [0..1000] of the object's TRUE center from the scan-pose grid image."},
                     "object_width_mm": {
                         "type": "number",
-                        "description": "Estimated grasp width of the object between the two jaws in mm (for rectangular/soft objects like tissue packs, estimate the narrower graspable side). Used for automatic SO-101 single-moving-jaw centering.",
+                        "description": "Estimated grasp width of the object between the two jaws in mm (DO NOT overestimate small objects: cherry tomato/grape/cap/small block ~18-30mm, pen ~10mm, tennis ball/orange ~65-75mm; for rectangular objects estimate the narrower graspable side). Used for automatic SO-101 single-moving-jaw centering.",
                     },
                     "object_height_mm": {
                         "type": "number",
-                        "description": "Optional estimated total height of the object in mm. Used for 3D camera-ray height parallax correction so elevated objects (especially on the right side) are centered accurately without fixed-jaw collision.",
+                        "description": "Estimated total height of the object in mm (cherry tomato/small block ~18-30mm, pen ~10mm, tennis ball/orange ~65-75mm). Used for 3D camera-ray height parallax correction and safe grasp depth; overestimating small objects causes grasping too high above them.",
+                    },
+                    "span_u": {
+                        "type": "number",
+                        "description": "RECOMMENDED for universal size accuracy on ANY object: the object's horizontal visual span (u_right - u_left) in [0..1000] grid units read directly from the scan image. Backend uses the calibrated hand-eye homography to compute the object's exact physical width in mm!",
+                    },
+                    "span_v": {
+                        "type": "number",
+                        "description": "Optional vertical visual span (v_bottom - v_top) in [0..1000] grid units read from the scan image. Combined with span_u to verify physical object size via homography.",
                     },
                     "height_above_table_mm": {"type": "number", "description": "Hover clearance above tabletop in mm (choose safely above the object's top)."},
                     "roll_deg": {"type": "number", "description": "Optional 5th axis wrist_roll angle in degrees (default -90). Leave omitted if axis_u1..v2 are provided or if object is round/square."},

@@ -134,6 +134,7 @@ def test_cartesian_linear_vertical_descent_streams_blended_waypoints(monkeypatch
         step_mm=24.0,
     )
     assert not aborted and not blocked
+
     # 一次性把 4 个直线路点交给单次连续融合执行器（不再分 4 次启停顿挫）
     assert len(captured_wps) == 4
     for wp in captured_wps:
@@ -361,6 +362,7 @@ def test_cartesian_linear_lift_has_no_branch_flip_or_reversal(monkeypatch):
         enable_gravity_trim=False,
     )
     assert not aborted and not blocked
+
     assert len(captured_wps) >= 4
     prev = start_ticks
     j2_deltas: list[int] = []
@@ -488,3 +490,457 @@ def test_tilted_drop_compensates_held_object_center_3d():
     ball_x = pose["x_mm"] + ex * (held_w * 0.5) + (ux / un) * up_mm
     ball_y = pose["y_mm"] + ey * (held_w * 0.5) + (uy / un) * up_mm
     assert math.hypot(ball_x - dst_x, ball_y - dst_y) < 1.0
+
+
+def test_small_object_grasp_depth_clearance_and_empty_lift_accuracy(monkeypatch):
+    """小物品抓取深度更贴合腰线、定爪退让更紧凑防推滚，且抓空抬回必须保持重力补偿不漂移。"""
+    from so101.motion.calibrated_pick import (
+        _compute_grasp_z,
+        compute_fixed_jaw_clearance_mm,
+        execute_descend_and_pick,
+    )
+
+    # 1. 小番茄(22mm)抓在 +6.6mm，即便被误估成 50mm 也仅 +17mm（远优于旧版 +21mm 擦顶）
+    assert _compute_grasp_z(-7.6, 22.0) <= -0.5
+    assert _compute_grasp_z(-7.6, 50.0) <= 10.0
+    # 2. 紧凑小物品(22~30mm)定爪退让控制在 10~14mm，减少动爪横扫推滚
+    c_small = compute_fixed_jaw_clearance_mm(25.0, 105.0)
+    assert 9.5 <= c_small <= 14.0
+    c_pen = compute_fixed_jaw_clearance_mm(10.0, 105.0)
+    assert 14.5 <= c_pen <= 16.0
+
+    # 3. 验证 execute_descend_and_pick：抓空抬回开启 enable_gravity_trim=True，持物抬升关闭 enable_gravity_trim=False
+    sol_h, _, _ = kinematics.solve_ik_flexible_pitch(210.0, 50.0, 80.0, 90.0, -90.0)
+    assert sol_h is not None
+    hover_ticks = {**sol_h, 6: kinematics.gripper_open_tick()}
+
+    trim_flags: list[bool] = []
+
+    def fake_linear(bus, ticks, **kw):
+        trim_flags.append(bool(kw.get("enable_gravity_trim", True)))
+        return dict(ticks), 0.2, False, False, 0.1
+
+    monkeypatch.setattr("so101.motion.calibrated_pick._move_cartesian_linear", fake_linear)
+    monkeypatch.setattr("so101.motion.calibrated_pick.motion.read_arm_ticks", lambda bus, fb: dict(fb))
+    monkeypatch.setattr("so101.motion.calibrated_pick.time.sleep", lambda _s: None)
+
+    # 空抓：第 2 段抬回 enable_gravity_trim 应为 True
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick.motion.execute_gripper",
+        lambda bus, open_gripper, **kw: {
+            "open": open_gripper,
+            "elapsed_s": 0.1,
+            "aborted": False,
+            "holding": False,
+            "gripper_tick": kinematics.gripper_close_tick() + 5,
+            "gripper_pct": 0.4,
+            "load": 40,
+        },
+    )
+    res_empty = execute_descend_and_pick(MagicMock(), hover_ticks, surface_z_mm=-7.0, object_height_mm=24.0)
+    assert res_empty["holding"] is False
+    assert res_empty["grasp_height_above_table_mm"] <= 8.0
+    assert trim_flags == [True, True]
+
+    # 抓稳：第 2 段持物抬升 enable_gravity_trim 应为 False 防抽动
+    trim_flags.clear()
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick.motion.execute_gripper",
+        lambda bus, open_gripper, **kw: {
+            "open": open_gripper,
+            "elapsed_s": 0.1,
+            "aborted": False,
+            "holding": True,
+            "gripper_tick": 1820,
+            "gripper_pct": 16.0,
+            "load": 180,
+        },
+    )
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick.motion.read_arm_ticks",
+        lambda bus, fb: {**fb, 6: 1820},
+    )
+    hold_bus = MagicMock()
+    hold_bus.read_status.return_value = SimpleNamespace(position=1820, load=180)
+    res_ok = execute_descend_and_pick(hold_bus, hover_ticks, surface_z_mm=-7.0, object_height_mm=24.0)
+    assert res_ok["holding"] is True
+    assert trim_flags == [True, False]
+
+
+def test_no_trim_trajectory_waits_for_gripper_open():
+    """enable_gravity_trim=False 抬升时若同时要求张开夹爪，绝不可在夹爪半开(51%)时提前退出。"""
+    pos = {1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048, 6: 1600}
+    target = {**pos, 2: 2060, 6: 3054}
+
+    class SlowGripBus:
+        def __init__(self):
+            self.goal = dict(pos)
+
+        def sync_set_torque(self, ids, en):
+            pass
+
+        def sync_set_acceleration(self, ids, accel):
+            pass
+
+        def sync_set_goal_speeds(self, speeds):
+            pass
+
+        def sync_set_goals(self, goals):
+            self.goal.update(goals)
+
+        def read_status(self, sid):
+            # J1..J5 瞬间到位，J6 每拍张开 180 ticks
+            if sid == 6:
+                diff = self.goal[6] - pos[6]
+                pos[6] += max(-180, min(180, diff))
+            else:
+                pos[sid] = self.goal[sid]
+            return SimpleNamespace(position=pos[sid], load=40)
+
+    mr = execute_safe_trajectory(
+        SlowGripBus(),
+        dict(pos),
+        target,
+        timeout_s=3.0,
+        keep_vertical=False,
+        settle_after_s=0.0,
+        enable_gravity_trim=False,
+    )
+    assert not mr.aborted and not mr.blocked
+    assert abs(mr.achieved_ticks[6] - 3054) <= 55
+
+
+def test_cartesian_linear_clamps_fk_edge_overshoot(monkeypatch):
+    """起点 FK 略超 X_MAX_MM=325 时，直线路点应自动钳制至工作区内而非抛出不可达异常。"""
+    sol_edge, _, _ = kinematics.solve_ik_flexible_pitch(320.0, 40.0, 110.0, 80.0, -90.0)
+    assert sol_edge is not None
+    start_ticks = {**sol_edge, 6: kinematics.gripper_open_tick()}
+
+    orig_fk = kinematics.fk_ticks
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick.kinematics.fk_ticks",
+        lambda t: {**orig_fk(t), "x_mm": 326.5} if t == start_ticks else orig_fk(t),
+    )
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick.motion.execute_cartesian_path",
+        lambda bus, start, wps, **kw: SimpleNamespace(
+            achieved_ticks=dict(wps[-1]),
+            achieved_pose=orig_fk(wps[-1]),
+            elapsed_s=0.3,
+            blocked=False,
+            aborted=False,
+        ),
+    )
+    _, _, aborted, blocked, _ = _move_cartesian_linear(
+        MagicMock(),
+        start_ticks,
+        tx=324.0,
+        ty=40.0,
+        tz=115.0,
+        pitch_deg=80.0,
+        roll_deg=-90.0,
+        keep_grip=True,
+        abort=lambda: False,
+    )
+    assert not aborted and not blocked
+
+
+def test_dispatch_descend_auto_lowers_and_preserves_hover_xy_on_empty_retry(monkeypatch):
+    """连续空抓且未触桌时，dispatch 应自动温和降深并保留标定悬停 XY，防止小物品反复擦顶或漂移。"""
+    from so101.agent.dispatch import SessionContext, dispatch_tool_call
+    from so101.domain.agent import AgentRunSpec
+
+    sol_h, _, _ = kinematics.solve_ik_flexible_pitch(210.0, 60.0, 80.0, 90.0, -90.0)
+    assert sol_h is not None
+    ticks = {**sol_h, 6: kinematics.gripper_open_tick()}
+
+    seen_heights: list[float] = []
+    seen_targets: list[tuple[float, float] | None] = []
+
+    def fake_descend(bus, curr_ticks, **kw):
+        seen_heights.append(float(kw["object_height_mm"]))
+        seen_targets.append(kw.get("target_xy_mm"))
+        return {
+            "ok": False,
+            "holding": False,
+            "aborted": False,
+            "blocked": False,
+            "descent_contact": False,
+            "grasp_z_mm": 10.0,
+            "grasp_height_above_table_mm": 17.0,
+            "achieved": kinematics.fk_ticks(curr_ticks),
+            "elapsed_s": 0.4,
+        }
+
+    monkeypatch.setattr("so101.agent.dispatch.execute_descend_and_pick", fake_descend)
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="把熟番茄放到框里"),
+        bus=MagicMock(),
+        dry_arm=None,
+        init_ticks=dict(ticks),
+        handeye_calib=None,
+        surface_z_mm=-7.0,
+        table_plane=None,
+        scan_ticks_map=None,
+        cruise_z=100.0,
+        grasp_z=10.0,
+        last_hover_target_xy=(210.0, 60.0),
+    )
+
+    out1, _, _, _, hold1 = dispatch_tool_call(
+        ctx, "descend_and_pick", {"object_height_mm": 50.0, "why": "first"}, ticks
+    )
+    assert hold1 is False and out1["ok"] is False
+    assert ctx.last_hover_target_xy == (210.0, 60.0)
+
+    out2, _, _, _, hold2 = dispatch_tool_call(
+        ctx, "descend_and_pick", {"object_height_mm": 50.0, "why": "retry"}, ticks
+    )
+    assert hold2 is False
+    assert seen_heights == [50.0, 31.0]
+    assert seen_targets == [(210.0, 60.0), (210.0, 60.0)]
+    assert out2.get("auto_lowered_object_height_mm") == 31.0
+
+
+def test_homography_object_footprint_overrides_vlm_overestimate():
+    """标定单应矩阵实测像素跨度 (span_u, span_v) 应直接纠正 VLM 对任意小物品的高估尺寸。"""
+    from so101.agent.dispatch import _fuse_homography_object_size
+    from so101.domain.vision import estimate_object_footprint_mm
+
+    # 构造 640x480 图像对应桌面 320x240mm 的单应矩阵（1 px = 0.5mm，即 100 归一化 u = 32mm）
+    calib = {
+        "calibrated": True,
+        "image_width": 640,
+        "image_height": 480,
+        "surface_z_mm": 0.0,
+        "homography": [[0.5, 0.0, 100.0], [0.0, 0.5, -120.0], [0.0, 0.0, 1.0]],
+    }
+    fp = estimate_object_footprint_mm(calib, 500.0, 500.0, span_u_norm=80.0, span_v_norm=100.0)
+    assert fp is not None
+    # 80/1000 * 640 * 0.5 * 0.88 = 22.5mm; 100/1000 * 480 * 0.5 * 0.88 = 21.1mm
+    assert 20.0 <= fp["short_mm"] <= 23.0
+    # 即使 VLM 误估 60×60mm，单应融合后也应自动拉回真实物理尺寸 ~21~34mm
+    w_fused, h_fused, _ = _fuse_homography_object_size(
+        calib, 500.0, 500.0, {"span_u": 80.0, "span_v": 100.0}, 60.0, 60.0
+    )
+    assert 20.0 <= w_fused <= 24.0
+    assert h_fused is not None and h_fused <= 35.0
+
+
+def test_adaptive_pre_grasp_aperture_and_scan_pose_gravity_trim(monkeypatch):
+    """小物体自动收窄预张口防碰撞/推滚，大物体全张开；回到标定扫描位必须透传 enable_gravity_trim=True。"""
+    from so101.motion.calibrated_pick import compute_pre_grasp_tick
+    from so101.motion.presets import safe_move_to_preset
+
+    open_t = kinematics.gripper_open_tick()
+    small_t = compute_pre_grasp_tick(22.0, 12.8)
+    big_t = compute_pre_grasp_tick(65.0, 7.0)
+    assert big_t == open_t
+    # 22mm 小物品预张口应明显窄于 115mm 全张口，但仍保留 >= 65mm 充裕安全开口
+    small_open_mm = kinematics.estimate_jaw_opening_mm(small_t)
+    assert 65.0 <= small_open_mm <= 82.0
+
+    captured_kw: dict = {}
+
+    def fake_path(bus, start, wps, **kw):
+        captured_kw.update(kw)
+        last = dict(wps[-1])
+        return SimpleNamespace(
+            achieved_ticks=last,
+            achieved_pose=kinematics.fk_ticks(last),
+            elapsed_s=0.3,
+            blocked=False,
+            aborted=False,
+        )
+
+    monkeypatch.setattr("so101.motion.presets.execute_cartesian_path", fake_path)
+    curr = {1: 2000, 2: 1700, 3: 2200, 4: 3100, 5: 920, 6: 3000}
+    scan = {1: 1969, 2: 1631, 3: 2113, 4: 3153, 5: 918, 6: 3000}
+    already, _ = safe_move_to_preset(
+        MagicMock(), curr, scan, enable_gravity_trim=True, settle_after_s=0.14
+    )
+    assert already is False
+    assert captured_kw.get("enable_gravity_trim") is True
+    assert captured_kw.get("settle_after_s") == 0.14
+
+
+def test_container_place_height_guards_tall_object_and_caps_bounce(monkeypatch):
+    """高容器投放既保护细高物体底端不撞翻杯沿，也限制小物体高抛防弹飞出杯口。"""
+    from so101.motion.calibrated_pick import execute_place_xy
+    from so101.domain.pose import MotionResult
+
+    sol_s, _, _ = kinematics.solve_ik_flexible_pitch(200.0, 40.0, 130.0, 82.0, -90.0)
+    assert sol_s is not None
+    start_ticks = {**sol_s, 6: 1800}
+
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick._move_cartesian_linear",
+        lambda bus, ticks, **kw: (dict(ticks), 0.2, False, False, 0.1),
+    )
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick.motion.execute_cartesian_path",
+        lambda bus, ticks, wps, **kw: MotionResult(
+            achieved_ticks=dict(wps[-1]),
+            achieved_pose=kinematics.fk_ticks(wps[-1]),
+            elapsed_s=0.3,
+            blocked=False,
+            aborted=False,
+        ),
+    )
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick.motion.execute_gripper",
+        lambda bus, open_gripper, **kw: {"elapsed_s": 0.1, "aborted": False, "holding": False},
+    )
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick.motion.read_arm_ticks",
+        lambda bus, fb: dict(fb),
+    )
+
+    # 1. 小物体(20×20mm)投放 85mm 杯子，即使 VLM 误传过高 165mm 也应自动限高防弹飞
+    res_cup = execute_place_xy(
+        MagicMock(),
+        start_ticks,
+        place_x_mm=240.0,
+        place_y_mm=-20.0,
+        surface_z_mm=0.0,
+        place_height_mm=165.0,
+        held_width_mm=20.0,
+        held_height_mm=20.0,
+        target_height_mm=85.0,
+    )
+    assert res_cup["ok"] is True
+    assert 100.0 <= res_cup["drop_z_mm"] <= 137.0
+
+    # 2. 细高物体(宽 12mm, 高 70mm)投放 60mm 容器，底端保护必须按高度抬到 >= 60 + 31.5 + 8 = 99.5mm
+    res_tall = execute_place_xy(
+        MagicMock(),
+        start_ticks,
+        place_x_mm=240.0,
+        place_y_mm=-20.0,
+        surface_z_mm=0.0,
+        place_height_mm=70.0,
+        held_width_mm=12.0,
+        held_height_mm=70.0,
+        target_height_mm=60.0,
+    )
+    assert res_tall["ok"] is True
+    assert res_tall["drop_z_mm"] >= 99.0
+
+
+def test_place_xy_overlaps_late_refine_during_flight_and_fuses_post_release_scan(monkeypatch):
+    """验证抓起即飞与后台精读并行重叠（抵达高空后安全微调再垂降）以及松爪后融合直返扫描位。"""
+    from so101.motion.calibrated_pick import execute_place_xy
+    from so101.domain.pose import MotionResult
+
+    sol_s, _, _ = kinematics.solve_ik_flexible_pitch(200.0, 60.0, 165.0, 82.0, -90.0)
+    assert sol_s is not None
+    start_ticks = {**sol_s, 6: 1800}
+    scan_ticks = {1: 1969, 2: 1631, 3: 2113, 4: 3153, 5: 918, 6: 3040}
+
+    events: list[str] = []
+    descent_xy: list[tuple[float, float]] = []
+
+    def fake_path(bus, ticks, wps, **kw):
+        events.append(f"path:{len(wps)}:trim={kw.get('enable_gravity_trim')}")
+        last = dict(wps[-1])
+        return MotionResult(
+            achieved_ticks=last,
+            achieved_pose=kinematics.fk_ticks(last),
+            elapsed_s=0.4,
+            blocked=False,
+            aborted=False,
+        )
+
+    def fake_linear(bus, ticks, *, tx, ty, tz, **kw):
+        events.append("descend")
+        descent_xy.append((round(tx, 1), round(ty, 1)))
+        sol, _, _ = kinematics.solve_ik_flexible_pitch(tx, ty, tz, preferred_pitch_deg=90.0, roll_deg=-90.0)
+        nxt = dict(ticks)
+        if sol:
+            nxt.update(sol)
+        return nxt, 0.3, False, False, 0.1
+
+    def late_cb():
+        events.append("late_refine")
+        # 模拟飞行期间后台精读将目标中心右移 18mm
+        return 255.0, -38.0, {"ok": True, "u": 680.0, "v": 140.0, "wait_ms": 0}
+
+    monkeypatch.setattr("so101.motion.calibrated_pick.motion.execute_cartesian_path", fake_path)
+    monkeypatch.setattr("so101.motion.calibrated_pick._move_cartesian_linear", fake_linear)
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick.motion.execute_gripper",
+        lambda bus, open_gripper, **kw: {"elapsed_s": 0.1, "aborted": False, "holding": False},
+    )
+    monkeypatch.setattr("so101.motion.calibrated_pick.motion.read_arm_ticks", lambda bus, fb: dict(fb))
+
+    res = execute_place_xy(
+        MagicMock(),
+        start_ticks,
+        place_x_mm=255.0,
+        place_y_mm=-20.0,
+        surface_z_mm=0.0,
+        place_height_mm=105.0,
+        held_width_mm=22.0,
+        held_height_mm=22.0,
+        target_height_mm=70.0,
+        refine_xy_callback=late_cb,
+        post_release_scan_ticks=scan_ticks,
+    )
+    assert res["ok"] is True
+    assert res["at_scan_pose"] is True
+    # 顺序必须是：先高空起飞(path) → 抵达后再收口精读(late_refine) → 高空安全横移修正(path) → 垂降(descend) → 融合回扫(path:trim=True)
+    assert events[0].startswith("path:")
+    assert events.index("late_refine") > 0
+    assert events.index("descend") > events.index("late_refine")
+    assert events[-1].endswith("trim=True")
+    # 最终垂降坐标已采纳精读修正后的 destination_xy_mm
+    assert res["destination_xy_mm"] == [255.0, -38.0]
+    assert descent_xy and abs(descent_xy[0][1] - res["placed_xy_mm"][1]) < 0.2
+
+
+def test_session_context_place_cache_and_nonblocking_peek():
+    """验证 peek_place_pixel 严格非阻塞，以及同容器精读结果跨子任务 0ms 缓存命中。"""
+    import threading
+    from so101.agent.dispatch import SessionContext
+    from so101.domain.agent import AgentRunSpec
+
+    gate = threading.Event()
+    calls = {"n": 0}
+
+    def slow_refine(raw_jpg, u0, v0, why, target_h=0.0):
+        calls["n"] += 1
+        gate.wait(2.0)
+        return {"ok": True, "status": "ok", "u": u0 + 4.0, "v": v0 - 3.0, "latency_ms": 120, "why": "cached"}
+
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="把番茄分类放到盒子"),
+        bus=MagicMock(),
+        dry_arm=None,
+        init_ticks=dict(kinematics.SAFE_HOME_TICKS),
+        handeye_calib=None,
+        surface_z_mm=0.0,
+        table_plane=None,
+        scan_ticks_map=None,
+        cruise_z=100.0,
+        grasp_z=10.0,
+        scan_raw_primary=b"\xff\xd8\xff\xd9",
+        refine_pixel_fn=slow_refine,
+    )
+    ctx.start_place_prefetch(680.0, 130.0, "right box", target_height_mm=70.0)
+    # 后台仍在跑时，peek 必须立刻返回 False 不阻塞
+    ready0, res0 = ctx.peek_place_pixel(680.0, 130.0, target_height_mm=70.0)
+    assert ready0 is False and res0 is None
+
+    # 放行后台线程后，resolve 完成并写入容器缓存；下一子任务同容器 0ms 命中且不再重复调 VLM
+    gate.set()
+    res1 = ctx.resolve_place_pixel(680.0, 130.0, "right box", target_height_mm=70.0, max_wait_s=2.0)
+    assert res1 is not None and res1["ok"] is True and res1["u"] == 684.0
+    ctx._place_prefetch = None
+    ctx.start_place_prefetch(688.0, 135.0, "right box again", target_height_mm=70.0)
+    ready2, res2 = ctx.peek_place_pixel(688.0, 135.0, target_height_mm=70.0)
+    assert ready2 is True and res2 is not None and res2["status"] == "cache_hit"
+    assert calls["n"] == 1
+
+
+
+

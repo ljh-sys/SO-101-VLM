@@ -19,6 +19,7 @@ from so101.domain.servo import (
 )
 from so101.hardware.servo_bus import ServoBus, ServoError
 from so101.kinematics.fk import fk_ticks, joint_deg_to_tick
+from so101.kinematics.gripper import gripper_open_tick
 from so101.kinematics.vertical import compute_vertical_wrist_tick
 
 logger = logging.getLogger(__name__)
@@ -333,6 +334,7 @@ def execute_cartesian_path(
                 not enable_gravity_trim
                 and cmd_at_target
                 and step_start - t0 >= 0.14
+                and (arm_only or grip_gap <= 55 or (stopped_streak[6] >= 4 and grip_gap <= 95))
                 and (
                     (max(arm_gaps) <= 16 and arm_delta <= 3)
                     or (
@@ -409,6 +411,20 @@ def execute_cartesian_path(
         final_ticks = read_arm_ticks(bus, present)
     else:
         final_ticks = dict(present)
+
+    # 若本段轨迹把夹爪张开到全张限位且实测自然停在限位前 5~65 ticks，原地锁目标防 6 号舵机空闲顶死发烫
+    if not aborted and not arm_only:
+        try:
+            open_t = gripper_open_tick()
+            if (
+                abs(final_tgt[6] - open_t) <= 4
+                and 4 < abs(final_ticks[6] - final_tgt[6]) <= 65
+                and hasattr(bus, "set_goal")
+            ):
+                bus.set_goal(6, final_ticks[6], ignore_status=True)
+        except Exception:
+            pass
+
     return MotionResult(
         achieved_ticks=final_ticks,
         achieved_pose=fk_ticks(final_ticks),

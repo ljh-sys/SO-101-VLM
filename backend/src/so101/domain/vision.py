@@ -147,6 +147,53 @@ def norm_pixel_to_robot_xyz(
     return round(float(x_mm), 1), round(float(y_mm), 1), round(float(z_mm), 1)
 
 
+def estimate_object_footprint_mm(
+    calib: dict[str, Any] | None,
+    u_norm: float,
+    v_norm: float,
+    span_u_norm: float | None = None,
+    span_v_norm: float | None = None,
+) -> dict[str, float] | None:
+    """用标定单应矩阵把扫描图中的物体归一化网格跨度 (span_u, span_v) 直接换算为真实物理尺寸（mm）。
+
+    - 扫描位相机斜视桌面时，横向跨度 span_u 对立体高度畸变最不敏感（仅受少量透视放大，乘 0.88 修正），
+      可对桌面任意未知物体稳定给出 ±3mm 级别的真实物理宽度，消除大模型凭物体名称瞎猜尺寸的偏差。
+    """
+    if not isinstance(calib, dict) or not calib.get("homography"):
+        return None
+    su = float(span_u_norm) if (span_u_norm is not None and float(span_u_norm) > 2.0) else 0.0
+    sv = float(span_v_norm) if (span_v_norm is not None and float(span_v_norm) > 2.0) else 0.0
+    if su <= 0.0 and sv <= 0.0:
+        return None
+
+    import math
+
+    u_c = max(0.0, min(1000.0, float(u_norm)))
+    v_c = max(0.0, min(1000.0, float(v_norm)))
+    out: dict[str, float] = {}
+    if su > 0.0:
+        u1 = max(0.0, u_c - su * 0.5)
+        u2 = min(1000.0, u_c + su * 0.5)
+        if u2 - u1 >= 2.0:
+            x1, y1, _ = norm_pixel_to_robot_xyz(calib, u1, v_c)
+            x2, y2, _ = norm_pixel_to_robot_xyz(calib, u2, v_c)
+            out["span_u_mm"] = round(math.hypot(x2 - x1, y2 - y1) * 0.88, 1)
+    if sv > 0.0:
+        v1 = max(0.0, v_c - sv * 0.5)
+        v2 = min(1000.0, v_c + sv * 0.5)
+        if v2 - v1 >= 2.0:
+            x1, y1, _ = norm_pixel_to_robot_xyz(calib, u_c, v1)
+            x2, y2, _ = norm_pixel_to_robot_xyz(calib, u_c, v2)
+            out["span_v_mm"] = round(math.hypot(x2 - x1, y2 - y1) * 0.88, 1)
+
+    if not out:
+        return None
+    vals = list(out.values())
+    out["short_mm"] = round(min(vals), 1)
+    out["long_mm"] = round(max(vals), 1)
+    return out
+
+
 def correct_ray_height_parallax(
     calib: dict[str, Any] | None,
     x_table_mm: float,

@@ -273,6 +273,13 @@ def validate_tool_call(
                 return ValidationResult(ok=False, error=err)
             assert pth is not None
             args["place_target_height_mm"] = round(max(0.0, min(160.0, pth)), 1)
+        for sp_key in ("span_u", "span_v"):
+            if args.get(sp_key) is not None:
+                sp_val, err = _to_float(args[sp_key], sp_key)
+                if err or sp_val is None or not (2.0 <= sp_val <= 900.0):
+                    args.pop(sp_key, None)
+                else:
+                    args[sp_key] = round(sp_val, 1)
         return ValidationResult(ok=True, sanitized_args=args)
 
     if tool_name == "place_here":
@@ -347,6 +354,13 @@ def validate_tool_call(
                 return ValidationResult(ok=False, error=err)
             assert pth is not None
             args["place_target_height_mm"] = round(max(0.0, min(160.0, pth)), 1)
+        for sp_key in ("span_u", "span_v"):
+            if args.get(sp_key) is not None:
+                sp_val, err = _to_float(args[sp_key], sp_key)
+                if err or sp_val is None or not (2.0 <= sp_val <= 900.0):
+                    args.pop(sp_key, None)
+                else:
+                    args[sp_key] = round(sp_val, 1)
         return ValidationResult(ok=True, sanitized_args=args)
 
     if tool_name == "pick_xy":

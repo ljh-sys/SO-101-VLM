@@ -181,6 +181,23 @@ def estimate_jaw_opening_mm(gripper_tick: int | float) -> float:
     return round(max(0.0, min(115.0, opening_mm)), 1)
 
 
+def gripper_tick_for_opening_mm(opening_mm: float) -> int:
+    """`estimate_jaw_opening_mm` 的逆映射：按期望爪口弦长（mm）计算目标 6 号舵机刻度并严格钳制在闭/张标定行程内。"""
+    close_tick = int(gripper_close_tick())
+    open_tick = int(gripper_open_tick())
+    max_open_mm = estimate_jaw_opening_mm(open_tick)
+    req_mm = max(0.0, float(opening_mm))
+    if req_mm >= max_open_mm - 1.0:
+        return open_tick
+    ratio = max(0.0, min(1.0, req_mm / (2.0 * _MOVING_JAW_ARM_MM)))
+    delta_rad = 2.0 * math.asin(ratio)
+    delta_ticks = math.degrees(delta_rad) / DEG_PER_TICK
+    sign = 1.0 if open_tick >= close_tick else -1.0
+    raw = int(round(close_tick + sign * delta_ticks))
+    lo, hi = min(close_tick, open_tick), max(close_tick, open_tick)
+    return max(lo, min(hi, raw))
+
+
 def fk_deg(q_deg: list[float]) -> tuple[float, float, float, float, float]:
     """由关节角计算指尖位姿（应用末端 TCP 标定偏置）。"""
     T = matmul(fk_wrist_tf_deg(q_deg), get_tcp_tip_tf())

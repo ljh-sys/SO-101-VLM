@@ -34,6 +34,12 @@ def execute_gripper(
         bus.set_torque(6, True, ignore_status=True)
     except ServoError:
         pass
+    # 闭爪使用受控柔和速度（950 tick/s ≈ 1.45 rad/s），防止单动爪高速拍打把圆滑/轻小物体弹飞；张爪使用干脆释放速度
+    if hasattr(bus, "sync_set_goal_speeds"):
+        try:
+            bus.sync_set_goal_speeds({6: 1650 if open_gripper else 950})
+        except ServoError:
+            pass
 
     start_pos = close_tick if open_gripper else open_tick
     try:
@@ -128,7 +134,8 @@ def execute_gripper(
             limit_warning = f"张爪高负载硬顶限位（load={settled_load}, tick={last_pos}），已微退泄压"
             logger.warning(limit_warning)
 
-    # 夹住物体时略微减小目标压紧量，避免堵转过热（急停中断时不判定为持物）
+    # 夹住物体时保持适度压紧量（上限 26 ticks，兼顾防滑落与控温）；
+    # 空爪闭到底或张爪到位时将目标锁至当前位置，彻底消除顶死机械限位造成的 6 号舵机持续堵转发热（闭爪绝不反向张开）
     holding = False
     if not open_gripper and not aborted:
         holding = is_gripper_holding(last_pos, load=eval_load)
@@ -146,6 +153,24 @@ def execute_gripper(
                 pass
             except Exception:
                 pass
+        elif not holding and not limit_warning and abs(last_pos - target_tick) > 2:
+            try:
+                bus.set_goal(6, last_pos, ignore_status=True)
+                from so101.hardware.runtime import runtime as _rt
+                _rt.note_live_motion({6: last_pos}, gripper_goal_tick=last_pos)
+            except ServoError:
+                pass
+            except Exception:
+                pass
+    elif open_gripper and not aborted and not limit_warning and abs(last_pos - target_tick) > 4:
+        try:
+            bus.set_goal(6, last_pos, ignore_status=True)
+            from so101.hardware.runtime import runtime as _rt
+            _rt.note_live_motion({6: last_pos}, gripper_goal_tick=last_pos)
+        except ServoError:
+            pass
+        except Exception:
+            pass
 
     return {
         "open": open_gripper,

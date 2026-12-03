@@ -129,7 +129,7 @@ def build_observation(
         else None
     )
     holding_banner = (
-        f"- ⚠️ 当前夹爪正稳稳持物（holding=true，估计物宽≈{held_object_width_mm or kinematics.estimate_jaw_opening_mm(curr_ticks.get(6, 0)):.0f}mm），"
+        f"- [注意] 当前夹爪正稳稳持物（holding=true，估计物宽≈{held_object_width_mm or kinematics.estimate_jaw_opening_mm(curr_ticks.get(6, 0)):.0f}mm），"
         "严禁在空中张爪或调用 hover_pixel/pick_pixel！若要稳稳放回桌面，请直接调用 `place_here(place_height_mm=...)`。\n"
         if holding_est
         else ""
@@ -161,36 +161,36 @@ def build_observation(
     if is_place_task:
         if placed_ok and ever_held and not holding_est:
             if wants_home and not at_home_after_task:
-                progress_line = "- 【当前任务进度】✅ 抓取与放置已完成（placed=true），只差最后一步：请调用 `go_home()` 回到初始位置，随后立即调用 `done(success=true)` 结束。\n"
+                progress_line = "- 【当前任务进度】[已完成] 抓取与放置已完成（placed=true），只差最后一步：请调用 `go_home()` 回到初始位置，随后立即调用 `done(success=true)` 结束。\n"
             else:
                 progress_line = (
-                    "- 【当前任务进度】✅ 抓取与放置均已完成（ever_held=true, placed=true）！"
+                    "- 【当前任务进度】[已完成] 抓取与放置均已完成（ever_held=true, placed=true）！"
                     "若画面已确认目标到位，请**立即调用 `done(success=true)` 结束任务**；若视野受限不确定落点，最多调用 1 次 `scan_tabletop` 复核后立刻调用 `done(success=true)`。\n"
                 )
         elif holding_est:
             if saved_place_uv is not None:
                 progress_line = (
-                    f"- 【当前任务进度】✅ 阶段 1/2 已抓起物体（holding=true）→ 空爪扫描位已预记录放置目的地 `(u={saved_place_uv[0]}, v={saved_place_uv[1]})`，"
+                    f"- 【当前任务进度】[阶段 1/2 已完成] 已抓起物体（holding=true）-> 空爪扫描位已预记录放置目的地 `(u={saved_place_uv[0]}, v={saved_place_uv[1]})`，"
                     "请直接调用 `place_pixel(u, v, place_height_mm=...)`（严禁持物调用 `scan_tabletop` 避免手中物体遮挡镜头）！\n"
                 )
             elif has_initial_empty_scan:
                 progress_line = (
-                    "- 【当前任务进度】✅ 阶段 1/2 已抓起物体（holding=true）→ 请直接对照上下文保留的**第 1 步空爪无遮挡扫描图**读取杯口/盘子精确 `(u, v)` 并调用 `place_pixel`（严禁持物调用 `scan_tabletop`，手中物体会遮挡腕部镜头导致偏位）！\n"
+                    "- 【当前任务进度】[阶段 1/2 已完成] 已抓起物体（holding=true）-> 请直接对照上下文保留的**第 1 步空爪无遮挡扫描图**读取容器/目标精确 `(u, v)` 并调用 `place_pixel`（严禁持物调用 `scan_tabletop`，手中物体会遮挡腕部镜头导致偏位）！\n"
                 )
             else:
-                progress_line = "- 【当前任务进度】✅ 阶段 1/2 已抓起物体（holding=true）→ 请执行阶段 2/2 放置（`place_pixel` 或 `place_here`）。\n"
+                progress_line = "- 【当前任务进度】[阶段 1/2 已完成] 已抓起物体（holding=true）-> 请执行阶段 2/2 放置（`place_pixel` 或 `place_here`）。\n"
         else:
-            progress_line = "- 【当前任务进度】⏳ 阶段 1/2 尚未抓起物体（holding=false）→ 必须先夹起并确认 `holding=true`，严禁空爪调用放置工具。\n"
+            progress_line = "- 【当前任务进度】[进行中] 阶段 1/2 尚未抓起物体（holding=false）-> 必须先夹起并确认 `holding=true`，严禁空爪调用放置工具。\n"
     else:
         if holding_est and curr_pose["z_mm"] >= grasp_z + 25.0:
             if wants_home and not at_home_after_task:
-                progress_line = "- 【当前任务进度】✅ 已抓起并抬离桌面（holding=true），请调用 `go_home()` 后再调用 `done(success=true)`。\n"
+                progress_line = "- 【当前任务进度】[已完成] 已抓起并抬离桌面（holding=true），请调用 `go_home()` 后再调用 `done(success=true)`。\n"
             else:
-                progress_line = "- 【当前任务进度】✅ 目标已稳稳抓起并抬离桌面（holding=true），确认画面无误后请**立即调用 `done(success=true)` 结束任务**！\n"
+                progress_line = "- 【当前任务进度】[已完成] 目标已稳稳抓起并抬离桌面（holding=true），确认画面无误后请**立即调用 `done(success=true)` 结束任务**！\n"
         elif holding_est:
-            progress_line = "- 【当前任务进度】✅ 已夹住物体（holding=true），请垂直抬升至安全高度后调用 `done(success=true)`。\n"
+            progress_line = "- 【当前任务进度】[已夹持] 已夹住物体（holding=true），请垂直抬升至安全高度后调用 `done(success=true)`。\n"
         else:
-            progress_line = "- 【当前任务进度】⏳ 尚未夹住目标（holding=false），请继续视觉对准并抓取。\n"
+            progress_line = "- 【当前任务进度】[进行中] 尚未夹住目标（holding=false），请继续视觉对准并抓取。\n"
 
     alert_line = f"- {last_motion_alert}\n" if last_motion_alert else ""
     history_text = format_step_history(recent_steps)

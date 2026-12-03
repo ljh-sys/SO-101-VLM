@@ -47,10 +47,18 @@ def safe_move_to_preset(
     abort_fn: Callable[[], bool] | None = None,
     timeout_s: float = 5.5,
     use_pre_park: bool | None = None,
+    enable_gravity_trim: bool = False,
+    settle_after_s: float = 0.06,
 ) -> tuple[bool, MotionResult]:
-    """低位先抬升、大腕角折叠前先过 pre-park 过渡位姿，再移动到预设位姿。"""
+    """低位先抬升、大腕角折叠前先过 pre-park 过渡位姿，再移动到预设位姿。
+
+    - 归位/停靠保持 `enable_gravity_trim=False` 以获得丝滑零抽动动作；
+    - 回到标定扫描位（`scan_ticks`）必须显式传 `enable_gravity_trim=True`，确保消除承重轴 4~5° 重力下垂，
+      防止腕部相机偏离标定位姿导致后续手眼映射出现 15~25mm 系统性偏移。
+    """
     ticks = dict(start_ticks)
-    if all(abs(ticks.get(sid, 0) - preset_ticks[sid]) <= 22 for sid in range(1, 7)):
+    already_tol = 10 if enable_gravity_trim else 22
+    if all(abs(ticks.get(sid, 0) - preset_ticks[sid]) <= already_tol for sid in range(1, 7)):
         return True, MotionResult(
             achieved_ticks=ticks,
             achieved_pose=fk_ticks(ticks),
@@ -80,7 +88,7 @@ def safe_move_to_preset(
             waypoints.append(pre_ticks)
 
     waypoints.append(dict(preset_ticks))
-    # 合并抬升 / pre-park / 最终预设位为单次连续融合轨迹（不中途刹停、不触发重力静差反复抽动）
+    # 合并抬升 / pre-park / 最终预设位为单次连续融合轨迹（不中途刹停；标定扫描位允许末段精准重力补偿到位）
     total_timeout = max(float(timeout_s), 3.0 * len(waypoints))
     mr = execute_cartesian_path(
         bus,
@@ -89,8 +97,8 @@ def safe_move_to_preset(
         timeout_s=total_timeout,
         keep_vertical=False,
         abort_fn=abort_fn,
-        settle_after_s=0.06,
+        settle_after_s=settle_after_s,
         blend_ticks=85,
-        enable_gravity_trim=False,
+        enable_gravity_trim=enable_gravity_trim,
     )
     return False, mr

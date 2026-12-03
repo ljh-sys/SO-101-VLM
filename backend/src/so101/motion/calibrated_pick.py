@@ -21,13 +21,21 @@ def _clamp_xy(x_mm: float, y_mm: float) -> tuple[float, float]:
 
 
 def _compute_grasp_z(local_surface_z: float, object_height_mm: float) -> float:
-    """根据局部桌面高度与物体估算高度计算安全抓取深度（落于物体下半部/腰部且不猛撞桌面）。"""
+    """根据局部桌面高度与物体估算高度计算安全抓取深度（落于物体中下部腰线且不猛撞桌面）。
+
+    SO-101 夹爪指腹从指尖向上延伸 ~28mm：
+    - 扁平/极细物体（<=12mm，如笔/薄卡）：贴桌捏起（+2.5~3.6mm）；
+    - 小物体（12~40mm，如圣女果/小番茄/积木/瓶盖）：抓在下 30% 高度（+3.6~12mm），
+      防止圆滑小果被高估尺寸后指尖擦过顶部导致抓空；
+    - 中高物体（>40mm，如网球/橙子/纸杯）：抓在下 34% 高度（最高 +38mm），使指腹稳稳抱住物体腰部。
+    """
     h = max(4.0, min(140.0, float(object_height_mm)))
-    # 细长/扁平物体（如 6~12mm 笔/尺子/薄卡）贴桌捏起（+2.5~4.2mm）；常规与较高物体抓在中下部 42% 高度，最高不超过 +45mm
     if h <= 12.0:
         offset = max(2.5, h * 0.35)
+    elif h <= 40.0:
+        offset = max(4.0, h * 0.30)
     else:
-        offset = max(5.0, min(45.0, h * 0.42))
+        offset = max(12.0, min(38.0, h * 0.34))
     return max(kinematics.Z_FLOOR_MM, min(kinematics.Z_MAX_MM, round(local_surface_z + offset, 1)))
 
 
@@ -140,9 +148,8 @@ def _move_cartesian_linear(
     grip_val = ticks.get(6, kinematics.gripper_open_tick()) if keep_grip else kinematics.gripper_open_tick()
     for i in range(1, n_seg + 1):
         frac = i / float(n_seg)
-        wx = sx + (tx - sx) * frac
-        wy = sy + (ty - sy) * frac
-        wz = sz + (tz - sz) * frac
+        wx, wy = _clamp_xy(sx + (tx - sx) * frac, sy + (ty - sy) * frac)
+        wz = max(kinematics.Z_FLOOR_MM, min(kinematics.Z_MAX_MM, sz + (tz - sz) * frac))
         wp = sp + (end_pitch - sp) * frac
         if i == n_seg and end_sol is not None:
             sol, err_mm, msg = dict(end_sol), end_err, "ok"
@@ -189,14 +196,32 @@ def _move_cartesian_linear(
 def compute_fixed_jaw_clearance_mm(object_width_mm: float, open_span_mm: float) -> float:
     """按物体宽度与夹爪全张开跨度动态计算左侧定爪安全退让间隙。
 
-    - 窄/细长物体（10~35mm，如笔、细长工具）在 ~105mm 开口内余量充裕，留足 16~20mm 间隙，
-      避免标定外推误差或舵机跟踪滞后导致左侧定爪竖直砸顶；
-    - 宽物体/网球（>=60mm）仍保持 7mm 紧凑退让，防止动爪扫距过大碰滚圆球。
+    - 极细物体（<=14mm，如笔/细杆）：留 14.5~16mm 间隙防左侧定爪砸顶；
+    - 小型紧凑物体（14~45mm，如圣女果/小番茄/积木/瓶盖）：收敛至 9.5~13.5mm，
+      既远大于标定误差避免砸顶，又缩短右侧动爪横扫推滚距离，大幅提升小圆物抓取命中率；
+    - 宽物体/网球（>45mm）：保持 7~9.5mm 紧凑退让，防止动爪扫距过大碰滚圆球。
     """
     w = max(0.0, float(object_width_mm))
-    desired = max(7.0, min(20.0, 26.0 - w * 0.32))
+    if w <= 14.0:
+        desired = max(14.5, min(16.0, 17.5 - w * 0.20))
+    elif w <= 45.0:
+        desired = max(9.5, min(14.0, 16.5 - w * 0.15))
+    else:
+        desired = max(7.0, min(9.5, 13.5 - w * 0.10))
     max_safe = max(4.0, (float(open_span_mm) - w - 16.0) * 0.40)
     return round(min(desired, max_safe), 1)
+
+
+def compute_pre_grasp_tick(object_width_mm: float, fixed_jaw_clearance_mm: float) -> int:
+    """按物体宽度动态计算预抓取张口刻度（小物体紧凑张口防撞邻物与减少动爪扫距，中大物体全张开）。"""
+    open_tick = kinematics.gripper_open_tick()
+    open_span_mm = kinematics.estimate_jaw_opening_mm(open_tick)
+    w = max(0.0, float(object_width_mm))
+    # 两侧各留足 >= clearance + 12mm 余量（至少 54mm 总开口），避免小物体下探撞碰又能把密集区碰撞包络缩小 35%
+    desired_open_mm = min(open_span_mm, max(54.0, w + float(fixed_jaw_clearance_mm) * 2.0 + 24.0))
+    if w >= 52.0 or desired_open_mm >= open_span_mm - 12.0:
+        return open_tick
+    return kinematics.gripper_tick_for_opening_mm(desired_open_mm)
 
 
 def execute_hover_xy(
@@ -217,8 +242,14 @@ def execute_hover_xy(
     abort = abort_fn or (lambda: False)
     obj_x, obj_y = _clamp_xy(target_x_mm, target_y_mm)
     local_z = eval_table_z(table_plane, obj_x, obj_y, surface_z_mm)
-    # 物理防撞护栏：按目标自身外径 object_width_mm 留足顶部悬停净空，杜绝低空横扫撞滚目标
-    min_hover_clearance = min(130.0, max(55.0, float(object_width_mm) + 35.0))
+    # 物理防撞护栏：按目标自身外径 object_width_mm 留足顶部悬停净空，杜绝低空横扫撞滚目标；
+    # 小物体（<=38mm）允许适度降低悬停高度以放大腕部视角，方便精细复核
+    w_val = float(object_width_mm)
+    min_hover_clearance = (
+        min(95.0, max(48.0, w_val + 32.0))
+        if w_val <= 38.0
+        else min(130.0, max(55.0, w_val + 35.0))
+    )
     clearance = max(min_hover_clearance, min(170.0, float(hover_clearance_mm)))
     hover_z = min(kinematics.Z_MAX_MM, local_z + clearance)
 
@@ -263,7 +294,8 @@ def execute_hover_xy(
     xy_dist = math.hypot(tx - curr_pose["x_mm"], ty - curr_pose["y_mm"])
     hover_wps: list[dict[int, int]] = []
     seed_h = dict(ticks)
-    grip_val = ticks.get(6, kinematics.gripper_open_tick()) if not open_gripper else kinematics.gripper_open_tick()
+    pre_grasp_tick = compute_pre_grasp_tick(object_width_mm, fixed_jaw_clear)
+    grip_val = ticks.get(6, kinematics.gripper_open_tick()) if not open_gripper else pre_grasp_tick
     if xy_dist > 20.0 and curr_pose["z_mm"] < hover_z - 12.0:
         sol_lift, _, _ = kinematics.solve_ik_flexible_pitch(
             curr_pose["x_mm"], curr_pose["y_mm"], hover_z,
@@ -327,6 +359,7 @@ def execute_descend_and_pick(
     surface_z_mm: float = 0.0,
     table_plane: list[float] | None = None,
     object_height_mm: float = 25.0,
+    object_width_mm: float | None = None,
     roll_deg: float | None = None,
     lift_clearance_mm: float = 95.0,
     settle_after_lift_s: float = 0.14,
@@ -393,18 +426,50 @@ def execute_descend_and_pick(
 
     total_s = 0.0
 
-    # 1. 若夹爪尚未全张开才先张开，避免悬停已张开时重复串行等待
-    if abs(ticks.get(6, 0) - kinematics.gripper_open_tick()) > 50:
-        g_open = motion.execute_gripper(bus, open_gripper=True, abort_fn=abort)
-        total_s += float(g_open["elapsed_s"])
-        ticks = motion.read_arm_ticks(bus, ticks)
+    # 1. 若夹爪当前开口小于预抓取安全口度才先张开，避免悬停已按自适应口度就位时重复串行等待
+    open_tick = kinematics.gripper_open_tick()
+    close_tick = kinematics.gripper_close_tick()
+    if object_width_mm is not None:
+        open_span_mm = kinematics.estimate_jaw_opening_mm(open_tick)
+        pre_tick = compute_pre_grasp_tick(float(object_width_mm), compute_fixed_jaw_clearance_mm(float(object_width_mm), open_span_mm))
+    else:
+        pre_tick = open_tick
+    cur_g = ticks.get(6, close_tick)
+    need_pre_open = (cur_g < pre_tick - 45) if open_tick >= close_tick else (cur_g > pre_tick + 45)
+    if need_pre_open:
+        if abs(pre_tick - open_tick) <= 20:
+            g_open = motion.execute_gripper(bus, open_gripper=True, abort_fn=abort)
+            total_s += float(g_open["elapsed_s"])
+            ticks = motion.read_arm_ticks(bus, ticks)
+        else:
+            try:
+                if hasattr(bus, "sync_set_goal_speeds"):
+                    bus.sync_set_goal_speeds({6: 1650})
+                bus.set_goal(6, pre_tick, ignore_status=True)
+                time.sleep(0.32)
+            except Exception:
+                pass
+            ticks = motion.read_arm_ticks(bus, ticks)
 
-    # 2. 笛卡尔直线分段垂直下探到抓取深度（温和下探防碰滚，下探后立即闭爪）
-    ticks, dt, aborted, blk_descend, _ = _move_cartesian_linear(
-        bus, ticks,
-        tx=px, ty=py, tz=grasp_z,
-        pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=False, abort=abort, timeout_s=5.0, settle_after_s=0.0, max_speed_rad_s=1.55,
-    )
+    # 2. 笛卡尔直线分段垂直下探到抓取深度（保持自适应预张口温和下探防碰滚，下探后立即闭爪）
+    try:
+        ticks, dt, aborted, blk_descend, _ = _move_cartesian_linear(
+            bus, ticks,
+            tx=px, ty=py, tz=grasp_z,
+            pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort, timeout_s=5.0, settle_after_s=0.0, max_speed_rad_s=1.55,
+        )
+    except RuntimeError as exc:
+        return {
+            "ok": False,
+            "unreachable": True,
+            "aborted": False,
+            "blocked": False,
+            "holding": False,
+            "error": str(exc),
+            "reason": str(exc),
+            "achieved": kinematics.fk_ticks(ticks),
+            "elapsed_s": round(total_s, 2),
+        }
     total_s += dt
     if aborted:
         return {"ok": False, "aborted": True, "holding": False, "achieved": kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
@@ -417,14 +482,29 @@ def execute_descend_and_pick(
     holding_pre_lift = bool(g_close.get("holding", False))
     ticks = motion.read_arm_ticks(bus, ticks)
 
-    # 4. 笛卡尔直线分段垂直抬升（若未抓到也安全抬回悬停高度，关闭重力积分微调杜绝抬升到位抽动晃落物体）
-    ticks, dt, aborted, blk_lift, _ = _move_cartesian_linear(
-        bus, ticks,
-        tx=px, ty=py, tz=lift_z,
-        pitch_deg=lift_pitch, roll_deg=use_roll, keep_grip=holding_pre_lift, abort=abort, timeout_s=5.0,
-        settle_after_s=settle_after_lift_s,
-        enable_gravity_trim=False,
-    )
+    # 4. 笛卡尔直线分段垂直抬升：
+    # - 持物抬升（holding_pre_lift=True）关闭重力积分微调，杜绝抬升到位二次抽动晃落物体；
+    # - 抓空抬回悬停（holding_pre_lift=False）开启重力积分微调并等夹爪完全张开，避免 XY/Z 重力塌陷 12~16mm 导致重抓越偏！
+    try:
+        ticks, dt, aborted, blk_lift, _ = _move_cartesian_linear(
+            bus, ticks,
+            tx=px, ty=py, tz=lift_z,
+            pitch_deg=lift_pitch, roll_deg=use_roll, keep_grip=holding_pre_lift, abort=abort, timeout_s=5.0,
+            settle_after_s=settle_after_lift_s,
+            enable_gravity_trim=not holding_pre_lift,
+        )
+    except RuntimeError as exc:
+        return {
+            "ok": False,
+            "unreachable": True,
+            "aborted": False,
+            "blocked": False,
+            "holding": holding_pre_lift,
+            "error": str(exc),
+            "reason": str(exc),
+            "achieved": kinematics.fk_ticks(ticks),
+            "elapsed_s": round(total_s, 2),
+        }
     total_s += dt
 
     # 5. 抬起后二次持物复核：复用抬升尾段静置（零静置接力时仅微停 60ms），复读 6 号舵机位置+负载拦截抬升滑落
@@ -487,6 +567,7 @@ def execute_descend_and_pick(
         "gripper_pct": reported_pct,
         "gripper_load": reported_load,
         "grasp_z_mm": grasp_z,
+        "grasp_height_above_table_mm": round(grasp_z - local_z, 1),
         "local_table_z_mm": round(local_z, 1),
         "reason": reason,
         "achieved": achieved,
@@ -533,6 +614,7 @@ def execute_pick_xy(
         surface_z_mm=surface_z_mm,
         table_plane=table_plane,
         object_height_mm=object_height_mm,
+        object_width_mm=object_width_mm,
         roll_deg=roll_deg,
         target_xy_mm=hover_tgt_xy,
         abort_fn=abort_fn,
@@ -642,8 +724,10 @@ def execute_place_xy(
     target_height_mm: float = 0.0,
     roll_deg: float | None = None,
     abort_fn: Callable[[], bool] | None = None,
+    refine_xy_callback: Callable[[], tuple[float, float, dict[str, Any] | None] | None] | None = None,
+    post_release_scan_ticks: dict[int, int] | None = None,
 ) -> dict[str, Any]:
-    """通用放置：自动按持物宽度补偿单动爪偏置，让被夹物体中心正对目的地释放。"""
+    """通用放置：自动按持物宽度补偿单动爪偏置，支持飞行与后台 3x 精读并行重叠，以及多子任务松爪后无缝融合回扫。"""
     abort = abort_fn or (lambda: False)
     ticks = dict(curr_ticks)
     curr_pose = kinematics.fk_ticks(ticks)
@@ -658,10 +742,14 @@ def execute_place_xy(
     )
     local_z = eval_table_z(table_plane, dst_x, dst_y, surface_z_mm)
     rel_h = max(8.0, min(175.0, float(place_height_mm)))
-    # 高容器防撞沿底线：当目标开口高度 >= 20mm 时，确保被夹物体底端至少高于容器口沿 8mm 再松爪，绝不下探把杯子压倒
+    eff_held_h = float(held_height_mm) if (held_height_mm is not None and float(held_height_mm) > 0.0) else 0.0
+    held_bottom_drop = max(8.0, eff_held_w * 0.45, eff_held_h * 0.45)
+    # 全容器防撞沿 + 防高抛弹跳护栏：当目标开口高度 >= 20mm 时，既确保无论宽物还是高/长物底端至少高于口沿 8mm 不压倒容器，
+    # 又限制过高自由落体导致圆滑小物体从杯口/框口弹飞
     if float(target_height_mm) >= 20.0:
-        min_rim_clear_h = float(target_height_mm) + eff_held_w * 0.5 + 8.0
-        rel_h = max(rel_h, min(175.0, min_rim_clear_h))
+        min_rim_clear_h = float(target_height_mm) + held_bottom_drop + 8.0
+        max_rim_drop_h = float(target_height_mm) + held_bottom_drop + 42.0
+        rel_h = max(min(175.0, min_rim_clear_h), min(rel_h, min(175.0, max_rim_drop_h)))
     drop_z = min(kinematics.Z_MAX_MM, local_z + rel_h)
     # 实测被夹物体中心约位于指尖上方 min(18, W*0.25) mm（高空投放 pitch<90° 时消除指轴倾斜带来的向内偏移）
     grip_center_up_mm = min(18.0, eff_held_w * 0.25)
@@ -679,7 +767,6 @@ def execute_place_xy(
 
     # 通用连续越障净空模型：由被夹物体宽度与高度共同推导指尖下方的真实悬垂长度，
     # 连续适配任意尺寸物体（薄件/圆球/高容器/堆叠块），不依赖特定物体硬编码；远端不可达时自动阶梯回退。
-    eff_held_h = float(held_height_mm) if (held_height_mm is not None and float(held_height_mm) > 0.0) else 0.0
     held_protrusion_mm = max(15.0, eff_held_w * 0.50, eff_held_h * 0.58)
     min_clear_z = min(kinematics.Z_MAX_MM, max(curr_pose["z_mm"], local_z + 115.0, drop_z + 30.0))
     desired_clear_z = min(
@@ -700,10 +787,11 @@ def execute_place_xy(
     if not z_candidates or abs(z_candidates[-1] - min_clear_z) > 0.5:
         z_candidates.append(round(min_clear_z, 1))
 
+    cur_x_c, cur_y_c = _clamp_xy(float(curr_pose["x_mm"]), float(curr_pose["y_mm"]))
     for z_try in z_candidates:
         check_wps: list[tuple[str, float, float, float, float, float]] = []
         if curr_pose["z_mm"] < z_try - 10.0:
-            check_wps.append(("抬升越障净空", float(curr_pose["x_mm"]), float(curr_pose["y_mm"]), z_try, 82.0, use_roll))
+            check_wps.append(("抬升越障净空", cur_x_c, cur_y_c, z_try, 82.0, use_roll))
         check_wps.append(("放置上方净空", dx, dy, z_try, 82.0, use_roll))
         check_wps.append(("放置释放高度", dx, dy, drop_z, 90.0, use_roll))
         ok_try, err_try, _ = preflight_cartesian_waypoints(check_wps, seed_ticks=ticks)
@@ -732,20 +820,33 @@ def execute_place_xy(
     # 通用杜绝任何高物体或跨容器任务因斜切拐角导致的侧撞；若当前已在安全高度则直接单段平移。
     need_vertical_lift_first = curr_pose["z_mm"] < (clear_z - 20.0)
     if need_vertical_lift_first:
-        ticks, dt_up, ab_up, blk_up, _ = _move_cartesian_linear(
-            bus,
-            ticks,
-            tx=float(curr_pose["x_mm"]),
-            ty=float(curr_pose["y_mm"]),
-            tz=clear_z,
-            pitch_deg=82.0,
-            roll_deg=use_roll,
-            keep_grip=True,
-            abort=abort,
-            timeout_s=4.5,
-            settle_after_s=0.0,
-            enable_gravity_trim=False,
-        )
+        try:
+            ticks, dt_up, ab_up, blk_up, _ = _move_cartesian_linear(
+                bus,
+                ticks,
+                tx=cur_x_c,
+                ty=cur_y_c,
+                tz=clear_z,
+                pitch_deg=82.0,
+                roll_deg=use_roll,
+                keep_grip=True,
+                abort=abort,
+                timeout_s=4.5,
+                settle_after_s=0.0,
+                enable_gravity_trim=False,
+            )
+        except RuntimeError as exc:
+            return {
+                "ok": False,
+                "unreachable": True,
+                "aborted": False,
+                "blocked": False,
+                "placed": False,
+                "holding": True,
+                "error": str(exc),
+                "achieved": kinematics.fk_ticks(ticks),
+                "elapsed_s": round(total_s, 2),
+            }
         total_s += dt_up
         blocked = blocked or blk_up
         if ab_up:
@@ -753,7 +854,7 @@ def execute_place_xy(
 
     transit_targets: list[tuple[float, float, float, float]] = []
     if not need_vertical_lift_first and curr_pose["z_mm"] < clear_z - 10.0:
-        transit_targets.append((float(curr_pose["x_mm"]), float(curr_pose["y_mm"]), clear_z, 82.0))
+        transit_targets.append((cur_x_c, cur_y_c, clear_z, 82.0))
     transit_targets.append((dx, dy, clear_z, 82.0))
 
     transit_wps: list[dict[int, int]] = []
@@ -824,20 +925,82 @@ def execute_place_xy(
             "elapsed_s": round(total_s, 2),
         }
 
+    # 2.5 并行精读收口：高空飞越期间后台 3x 精读已完成时，直接在安全高度接住修正后的目标中心（零空中干等）
+    late_refine_meta: dict[str, Any] | None = None
+    if refine_xy_callback is not None and not abort():
+        try:
+            cb_res = refine_xy_callback()
+        except Exception:
+            cb_res = None
+        if cb_res is not None:
+            ref_dst_x, ref_dst_y, late_refine_meta = cb_res
+            ref_dst_x, ref_dst_y = _clamp_xy(ref_dst_x, ref_dst_y)
+            ref_dx, ref_dy, ref_shift = kinematics.compensate_single_jaw_xy(
+                ref_dst_x,
+                ref_dst_y,
+                drop_z,
+                object_width_mm=eff_held_w,
+                pitch_deg=90.0,
+                roll_deg=use_roll,
+                seed_ticks=ticks,
+                clearance_mm=0.0,
+                grip_center_up_mm=grip_center_up_mm,
+            )
+            corr_dist = math.hypot(ref_dx - dx, ref_dy - dy)
+            if 1.0 <= corr_dist <= 45.0:
+                dst_x, dst_y = ref_dst_x, ref_dst_y
+                dx, dy, place_shift = ref_dx, ref_dy, ref_shift
+                # 修正量较大（>12mm）时先在高空 clear_z 横移到位，再纯垂直降落，绝不斜切撞杯沿
+                if corr_dist > 12.0:
+                    sol_adj, _, _ = kinematics.solve_ik_flexible_pitch(
+                        dx, dy, clear_z, preferred_pitch_deg=82.0, roll_deg=use_roll, seed_ticks=ticks
+                    )
+                    if sol_adj is not None:
+                        adj_wp = dict(ticks)
+                        adj_wp.update(sol_adj)
+                        adj_wp[6] = grip_val
+                        mr_adj = motion.execute_cartesian_path(
+                            bus,
+                            ticks,
+                            [adj_wp],
+                            timeout_s=3.0,
+                            keep_vertical=False,
+                            abort_fn=abort,
+                            settle_after_s=0.0,
+                            enable_gravity_trim=False,
+                        )
+                        ticks = dict(mr_adj.achieved_ticks)
+                        total_s += mr_adj.elapsed_s
+                        if mr_adj.aborted:
+                            return {"ok": False, "aborted": True, "placed": False, "holding": True, "achieved": kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
+
     # 3. 到达正上方后再纯垂直直线降到释放高度（零水平横扫，绝不侧撞杯沿）
-    ticks, dt, aborted, blk, _ = _move_cartesian_linear(
-        bus,
-        ticks,
-        tx=dx,
-        ty=dy,
-        tz=drop_z,
-        pitch_deg=90.0,
-        roll_deg=use_roll,
-        keep_grip=True,
-        abort=abort,
-        timeout_s=5.0,
-        settle_after_s=0.08,
-    )
+    try:
+        ticks, dt, aborted, blk, _ = _move_cartesian_linear(
+            bus,
+            ticks,
+            tx=dx,
+            ty=dy,
+            tz=drop_z,
+            pitch_deg=90.0,
+            roll_deg=use_roll,
+            keep_grip=True,
+            abort=abort,
+            timeout_s=5.0,
+            settle_after_s=0.08,
+        )
+    except RuntimeError as exc:
+        return {
+            "ok": False,
+            "unreachable": True,
+            "aborted": False,
+            "blocked": False,
+            "placed": False,
+            "holding": True,
+            "error": str(exc),
+            "achieved": kinematics.fk_ticks(ticks),
+            "elapsed_s": round(total_s, 2),
+        }
     total_s += dt
     blocked = blocked or blk
     if aborted:
@@ -873,24 +1036,58 @@ def execute_place_xy(
     total_s += float(g_rel["elapsed_s"])
     ticks = motion.read_arm_ticks(bus, ticks)
 
-    # 5. 松爪后夹爪已空（无下垂物体），仅垂直抬升到杯口上方 +25mm 并保持近垂直俯拍，
-    # 既安全避开杯沿，又能让腕部相机正对杯口清晰拍到杯内物体（避免抬到 165mm+ 导致 pitch 仰起 60° 拍不到杯子而多跑一轮 scan_tabletop）
+    # 5. 松爪后抬离：
+    # - 若多子任务还有下一物体需要回扫描位（post_release_scan_ticks），将“脱离容器口沿 + 精准回扫描位”融合为单次连续轨迹，
+    #   省去中途刹停与二次起飞耗时；
+    # - 否则仅垂直抬升到杯口上方 +25mm 方便末帧俯拍确认落位。
     retreat_z = min(clear_z, drop_z + 25.0)
-    ticks, dt, aborted, _, _ = _move_cartesian_linear(
-        bus, ticks,
-        tx=dx, ty=dy, tz=retreat_z,
-        pitch_deg=85.0, roll_deg=use_roll, keep_grip=False, abort=abort, timeout_s=5.0,
-        settle_after_s=0.06,
-        enable_gravity_trim=False,
-    )
-    total_s += dt
+    returned_to_scan = False
+    if post_release_scan_ticks is not None and not abort():
+        retreat_clear_z = min(kinematics.Z_MAX_MM, max(retreat_z, drop_z + 32.0))
+        sol_ret, _, _ = kinematics.solve_ik_flexible_pitch(
+            dx, dy, retreat_clear_z, preferred_pitch_deg=82.0, roll_deg=use_roll, seed_ticks=ticks
+        )
+        scan_wp = dict(post_release_scan_ticks)
+        scan_wp[6] = ticks.get(6, kinematics.gripper_open_tick())
+        fuse_wps: list[dict[int, int]] = []
+        if sol_ret is not None:
+            ret_wp = dict(ticks)
+            ret_wp.update(sol_ret)
+            ret_wp[6] = scan_wp[6]
+            fuse_wps.append(ret_wp)
+        fuse_wps.append(scan_wp)
+        mr_ret = motion.execute_cartesian_path(
+            bus,
+            ticks,
+            fuse_wps,
+            timeout_s=6.5,
+            keep_vertical=False,
+            abort_fn=abort,
+            settle_after_s=0.14,
+            blend_ticks=95,
+            enable_gravity_trim=True,
+        )
+        ticks = dict(mr_ret.achieved_ticks)
+        total_s += mr_ret.elapsed_s
+        aborted = mr_ret.aborted
+        returned_to_scan = not aborted
+    else:
+        ticks, dt, aborted, _, _ = _move_cartesian_linear(
+            bus, ticks,
+            tx=dx, ty=dy, tz=retreat_z,
+            pitch_deg=85.0, roll_deg=use_roll, keep_grip=False, abort=abort, timeout_s=5.0,
+            settle_after_s=0.06,
+            enable_gravity_trim=False,
+        )
+        total_s += dt
     achieved = kinematics.fk_ticks(ticks)
-    return {
+    out_pl: dict[str, Any] = {
         "ok": not aborted,
         "aborted": aborted,
         "blocked": blocked,
         "placed": not aborted,
         "holding": False,
+        "at_scan_pose": returned_to_scan,
         "destination_xy_mm": [round(dst_x, 1), round(dst_y, 1)],
         "placed_xy_mm": [round(dx, 1), round(dy, 1)],
         "jaw_shift_mm": [place_shift[0], place_shift[1]],
@@ -902,6 +1099,9 @@ def execute_place_xy(
         "joints_deg": kinematics.joints_deg_from_ticks(ticks),
         "elapsed_s": round(total_s, 2),
     }
+    if late_refine_meta is not None:
+        out_pl["_late_refine_meta"] = late_refine_meta
+    return out_pl
 
 
 def execute_pick_and_place_xy(
@@ -963,7 +1163,9 @@ def execute_pick_and_place_xy(
 
     ticks = motion.read_arm_ticks(bus, ticks)
     if scan_ticks:
-        _, mr_home = motion.safe_move_to_preset(bus, ticks, scan_ticks, abort_fn=abort)
+        _, mr_home = motion.safe_move_to_preset(
+            bus, ticks, scan_ticks, abort_fn=abort, enable_gravity_trim=True, settle_after_s=0.14
+        )
         ticks = dict(mr_home.achieved_ticks)
         total_s += mr_home.elapsed_s
 

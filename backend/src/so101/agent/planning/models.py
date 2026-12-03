@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-VALID_GOAL_TYPES = frozenset({"pick", "place", "cover", "move", "home"})
+VALID_GOAL_TYPES = frozenset({"pick", "place", "pick_place", "cover", "move", "home"})
 
 
 @dataclass

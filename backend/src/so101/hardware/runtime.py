@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 # 舵机健康监测阈值（温度 °C / 电压 V）
 TEMP_WARN_C = 55
 TEMP_CRIT_C = 60
+HEALTH_CRITICAL_CONSECUTIVE = 3
 VOLT_12V_DETECT_THRESHOLD = 9.0
 VOLT_12V_WARN_V = 10.5
 VOLT_12V_CRIT_V = 9.8
@@ -110,6 +111,7 @@ class ArmRuntime:
             "serial_baud": initial["serial_baud"],
         }
         self._nominal_12v: bool | None = None
+        self._crit_streak: int = 0
         self._poll_thread: threading.Thread | None = None
         self._poll_stop = threading.Event()
         self._live_motion_ticks: dict[int, int] = {}
@@ -231,8 +233,24 @@ class ArmRuntime:
                     ]
                     if valid_vs:
                         self._nominal_12v = max(valid_vs) >= VOLT_12V_DETECT_THRESHOLD
-                health = evaluate_bus_health(snapshot, nominal_12v=self._nominal_12v)
-                prev_level = (self.state.get("health") or {}).get("level")
+                raw_health = evaluate_bus_health(snapshot, nominal_12v=self._nominal_12v)
+                prev_health = self.state.get("health") or evaluate_bus_health({})
+                prev_level = prev_health.get("level")
+                if raw_health["level"] == "critical":
+                    self._crit_streak += 1
+                    if self._crit_streak < HEALTH_CRITICAL_CONSECUTIVE:
+                        logger.debug(
+                            "硬件健康瞬时严重帧已防抖忽略 (%d/%d): %s",
+                            self._crit_streak,
+                            HEALTH_CRITICAL_CONSECUTIVE,
+                            "; ".join(raw_health["alerts"]),
+                        )
+                        health = dict(prev_health)
+                    else:
+                        health = raw_health
+                else:
+                    self._crit_streak = 0
+                    health = raw_health
                 self.state["health"] = health
             if health["level"] == "critical" and prev_level != "critical":
                 logger.error("硬件健康严重告警: %s", "; ".join(health["alerts"]))
@@ -306,6 +324,7 @@ class ArmRuntime:
 
         with self.lock:
             self._nominal_12v = None
+            self._crit_streak = 0
             self.state.update(
                 {
                     "bus": bus,

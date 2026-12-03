@@ -266,7 +266,7 @@ def goto_scan_pose() -> dict[str, Any]:
     if not curr:
         raise HTTPException(status_code=409, detail="未读取到机械臂实时位置")
     target = {int(k): int(v) for k, v in scan_ticks_raw.items()}
-    _, mr = motion.safe_move_to_preset(bus, curr, target)
+    _, mr = motion.safe_move_to_preset(bus, curr, target, enable_gravity_trim=True, settle_after_s=0.14)
     return {"ok": True, "achieved": mr.achieved_pose, "elapsed_s": mr.elapsed_s}
 
 
