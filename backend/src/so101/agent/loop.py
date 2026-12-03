@@ -14,12 +14,13 @@ from typing import Any, Callable
 from so101 import kinematics
 from so101.agent.dispatch import SessionContext, dispatch_tool_call
 from so101.agent.harness import HarnessMetrics, LoopGuard, validate_tool_call
-from so101.agent.observe import build_observation
+from so101.agent.observe import build_observation, format_depth_context_note
 from so101.agent.planning import SubtaskRunner, is_complex_instruction, plan_complex_task
 from so101.agent.prompts import build_system_prompt, prune_message_images
 from so101.agent.sim import DryRunArm
 from so101.agent.state import state
 from so101.agent.tools import AGENT_TOOLS
+from so101.agent.verifier import _PICK_PATTERN, verify_done
 from so101.domain.agent import AgentRunSpec
 from so101.domain.vision import (
     check_handeye_reprojection,
@@ -352,6 +353,56 @@ def _refine_pick_pixel_crop(
         return {"ok": False, "status": f"error:{type(exc).__name__}"}
 
 
+def _compact_tool_result_for_llm(tool_out: dict[str, Any]) -> dict[str, Any]:
+    """压缩写回多轮对话的 tool 结果 JSON，去除冗余遥测以防占用推理预算或干扰网关。"""
+    if not isinstance(tool_out, dict):
+        return {"ok": False}
+    keep_keys = (
+        "ok",
+        "holding",
+        "placed",
+        "chained_place",
+        "auto_descend",
+        "blocked",
+        "unreachable",
+        "guardrail_blocked",
+        "slipped_after_lift",
+        "at_scan_pose",
+        "error",
+        "reason",
+        "note",
+        "safety_note",
+        "hover_z_mm",
+        "object_width_mm",
+        "roll_deg",
+        "corridor_obstacle_z_mm",
+        "depth_measured",
+        "depth_guarded_object_height_mm",
+        "auto_lowered_object_height_mm",
+        "verify_ok",
+        "elapsed_s",
+    )
+    compact: dict[str, Any] = {k: tool_out[k] for k in keep_keys if k in tool_out and tool_out[k] is not None}
+    ach = tool_out.get("achieved")
+    if isinstance(ach, dict):
+        compact["achieved"] = {
+            k: ach[k] for k in ("x_mm", "y_mm", "z_mm", "pitch_deg", "roll_deg", "gripper_pct") if k in ach
+        }
+    d3 = tool_out.get("depth_3d_measure")
+    if isinstance(d3, dict):
+        compact["depth_3d"] = {
+            k: d3[k] for k in ("reliable", "height_mm", "width_mm", "reason") if k in d3 and d3[k] is not None
+        }
+    h3 = tool_out.get("hover_3d_servo")
+    if isinstance(h3, dict):
+        compact["hover_3d"] = {
+            k: h3[k]
+            for k in ("reliable", "height_mm", "width_mm", "delta_norm_mm", "recommended_roll_deg", "is_hollow_container", "reason")
+            if k in h3 and h3[k] is not None
+        }
+    return compact
+
+
 def _call_llm_with_format_retry(
     cfg: dict[str, str],
     messages: list[dict[str, Any]],
@@ -369,10 +420,11 @@ def _call_llm_with_format_retry(
         cfg,
         prune_message_images(messages, keep_last=keep_last_images, keep_first=keep_first_image),
         ev,
-        max_tokens=2048,
+        max_tokens=3072,
         timeout_s=40.0,
         max_retries=1,
         thinking_budget=thinking_budget,
+        tool_choice="auto",
     )
     if ev.is_set():
         return llm_res
@@ -397,18 +449,22 @@ def _call_llm_with_format_retry(
             )
 
     if retry_hint:
+        # 保持 tool_choice="auto"（部分 Qwen3/思考模型网关对 tool_choice="required" 会返回空参数 {}），
+        # 并提高 max_tokens 至 3072 防止思考段截断；sanitize_messages_for_llm 会自动合并相邻 user 消息维持角色交替
         nudge_msgs = messages + [{"role": "user", "content": retry_hint}]
         retry_res = _call_llm_abortable(
             cfg,
             prune_message_images(nudge_msgs, keep_last=keep_last_images, keep_first=keep_first_image),
             ev,
-            max_tokens=2048,
+            max_tokens=3072,
             timeout_s=40.0,
             max_retries=1,
             thinking_budget=1024,
+            tool_choice="auto",
         )
         if ev.is_set():
             return retry_res
+        retry_res["latency_ms"] = int(llm_res.get("latency_ms", 0)) + int(retry_res.get("latency_ms", 0))
         if retry_res.get("tool_name") and not retry_res.get("parse_error"):
             return retry_res
         if retry_res.get("tool_name"):
@@ -499,6 +555,19 @@ def run_closed_loop(
             if isinstance(raw_st, dict) and len(raw_st) >= 5:
                 scan_ticks_map = {int(k): int(v) for k, v in raw_st.items()}
                 if not init_holding:
+                    # 与回扫描位机械臂运动并行预热配对深度流，到位后零冷启动延迟
+                    if not spec.dry_run and primary_camera:
+                        try:
+                            _, _dw, _dh, _drot = camera_hub.get_camera_params_for_device(primary_camera)
+                            threading.Thread(
+                                target=depth_hub.warmup_for_rgb,
+                                args=(primary_camera,),
+                                kwargs={"width": _dw, "height": _dh, "rotate": _drot},
+                                daemon=True,
+                                name="depth-warmup",
+                            ).start()
+                        except Exception:
+                            pass
                     scan_target = dict(scan_ticks_map)
                     scan_target[6] = init_g_tick
                     if bus is not None:
@@ -593,6 +662,13 @@ def run_closed_loop(
             recorder_hook._read_ticks_fallback = ctx.read_ticks_now
             recorder_hook.start()
 
+        depth_pair_available = False
+        if not spec.dry_run and primary_camera:
+            try:
+                depth_pair_available = bool(depth_hub.status_for_rgb(primary_camera).get("available"))
+            except Exception:
+                depth_pair_available = False
+
         def _make_system_prompt() -> str:
             return build_system_prompt(
                 subtask_runner.current_instruction(),
@@ -604,6 +680,7 @@ def run_closed_loop(
                 handeye_calibrated=handeye_calib is not None,
                 surface_z_mm=surface_z_mm,
                 subtask_note=subtask_runner.build_subtask_prompt_note(),
+                depth_available=bool(depth_pair_available or ctx.scan_depth_frame is not None),
             )
 
         system_prompt = _make_system_prompt()
@@ -653,34 +730,72 @@ def run_closed_loop(
             active_is_place = subtask_runner.current_is_place_phase(is_place_task)
             ctx.active_instruction = active_instruction
 
-            obs = build_observation(
-                step_idx=step_idx,
-                instruction=active_instruction,
-                primary_camera=primary_camera,
-                last_seq_primary=last_seq_primary,
-                dry_run=spec.dry_run,
-                curr_ticks=ctx.read_ticks_now(),
-                at_scan_pose=ctx.at_scan_pose,
-                close_commanded=ctx.close_commanded,
-                held_object_width_mm=ctx.held_object_width_mm,
-                surface_z_mm=ctx.surface_z_mm,
-                table_plane=ctx.table_plane,
-                is_place_task=active_is_place,
-                placed_ok=ctx.placed_ok,
-                ever_held=ctx.ever_held,
-                wants_home=wants_home,
-                at_home_after_task=ctx.at_home_after_task,
-                grasp_z=ctx.grasp_z,
-                max_motion_s=effective_max_motion_s,
-                motion_used=motion_used,
-                recent_steps=recent_steps,
-                last_motion_alert=last_motion_alert,
-                has_initial_empty_scan=ctx.has_initial_empty_scan,
-                saved_place_uv=ctx.saved_place_uv,
-                last_holding=ctx.last_holding,
+            hover_depth_note = (
+                format_depth_context_note(hover_3d_refinement=ctx.hover_3d_refinement)
+                if (not ctx.at_scan_pose) and ctx.hover_3d_refinement
+                else ""
             )
+            # 在标定扫描位时，提前与 RGB 观测并行拉起配对深度帧采集，消除 RGB -> Depth 串行等待
+            parallel_depth_fut = None
+            parallel_depth_pool: ThreadPoolExecutor | None = None
+            if (
+                ctx.at_scan_pose
+                and depth_pair_available
+                and not spec.dry_run
+                and primary_camera
+                and (not ctx.last_holding or ctx.scan_depth_frame is None)
+            ):
+                try:
+                    _, _cam_w, _cam_h, _cam_rot = camera_hub.get_camera_params_for_device(primary_camera)
+                    parallel_depth_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="scan-depth")
+                    parallel_depth_fut = parallel_depth_pool.submit(
+                        depth_hub.capture_for_rgb,
+                        primary_camera,
+                        width=_cam_w,
+                        height=_cam_h,
+                        rotate=_cam_rot,
+                        timeout_s=1.0,
+                        temporal_frames=2,
+                    )
+                except Exception:
+                    parallel_depth_fut = None
+                    if parallel_depth_pool is not None:
+                        parallel_depth_pool.shutdown(wait=False)
+                        parallel_depth_pool = None
+            try:
+                obs = build_observation(
+                    step_idx=step_idx,
+                    instruction=active_instruction,
+                    primary_camera=primary_camera,
+                    last_seq_primary=last_seq_primary,
+                    dry_run=spec.dry_run,
+                    curr_ticks=ctx.read_ticks_now(),
+                    at_scan_pose=ctx.at_scan_pose,
+                    close_commanded=ctx.close_commanded,
+                    held_object_width_mm=ctx.held_object_width_mm,
+                    surface_z_mm=ctx.surface_z_mm,
+                    table_plane=ctx.table_plane,
+                    is_place_task=active_is_place,
+                    placed_ok=ctx.placed_ok,
+                    ever_held=ctx.ever_held,
+                    wants_home=wants_home,
+                    at_home_after_task=ctx.at_home_after_task,
+                    grasp_z=ctx.grasp_z,
+                    max_motion_s=effective_max_motion_s,
+                    motion_used=motion_used,
+                    recent_steps=recent_steps,
+                    last_motion_alert=last_motion_alert,
+                    has_initial_empty_scan=ctx.has_initial_empty_scan,
+                    saved_place_uv=ctx.saved_place_uv,
+                    last_holding=ctx.last_holding,
+                    depth_context_note=hover_depth_note,
+                )
+            finally:
+                if parallel_depth_pool is not None:
+                    parallel_depth_pool.shutdown(wait=False)
             last_seq_primary = obs.seq_primary
-            # 缓存最新标定扫描位原图供 place_pixel 局部 3x 放大精读，并同步采一帧配对深度图供真实 3D 测高/测宽
+            # 缓存最新标定扫描位原图供 place_pixel 局部 3x 放大精读，并接住已并行采集完成的配对深度帧
+            scan_scene_3d: list[dict[str, float]] | None = None
             if ctx.at_scan_pose and obs.raw_primary:
                 need_scan_depth = False
                 if not obs.holding_est:
@@ -693,19 +808,23 @@ def run_closed_loop(
                     need_scan_depth = ctx.scan_depth_frame is None
                 if need_scan_depth and not spec.dry_run and primary_camera:
                     try:
-                        _, cam_w, cam_h, cam_rot = camera_hub.get_camera_params_for_device(primary_camera)
-                        d_frame = depth_hub.capture_for_rgb(
-                            primary_camera,
-                            width=cam_w,
-                            height=cam_h,
-                            rotate=cam_rot,
-                            timeout_s=1.2,
-                            temporal_frames=3,
-                        )
+                        if parallel_depth_fut is not None:
+                            d_frame = parallel_depth_fut.result(timeout=1.1)
+                        else:
+                            _, cam_w, cam_h, cam_rot = camera_hub.get_camera_params_for_device(primary_camera)
+                            d_frame = depth_hub.capture_for_rgb(
+                                primary_camera,
+                                width=cam_w,
+                                height=cam_h,
+                                rotate=cam_rot,
+                                timeout_s=1.0,
+                                temporal_frames=2,
+                            )
                         if d_frame is not None:
                             prev_d = ctx.scan_depth_frame
                             ctx.scan_depth_frame = d_frame
                             ctx.elevation_map = build_elevation_map(d_frame, ctx.handeye_calib)
+                            delta_chk: dict[str, Any] | None = None
                             if prev_d is not None and ctx.last_pick_obj_xy_mm is not None:
                                 delta_chk = verify_depth_region_delta(
                                     prev_d, d_frame, ctx.handeye_calib, ctx.last_pick_obj_xy_mm
@@ -718,6 +837,27 @@ def run_closed_loop(
                                         delta_chk["confirmed_removed"],
                                         delta_chk["confirmed_added"],
                                     )
+                            if ctx.elevation_map is not None:
+                                scan_scene_3d = ctx.elevation_map.extract_scene_height_summary()
+                            # 仅把 3D 差分复核透出到普通观测；多物体 3D 场景明细留给复杂任务 Planner，避免简单任务思考模型在 X/Y/跨度数字上长篇英文纠结拖慢推理
+                            scan_depth_note = format_depth_context_note(
+                                depth_delta_check=delta_chk,
+                            )
+                            if (
+                                scan_depth_note
+                                and isinstance(obs.content, list)
+                                and obs.content
+                                and isinstance(obs.content[0], dict)
+                            ):
+                                orig_txt = str(obs.content[0].get("text") or "")
+                                anchor = "- 当前视角状态："
+                                if anchor in orig_txt:
+                                    obs.content[0] = {
+                                        "type": "text",
+                                        "text": orig_txt.replace(anchor, f"{scan_depth_note}\n{anchor}", 1),
+                                    }
+                                else:
+                                    obs.content[0] = {"type": "text", "text": f"{orig_txt}\n{scan_depth_note}"}
                     except Exception as exc:
                         logger.debug("扫描位深度采集跳过（已自动回退 2D 单应）: %s", exc)
 
@@ -726,9 +866,13 @@ def run_closed_loop(
                 planner_checked = True
                 scan_b64 = base64.b64encode(obs.img_primary).decode("ascii")
                 scene_3d = (
-                    ctx.elevation_map.extract_scene_height_summary()
-                    if ctx.elevation_map is not None
-                    else None
+                    scan_scene_3d
+                    if scan_scene_3d is not None
+                    else (
+                        ctx.elevation_map.extract_scene_height_summary()
+                        if ctx.elevation_map is not None
+                        else None
+                    )
                 )
                 plan = plan_complex_task(
                     instruction=spec.instruction,
@@ -794,7 +938,7 @@ def run_closed_loop(
                 surface_z_mm=ctx.surface_z_mm,
                 keep_first_image=need_first_scan,
                 keep_last_images=1,
-                thinking_budget=512 if is_quick_hover_check else 1536,
+                thinking_budget=512 if is_quick_hover_check else 1024,
                 abort_event=abort_event,
             )
 
@@ -811,12 +955,11 @@ def run_closed_loop(
 
             if not tool_name:
                 no_tool_strikes += 1
-                messages.append({"role": "assistant", "content": "（上一轮仅输出文本未触发工具）"})
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": "请务必直接调用 1 个工具（如 move_relative / move_to / open_gripper / close_gripper / done），不要再输出纯文本。",
-                    }
+                # 只追加 assistant 占位并把纠偏提示注入下一轮观测的 last_motion_alert，杜绝连续两条 user 破坏对话模板
+                messages.append({"role": "assistant", "content": "收到，下一轮直接输出工具调用。"})
+                last_motion_alert = (
+                    "【未调用工具告警】上一轮仅输出了文本推理而未触发工具！请勿输出大段文字分析，"
+                    "立即直接调用 1 个工具（如 descend_and_pick / hover_pixel / place_pixel / move_relative / done）。"
                 )
                 no_tool_record = {
                     "step": step_idx,
@@ -871,7 +1014,10 @@ def run_closed_loop(
             )
 
             if (
-                tool_name in ("close_gripper", "descend_and_pick", "pick_pixel", "pick_xy")
+                (
+                    tool_name in ("close_gripper", "descend_and_pick", "pick_pixel", "pick_xy")
+                    or (tool_name == "hover_pixel" and bool(tool_out.get("auto_descend")))
+                )
                 and not holding_now
                 and not tool_out.get("placed")
             ):
@@ -982,7 +1128,7 @@ def run_closed_loop(
                         ctx.saved_place_uv = None
                         ctx.saved_place_target_height_mm = None
                         ctx._place_prefetch = None
-                        ctx.last_hover_target_xy = None
+                        ctx.clear_hover_state()
                         ctx.held_object_width_mm = None
                         ctx.held_object_height_mm = None
                         ctx.size_measured_by_homography = False
@@ -997,8 +1143,7 @@ def run_closed_loop(
                         ctx.scan_raw_primary = None
                         ctx.scan_depth_frame = None
                         ctx.elevation_map = None
-                        ctx.hover_depth_frame = None
-                        ctx.hover_3d_refinement = None
+                        ctx.clear_hover_state()
                         # 若上一步 execute_place_xy 已在松爪后融合直返标定扫描位，则跳过重复回扫，直接拍新帧！
                         if not ctx.at_scan_pose:
                             cur_t = ctx.read_ticks_now()
@@ -1063,6 +1208,58 @@ def run_closed_loop(
                     final_summary = str(tool_out.get("summary", ""))
                     break
 
+            # 硬件+3D 闭环铁证自动极速结案：单阶段抓取/抓放已通过编码器、载荷与抬升复核，省去末轮纯机械 done(success=true) 云端往返（2.3~4.3s）
+            if (
+                not spec.dry_run
+                and not is_done
+                and not abort_event.is_set()
+                and not (subtask_runner.active and subtask_runner.has_next)
+                and (not wants_home or ctx.at_home_after_task)
+                and not blocked_flag
+                and not tool_out.get("slipped_after_lift")
+            ):
+                auto_fin_summary = ""
+                if active_is_place and ctx.placed_ok and ctx.ever_held and not holding_now:
+                    chk_auto = verify_done(
+                        success=True,
+                        instruction=active_instruction,
+                        blocked=blocked_flag,
+                        aborted=False,
+                        close_commanded=ctx.close_commanded,
+                        last_holding=holding_now,
+                        ever_held=ctx.ever_held,
+                        z_mm=float(tcp_tuple[2]),
+                        grasp_z=ctx.grasp_z,
+                        placed_ok=ctx.placed_ok,
+                    )
+                    if chk_auto.ok:
+                        auto_fin_summary = "已完成抓取并稳妥投放至目标位置（硬件持物与投放闭环校验通过，自动极速结案）。"
+                elif (
+                    not active_is_place
+                    and bool(_PICK_PATTERN.search(active_instruction))
+                    and holding_now
+                    and float(tcp_tuple[2]) >= ctx.grasp_z + 25.0
+                ):
+                    chk_auto = verify_done(
+                        success=True,
+                        instruction=active_instruction,
+                        blocked=blocked_flag,
+                        aborted=False,
+                        close_commanded=ctx.close_commanded,
+                        last_holding=holding_now,
+                        ever_held=ctx.ever_held,
+                        z_mm=float(tcp_tuple[2]),
+                        grasp_z=ctx.grasp_z,
+                        placed_ok=ctx.placed_ok,
+                    )
+                    if chk_auto.ok:
+                        auto_fin_summary = "已稳定夹起目标并抬离桌面（硬件持物+载荷+抬升二次复核通过，自动极速结案）。"
+                if auto_fin_summary:
+                    logger.info("Agent 硬件证据自动极速结案: %s", auto_fin_summary)
+                    final_status = "success"
+                    final_summary = auto_fin_summary
+                    break
+
             # 连续抓取重试超限（3次）或原地卡死（连续3步位移<3mm）直接上报卡点中止
             if loop_guard.abort_reason:
                 final_status = "failed"
@@ -1082,7 +1279,7 @@ def run_closed_loop(
                     {
                         "role": "tool",
                         "tool_call_id": llm_res["tool_call_id"],
-                        "content": json.dumps(tool_out, ensure_ascii=False),
+                        "content": json.dumps(_compact_tool_result_for_llm(tool_out), ensure_ascii=False),
                     }
                 )
             else:
@@ -1090,7 +1287,7 @@ def run_closed_loop(
                 messages.append(
                     {
                         "role": "user",
-                        "content": f"工具 `{tool_name}` 执行结果: {json.dumps(tool_out, ensure_ascii=False)}",
+                        "content": f"工具 `{tool_name}` 执行结果: {json.dumps(_compact_tool_result_for_llm(tool_out), ensure_ascii=False)}",
                     }
                 )
 

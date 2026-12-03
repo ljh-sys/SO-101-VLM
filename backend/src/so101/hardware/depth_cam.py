@@ -534,6 +534,43 @@ class DepthHub:
             "worker": w_health,
         }
 
+    def warmup_for_rgb(
+        self,
+        rgb_device: str | None,
+        *,
+        width: int = 640,
+        height: int = 480,
+        rotate: int = 0,
+    ) -> bool:
+        """非阻塞预热配对深度流（与回扫描位机械臂运动并行重叠，消除首次采深冷启动延迟）。"""
+        if self._shutdown or not rgb_device:
+            return False
+        info = discover_paired_depth_device(rgb_device)
+        if info is None:
+            return False
+        depth_dev = info["depth_device"]
+        with self._lock:
+            if self._shutdown:
+                return False
+            worker = self._workers.get(depth_dev)
+            if worker is None or not worker.matches(depth_dev, width, height, rotate):
+                if worker is not None:
+                    worker.stop()
+                worker = _DepthWorker(
+                    depth_device=depth_dev,
+                    width=width,
+                    height=height,
+                    rotate=rotate,
+                    depth_scale_mm=float(info["depth_scale_mm"]),
+                    usb_speed_mbps=int(info["usb_speed_mbps"]),
+                )
+                self._workers[depth_dev] = worker
+        try:
+            worker.ensure_started()
+            return True
+        except Exception:
+            return False
+
     def capture_for_rgb(
         self,
         rgb_device: str | None,

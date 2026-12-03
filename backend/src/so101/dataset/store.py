@@ -779,6 +779,8 @@ class DatasetStore:
                 "length": n,
                 "duration_s": round(n / max(fps, 1), 2),
                 "video_url": f"/api/datasets/{slug}/episodes/{ep_idx}/video",
+                "has_depth": bool(has_depth_frames),
+                **({"depth_video_key": depth_vid_rel} if depth_vid_rel is not None else {}),
             }
 
     def delete_episode(self, slug: str, episode_index: int) -> dict[str, Any]:
@@ -795,9 +797,13 @@ class DatasetStore:
             if use_db:
                 cli.delete(self.episode_parquet_rel(slug, episode_index))
                 cli.delete(self.episode_video_rel(slug, episode_index))
+                old_d_rel = self.episode_depth_video_rel(slug, episode_index)
+                if cli.exists(old_d_rel):
+                    cli.delete(old_d_rel)
             else:
                 self.episode_parquet_path(slug, episode_index).unlink(missing_ok=True)
                 self.episode_video_path(slug, episode_index).unlink(missing_ok=True)
+                self.episode_depth_video_path(slug, episode_index).unlink(missing_ok=True)
 
             running_index = sum(int(e["length"]) for e in eps[:episode_index])
             new_eps = list(eps[:episode_index])
@@ -826,6 +832,14 @@ class DatasetStore:
                         cli.copy_object(old_vid_rel, new_vid_rel)
                         cli.delete(old_vid_rel)
 
+                    old_d_rel = self.episode_depth_video_rel(slug, old_idx)
+                    new_d_rel = self.episode_depth_video_rel(slug, new_idx)
+                    if old_d_rel != new_d_rel and cli.exists(old_d_rel):
+                        cli.copy_object(old_d_rel, new_d_rel)
+                        cli.delete(old_d_rel)
+                    if entry.get("depth_video_key"):
+                        entry["depth_video_key"] = new_d_rel
+
                     entry["parquet_key"] = new_pq_rel
                     entry["video_key"] = new_vid_rel
                 else:
@@ -847,6 +861,14 @@ class DatasetStore:
                     new_vid.parent.mkdir(parents=True, exist_ok=True)
                     if old_vid.is_file() and old_vid != new_vid:
                         old_vid.replace(new_vid)
+
+                    old_dvid = self.episode_depth_video_path(slug, old_idx)
+                    new_dvid = self.episode_depth_video_path(slug, new_idx)
+                    new_dvid.parent.mkdir(parents=True, exist_ok=True)
+                    if old_dvid.is_file() and old_dvid != new_dvid:
+                        old_dvid.replace(new_dvid)
+                    if entry.get("depth_video_key"):
+                        entry["depth_video_key"] = self.episode_depth_video_rel(slug, new_idx)
 
                 entry["episode_index"] = new_idx
                 if isinstance(entry.get("stats"), dict):

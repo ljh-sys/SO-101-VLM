@@ -257,12 +257,12 @@ def filter_robot_self_points(
         ee_cal = get_end_effector_calib()
         tip_z_local = float(ee_cal.get("tip_z_mm", -98.0))
         in_gripper_box = (
-            (p_w[:, 0] >= -75.0)
-            & (p_w[:, 0] <= 135.0)
-            & (p_w[:, 1] >= -65.0)
-            & (p_w[:, 1] <= 85.0)
-            & (p_w[:, 2] >= tip_z_local - 14.0)
-            & (p_w[:, 2] <= 120.0)
+            (p_w[:, 0] >= -85.0)
+            & (p_w[:, 0] <= 140.0)
+            & (p_w[:, 1] >= -75.0)
+            & (p_w[:, 1] <= 90.0)
+            & (p_w[:, 2] >= tip_z_local - 34.0)
+            & (p_w[:, 2] <= 125.0)
         )
         keep = ~in_gripper_box
         if is_hover:
@@ -285,6 +285,26 @@ def _relative_heights_mm(xyz_base: np.ndarray, geom: ScanDepthGeometry) -> np.nd
     return xyz_base[:, 2] - table_z
 
 
+def _estimate_table_bias_from_h(
+    h_raw: np.ndarray,
+    *,
+    band_low_mm: float = -28.0,
+    band_high_mm: float = 22.0,
+    max_abs_bias_mm: float = 24.0,
+) -> float:
+    """用标定桌面带内中位数估计 Z 漂移：天然抗 D405 远端 15% 负拖尾噪点，也避免被高物体拉高基准。"""
+    if h_raw.size < 30:
+        return 0.0
+    band = h_raw[(h_raw >= band_low_mm) & (h_raw <= band_high_mm)]
+    if band.size >= 40:
+        med = float(np.median(band))
+        return float(max(-max_abs_bias_mm, min(max_abs_bias_mm, med)))
+    q30 = float(np.percentile(h_raw, 30))
+    if -max_abs_bias_mm <= q30 <= max_abs_bias_mm:
+        return q30
+    return 0.0
+
+
 def _estimate_local_table_bias(
     depth_frame: DepthFrame,
     geom: ScanDepthGeometry,
@@ -293,8 +313,9 @@ def _estimate_local_table_bias(
     outer_radius_px: int,
     *,
     scale_mm: float,
+    calib: dict[str, Any] | None = None,
 ) -> float:
-    """用目标外环低点（下 15% 分位）消除扫描位深度与 URDF 相机高度先验之间的常数 Z 漂移。"""
+    """用桌面带中位数消除扫描位深度与 URDF 相机高度先验之间的常数 Z 漂移（自动剔除夹爪自身点）。"""
     xyz, _, _, valid_ratio = _project_roi_to_base(
         depth_frame,
         geom,
@@ -304,14 +325,14 @@ def _estimate_local_table_bias(
         int(v_px + outer_radius_px),
         scale_mm=scale_mm,
     )
-    if valid_ratio < 0.25 or xyz.shape[0] < 80:
+    if xyz.shape[0] > 0 and calib is not None:
+        scan_ticks = _scan_ticks_from_calib(calib)
+        if scan_ticks is not None:
+            xyz = xyz[filter_robot_self_points(xyz, scan_ticks, is_hover=False)]
+    if valid_ratio < 0.16 or xyz.shape[0] < 60:
         return 0.0
     h_raw = _relative_heights_mm(xyz, geom)
-    # 取最低 15% 分位作为局部桌面真实基准（排除桌下噪点）
-    q15 = float(np.percentile(h_raw, 15))
-    if -45.0 <= q15 <= 45.0:
-        return q15
-    return 0.0
+    return _estimate_table_bias_from_h(h_raw)
 
 
 def probe_pixel_3d(
@@ -411,7 +432,7 @@ def measure_scan_target_3d(
         xyz = xyz[self_keep]
         u_cal = u_cal[self_keep]
         v_cal = v_cal[self_keep]
-    if valid_ratio < MIN_RELIABLE_VALID_RATIO or xyz.shape[0] < 40:
+    if (valid_ratio < 0.15) or (valid_ratio < MIN_RELIABLE_VALID_RATIO and xyz.shape[0] < 300) or xyz.shape[0] < 40:
         return {
             "reliable": False,
             "reason": "low_valid_ratio",
@@ -419,16 +440,17 @@ def measure_scan_target_3d(
             "depth_scale_mm": scale,
         }
 
-    # 用更宽的外环低点求局部桌面真实 Z 偏置，消除系统高度偏移
-    outer_r = int(max(rx, ry) + 45)
-    table_bias = _estimate_local_table_bias(depth_frame, geom, u_px, v_px, outer_r, scale_mm=scale)
+    # 用更宽的外环桌面带中位数求局部桌面真实 Z 偏置，消除系统高度偏移与远端拖尾噪声
+    outer_r = int(max(rx, ry) + 55)
+    table_bias = _estimate_local_table_bias(depth_frame, geom, u_px, v_px, outer_r, scale_mm=scale, calib=calib)
     h_rel = _relative_heights_mm(xyz, geom) - table_bias
 
-    # 先在目标中心紧邻窗口内确认中心高度，再提取同一目标的前景点云（防邻近杂物混入）
+    # 先在目标中心紧邻窗口内确认中心高度，再按自适应前景高度门限提取同一目标点云（彻底防桌面噪点膨胀）
     u_target_cal = u_c / 1000.0 * geom.img_w
     v_target_cal = v_c / 1000.0 * geom.img_h
     dist_px = np.hypot(u_cal - u_target_cal, v_cal - v_target_cal)
-    core_mask = (dist_px <= max(18.0, min(rx, ry) * 0.48)) & (h_rel >= 3.5)
+    core_r_px = max(18.0, min(rx, ry) * 0.45)
+    core_mask = (dist_px <= core_r_px) & (h_rel >= 4.0) & (h_rel <= 190.0)
     if int(np.count_nonzero(core_mask)) < 12:
         return {
             "reliable": False,
@@ -437,12 +459,14 @@ def measure_scan_target_3d(
             "depth_scale_mm": scale,
         }
 
-    core_xy = np.median(xyz[core_mask, :2], axis=0)
-    core_h = float(np.percentile(h_rel[core_mask], 85))
+    core_h = float(np.percentile(h_rel[core_mask], 88))
+    fg_h_floor = 4.0 if core_h < 14.0 else max(7.0, min(16.0, core_h * 0.26))
+    high_core = core_mask & (h_rel >= max(fg_h_floor, core_h * 0.45))
+    core_xy = np.median(xyz[high_core if int(np.count_nonzero(high_core)) >= 10 else core_mask, :2], axis=0)
     # 聚类半径上限：按估算跨度自适应，防止把旁边另一个物体合并进来
-    cluster_radius_mm = max(32.0, min(75.0, max(core_h * 1.15, 42.0)))
+    cluster_radius_mm = max(28.0, min(68.0, max(core_h * 1.05, 36.0)))
     xy_dist_mm = np.hypot(xyz[:, 0] - core_xy[0], xyz[:, 1] - core_xy[1])
-    fg_mask = (h_rel >= 3.5) & (xy_dist_mm <= cluster_radius_mm)
+    fg_mask = (h_rel >= fg_h_floor) & (h_rel <= 190.0) & (xy_dist_mm <= cluster_radius_mm)
     fg_cnt = int(np.count_nonzero(fg_mask))
     if fg_cnt < 25:
         return {
@@ -509,8 +533,8 @@ def measure_container_rim_3d(
     u_px = u_c / 1000.0 * dw
     v_px = v_c / 1000.0 * dh
 
-    rad_x = int(round(0.11 * dw))
-    rad_y = int(round(0.11 * dh))
+    rad_x = int(round(0.14 * dw))
+    rad_y = int(round(0.14 * dh))
     xyz, _, _, valid_ratio = _project_roi_to_base(
         depth_frame, geom, int(u_px - rad_x), int(u_px + rad_x), int(v_px - rad_y), int(v_px + rad_y), scale_mm=scale
     )
@@ -526,7 +550,7 @@ def measure_container_rim_3d(
         }
 
     table_bias = _estimate_local_table_bias(
-        depth_frame, geom, u_px, v_px, max(rad_x, rad_y) + 55, scale_mm=scale
+        depth_frame, geom, u_px, v_px, max(rad_x, rad_y) + 55, scale_mm=scale, calib=calib
     )
     h_rel = _relative_heights_mm(xyz, geom) - table_bias
     p90 = float(np.percentile(h_rel, 90))
@@ -734,27 +758,30 @@ def analyze_hover_target_3d(
         return {"reliable": False, "reason": "too_few_valid_points", "valid_ratio": round(valid_ratio, 3)}
 
     h_raw = _relative_heights_mm(xyz, geom)
-    # 用悬停视场内最低 12% 桌面点消除残余 Z 偏置
-    q12 = float(np.percentile(h_raw, 12))
-    table_bias = q12 if (-40.0 <= q12 <= 40.0) else 0.0
+    # 用标定桌面带内中位数消除残余 Z 偏置（杜绝 q12 负拖尾把整张桌面抬成前景噪点）
+    table_bias = _estimate_table_bias_from_h(h_raw)
     h_rel = h_raw - table_bias
 
     exp_x, exp_y = float(expected_obj_xy_mm[0]), float(expected_obj_xy_mm[1])
     xy_dist_exp = np.hypot(xyz[:, 0] - exp_x, xyz[:, 1] - exp_y)
-    near_fg = (h_rel >= 3.0) & (xy_dist_exp <= 68.0)
+    near_fg = (h_rel >= 5.0) & (h_rel <= 185.0) & (xy_dist_exp <= 78.0)
     if int(np.count_nonzero(near_fg)) < 35:
         return {"reliable": False, "reason": "no_hover_foreground", "valid_ratio": round(valid_ratio, 3)}
 
-    # 以近邻前景质心二次收紧聚类，避免旁边其他物体拖偏质心
-    rough_xy = np.median(xyz[near_fg, :2], axis=0)
-    fg_mask = (h_rel >= 3.0) & (np.hypot(xyz[:, 0] - rough_xy[0], xyz[:, 1] - rough_xy[1]) <= 58.0)
+    # 按近邻前景顶高动态设定切片门限，彻底切净桌面立体噪点，并用上半部主体锁死真实质心
+    rough_top_h = float(np.percentile(h_rel[near_fg], 92))
+    fg_h_floor = 4.5 if rough_top_h < 14.0 else max(8.0, min(18.0, rough_top_h * 0.30))
+    crown_mask = near_fg & (h_rel >= max(fg_h_floor, rough_top_h * 0.48))
+    rough_xy = np.median(xyz[crown_mask if int(np.count_nonzero(crown_mask)) >= 20 else near_fg, :2], axis=0)
+    cluster_r = max(26.0, min(56.0, rough_top_h * 0.95 + 14.0))
+    fg_mask = (h_rel >= fg_h_floor) & (h_rel <= 185.0) & (np.hypot(xyz[:, 0] - rough_xy[0], xyz[:, 1] - rough_xy[1]) <= cluster_r)
     fg_cnt = int(np.count_nonzero(fg_mask))
-    if fg_cnt < 35:
+    if fg_cnt < 30:
         return {"reliable": False, "reason": "too_few_cluster_points", "fg_points": fg_cnt}
 
     fg_xyz = xyz[fg_mask]
     fg_h = h_rel[fg_mask]
-    height_mm = float(max(4.0, min(160.0, np.percentile(fg_h, 95))))
+    height_mm = float(max(4.0, min(160.0, np.percentile(fg_h, 93))))
     # 物理高度一致性护栏：悬停时物体顶部绝不可能高于当前指尖高度
     try:
         from so101.kinematics.fk import fk_ticks
@@ -794,14 +821,17 @@ def analyze_hover_target_3d(
     dy = cy - exp_y
     delta_norm = float(math.hypot(dx, dy))
 
-    # 中空容器识别：中心区域明显低于外环高度
-    r_from_c = np.hypot(xyz[:, 0] - cx, xyz[:, 1] - cy)
-    inner_pts = h_rel[r_from_c <= max(8.0, width_mm * 0.24)]
-    outer_pts = h_rel[(r_from_c >= max(12.0, width_mm * 0.32)) & (r_from_c <= max(20.0, width_mm * 0.58))]
+    # 中空容器识别：中心明显凹陷且外环高出中心 >=18mm（实体球/水果中心最高，绝不误判）
     is_hollow = False
-    if inner_pts.size >= 10 and outer_pts.size >= 15:
-        if float(np.percentile(outer_pts, 85)) - float(np.median(inner_pts)) >= 12.0:
-            is_hollow = True
+    if width_mm >= 26.0 and height_mm >= 30.0:
+        r_from_c = np.hypot(xyz[:, 0] - cx, xyz[:, 1] - cy)
+        inner_pts = h_rel[r_from_c <= max(7.0, width_mm * 0.22)]
+        outer_pts = h_rel[(r_from_c >= max(10.0, width_mm * 0.32)) & (r_from_c <= max(18.0, width_mm * 0.56))]
+        if inner_pts.size >= 15 and outer_pts.size >= 25:
+            inner_med = float(np.median(inner_pts))
+            outer_p85 = float(np.percentile(outer_pts, 85))
+            if outer_p85 - inner_med >= 18.0 and inner_med <= height_mm * 0.65:
+                is_hollow = True
 
     # 细长物体自动解算垂直短边抓取角 roll_deg
     rec_roll: float | None = None
@@ -980,8 +1010,7 @@ def build_elevation_map(
         return None
 
     h_raw = _relative_heights_mm(xyz, geom)
-    q20 = float(np.percentile(h_raw, 20))
-    bias = q20 if (-45.0 <= q20 <= 45.0) else 0.0
+    bias = _estimate_table_bias_from_h(h_raw)
     h_rel = np.clip(h_raw - bias, 0.0, 200.0)
 
     nx = max(1, int(math.ceil((x_hi - x_lo) / cell_mm)))

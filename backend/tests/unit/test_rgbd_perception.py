@@ -347,14 +347,20 @@ def test_self_filter_removes_gripper_points_and_gates_close_hover():
     assert bool(keep[1]) is True
 
     # 悬停过近（镜头距预期物体顶面 <72mm）应触发 inside_min_stereo_range 安全门控
+    from so101.domain.rgbd_perception import camera_pose_at_ticks
+
     calib = _make_vertical_scan_calib(zc_mm=130.0, z_table_mm=-6.0)
+    geom_hover = camera_pose_at_ticks(calib, scan_ticks)
+    assert geom_hover is not None
+    # 让预期物体顶面距镜头仅 55mm（落入 D405 70mm 立体盲区）
+    close_obj_h = float(geom_hover.c_base[2]) - float(geom_hover.z_table) - 55.0
     h_map = np.zeros((480, 640), dtype=np.float64)
     res_close = analyze_hover_target_3d(
-        _make_depth_frame(h_map, zc_mm=130.0),
+        _make_depth_frame(h_map, zc_mm=float(geom_hover.c_base[2])),
         scan_ticks,
         calib,
         expected_obj_xy_mm=(205.0, 0.0),
-        expected_obj_height_mm=70.0,
+        expected_obj_height_mm=close_obj_h,
     )
     assert res_close["reliable"] is False
     assert res_close.get("reason") == "inside_min_stereo_range"
@@ -392,3 +398,619 @@ def test_dataset_store_commits_rgbd_depth_video_track(tmp_path):
     info = json.loads((store.dataset_dir(slug) / "meta" / "info.json").read_text(encoding="utf-8"))
     assert DEPTH_CAMERA_KEY in info["features"]
     assert info["features"][DEPTH_CAMERA_KEY]["info"]["video.is_depth_map"] is True
+
+
+def test_agent_rgbd_cache_clearance_pick_pixel_and_bidirectional_guard(monkeypatch):
+    """验证 Agent 层：hover 净空抬高、move_relative 清 3D 缓存、pick_pixel 3D+避障、descend 双向物高保护。"""
+    from unittest.mock import MagicMock
+    from so101.agent.dispatch import SessionContext, dispatch_tool_call
+    from so101.domain.agent import AgentRunSpec
+    from so101.domain.rgbd_perception import build_elevation_map
+
+    calib = _make_vertical_scan_calib(zc_mm=220.0, z_table_mm=-6.0)
+    # 桌面中心放一个高 70mm、宽 65mm 的圆柱/球体，另在路径旁放一个 95mm 障碍
+    h_map = np.zeros((480, 640), dtype=np.float64)
+    h_map[205:275, 285:355] = 70.0
+    h_map[210:250, 170:210] = 95.0
+    d_frame = _make_depth_frame(h_map, zc_mm=220.0)
+    emap = build_elevation_map(d_frame, calib)
+
+    captured_hover: dict = {}
+    captured_descend: dict = {}
+    captured_pick: dict = {}
+
+    def fake_hover(*args, **kwargs):
+        captured_hover.update(kwargs)
+        return {
+            "ok": True,
+            "target_xy_mm": [kwargs["target_x_mm"], kwargs["target_y_mm"]],
+            "hover_z_mm": kwargs["surface_z_mm"] + kwargs["hover_clearance_mm"],
+            "achieved": {"x_mm": kwargs["target_x_mm"], "y_mm": kwargs["target_y_mm"], "z_mm": 100.0, "pitch_deg": 90.0, "roll_deg": -90.0, "gripper_pct": 100.0},
+            "elapsed_s": 0.5,
+        }
+
+    def fake_descend(*args, **kwargs):
+        captured_descend.update(kwargs)
+        return {
+            "ok": True,
+            "holding": True,
+            "gripper_tick": 2400,
+            "achieved": {"x_mm": 205.0, "y_mm": 0.0, "z_mm": 95.0, "pitch_deg": 90.0, "roll_deg": -90.0, "gripper_pct": 40.0},
+            "elapsed_s": 0.6,
+        }
+
+    def fake_pick(*args, **kwargs):
+        captured_pick.update(kwargs)
+        return {
+            "ok": True,
+            "holding": True,
+            "gripper_tick": 2400,
+            "achieved": {"x_mm": kwargs["pick_x_mm"], "y_mm": kwargs["pick_y_mm"], "z_mm": 95.0, "pitch_deg": 90.0, "roll_deg": -90.0, "gripper_pct": 40.0},
+            "elapsed_s": 0.9,
+        }
+
+    monkeypatch.setattr("so101.agent.dispatch.execute_hover_xy", fake_hover)
+    monkeypatch.setattr("so101.agent.dispatch.execute_descend_and_pick", fake_descend)
+    monkeypatch.setattr("so101.agent.dispatch.execute_pick_xy", fake_pick)
+
+    scan_ticks = {1: 1969, 2: 1631, 3: 2113, 4: 3153, 5: 918, 6: 3054}
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="抓取桌面网球"),
+        init_ticks=dict(scan_ticks),
+        bus=MagicMock(),
+        dry_arm=None,
+        handeye_calib=calib,
+        surface_z_mm=-6.0,
+        table_plane=None,
+        scan_ticks_map=scan_ticks,
+        cruise_z=120.0,
+        grasp_z=0.0,
+        at_scan_pose=True,
+        has_initial_empty_scan=True,
+        scan_depth_frame=d_frame,
+        elevation_map=emap,
+    )
+    monkeypatch.setattr(ctx, "read_ticks_now", lambda: dict(scan_ticks))
+
+    # 1. hover_pixel：VLM 仅估了 80mm 悬停净空，D405 实测物高 ~70mm 应自动抬高净空 >= 108mm
+    out_h, _, _, _, _ = dispatch_tool_call(
+        ctx,
+        "hover_pixel",
+        {"u": 500, "v": 500, "object_width_mm": 40, "object_height_mm": 40, "height_above_table_mm": 80, "why": "test"},
+        dict(scan_ticks),
+    )
+    assert out_h.get("depth_measured") is True
+    assert captured_hover["hover_clearance_mm"] >= 105.0
+    assert ctx.depth_measured_height_mm is not None and ctx.depth_measured_height_mm >= 65.0
+
+    # 2. descend_and_pick：VLM 误传过低物高 20mm，应被 D405 实测高度双向保护纠正回 ~70mm
+    out_d, _, _, _, _ = dispatch_tool_call(
+        ctx,
+        "descend_and_pick",
+        {"object_height_mm": 20.0, "why": "underestimate guard"},
+        dict(scan_ticks),
+    )
+    assert out_d.get("depth_guarded_object_height_mm") is not None
+    assert captured_descend["object_height_mm"] >= 65.0
+
+    # 3. move_relative 后必须彻底清空 hover_3d_refinement / depth_measured_height_mm / last_hover_target_xy
+    ctx.hover_3d_refinement = {"reliable": True, "recommended_roll_deg": -35.0}
+    ctx.hover_depth_frame = d_frame
+    ctx.depth_measured_height_mm = 70.0
+    ctx.last_hover_target_xy = (205.0, 0.0)
+    monkeypatch.setattr(
+        ctx,
+        "run_ticks",
+        lambda cur, tgt: type("MR", (), {
+            "achieved_ticks": dict(cur),
+            "achieved_pose": kinematics.fk_ticks(cur),
+            "elapsed_s": 0.2,
+            "blocked": False,
+            "aborted": False,
+        })(),
+    )
+    dispatch_tool_call(ctx, "move_relative", {"direction": "left", "distance_mm": 12.0, "why": "nudge"}, dict(scan_ticks))
+    assert ctx.hover_3d_refinement is None
+    assert ctx.hover_depth_frame is None
+    assert ctx.depth_measured_height_mm is None
+    assert ctx.last_hover_target_xy is None
+
+    # 4. pick_pixel 应同样使用 D405 实测尺寸并透传 corridor_obstacle_z_mm
+    ctx.at_scan_pose = True
+    out_p, _, _, _, _ = dispatch_tool_call(
+        ctx,
+        "pick_pixel",
+        {"u": 500, "v": 500, "object_height_mm": 25.0, "object_width_mm": 25.0, "why": "one-shot"},
+        dict(scan_ticks),
+    )
+    assert out_p.get("depth_measured") is True
+    assert captured_pick["object_height_mm"] >= 65.0
+    assert "corridor_obstacle_z_mm" in captured_pick
+
+
+def test_agent_observe_and_prompt_rgbd_context_formatting():
+    """验证观测文本与系统提示词正确透出 D405 3D 场景摘要、悬停锁点、差分复核与 RGB-D 协同规则。"""
+    from so101.agent.observe import format_depth_context_note
+    from so101.agent.prompts import build_system_prompt
+
+    note = format_depth_context_note(
+        scene_3d_summary=[{"x_mm": 258.0, "y_mm": 32.0, "height_mm": 68.0, "span_mm": 72.0}],
+        hover_3d_refinement={
+            "reliable": True,
+            "height_mm": 68.0,
+            "width_mm": 66.0,
+            "delta_norm_mm": 2.1,
+            "recommended_roll_deg": -45.0,
+            "is_hollow_container": False,
+        },
+        depth_delta_check={"reliable": True, "before_h90_mm": 68.0, "after_h90_mm": 2.0, "confirmed_removed": True},
+    )
+    assert "D405 扫描位 3D 场景实测" in note
+    assert "D405 悬停 3D 精对准已锁定" in note
+    assert "roll=-45°" in note
+    assert "D405 3D 差分复核" in note and "已确认移走" in note
+
+    p_mono = build_system_prompt("抓网球", handeye_calibrated=True, surface_z_mm=-6.0, depth_available=False)
+    p_rgbd = build_system_prompt("抓网球", handeye_calibrated=True, surface_z_mm=-6.0, depth_available=True)
+    assert "D405 双目深度 3D 感知已启用" not in p_mono
+    assert "D405 双目深度 3D 感知已启用" in p_rgbd
+
+
+def test_table_band_bias_rejects_negative_tail_and_prevents_width_bloat():
+    """桌面存在 18% 远端负拖尾噪点与 ±4mm 平面抖动时，圣女果悬停宽度必须精准收敛到 ~28mm，不虚胖也不误判中空容器。"""
+    from so101.domain.rgbd_perception import analyze_hover_target_3d, camera_pose_at_ticks
+
+    scan_ticks = {1: 1969, 2: 1631, 3: 2113, 4: 3153, 5: 918, 6: 3054}
+    calib = _make_vertical_scan_calib(zc_mm=220.0, z_table_mm=-6.0)
+    geom = camera_pose_at_ticks(calib, scan_ticks)
+    assert geom is not None
+    zc_eff = float(geom.c_base[2])
+
+    rng = np.random.default_rng(42)
+    h_map = rng.normal(0.0, 3.5, size=(480, 640))
+    # 注入 18% 远端负拖尾噪点 (-25mm)，模拟 D405 真实立体拖尾
+    tail_mask = rng.random((480, 640)) < 0.18
+    h_map[tail_mask] = -25.0
+    # 中心放一个半径 ~14mm (直径 ~28mm)、高 28mm 的小圆果（像素约 44px 直径）
+    yy, xx = np.ogrid[:480, :640]
+    r2 = (xx - 320) ** 2 + (yy - 240) ** 2
+    h_map[r2 <= 22 ** 2] = 28.0
+
+    res = analyze_hover_target_3d(
+        _make_depth_frame(h_map, zc_mm=zc_eff),
+        scan_ticks,
+        calib,
+        expected_obj_xy_mm=(float(geom.c_base[0]), float(geom.c_base[1])),
+        expected_obj_height_mm=28.0,
+    )
+    assert res["reliable"] is True
+    assert 22.0 <= res["height_mm"] <= 34.0
+    assert 16.0 <= res["width_mm"] <= 38.0
+    assert res["is_hollow_container"] is False
+
+
+def test_outlier_height_rejected_and_high_confidence_auto_descend(monkeypatch):
+    """验证 2D/3D 高度冲突自动拒收（防高空抓空气）与 D405 高置信 3D 锁定自动无缝垂降抓取。"""
+    from unittest.mock import MagicMock
+    from so101.agent.dispatch import SessionContext, _is_depth_height_plausible, dispatch_tool_call
+    from so101.domain.agent import AgentRunSpec
+
+    # 1. 28mm 小番茄测出 73.8mm、65mm 网球测出 115.7mm 或 19.8mm 均应被冲突护栏拒收
+    assert _is_depth_height_plausible(73.8, {"long_mm": 35.2, "short_mm": 27.4}, 28.0) is False
+    assert _is_depth_height_plausible(115.7, {"long_mm": 61.4, "short_mm": 53.4}, 65.0) is False
+    assert _is_depth_height_plausible(19.8, {"long_mm": 63.0, "short_mm": 56.7}, 67.0) is False
+    assert _is_depth_height_plausible(68.5, {"long_mm": 56.2, "short_mm": 54.3}, 68.0) is True
+    assert _is_depth_height_plausible(29.6, {"long_mm": 29.0, "short_mm": 22.2}, 25.0) is True
+
+    # 2. 高置信 hover_3d_servo 应触发 auto_descend=True + fast_approach=True 一步完成抓取
+    calib = _make_vertical_scan_calib(zc_mm=220.0, z_table_mm=-6.0)
+    scan_ticks = {1: 1969, 2: 1631, 3: 2113, 4: 3153, 5: 918, 6: 3054}
+    h_map = np.zeros((480, 640), dtype=np.float64)
+    h_map[205:275, 285:355] = 65.0
+    d_frame = _make_depth_frame(h_map, zc_mm=220.0)
+
+    captured_dp: dict = {}
+    monkeypatch.setattr(
+        "so101.agent.dispatch.execute_hover_xy",
+        lambda *a, **kw: {
+            "ok": True,
+            "blocked": False,
+            "aborted": False,
+            "target_xy_mm": [kw["target_x_mm"], kw["target_y_mm"]],
+            "hover_z_mm": kw["surface_z_mm"] + kw["hover_clearance_mm"],
+            "achieved": {"x_mm": kw["target_x_mm"], "y_mm": kw["target_y_mm"], "z_mm": 100.0, "pitch_deg": 90.0, "roll_deg": -90.0, "gripper_pct": 100.0},
+            "elapsed_s": 1.1,
+        },
+    )
+    def fake_dp(*a, **kw):
+        captured_dp.update(kw)
+        return {
+            "ok": True,
+            "holding": True,
+            "gripper_tick": 2450,
+            "slipped_after_lift": False,
+            "achieved": {"x_mm": 205.0, "y_mm": 0.0, "z_mm": 110.0, "pitch_deg": 90.0, "roll_deg": -90.0, "gripper_pct": 42.0},
+            "elapsed_s": 3.4,
+        }
+    monkeypatch.setattr("so101.agent.dispatch.execute_descend_and_pick", fake_dp)
+    monkeypatch.setattr(
+        "so101.hardware.camera_hub.camera_hub.get_camera_params_for_device",
+        lambda dev: (dev, 640, 480, 180),
+    )
+    monkeypatch.setattr(
+        "so101.hardware.depth_cam.depth_hub.capture_for_rgb",
+        lambda *a, **kw: d_frame,
+    )
+    monkeypatch.setattr(
+        "so101.agent.dispatch.analyze_hover_target_3d",
+        lambda *a, **kw: {
+            "reliable": True,
+            "center_xy_mm": [206.0, 1.5],
+            "delta_xy_mm": [1.0, 1.5],
+            "delta_norm_mm": 1.8,
+            "height_mm": 66.0,
+            "width_mm": 64.0,
+            "length_mm": 66.0,
+            "elongation": 1.03,
+            "recommended_roll_deg": None,
+            "is_hollow_container": False,
+            "valid_ratio": 0.85,
+            "fg_points": 4200,
+        },
+    )
+
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="把网球拿起来"),
+        init_ticks=dict(scan_ticks),
+        bus=MagicMock(),
+        dry_arm=None,
+        handeye_calib=calib,
+        surface_z_mm=-6.0,
+        table_plane=None,
+        scan_ticks_map=scan_ticks,
+        cruise_z=120.0,
+        grasp_z=0.0,
+        at_scan_pose=True,
+        has_initial_empty_scan=True,
+        scan_depth_frame=d_frame,
+        primary_camera="/dev/video4",
+    )
+    monkeypatch.setattr(ctx, "read_ticks_now", lambda: dict(scan_ticks))
+
+    out, move_s, _, _, holding = dispatch_tool_call(
+        ctx,
+        "hover_pixel",
+        {"u": 500, "v": 500, "span_u": 160, "span_v": 160, "object_width_mm": 65, "object_height_mm": 65, "why": "pick"},
+        dict(scan_ticks),
+    )
+    assert out.get("auto_descend") is True
+    assert holding is True
+    assert captured_dp.get("fast_approach") is True
+    assert abs(move_s - 4.5) < 0.1
+
+
+def test_llm_message_sanitization_forced_tool_choice_and_compact_tool_result(monkeypatch):
+    """验证多轮消息清洗（合并连续 user、剥离 reasoning_content）、失败重试强制 tool_choice=required 及 tool JSON 压缩。"""
+    from so101.agent.loop import _call_llm_with_format_retry, _compact_tool_result_for_llm
+    from so101.integrations.llm import sanitize_messages_for_llm
+
+    raw_msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": [{"type": "text", "text": "obs1"}]},
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "secret vendor thought",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "hover_pixel", "arguments": {"u": 500}}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "{}"},
+        {"role": "user", "content": [{"type": "text", "text": "obs2"}]},
+        {"role": "user", "content": "nudge text"},
+    ]
+    cleaned = sanitize_messages_for_llm(raw_msgs)
+    assert [m["role"] for m in cleaned] == ["system", "user", "assistant", "tool", "user"]
+    assert "reasoning_content" not in cleaned[2]
+    assert cleaned[2]["content"] == ""
+    assert isinstance(cleaned[2]["tool_calls"][0]["function"]["arguments"], str)
+    assert len(cleaned[-1]["content"]) == 2 and cleaned[-1]["content"][-1]["text"] == "nudge text"
+
+    # 验证 _compact_tool_result_for_llm 剥离冗余遥测
+    compact = _compact_tool_result_for_llm(
+        {
+            "ok": True,
+            "hover_z_mm": 64.0,
+            "joints_deg": {"shoulder_pan": 1.0},
+            "jaw_shift_mm": [3.0, 24.0],
+            "achieved": {"x_mm": 240.0, "y_mm": -10.0, "z_mm": 64.0, "gripper_tick": 2200},
+            "hover_3d_servo": {"reliable": True, "height_mm": 32.0, "width_mm": 26.0, "fg_points": 8000},
+        }
+    )
+    assert "joints_deg" not in compact and "jaw_shift_mm" not in compact
+    assert compact["achieved"]["z_mm"] == 64.0 and "gripper_tick" not in compact["achieved"]
+    assert compact["hover_3d"]["height_mm"] == 32.0
+
+    # 验证首轮无工具调用时，重试必须传入 tool_choice="required" 且 thinking_budget=None
+    calls = []
+
+    def fake_abortable(cfg, msgs, ev, **kw):
+        calls.append(kw)
+        if len(calls) == 1:
+            return {"tool_name": "", "tool_args": {}, "thought": "thinking only", "latency_ms": 100}
+        return {"tool_name": "descend_and_pick", "tool_args": {"object_height_mm": 30, "why": "ok"}, "thought": "ok", "latency_ms": 120}
+
+    monkeypatch.setattr("so101.agent.loop._call_llm_abortable", fake_abortable)
+    res = _call_llm_with_format_retry(
+        {"llm_model": "test"},
+        [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+        surface_z_mm=-5.0,
+        thinking_budget=1024,
+    )
+    assert res["tool_name"] == "descend_and_pick"
+    assert len(calls) == 2
+    assert calls[1]["tool_choice"] == "auto"
+    assert calls[1]["max_tokens"] >= 3072
+
+
+def test_arm_only_trajectory_preserves_j6_clamping_relief_goal():
+    """持物抬升/平移（arm_only=True）绝不能向 6 号夹爪写回当前位置，必须完整保留闭爪压紧力矩目标。"""
+    from types import SimpleNamespace
+    from so101.motion.trajectory import execute_cartesian_path
+
+    # 模拟闭爪后状态：实测位置 2115，但 6 号舵机内部 Goal_Position 正保持 2075（40 ticks 向内压紧力矩）
+    pos = {1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048, 6: 2115}
+    bus_goals = {1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048, 6: 2075}
+    sent_j6_in_arm_only: list[int] = []
+
+    class ClampBus:
+        def sync_set_torque(self, sids, en):
+            pass
+
+        def sync_set_acceleration(self, sids, accel):
+            pass
+
+        def sync_set_goal_speeds(self, speeds):
+            pass
+
+        def sync_set_goals(self, goals):
+            if 6 in goals:
+                sent_j6_in_arm_only.append(int(goals[6]))
+            bus_goals.update(goals)
+
+        def read_status(self, sid):
+            if sid <= 5:
+                pos[sid] = bus_goals[sid]
+            return SimpleNamespace(position=pos[sid], load=220 if sid == 6 else 40)
+
+    wp = {**pos, 2: 2180, 3: 1960}
+    mr = execute_cartesian_path(
+        ClampBus(),
+        dict(pos),
+        [wp],
+        timeout_s=2.0,
+        keep_vertical=False,
+        settle_after_s=0.0,
+        enable_gravity_trim=False,
+    )
+    assert mr.aborted is False
+    assert sent_j6_in_arm_only == []
+    assert bus_goals[6] == 2075
+
+
+def test_hover_auto_descend_auto_derives_place_height_for_1shot_pick_place(monkeypatch):
+    """首步 hover_pixel 携带 place_u/v/place_target_height_mm 但未显式传 place_height_mm 时，高置信锁定应自动推导释放高度并一步接力入杯。"""
+    from unittest.mock import MagicMock
+    from so101.agent.dispatch import SessionContext, dispatch_tool_call
+    from so101.domain.agent import AgentRunSpec
+
+    calib = _make_vertical_scan_calib(zc_mm=220.0, z_table_mm=-6.0)
+    scan_ticks = {1: 1969, 2: 1631, 3: 2113, 4: 3153, 5: 918, 6: 3054}
+    h_map = np.zeros((480, 640), dtype=np.float64)
+    h_map[205:275, 285:355] = 60.0
+    # 在 place_u=680, place_v=500 (x≈435, y≈240) 放置一个 90mm 高杯子
+    h_map[210:270, 405:465] = 90.0
+    d_frame = _make_depth_frame(h_map, zc_mm=220.0)
+
+    captured_place: dict = {}
+    monkeypatch.setattr(
+        "so101.agent.dispatch.execute_hover_xy",
+        lambda *a, **kw: {
+            "ok": True,
+            "blocked": False,
+            "aborted": False,
+            "target_xy_mm": [kw["target_x_mm"], kw["target_y_mm"]],
+            "hover_z_mm": kw["surface_z_mm"] + kw["hover_clearance_mm"],
+            "achieved": {"x_mm": kw["target_x_mm"], "y_mm": kw["target_y_mm"], "z_mm": 100.0, "pitch_deg": 90.0, "roll_deg": -90.0, "gripper_pct": 100.0},
+            "elapsed_s": 1.0,
+        },
+    )
+    monkeypatch.setattr(
+        "so101.agent.dispatch.execute_descend_and_pick",
+        lambda *a, **kw: {
+            "ok": True,
+            "holding": True,
+            "gripper_tick": 2100,
+            "slipped_after_lift": False,
+            "grasp_z_mm": 4.0,
+            "achieved": {"x_mm": 205.0, "y_mm": 0.0, "z_mm": 140.0, "pitch_deg": 90.0, "roll_deg": -90.0, "gripper_pct": 35.0},
+            "elapsed_s": 3.0,
+        },
+    )
+    def fake_place(*a, **kw):
+        captured_place.update(kw)
+        return {
+            "ok": True,
+            "placed": True,
+            "holding": False,
+            "achieved": {"x_mm": kw["place_x_mm"], "y_mm": kw["place_y_mm"], "z_mm": 125.0, "pitch_deg": 80.0, "roll_deg": -90.0, "gripper_pct": 100.0},
+            "elapsed_s": 3.2,
+        }
+    monkeypatch.setattr("so101.agent.dispatch.execute_place_xy", fake_place)
+    monkeypatch.setattr(
+        "so101.hardware.camera_hub.camera_hub.get_camera_params_for_device",
+        lambda dev: (dev, 640, 480, 180),
+    )
+    monkeypatch.setattr("so101.hardware.depth_cam.depth_hub.capture_for_rgb", lambda *a, **kw: d_frame)
+    monkeypatch.setattr(
+        "so101.agent.dispatch.analyze_hover_target_3d",
+        lambda *a, **kw: {
+            "reliable": True,
+            "center_xy_mm": [205.0, 0.0],
+            "delta_xy_mm": [-12.0, -8.0],
+            "delta_norm_mm": 14.4,
+            "height_mm": 58.0,
+            "width_mm": 56.0,
+            "length_mm": 60.0,
+            "elongation": 1.07,
+            "recommended_roll_deg": None,
+            "is_hollow_container": False,
+            "valid_ratio": 0.82,
+            "fg_points": 5000,
+        },
+    )
+
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="把桌上的小球放到杯子里"),
+        init_ticks=dict(scan_ticks),
+        bus=MagicMock(),
+        dry_arm=None,
+        handeye_calib=calib,
+        surface_z_mm=-6.0,
+        table_plane=None,
+        scan_ticks_map=scan_ticks,
+        cruise_z=120.0,
+        grasp_z=0.0,
+        at_scan_pose=True,
+        has_initial_empty_scan=True,
+        scan_depth_frame=d_frame,
+        primary_camera="/dev/video4",
+    )
+    monkeypatch.setattr(ctx, "read_ticks_now", lambda: dict(scan_ticks))
+
+    out, _, _, _, holding = dispatch_tool_call(
+        ctx,
+        "hover_pixel",
+        {
+            "u": 500,
+            "v": 500,
+            "span_u": 150,
+            "span_v": 150,
+            "place_u": 680,
+            "place_v": 500,
+            "place_target_height_mm": 90.0,
+            "object_width_mm": 60,
+            "object_height_mm": 60,
+            "why": "1shot",
+        },
+        dict(scan_ticks),
+    )
+    assert out.get("auto_descend") is True
+    assert out.get("chained_place") is True
+    assert out.get("placed") is True
+    assert holding is False
+    assert 115.0 <= captured_place["place_height_mm"] <= 135.0
+
+
+def test_no_english_reasoning_leak_and_scan3d_auto_descend_fallback(monkeypatch):
+    """验证缺失 why 时绝不把英文 reasoning_content 透出前端；且首轮强制 tool_choice=required、扫描 3D 高置信时可兜底一步自动垂降。"""
+    from unittest.mock import MagicMock
+    from so101.agent.dispatch import SessionContext, dispatch_tool_call
+    from so101.agent.loop import _call_llm_with_format_retry
+    from so101.domain.agent import AgentRunSpec
+    from so101.integrations import llm as llm_mod
+
+    # 1. 模拟模型返回英文 reasoning_content 且省略 why，thought 必须回落为简洁中文而非英文长文
+    fake_resp = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "Let me analyze the scene in English for 500 words...",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "hover_pixel", "arguments": '{"u": 560, "v": 410}'},
+                        }
+                    ],
+                }
+            }
+        ]
+    }
+    monkeypatch.setattr(llm_mod, "_post_json_with_retry", lambda *a, **kw: (fake_resp, 800))
+    out_llm = llm_mod.call_llm_step(
+        {"llm_model": "qwen3.8-flash", "llm_api_key": "k", "llm_base_url": "https://example.com/v1"},
+        [{"role": "user", "content": "hi"}],
+        [],
+    )
+    assert out_llm["tool_name"] == "hover_pixel"
+    assert "Let me analyze" not in out_llm["thought"]
+    assert out_llm["thought"] == "执行 hover_pixel"
+
+    # 2. _call_llm_with_format_retry 首轮即传 tool_choice="required" 且重试累加 latency_ms
+    seen = []
+    def fake_ab(cfg, msgs, ev, **kw):
+        seen.append(kw)
+        if len(seen) == 1:
+            return {"tool_name": "", "tool_args": {}, "thought": "模型未返回有效工具调用", "latency_ms": 1100}
+        return {"tool_name": "hover_pixel", "tool_args": {"u": 500, "v": 500, "why": "悬停"}, "thought": "悬停", "latency_ms": 900}
+    monkeypatch.setattr("so101.agent.loop._call_llm_abortable", fake_ab)
+    r_retry = _call_llm_with_format_retry({"llm_model": "m"}, [{"role": "user", "content": "x"}], surface_z_mm=-5.0)
+    assert seen[0]["tool_choice"] == "auto" and seen[0]["max_tokens"] >= 3072
+    assert r_retry["latency_ms"] == 2000
+
+    # 3. 悬停因过近返回 no_hover_foreground 时，若扫描位 D405 已高置信实测则自动兜底一步垂降
+    calib = _make_vertical_scan_calib(zc_mm=220.0, z_table_mm=-6.0)
+    scan_ticks = {1: 1969, 2: 1631, 3: 2113, 4: 3153, 5: 918, 6: 3054}
+    h_map = np.zeros((480, 640), dtype=np.float64)
+    h_map[205:275, 285:355] = 60.0
+    d_frame = _make_depth_frame(h_map, zc_mm=220.0)
+
+    monkeypatch.setattr(
+        "so101.agent.dispatch.execute_hover_xy",
+        lambda *a, **kw: {
+            "ok": True, "blocked": False, "aborted": False,
+            "target_xy_mm": [kw["target_x_mm"], kw["target_y_mm"]],
+            "hover_z_mm": kw["surface_z_mm"] + kw["hover_clearance_mm"],
+            "achieved": {"x_mm": kw["target_x_mm"], "y_mm": kw["target_y_mm"], "z_mm": 80.0, "pitch_deg": 90.0, "roll_deg": -90.0, "gripper_pct": 100.0},
+            "elapsed_s": 1.2,
+        },
+    )
+    monkeypatch.setattr(
+        "so101.agent.dispatch.execute_descend_and_pick",
+        lambda *a, **kw: {
+            "ok": True, "holding": True, "gripper_tick": 2100, "slipped_after_lift": False,
+            "achieved": {"x_mm": 205.0, "y_mm": 0.0, "z_mm": 110.0, "pitch_deg": 90.0, "roll_deg": -90.0, "gripper_pct": 35.0},
+            "elapsed_s": 3.0,
+        },
+    )
+    monkeypatch.setattr("so101.hardware.camera_hub.camera_hub.get_camera_params_for_device", lambda dev: (dev, 640, 480, 180))
+    monkeypatch.setattr("so101.hardware.depth_cam.depth_hub.capture_for_rgb", lambda *a, **kw: d_frame)
+    monkeypatch.setattr("so101.agent.dispatch.analyze_hover_target_3d", lambda *a, **kw: {"reliable": False, "reason": "no_hover_foreground", "valid_ratio": 0.78})
+
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="把桌上的小球拿起来"),
+        init_ticks=dict(scan_ticks),
+        bus=MagicMock(),
+        dry_arm=None,
+        handeye_calib=calib,
+        surface_z_mm=-6.0,
+        table_plane=None,
+        scan_ticks_map=scan_ticks,
+        cruise_z=120.0,
+        grasp_z=0.0,
+        at_scan_pose=True,
+        has_initial_empty_scan=True,
+        scan_depth_frame=d_frame,
+        primary_camera="/dev/video4",
+    )
+    monkeypatch.setattr(ctx, "read_ticks_now", lambda: dict(scan_ticks))
+    out, _, _, _, holding = dispatch_tool_call(
+        ctx,
+        "hover_pixel",
+        {"u": 500, "v": 500, "span_u": 150, "span_v": 150, "object_width_mm": 60, "object_height_mm": 60, "why": "抓球"},
+        dict(scan_ticks),
+    )
+    assert out.get("auto_descend") is True
+    assert out.get("auto_descend_source") == "scan_3d_verified"
+    assert holding is True

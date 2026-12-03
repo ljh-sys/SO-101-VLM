@@ -349,7 +349,7 @@ def execute_hover_xy(
         timeout_s=7.0 if len(hover_wps) > 1 else 5.0,
         keep_vertical=False,
         abort_fn=abort,
-        settle_after_s=0.08,
+        settle_after_s=0.04,
         blend_ticks=85,
         enable_gravity_trim=True,
     )
@@ -389,6 +389,7 @@ def execute_descend_and_pick(
     settle_after_lift_s: float = 0.14,
     target_xy_mm: tuple[float, float] | None = None,
     max_target_xy_shift_mm: float = 12.0,
+    fast_approach: bool = False,
     abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """保持当前悬停 (x, y)（或融合近距 3D 悬停精对准目标点）：张爪 → 悬停对齐 → 纯垂直下探 → 闭爪复核 → 垂直抬升。"""
@@ -459,10 +460,18 @@ def execute_descend_and_pick(
         pre_tick = compute_pre_grasp_tick(float(object_width_mm), compute_fixed_jaw_clearance_mm(float(object_width_mm), open_span_mm))
     else:
         pre_tick = open_tick
+    align_xy_err = math.hypot(px - float(curr_pose["x_mm"]), py - float(curr_pose["y_mm"]))
+    align_roll_err = abs(use_roll - float(curr_pose.get("roll_deg", use_roll)))
+    approach_z = min(
+        float(curr_pose["z_mm"]) - 18.0,
+        max(grasp_z + 32.0, local_z + float(object_height_mm) + 16.0),
+    )
+    use_two_stage = bool(fast_approach and float(curr_pose["z_mm"]) > approach_z + 18.0 and approach_z > grasp_z + 24.0)
+
     cur_g = ticks.get(6, close_tick)
     need_pre_open = (cur_g < pre_tick - 45) if open_tick >= close_tick else (cur_g > pre_tick + 45)
     if need_pre_open:
-        if abs(pre_tick - open_tick) <= 20:
+        if abs(pre_tick - open_tick) <= 20 and not use_two_stage:
             g_open = motion.execute_gripper(bus, open_gripper=True, abort_fn=abort)
             total_s += float(g_open["elapsed_s"])
             ticks = motion.read_arm_ticks(bus, ticks)
@@ -471,21 +480,22 @@ def execute_descend_and_pick(
                 if hasattr(bus, "sync_set_goal_speeds"):
                     bus.sync_set_goal_speeds({6: 1650})
                 bus.set_goal(6, pre_tick, ignore_status=True)
-                time.sleep(0.32)
+                # 若马上进入两段高速高空逼近，J6 张开与 J1-J5 高空下探完全并行，无需串行 sleep(0.32)
+                if not use_two_stage:
+                    time.sleep(0.24)
+                    ticks = motion.read_arm_ticks(bus, ticks)
+                else:
+                    ticks = dict(ticks)
+                    ticks[6] = pre_tick
             except Exception:
                 pass
-            ticks = motion.read_arm_ticks(bus, ticks)
-
-    # 1.5 若近距 3D 悬停伺服修正了目标 XY (>4mm) 或自动主轴旋转了 roll_deg (>10°)，先在悬停净空高度完成水平与腕角对齐，避免斜插撞物
-    align_xy_err = math.hypot(px - float(curr_pose["x_mm"]), py - float(curr_pose["y_mm"]))
-    align_roll_err = abs(use_roll - float(curr_pose.get("roll_deg", use_roll)))
     if (align_xy_err > 4.0 or align_roll_err > 10.0) and float(curr_pose["z_mm"]) > grasp_z + 25.0 and not abort():
         try:
             ticks, dt_al, ab_al, _, _ = _move_cartesian_linear(
                 bus, ticks,
                 tx=px, ty=py, tz=float(curr_pose["z_mm"]),
                 pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
-                timeout_s=3.5, settle_after_s=0.04, max_speed_rad_s=1.65,
+                timeout_s=3.5, settle_after_s=0.0 if use_two_stage else 0.03, max_speed_rad_s=2.05 if fast_approach else 1.65,
             )
             total_s += dt_al
             if ab_al:
@@ -493,12 +503,26 @@ def execute_descend_and_pick(
         except RuntimeError:
             pass
 
-    # 2. 笛卡尔直线分段垂直下探到抓取深度（保持自适应预张口温和下探防碰滚，下探后立即闭爪）
+    # 2. 两段变速垂直下探（当 D405 精确测得物高时，高空段高速直降到物顶+16mm，贴近段切轻柔抓握速度防碰滚）
+    if use_two_stage and not abort():
+        try:
+            ticks, dt_fast, ab_fast, _, _ = _move_cartesian_linear(
+                bus, ticks,
+                tx=px, ty=py, tz=approach_z,
+                pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
+                timeout_s=3.5, settle_after_s=0.0, max_speed_rad_s=2.45,
+            )
+            total_s += dt_fast
+            if ab_fast:
+                return {"ok": False, "aborted": True, "holding": False, "achieved": kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
+        except RuntimeError:
+            pass
+
     try:
         ticks, dt, aborted, blk_descend, _ = _move_cartesian_linear(
             bus, ticks,
             tx=px, ty=py, tz=grasp_z,
-            pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort, timeout_s=5.0, settle_after_s=0.0, max_speed_rad_s=1.55,
+            pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort, timeout_s=5.0, settle_after_s=0.0, max_speed_rad_s=1.65 if fast_approach else 1.55,
         )
     except RuntimeError as exc:
         return {
@@ -563,7 +587,7 @@ def execute_descend_and_pick(
     post_lift_load: int | None = None
     if holding_pre_lift and not aborted:
         if settle_after_lift_s <= 0.0:
-            time.sleep(0.06)
+            time.sleep(0.03)
         ticks = motion.read_arm_ticks(bus, ticks)
         post_lift_tick = ticks.get(6, post_lift_tick)
         try:
@@ -636,6 +660,7 @@ def execute_pick_xy(
     object_height_mm: float = 25.0,
     object_width_mm: float = 25.0,
     roll_deg: float = -90.0,
+    corridor_obstacle_z_mm: float | None = None,
     abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """通用一步抓取：按单动爪偏置张爪悬停 → 垂直下探 → 夹持验证 → 垂直抬起。"""
@@ -649,6 +674,7 @@ def execute_pick_xy(
         object_width_mm=object_width_mm,
         roll_deg=roll_deg,
         open_gripper=True,
+        corridor_obstacle_z_mm=corridor_obstacle_z_mm,
         abort_fn=abort_fn,
     )
     total_s = float(hover_res.get("elapsed_s", 0.0))
@@ -888,7 +914,7 @@ def execute_place_xy(
     # 1~2. 高空越障段：
     # 只要目标越障高度显著高于当前高度（> 20mm），先原地纯垂直爬升至 clear_z 再水平平移，
     # 通用杜绝任何高物体或跨容器任务因斜切拐角导致的侧撞；若当前已在安全高度则直接单段平移。
-    need_vertical_lift_first = curr_pose["z_mm"] < (clear_z - 20.0)
+    need_vertical_lift_first = curr_pose["z_mm"] < (clear_z - 42.0)
     if need_vertical_lift_first:
         try:
             ticks, dt_up, ab_up, blk_up, _ = _move_cartesian_linear(
@@ -1057,7 +1083,7 @@ def execute_place_xy(
             keep_grip=True,
             abort=abort,
             timeout_s=5.0,
-            settle_after_s=0.08,
+            settle_after_s=0.02,
         )
     except RuntimeError as exc:
         return {
@@ -1147,7 +1173,7 @@ def execute_place_xy(
                 bus, ticks,
                 tx=dx, ty=dy, tz=retreat_z,
                 pitch_deg=85.0, roll_deg=use_roll, keep_grip=False, abort=abort, timeout_s=5.0,
-                settle_after_s=0.06,
+                settle_after_s=0.02,
                 enable_gravity_trim=False,
             )
             total_s += dt

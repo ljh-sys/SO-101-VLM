@@ -106,6 +106,7 @@ def build_system_prompt(
     handeye_calibrated: bool = False,
     surface_z_mm: float | None = None,
     subtask_note: str = "",
+    depth_available: bool = False,
 ) -> str:
     cruise_z = float(cruise_z_mm) if cruise_z_mm is not None else DEFAULT_CRUISE_Z
     grasp_z = float(grasp_z_mm) if grasp_z_mm is not None else DEFAULT_GRASP_Z
@@ -154,6 +155,14 @@ def build_system_prompt(
         if dry_run
         else "\n【实机闭环要求】每次移动后都会收到最新实拍画面；必须在画面确认完成且 `holding=true`（抓起任务）或 `placed=true`（放置任务）后再调用 `done(success=true)`。"
     )
+    depth_section = (
+        "\n【D405 双目深度 3D 感知已启用】\n"
+        "- 扫描位与悬停位后端会自动结合深度点云实测目标真实高度/宽度、高容器顶部口沿高度、细长物体主轴抓取角 `roll_deg` 与桌面 2.5D 障碍走廊高度。\n"
+        "- 你只需快速从网格直读目标中心 `(u, v)` 与目的地中心 `(place_u, place_v)`，无需反复验算尺寸；后端会自动实测并校准 3D 高度与口沿。\n"
+        "- 抓放任务在首步调用 `hover_pixel` 时，建议一并传入 `place_u, place_v, place_target_height_mm, place_height_mm`：当 D405 悬停 3D 高置信锁定时，后端会自动无缝完成垂降抓取与接力投放；若 3D 未锁定或遇盲区会自动停在悬停位交给你目视复核，此时再调用 `descend_and_pick` 即可。"
+        if depth_available and handeye_calibrated and surface_z_mm is not None
+        else ""
+    )
     subtask_block = f"\n\n{subtask_note.strip()}" if subtask_note and subtask_note.strip() else ""
     return f"""你是 SO-101 五轴机械臂的纯视觉（VLM）通用操作大脑，能识别并抓取桌面上任意指定物体，通过标定坐标工具与视觉闭环自主完成任务。
 
@@ -167,12 +176,12 @@ def build_system_prompt(
 
 {view_hint}
 {rotation_note}
-{calib_section}
+{calib_section}{depth_section}
 
 【防错与明确收尾纪律】
 - **未夹住严禁空飞放置**：只有在工具明确返回 `holding=true` 时才允许调用 `place_pixel` / `place_here`；如果抓取返回 `holding=false`，必须留在原地微调或回扫描位重抓，绝不空爪飞向盘子/杯子。
 - **何时明确结束（`done(success=true)`）**：每轮上下文都会给出【当前任务进度】；
   - 纯抓取任务：确认 `holding=true` 且已抬离桌面（如任务要求归位则先 `go_home`）→ **立即调用 `done(success=true)` 结束**；
   - 抓放任务：确认 `ever_held=true` 且 `placed=true`（如任务要求归位则先 `go_home`；若放完后想目视确认落点最多回扫 1 次 `scan_tabletop`）→ 看到物体已落位后**立即调用 `done(success=true)` 结束**，不要继续循环或重复抓取！
-- 禁止在同一位置重复完全相同的失败动作；输出简洁果断，`why` 用 1 句简明中文（40 字以内），每轮只调用 **1 个工具**。{dry_note}
+- 禁止在同一位置重复完全相同的失败动作；**严禁长篇英文/中文自我纠结**，直接果断调用 **1 个工具**，`why` 字段**必填**且用 1 句简明中文（25 字以内）。{dry_note}
 """

@@ -29,7 +29,8 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                 "RECOMMENDED FIRST STEP FOR ACCURATE GRASPING OF ANY OBJECT: "
                 "Convert the object's center normalized coordinates (u, v) in [0..1000] from the calibrated scan-pose image into exact robot base (x, y). "
                 "The backend AUTOMATICALLY compensates for SO-101's single-moving-jaw asymmetric gripper using object_width_mm (shifting the fixed jaw back by W/2+4mm so the open jaws bracket the object dead-center!). "
-                "Just report the object's true geometric center (u, v) and its grasp width object_width_mm."
+                "Just report the object's true geometric center (u, v) and its grasp width object_width_mm. "
+                "When a paired depth camera is online, backend automatically refines 3D height/width, hover clearance, corridor obstacle avoidance, and close-range 3D centroid/PCA roll."
             ),
             "parameters": {
                 "type": "object",
@@ -64,6 +65,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                         "type": "number",
                         "description": "Height above tabletop (mm) of the feature measured at (place_u, place_v): 0 for a flat tabletop/mat/plate, or estimated container rim height above tabletop (e.g. ~80-95 for a paper cup/mug, ~45-60 for a bowl). Used for exact 3D camera-ray parallax projection.",
                     },
+                    "place_height_mm": {
+                        "type": "number",
+                        "description": "Optional fingertip release height above tabletop in mm for pick-and-place tasks: when paired depth camera locks target in 3D at hover, backend automatically descends, grasps, and chains placement in one seamless shot.",
+                    },
                     "why": {"type": "string", "description": "Brief reasoning."},
                 },
                 "required": ["u", "v", "why"],
@@ -77,7 +82,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "description": (
                 "Keep the current hover (x, y) exact, ensure gripper is open, descend straight down to grasp the object at its estimated height above the calibrated tabletop, "
                 "close the gripper with calibrated holding detection, and lift vertically. "
-                "Call this right after hover_pixel (and optional move_relative fine alignment) once the object sits cleanly centered between the jaws. "
+                "Call this right after hover_pixel (and optional move_relative fine alignment) once the object sits cleanly centered between the jaws; when hover 3D servo refinement is locked, call directly without extra move_relative. "
                 "For pick-and-place tasks where a destination (place_u, place_v) was already memorized in hover_pixel, you MAY pass `place_height_mm` to seamlessly chain placement right after a verified grasp (skipping an extra round-trip; if the grasp misses, placement is automatically skipped)."
             ),
             "parameters": {
@@ -108,6 +113,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "description": (
                 "One-shot pick for any flat/clear object at normalized scan-pose center coordinates (u, v) in [0..1000] "
                 "(automatically compensates SO-101 single-moving-jaw asymmetry using object_width_mm). "
+                "Automatically uses paired depth 3D height/width and 2.5D corridor avoidance when available. "
                 "For tall, rolling, or small/precise objects, prefer the 2-stage hover_pixel -> descend_and_pick workflow."
             ),
             "parameters": {

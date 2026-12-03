@@ -192,7 +192,8 @@ def execute_cartesian_path(
             aborted = True
             freeze = read_arm_ticks(bus, present)
             try:
-                bus.sync_set_goals({sid: freeze[sid] for sid in range(1, 7)})
+                freeze_sids = range(1, 6) if arm_only else range(1, 7)
+                bus.sync_set_goals({sid: freeze[sid] for sid in freeze_sids})
             except ServoError:
                 pass
             present = freeze
@@ -235,7 +236,10 @@ def execute_cartesian_path(
         at_final_wp = wp_idx == len(norm_wps) - 1
         cmd_step: dict[int, int] = {}
         hard_blocked = False
-        for sid in range(1, 7):
+        # arm_only=True（持物抬升/飞行/下探等 keep_grip=True 场景）绝不覆写 6 号夹爪 Goal_Position，
+        # 完整保留闭爪设定的 relief_ticks 持续压紧力矩，杜绝起飞瞬间泄压松脱！
+        cmd_sids = range(1, 6) if arm_only else range(1, 7)
+        for sid in cmd_sids:
             # 直接下发当前路点目标（仅受安全牵引绳 present ± LEAD_TICKS 和关节限位约束），
             # 让舵机内部 1kHz 硬件加减速平滑连续运行
             nxt = max(present[sid] - LEAD_TICKS, min(present[sid] + LEAD_TICKS, tgt[sid]))
@@ -331,7 +335,7 @@ def execute_cartesian_path(
             arm_gaps = [abs(tgt[sid] - present[sid]) for sid in range(1, 6)]
             arm_delta = max(abs(present[sid] - prev_present[sid]) for sid in range(1, 6))
             grip_gap = 0 if arm_only else abs(tgt[6] - present[6])
-            cmd_at_target = all(abs(tgt[sid] - present[sid]) <= LEAD_TICKS for sid in range(1, 7))
+            cmd_at_target = all(abs(tgt[sid] - present[sid]) <= LEAD_TICKS for sid in cmd_sids)
 
             if (
                 not enable_gravity_trim

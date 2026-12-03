@@ -75,6 +75,7 @@ class SessionContext:
     elevation_map: Any = None
     hover_depth_frame: Any = None
     hover_3d_refinement: dict[str, Any] | None = None
+    depth_measured_height_mm: float | None = None
     last_pick_obj_xy_mm: tuple[float, float] | None = None
     abort_event: threading.Event | None = None
     refine_pixel_fn: Callable[..., dict[str, Any] | None] | None = None
@@ -91,6 +92,13 @@ class SessionContext:
 
     def abort_fn(self) -> Callable[[], bool]:
         return (self.abort_event or state.abort_event).is_set
+
+    def clear_hover_state(self) -> None:
+        """清空悬停期缓存（避免移动/重扫后旧的 3D 精对准或实测高度误污染后续下探）。"""
+        self.last_hover_target_xy = None
+        self.hover_depth_frame = None
+        self.hover_3d_refinement = None
+        self.depth_measured_height_mm = None
 
     def clear_place_cache(self, *, clear_prefetch: bool = True) -> None:
         """线程安全地清空放置点精读缓存，并递增代次阻止旧后台线程结果回写污染。"""
@@ -291,6 +299,7 @@ class SessionContext:
         )
 
 
+_COVER_OR_STACK_RE = re.compile(r"盖|罩|扣|叠|堆|摞|cover|stack", re.IGNORECASE)
 _CONTAINER_INSTR_RE = re.compile(
     r"杯|盒|桶|碗|框|篮|盘|碟|槽|袋|罐|cup|box|bin|mug|bowl|basket|plate|tray|jar|container",
     re.IGNORECASE,
@@ -315,6 +324,28 @@ def _workspace_reach_error(x_mm: float, y_mm: float, *, margin_mm: float = 10.0)
             "若读取了高容器/物体顶部口沿，请改读底部与桌面接触处中心，否则说明物体过远无法触及。"
         )
     return None
+
+
+def _is_depth_height_plausible(
+    d_h: float,
+    footprint_meta: dict[str, float] | None,
+    vlm_h: float | None,
+) -> bool:
+    """结合 2D 单应脚印跨度与 VLM 估值过滤极端异常深度物高（如夹爪/杯沿/噪点导致的 115~134mm 或 19mm 误报）。"""
+    if d_h < 4.0 or d_h > 165.0:
+        return False
+    if footprint_meta is not None:
+        fp_long = float(footprint_meta.get("long_mm", 0.0))
+        fp_short = float(footprint_meta.get("short_mm", 0.0))
+        if fp_long > 5.0 and d_h > fp_long * 1.65 + 14.0 and (vlm_h is None or d_h > float(vlm_h) * 1.55 + 14.0):
+            return False
+        if fp_short >= 35.0 and vlm_h is not None and float(vlm_h) >= 45.0:
+            if d_h < fp_short * 0.42 and d_h < float(vlm_h) * 0.45:
+                return False
+    elif vlm_h is not None and float(vlm_h) >= 10.0:
+        if d_h > float(vlm_h) * 2.15 + 22.0:
+            return False
+    return True
 
 
 def _fuse_homography_object_size(
@@ -516,7 +547,7 @@ def _dispatch_inner(
             }, 0.0, False, False, True
 
         move_s = 0.0
-        ctx.last_hover_target_xy = None
+        ctx.clear_hover_state()
         ctx.size_measured_by_homography = False
         if ctx.scan_ticks_map is not None:
             scan_target = dict(ctx.scan_ticks_map)
@@ -634,10 +665,25 @@ def _dispatch_inner(
             }, 0.0, False, False, ctx.last_holding
         clearance = float(args.get("height_above_table_mm", 95.0))
         obj_w = float(args.get("object_width_mm", 25.0))
-        obj_h_opt = float(args["object_height_mm"]) if args.get("object_height_mm") is not None else None
+        vlm_h_orig = float(args["object_height_mm"]) if args.get("object_height_mm") is not None else None
+        obj_h_opt = vlm_h_orig
         u_init = float(args["u"])
         v_init = float(args["v"])
         u_use, v_use = u_init, v_init
+        # 0ms 抢跑：刚进入 hover_pixel 即后台并行拉起放置点 3x 放大精读，与扫描 3D、悬停飞行、近距伺服和垂降抓物全程重叠
+        if args.get("place_u") is not None and args.get("place_v") is not None:
+            ctx.saved_place_uv = (round(float(args["place_u"]), 1), round(float(args["place_v"]), 1))
+            ctx.saved_place_target_height_mm = (
+                round(float(args["place_target_height_mm"]), 1)
+                if args.get("place_target_height_mm") is not None
+                else None
+            )
+            ctx.start_place_prefetch(
+                ctx.saved_place_uv[0],
+                ctx.saved_place_uv[1],
+                str(args.get("why") or ""),
+                target_height_mm=float(ctx.saved_place_target_height_mm or 0.0),
+            )
         pick_refine_meta: dict[str, Any] | None = None
         # 若 VLM 报出物体网格跨度 (span_u, span_v)，先用标定单应矩阵实测物理尺寸校准，杜绝未知小物体被估大
         obj_w, obj_h_opt, footprint_meta = _fuse_homography_object_size(
@@ -645,6 +691,7 @@ def _dispatch_inner(
         )
         # 若当前机身配对深度双目相机可用且扫描位深度图有效，用真实 3D 点云实测高度与短边宽度覆盖 VLM 估值
         depth_target_meta: dict[str, Any] | None = None
+        depth_measured_h: float | None = None
         if ctx.scan_depth_frame is not None and ctx.dry_arm is None:
             depth_res = measure_scan_target_3d(
                 ctx.scan_depth_frame,
@@ -658,13 +705,20 @@ def _dispatch_inner(
             if depth_res.get("reliable"):
                 d_h = float(depth_res["height_mm"])
                 d_w = float(depth_res["width_mm"])
-                # 若单应跨度与深度宽度同时存在且深度被边缘遮挡显著压窄，避免把大物体预张口误收窄
-                if footprint_meta is not None:
-                    fp_short = float(footprint_meta["short_mm"])
-                    if d_w < fp_short * 0.72 and d_h > fp_short * 1.8:
-                        d_w = max(d_w, fp_short * 0.90)
-                obj_h_opt = round(max(5.0, min(150.0, d_h)), 1)
-                obj_w = round(max(6.0, min(100.0, d_w)), 1)
+                if not _is_depth_height_plausible(d_h, footprint_meta, vlm_h_orig):
+                    depth_res = {**depth_res, "reliable": False, "reason": "height_conflicts_with_footprint"}
+                    depth_target_meta = depth_res
+                else:
+                    # 若单应跨度与深度宽度同时存在且深度被边缘遮挡显著压窄，避免把大物体预张口误收窄
+                    if footprint_meta is not None:
+                        fp_short = float(footprint_meta["short_mm"])
+                        if d_w < fp_short * 0.72 and d_h > fp_short * 1.8:
+                            d_w = max(d_w, fp_short * 0.90)
+                    obj_h_opt = round(max(5.0, min(150.0, d_h)), 1)
+                    obj_w = round(max(6.0, min(100.0, d_w)), 1)
+                    depth_measured_h = obj_h_opt
+                    # 自动抬高悬停净空下限：兼顾防高物擦顶与 D405 72mm+ 黄金立体测距区
+                    clearance = round(max(clearance, min(152.0, obj_h_opt + 46.0)), 1)
         # 立体物体视觉中心距桌面高度 h ≈ height/2（未传 height 时按宽度保守估计，上限 35mm）
         center_h = (obj_h_opt * 0.5) if obj_h_opt is not None else min(35.0, obj_w * 0.45)
         # 抓空后重定位时，自动用扫描位原图做局部 4x 放大精读，将第二次定位锁定至 ±2mm 内（常规首抓零额外耗时）
@@ -697,20 +751,7 @@ def _dispatch_inner(
                 "error": reach_err,
                 "achieved": curr_pose,
             }, 0.0, False, False, False
-        if args.get("place_u") is not None and args.get("place_v") is not None:
-            ctx.saved_place_uv = (round(float(args["place_u"]), 1), round(float(args["place_v"]), 1))
-            ctx.saved_place_target_height_mm = (
-                round(float(args["place_target_height_mm"]), 1)
-                if args.get("place_target_height_mm") is not None
-                else None
-            )
-            # 立刻启动后台并行精读：与悬停/复核/抓取动作完全重叠，到 place_pixel 时直接 0ms 命中
-            ctx.start_place_prefetch(
-                ctx.saved_place_uv[0],
-                ctx.saved_place_uv[1],
-                str(args.get("why") or ""),
-                target_height_mm=float(ctx.saved_place_target_height_mm or 0.0),
-            )
+
         roll_val, auto_roll_meta = _resolve_auto_grasp_roll(
             ctx,
             args,
@@ -726,6 +767,7 @@ def _dispatch_inner(
         ctx.last_holding = False
         ctx.held_object_width_mm = obj_w
         ctx.held_object_height_mm = float(obj_h_opt) if obj_h_opt is not None else float(args.get("object_height_mm", 35.0))
+        ctx.depth_measured_height_mm = depth_measured_h
         ctx.size_measured_by_homography = (footprint_meta is not None) or bool(
             depth_target_meta and depth_target_meta.get("reliable")
         )
@@ -820,7 +862,7 @@ def _dispatch_inner(
 
                 _, cw, ch, crot = _cam_hub.get_camera_params_for_device(ctx.primary_camera)
                 h_dframe = _dep_hub.capture_for_rgb(
-                    ctx.primary_camera, width=cw, height=ch, rotate=crot, timeout_s=1.0, temporal_frames=3
+                    ctx.primary_camera, width=cw, height=ch, rotate=crot, timeout_s=0.8, temporal_frames=2
                 )
                 if h_dframe is not None:
                     ctx.hover_depth_frame = h_dframe
@@ -833,11 +875,35 @@ def _dispatch_inner(
                         preferred_roll_deg=roll_val,
                         expected_obj_height_mm=obj_h_opt,
                     )
+                    if h3d.get("reliable") and not _is_depth_height_plausible(
+                        float(h3d.get("height_mm", 0.0)), footprint_meta, vlm_h_orig
+                    ):
+                        h3d = {**h3d, "reliable": False, "reason": "height_conflicts_with_footprint"}
                     res_h["hover_3d_servo"] = h3d
-                    if h3d.get("reliable") and float(h3d.get("delta_norm_mm", 999.0)) <= 28.0:
-                        ref_cx, ref_cy = float(h3d["center_xy_mm"][0]), float(h3d["center_xy_mm"][1])
+                    if not h3d.get("reliable"):
+                        # 悬停 3D 检出异常/与脚印冲突时同步清空扫描期物高保护，防止错误高度带入下探
+                        if h3d.get("reason") in (
+                            "height_exceeds_tip_z",
+                            "height_conflicts_with_footprint",
+                            "no_hover_foreground",
+                            "too_few_cluster_points",
+                        ):
+                            ctx.depth_measured_height_mm = None
+                    elif float(h3d.get("delta_norm_mm", 999.0)) <= 36.0:
+                        delta_norm_h3 = float(h3d.get("delta_norm_mm", 999.0))
+                        # 悬停位 5 点手眼单应中心已达 ±2mm 精度；T_wrist_cam 经扫描位推导在悬停大俯仰角下存在系统性 XY 偏置，
+                        # 因此保持单应中心 (tx, ty) 不被拉偏，专注采纳 D405 精准的 3D 物高、物宽、自动 roll_deg 与前景在位确认
+                        ref_cx, ref_cy = tx, ty
+                        h3d["xy_shift_applied"] = False
                         ref_w = float(h3d["width_mm"])
                         ref_h = float(h3d["height_mm"])
+                        # 悬停 3D 宽度与单应脚印交叉保护：若悬停宽度明显虚胖，优先回落至单应短边
+                        if footprint_meta is not None:
+                            fp_long = float(footprint_meta["long_mm"])
+                            fp_short = float(footprint_meta["short_mm"])
+                            if ref_w > fp_long * 1.25 + 8.0:
+                                ref_w = round(max(fp_short, min(ref_w, fp_long)), 1)
+                                h3d["width_mm"] = ref_w
                         ref_roll = float(h3d["recommended_roll_deg"]) if h3d.get("recommended_roll_deg") is not None else roll_val
                         open_span_now = kinematics.estimate_jaw_opening_mm(kinematics.gripper_open_tick())
                         ref_clear = compute_fixed_jaw_clearance_mm(ref_w, open_span_now)
@@ -856,14 +922,140 @@ def _dispatch_inner(
                             ctx.last_pick_obj_xy_mm = (ref_cx, ref_cy)
                             ctx.held_object_width_mm = ref_w
                             ctx.held_object_height_mm = ref_h
+                            ctx.depth_measured_height_mm = ref_h
                             ctx.size_measured_by_homography = True
                             ctx.hover_3d_refinement = {
                                 **h3d,
                                 "refined_target_xy_mm": [round(ref_tx, 1), round(ref_ty, 1)],
                                 "refined_roll_deg": ref_roll,
                             }
+                            # D405 高置信 3D 锁定：直接无缝垂降抓取（若携带 place_height_mm 则一并接力投放），省去整轮 3~5s VLM 悬停复核！
+                            auto_descend_ok = (
+                                args.get("auto_descend", True) is not False
+                                and ctx.consecutive_empty_grasps == 0
+                                and not res_h.get("blocked")
+                                and not ctx.abort_fn()()
+                                and float(h3d.get("valid_ratio", 0.0)) >= 0.45
+                                and int(h3d.get("fg_points", 0)) >= 120
+                                and delta_norm_h3 <= 34.0
+                                and 8.0 <= ref_h <= 115.0
+                                and 8.0 <= ref_w <= 82.0
+                                and not bool(h3d.get("is_hollow_container"))
+                            )
+                            if auto_descend_ok:
+                                auto_dp_args: dict[str, Any] = {
+                                    "object_height_mm": ref_h,
+                                    "why": "D405高置信3D锁定自动垂降抓取",
+                                    "_fast_approach": True,
+                                }
+                                if args.get("place_height_mm") is not None:
+                                    auto_dp_args["place_height_mm"] = float(args["place_height_mm"])
+                                    if args.get("place_target_height_mm") is not None:
+                                        auto_dp_args["place_target_height_mm"] = float(args["place_target_height_mm"])
+                                elif ctx.saved_place_uv is not None:
+                                    # 若 VLM 已在首步给出 place_u/v（非罩盖/堆叠），自动依据口沿高度与 D405 实测物高推导安全释放高度，直接 1 步接力投放省去 S2 往返！
+                                    active_instr_h = ctx.active_instruction or ctx.spec.instruction
+                                    if not _COVER_OR_STACK_RE.search(active_instr_h):
+                                        est_rim_h = float(ctx.saved_place_target_height_mm or 0.0)
+                                        if ctx.scan_depth_frame is not None and ctx.handeye_calib is not None:
+                                            rim_auto = measure_container_rim_3d(
+                                                ctx.scan_depth_frame,
+                                                ctx.handeye_calib,
+                                                ctx.saved_place_uv[0],
+                                                ctx.saved_place_uv[1],
+                                            )
+                                            if rim_auto.get("reliable") and rim_auto.get("is_elevated"):
+                                                r_h = float(rim_auto["rim_height_mm"])
+                                                if est_rim_h <= 5.0 and r_h >= 18.0:
+                                                    est_rim_h = r_h
+                                                elif est_rim_h > 5.0 and abs(r_h - est_rim_h) <= 30.0:
+                                                    est_rim_h = r_h
+                                        if est_rim_h >= 15.0:
+                                            auto_place_h = round(min(170.0, max(est_rim_h + 26.0, est_rim_h + ref_h * 0.55)), 1)
+                                            auto_dp_args["place_height_mm"] = auto_place_h
+                                            auto_dp_args["place_target_height_mm"] = round(est_rim_h, 1)
+                                        elif not _CONTAINER_INSTR_RE.search(active_instr_h):
+                                            auto_place_h = round(max(18.0, min(65.0, ref_h * 0.55 + 6.0)), 1)
+                                            auto_dp_args["place_height_mm"] = auto_place_h
+                                            auto_dp_args["place_target_height_mm"] = 0.0
+                                dp_out, dp_move_s, dp_done, dp_succ, dp_hold = dispatch_tool_call(
+                                    ctx, "descend_and_pick", auto_dp_args, hover_ticks_now
+                                )
+                                h_s = float(res_h.get("elapsed_s", 0.0))
+                                merged_out = {
+                                    **res_h,
+                                    **dp_out,
+                                    "auto_descend": True,
+                                    "hover_elapsed_s": round(h_s, 2),
+                                    "elapsed_s": round(h_s + float(dp_move_s), 2),
+                                }
+                                return merged_out, round(h_s + float(dp_move_s), 2), dp_done, dp_succ, dp_hold
             except Exception as exc:
                 logger.debug("悬停近距 3D 精对准跳过: %s", exc)
+            # 兜底极速闭环：若悬停镜头过近触发盲区/无前景，但扫描位 D405 已高置信实测目标 3D 尺寸且 5 点单应已居中，直接自动垂降抓取（不白等 S2）
+            if (
+                args.get("auto_descend", True) is not False
+                and ctx.consecutive_empty_grasps == 0
+                and not res_h.get("blocked")
+                and not ctx.abort_fn()()
+                and isinstance(depth_target_meta, dict)
+                and depth_target_meta.get("reliable")
+                and float(depth_target_meta.get("valid_ratio", 0.0)) >= 0.65
+                and int(depth_target_meta.get("fg_points", 0)) >= 500
+                and obj_h_opt is not None
+                and 8.0 <= float(obj_h_opt) <= 115.0
+                and 8.0 <= float(obj_w) <= 82.0
+                and isinstance(res_h.get("hover_3d_servo"), dict)
+                and res_h["hover_3d_servo"].get("reason") in ("no_hover_foreground", "inside_min_stereo_range")
+            ):
+                scan_ref_h = float(obj_h_opt)
+                ctx.depth_measured_height_mm = scan_ref_h
+                auto_dp_args_fb: dict[str, Any] = {
+                    "object_height_mm": scan_ref_h,
+                    "why": "扫描位D405高置信锁定自动垂降抓取",
+                    "_fast_approach": True,
+                }
+                if args.get("place_height_mm") is not None:
+                    auto_dp_args_fb["place_height_mm"] = float(args["place_height_mm"])
+                    if args.get("place_target_height_mm") is not None:
+                        auto_dp_args_fb["place_target_height_mm"] = float(args["place_target_height_mm"])
+                elif ctx.saved_place_uv is not None:
+                    active_instr_fb = ctx.active_instruction or ctx.spec.instruction
+                    if not _COVER_OR_STACK_RE.search(active_instr_fb):
+                        est_rim_fb = float(ctx.saved_place_target_height_mm or 0.0)
+                        if ctx.scan_depth_frame is not None and ctx.handeye_calib is not None:
+                            rim_fb = measure_container_rim_3d(
+                                ctx.scan_depth_frame,
+                                ctx.handeye_calib,
+                                ctx.saved_place_uv[0],
+                                ctx.saved_place_uv[1],
+                            )
+                            if rim_fb.get("reliable") and rim_fb.get("is_elevated"):
+                                r_h = float(rim_fb["rim_height_mm"])
+                                if est_rim_fb <= 5.0 and r_h >= 18.0:
+                                    est_rim_fb = r_h
+                                elif est_rim_fb > 5.0 and abs(r_h - est_rim_fb) <= 30.0:
+                                    est_rim_fb = r_h
+                        if est_rim_fb >= 15.0:
+                            auto_dp_args_fb["place_height_mm"] = round(min(170.0, max(est_rim_fb + 26.0, est_rim_fb + scan_ref_h * 0.55)), 1)
+                            auto_dp_args_fb["place_target_height_mm"] = round(est_rim_fb, 1)
+                        elif not _CONTAINER_INSTR_RE.search(active_instr_fb):
+                            auto_dp_args_fb["place_height_mm"] = round(max(18.0, min(65.0, scan_ref_h * 0.55 + 6.0)), 1)
+                            auto_dp_args_fb["place_target_height_mm"] = 0.0
+                hover_ticks_fb = ctx.read_ticks_now()
+                dp_out, dp_move_s, dp_done, dp_succ, dp_hold = dispatch_tool_call(
+                    ctx, "descend_and_pick", auto_dp_args_fb, hover_ticks_fb
+                )
+                h_s = float(res_h.get("elapsed_s", 0.0))
+                merged_fb = {
+                    **res_h,
+                    **dp_out,
+                    "auto_descend": True,
+                    "auto_descend_source": "scan_3d_verified",
+                    "hover_elapsed_s": round(h_s, 2),
+                    "elapsed_s": round(h_s + float(dp_move_s), 2),
+                }
+                return merged_fb, round(h_s + float(dp_move_s), 2), dp_done, dp_succ, dp_hold
         return res_h, float(res_h.get("elapsed_s", 0.0)), False, False, False
 
     if tool_name == "descend_and_pick":
@@ -871,8 +1063,22 @@ def _dispatch_inner(
         obj_h = float(args.get("object_height_mm", 25.0))
         eff_obj_h = obj_h
         auto_lowered_h: float | None = None
-        # 若上步 hover_pixel 已通过标定单应矩阵实测物理尺寸，防止下探时 VLM 再次大幅估高导致擦顶
+        depth_guarded_h: float | None = None
+        depth_h_ref = ctx.depth_measured_height_mm
+        ctx.depth_measured_height_mm = None
+        # 若上步已通过 D405 双目深度可靠实测物体高度，且未处于抓空降深重试，同时防御 VLM 大幅估高与大幅估低
         if (
+            depth_h_ref is not None
+            and ctx.consecutive_empty_grasps == 0
+            and (
+                eff_obj_h > depth_h_ref * 1.35 + 5.0
+                or eff_obj_h < depth_h_ref * 0.65 - 5.0
+            )
+        ):
+            eff_obj_h = round(depth_h_ref, 1)
+            depth_guarded_h = eff_obj_h
+        # 纯单目回退：若上步通过标定单应矩阵实测物理尺寸，防止下探时 VLM 再次大幅估高导致擦顶
+        elif (
             ctx.size_measured_by_homography
             and ctx.held_object_height_mm is not None
             and eff_obj_h > ctx.held_object_height_mm * 1.45 + 6.0
@@ -978,10 +1184,13 @@ def _dispatch_inner(
             settle_after_lift_s=0.0 if can_chain_place else 0.14,
             target_xy_mm=hover_tgt_xy,
             max_target_xy_shift_mm=28.0 if hover_ref_meta is not None else 12.0,
+            fast_approach=bool(args.get("_fast_approach") or (depth_h_ref is not None)),
             abort_fn=abort_ev.is_set,
         )
         if auto_lowered_h is not None:
             res_dp["auto_lowered_object_height_mm"] = auto_lowered_h
+        if depth_guarded_h is not None:
+            res_dp["depth_guarded_object_height_mm"] = depth_guarded_h
         ctx.last_holding = bool(res_dp.get("holding", False))
         ctx.close_commanded = ctx.last_holding
         if ctx.last_holding and res_dp.get("gripper_tick") is not None:
@@ -1185,11 +1394,35 @@ def _dispatch_inner(
             }, 0.0, False, False, ctx.last_holding
         obj_h = float(args.get("object_height_mm", 25.0))
         obj_w = float(args.get("object_width_mm", 25.0))
-        obj_w, fused_h, _ = _fuse_homography_object_size(
+        obj_w, fused_h, footprint_pp = _fuse_homography_object_size(
             ctx.handeye_calib, float(args["u"]), float(args["v"]), args, obj_w, obj_h
         )
         if fused_h is not None:
             obj_h = fused_h
+        depth_pp_meta: dict[str, Any] | None = None
+        if ctx.scan_depth_frame is not None and ctx.dry_arm is None:
+            depth_pp_res = measure_scan_target_3d(
+                ctx.scan_depth_frame,
+                ctx.handeye_calib,
+                float(args["u"]),
+                float(args["v"]),
+                span_u_norm=args.get("span_u"),
+                span_v_norm=args.get("span_v"),
+            )
+            depth_pp_meta = depth_pp_res
+            if depth_pp_res.get("reliable"):
+                d_h = float(depth_pp_res["height_mm"])
+                d_w = float(depth_pp_res["width_mm"])
+                vlm_pp_h = float(args["object_height_mm"]) if args.get("object_height_mm") is not None else None
+                if not _is_depth_height_plausible(d_h, footprint_pp, vlm_pp_h):
+                    depth_pp_meta = {**depth_pp_res, "reliable": False, "reason": "height_conflicts_with_footprint"}
+                else:
+                    if footprint_pp is not None:
+                        fp_short = float(footprint_pp["short_mm"])
+                        if d_w < fp_short * 0.72 and d_h > fp_short * 1.8:
+                            d_w = max(d_w, fp_short * 0.90)
+                    obj_h = round(max(5.0, min(150.0, d_h)), 1)
+                    obj_w = round(max(6.0, min(100.0, d_w)), 1)
         raw_px, raw_py, local_z = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["u"]), float(args["v"]))
         px, py, parallax_shift = correct_ray_height_parallax(
             ctx.handeye_calib, raw_px, raw_py, local_z, object_center_height_mm=obj_h * 0.5
@@ -1215,6 +1448,8 @@ def _dispatch_inner(
         )
         ctx.at_scan_pose = False
         ctx.placed_ok = False
+        ctx.clear_hover_state()
+        ctx.last_pick_obj_xy_mm = (px, py)
         ctx.held_object_width_mm = obj_w
         if ctx.dry_arm is not None:
             ctx.ever_held = True
@@ -1238,6 +1473,16 @@ def _dispatch_inner(
             return out_pp_dry, 1.0, False, False, True
         if ctx.bus is None:
             return {"ok": False, "error": "pick_pixel 需要已连接机械臂"}, 0.0, False, False, ctx.last_holding
+        pick_corridor_obs = 0.0
+        if ctx.elevation_map is not None:
+            try:
+                pick_corridor_obs = float(
+                    ctx.elevation_map.query_corridor_max_z(
+                        (curr_pose["x_mm"], curr_pose["y_mm"]), (px, py), half_width_mm=34.0
+                    )
+                )
+            except Exception:
+                pick_corridor_obs = 0.0
         res_ppix = execute_pick_xy(
             ctx.bus,
             curr_ticks,
@@ -1248,8 +1493,14 @@ def _dispatch_inner(
             object_height_mm=obj_h,
             object_width_mm=obj_w,
             roll_deg=roll_val,
+            corridor_obstacle_z_mm=pick_corridor_obs if pick_corridor_obs > 15.0 else None,
             abort_fn=ctx.abort_fn(),
         )
+        if pick_corridor_obs > 15.0:
+            res_ppix["corridor_obstacle_z_mm"] = pick_corridor_obs
+        if depth_pp_meta is not None:
+            res_ppix["depth_3d_measure"] = depth_pp_meta
+            res_ppix["depth_measured"] = bool(depth_pp_meta.get("reliable"))
         res_ppix["pixel_uv"] = [args["u"], args["v"]]
         res_ppix["roll_deg"] = roll_val
         if auto_roll_meta is not None:
@@ -1655,7 +1906,7 @@ def _dispatch_inner(
 
     if tool_name == "move_joints":
         ctx.at_scan_pose = False
-        ctx.last_hover_target_xy = None
+        ctx.clear_hover_state()
         joint_map = {1: "shoulder_pan", 2: "shoulder_lift", 3: "elbow_flex", 4: "wrist_flex", 5: "wrist_roll"}
         updates = {sid: float(args[k]) for sid, k in joint_map.items() if args.get(k) is not None}
         grip_pct = float(args["gripper_pct"]) if args.get("gripper_pct") is not None else None
@@ -1668,7 +1919,7 @@ def _dispatch_inner(
         total_elapsed = mr.elapsed_s
     else:
         ctx.at_scan_pose = False
-        ctx.last_hover_target_xy = None
+        ctx.clear_hover_state()
         if tool_name == "move_to":
             tx = float(args.get("x_mm", curr_pose["x_mm"]))
             ty = float(args.get("y_mm", curr_pose["y_mm"]))

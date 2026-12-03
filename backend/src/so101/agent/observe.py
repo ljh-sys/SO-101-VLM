@@ -63,6 +63,42 @@ class ObservationFrame:
     raw_primary: bytes = b""
 
 
+
+def format_depth_context_note(
+    *,
+    scene_3d_summary: list[dict[str, Any]] | None = None,
+    hover_3d_refinement: dict[str, Any] | None = None,
+    depth_delta_check: dict[str, Any] | None = None,
+) -> str:
+    """将 D405 双目深度实测结果压缩为简短中文观测块供 VLM 决策参考（无深度数据时返回空串）。"""
+    lines: list[str] = []
+    if scene_3d_summary:
+        parts = [
+            f"(X≈{float(b['x_mm']):.0f},Y≈{float(b['y_mm']):.0f}) 高≈{float(b['height_mm']):.0f}mm 跨度≈{float(b['span_mm']):.0f}mm"
+            for b in scene_3d_summary[:5]
+        ]
+        lines.append("- 【D405 扫描位 3D 场景实测】桌面主要物体：" + "；".join(parts) + "（优先参考此实测高度估算物高与杯口高度）。")
+    if isinstance(hover_3d_refinement, dict) and hover_3d_refinement.get("reliable"):
+        h_mm = float(hover_3d_refinement.get("height_mm", 0.0))
+        w_mm = float(hover_3d_refinement.get("width_mm", 0.0))
+        d_mm = float(hover_3d_refinement.get("delta_norm_mm", 0.0))
+        roll_rec = hover_3d_refinement.get("recommended_roll_deg")
+        roll_txt = f"、自动主轴 roll={float(roll_rec):.0f}°" if roll_rec is not None else ""
+        hollow_txt = "（检测到开口容器特征）" if hover_3d_refinement.get("is_hollow_container") else ""
+        lines.append(
+            f"- 【D405 悬停 3D 精对准已锁定】实测高≈{h_mm:.0f}mm、宽≈{w_mm:.0f}mm、中心纠偏={d_mm:.1f}mm{roll_txt}{hollow_txt}；"
+            f"下探时后端将自动应用 3D 精对准，请直接调用 `descend_and_pick(object_height_mm={h_mm:.0f})`，无需多余 `move_relative` 微调。"
+        )
+    if isinstance(depth_delta_check, dict) and depth_delta_check.get("reliable"):
+        b_h = float(depth_delta_check.get("before_h90_mm", 0.0))
+        a_h = float(depth_delta_check.get("after_h90_mm", 0.0))
+        if depth_delta_check.get("confirmed_removed"):
+            lines.append(f"- 【D405 3D 差分复核】原抓取区物体已确认移走（顶高 {b_h:.0f}mm -> {a_h:.0f}mm）。")
+        elif a_h >= 15.0:
+            lines.append(f"- 【D405 3D 差分复核】原抓取区仍检测到物体残留（顶高 {b_h:.0f}mm -> {a_h:.0f}mm），若上次抓空请重新对准抓取。")
+    return "\n".join(lines)
+
+
 def build_observation(
     *,
     step_idx: int,
@@ -91,6 +127,7 @@ def build_observation(
     has_initial_empty_scan: bool = False,
     saved_place_uv: tuple[float, float] | None = None,
     last_holding: bool = False,
+    depth_context_note: str = "",
 ) -> ObservationFrame:
     """采集新鲜观测帧，叠加参考网格与压缩，并组装发给 VLM 的多模态上下文。"""
     raw_primary = capture_fresh_frame(
@@ -193,6 +230,7 @@ def build_observation(
         else:
             progress_line = "- 【当前任务进度】[进行中] 尚未夹住目标（holding=false），请继续视觉对准并抓取。\n"
 
+    depth_line = f"{depth_context_note.strip()}\n" if depth_context_note and depth_context_note.strip() else ""
     alert_line = f"- {last_motion_alert}\n" if last_motion_alert else ""
     history_text = format_step_history(recent_steps)
     state_text = (
@@ -201,6 +239,7 @@ def build_observation(
         f"- 用户任务：{instruction}\n"
         f"{progress_line}"
         f"{holding_banner}"
+        f"{depth_line}"
         f"- 当前视角状态：{view_mode_desc}\n"
         f"- 已完成步骤（最近 6 步）：\n{history_text}\n"
         f"- 当前指尖位姿：{json.dumps(curr_pose, ensure_ascii=False)}"

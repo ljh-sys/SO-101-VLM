@@ -486,6 +486,64 @@ def _post_json_with_retry(
     return data, latency_ms
 
 
+
+def sanitize_messages_for_llm(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """清洗多轮消息：移除供应商私有字段，并合并连续重复 user 消息防止网关模板错乱或乱码幻觉。"""
+    cleaned: list[dict[str, Any]] = []
+    for raw in messages:
+        if not isinstance(raw, dict):
+            continue
+        role = str(raw.get("role") or "user")
+        content = raw.get("content")
+        if role == "assistant":
+            msg: dict[str, Any] = {"role": "assistant", "content": content if isinstance(content, str) else ""}
+            tcs = raw.get("tool_calls")
+            if isinstance(tcs, list) and tcs:
+                clean_tcs = []
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") or {}
+                    raw_args = fn.get("arguments", "{}")
+                    if not isinstance(raw_args, str):
+                        raw_args = json.dumps(raw_args, ensure_ascii=False)
+                    clean_tcs.append(
+                        {
+                            "id": str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"),
+                            "type": "function",
+                            "function": {"name": str(fn.get("name", "")), "arguments": raw_args},
+                        }
+                    )
+                if clean_tcs:
+                    msg["tool_calls"] = clean_tcs
+            cleaned.append(msg)
+            continue
+        if role == "tool":
+            cleaned.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": str(raw.get("tool_call_id") or ""),
+                    "content": content if isinstance(content, str) else json.dumps(content, ensure_ascii=False),
+                }
+            )
+            continue
+        if role == "user" and cleaned and cleaned[-1].get("role") == "user":
+            # 合并相邻两条 user 消息，严格维持角色交替
+            prev = cleaned[-1]
+            prev_c = prev.get("content")
+            if isinstance(prev_c, list) and isinstance(content, str):
+                prev["content"] = list(prev_c) + [{"type": "text", "text": content}]
+            elif isinstance(prev_c, str) and isinstance(content, str):
+                prev["content"] = f"{prev_c}\n{content}" if prev_c else content
+            elif isinstance(prev_c, str) and isinstance(content, list):
+                prev["content"] = ([{"type": "text", "text": prev_c}] if prev_c else []) + list(content)
+            elif isinstance(prev_c, list) and isinstance(content, list):
+                prev["content"] = list(prev_c) + list(content)
+            continue
+        cleaned.append({"role": role, "content": content})
+    return cleaned
+
+
 def _call_responses_step(
     cfg: dict[str, str],
     messages: list[dict[str, Any]],
@@ -494,9 +552,10 @@ def _call_responses_step(
     max_tokens: int = 4096,
     timeout_s: float = 45.0,
     max_retries: int = 3,
+    tool_choice: Any = "auto",
 ) -> dict[str, Any]:
     endpoint = build_responses_endpoint(cfg.get("llm_base_url", ""))
-    instructions, input_items = _convert_messages_for_responses(messages)
+    instructions, input_items = _convert_messages_for_responses(sanitize_messages_for_llm(messages))
     resp_tools = _convert_tools_for_responses(tools)
 
     payload: dict[str, Any] = {
@@ -508,11 +567,20 @@ def _call_responses_step(
         payload["instructions"] = instructions
     if resp_tools:
         payload["tools"] = resp_tools
-        payload["tool_choice"] = "auto"
+        payload["tool_choice"] = tool_choice
 
-    data, latency_ms = _post_json_with_retry(
-        endpoint, cfg["llm_api_key"], payload, timeout_s=timeout_s, max_retries=max_retries
-    )
+    try:
+        data, latency_ms = _post_json_with_retry(
+            endpoint, cfg["llm_api_key"], payload, timeout_s=timeout_s, max_retries=max_retries
+        )
+    except RuntimeError as exc:
+        if payload.get("tool_choice") != "auto" and "HTTP 400" in str(exc):
+            payload["tool_choice"] = "auto"
+            data, latency_ms = _post_json_with_retry(
+                endpoint, cfg["llm_api_key"], payload, timeout_s=timeout_s, max_retries=max_retries
+            )
+        else:
+            raise
 
     output_items = data.get("output") or []
     text_parts: list[str] = []
@@ -568,7 +636,7 @@ def _call_responses_step(
             "tool_name": tool_name,
             "tool_args": args,
             "parse_error": parse_err,
-            "thought": args.get("why") or args.get("summary") or reasoning or content or f"调用 {tool_name}",
+            "thought": str(args.get("why") or args.get("summary") or "").strip() or f"执行 {tool_name}",
         }
 
     parsed = extract_json_fallback(content)
@@ -581,7 +649,7 @@ def _call_responses_step(
             "has_native_tool_call": False,
             "tool_name": tool_name,
             "tool_args": args,
-            "thought": args.get("why") or reasoning or content,
+            "thought": str(args.get("why") or args.get("summary") or "").strip() or f"执行 {tool_name}",
         }
 
     return {
@@ -591,7 +659,7 @@ def _call_responses_step(
         "has_native_tool_call": False,
         "tool_name": "",
         "tool_args": {},
-        "thought": reasoning or content or "模型未返回有效工具调用",
+        "thought": (content[:160] if content and not content.isascii() else "模型未返回有效工具调用"),
     }
 
 
@@ -609,14 +677,20 @@ def call_llm_step(
     """调用大模型单步决策（自动适配 Chat Completions 与 Responses API），失败时退避重试。"""
     if use_responses_api(cfg):
         return _call_responses_step(
-            cfg, messages, tools, max_tokens=max_tokens, timeout_s=timeout_s, max_retries=max_retries
+            cfg,
+            messages,
+            tools,
+            max_tokens=max_tokens,
+            timeout_s=timeout_s,
+            max_retries=max_retries,
+            tool_choice=tool_choice,
         )
 
     endpoint = build_chat_endpoint(cfg.get("llm_base_url", ""))
 
     payload: dict[str, Any] = {
         "model": cfg["llm_model"],
-        "messages": messages,
+        "messages": sanitize_messages_for_llm(messages),
         "tools": tools,
         "tool_choice": tool_choice,
         "temperature": 0.2,
@@ -652,15 +726,30 @@ def call_llm_step(
         tool_name = str(fn.get("name", "")).strip()
         raw_args = fn.get("arguments", "{}")
         args, parse_err = parse_tool_arguments(raw_args)
+        call_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
+        clean_assistant_msg = {
+            "role": "assistant",
+            "content": content,
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": tool_name,
+                        "arguments": json.dumps(args, ensure_ascii=False) if not parse_err else str(raw_args),
+                    },
+                }
+            ],
+        }
         return {
             "latency_ms": latency_ms,
-            "assistant_message": message,
-            "tool_call_id": tc.get("id") or f"call_{uuid.uuid4().hex[:8]}",
+            "assistant_message": clean_assistant_msg,
+            "tool_call_id": call_id,
             "has_native_tool_call": True,
             "tool_name": tool_name,
             "tool_args": args,
             "parse_error": parse_err,
-            "thought": args.get("why") or args.get("summary") or reasoning or content or f"调用 {tool_name}",
+            "thought": str(args.get("why") or args.get("summary") or "").strip() or f"执行 {tool_name}",
         }
 
     # 没有原生 tool_call 时尝试解析 JSON 文本
@@ -674,7 +763,7 @@ def call_llm_step(
             "has_native_tool_call": False,
             "tool_name": tool_name,
             "tool_args": args,
-            "thought": args.get("why") or reasoning or content,
+            "thought": str(args.get("why") or args.get("summary") or "").strip() or f"执行 {tool_name}",
         }
 
     return {
@@ -684,5 +773,5 @@ def call_llm_step(
         "has_native_tool_call": False,
         "tool_name": "",
         "tool_args": {},
-        "thought": reasoning or content or "模型未返回有效工具调用",
+        "thought": (content[:160] if content and not content.isascii() else "模型未返回有效工具调用"),
     }

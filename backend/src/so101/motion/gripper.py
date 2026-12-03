@@ -86,12 +86,12 @@ def execute_gripper(
         if abs(last_pos - target_tick) <= tol:
             converged = True
             break
-        stall_window = 6 if abs(last_pos - start_pos) > 10 else 12
+        stall_window = 4 if abs(last_pos - start_pos) > 10 else 10
         if len(hist) >= stall_window and max(abs(hist[-1] - x) for x in hist[-stall_window:]) <= 6:
-            # 停止移动：到位或夹住物体（已起动后约 0.21s 静止即可稳定确认，未起动时放宽至 0.42s 防加速段误判）
+            # 停止移动：到位或夹住物体（已起动后约 0.12s 静止即可稳定确认，未起动时放宽至 0.30s 防加速段误判）
             converged = True
             break
-        time.sleep(0.035)
+        time.sleep(0.030)
 
     settled_load = (
         int(round(sum(load_hist[-3:]) / len(load_hist[-3:])))

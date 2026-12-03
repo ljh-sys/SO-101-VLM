@@ -224,7 +224,7 @@ def test_slow_synchronized_motion_never_winds_up_trim_or_overshoots():
     class GlidingBus(SlowSimBus):
         def read_status(self, sid):
             if sent_goals:
-                g = sent_goals[-1][sid]
+                g = sent_goals[-1].get(sid, pos[sid])
                 diff = g - pos[sid]
                 pos[sid] += max(-5, min(5, diff))
             return SimpleNamespace(position=pos[sid], load=80)
@@ -256,7 +256,7 @@ def test_slow_synchronized_motion_never_winds_up_trim_or_overshoots():
     class BigGlideBus(SlowSimBus):
         def read_status(self, sid):
             if big_goals:
-                g = big_goals[-1][sid]
+                g = big_goals[-1].get(sid, pos_big[sid])
                 diff = g - pos_big[sid]
                 pos_big[sid] += max(-35, min(35, diff))
             return SimpleNamespace(position=pos_big[sid], load=80)
