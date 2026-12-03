@@ -238,9 +238,10 @@ def execute_hover_xy(
     object_width_mm: float = 25.0,
     roll_deg: float = -90.0,
     open_gripper: bool = True,
+    corridor_obstacle_z_mm: float | None = None,
     abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """安全抬升并垂直悬停于目标 (x, y) 正上方（自动按 SO-101 单动爪结构补偿定爪退让偏置）。"""
+    """安全抬升并垂直悬停于目标 (x, y) 正上方（自动按 SO-101 单动爪结构补偿定爪退让偏置，支持 2.5D 走廊避障）。"""
     abort = abort_fn or (lambda: False)
     obj_x, obj_y = _clamp_xy(target_x_mm, target_y_mm)
     local_z = eval_table_z(table_plane, obj_x, obj_y, surface_z_mm)
@@ -298,10 +299,13 @@ def execute_hover_xy(
     seed_h = dict(ticks)
     pre_grasp_tick = compute_pre_grasp_tick(object_width_mm, fixed_jaw_clear)
     grip_val = ticks.get(6, kinematics.gripper_open_tick()) if not open_gripper else pre_grasp_tick
-    if xy_dist > 20.0 and curr_pose["z_mm"] < hover_z - 12.0:
+    corridor_obs = float(corridor_obstacle_z_mm) if (corridor_obstacle_z_mm is not None and float(corridor_obstacle_z_mm) > 15.0) else 0.0
+    transit_z = min(kinematics.Z_MAX_MM, max(hover_z, local_z + corridor_obs + 26.0)) if corridor_obs > 0.0 else hover_z
+    if xy_dist > 20.0 and (curr_pose["z_mm"] < transit_z - 12.0 or transit_z > hover_z + 10.0):
         sol_lift, _, _ = kinematics.solve_ik_flexible_pitch(
-            curr_pose["x_mm"], curr_pose["y_mm"], hover_z,
-            preferred_pitch_deg=90.0, roll_deg=roll_deg, seed_ticks=seed_h,
+            curr_pose["x_mm"], curr_pose["y_mm"], transit_z,
+            preferred_pitch_deg=85.0 if transit_z > hover_z + 10.0 else 90.0,
+            roll_deg=roll_deg, seed_ticks=seed_h,
         )
         if sol_lift is not None:
             wp_lift = dict(seed_h)
@@ -309,6 +313,16 @@ def execute_hover_xy(
             wp_lift[6] = grip_val
             hover_wps.append(wp_lift)
             seed_h = wp_lift
+        if transit_z > hover_z + 10.0:
+            sol_over, _, _ = kinematics.solve_ik_flexible_pitch(
+                tx, ty, transit_z, preferred_pitch_deg=85.0, roll_deg=roll_deg, seed_ticks=seed_h,
+            )
+            if sol_over is not None:
+                wp_over = dict(seed_h)
+                wp_over.update(sol_over)
+                wp_over[6] = grip_val
+                hover_wps.append(wp_over)
+                seed_h = wp_over
 
     sol_hover, ik_err_raw, msg_h = kinematics.solve_ik_flexible_pitch(
         tx, ty, hover_z, preferred_pitch_deg=90.0, roll_deg=roll_deg, seed_ticks=seed_h
@@ -374,17 +388,18 @@ def execute_descend_and_pick(
     lift_clearance_mm: float = 95.0,
     settle_after_lift_s: float = 0.14,
     target_xy_mm: tuple[float, float] | None = None,
+    max_target_xy_shift_mm: float = 12.0,
     abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """保持当前悬停 (x, y)（或补偿悬停微欠程目标点）：张爪 → 纯垂直下探到物体抓高 → 闭爪检测持物 → 垂直抬升。"""
+    """保持当前悬停 (x, y)（或融合近距 3D 悬停精对准目标点）：张爪 → 悬停对齐 → 纯垂直下探 → 闭爪复核 → 垂直抬升。"""
     abort = abort_fn or (lambda: False)
     ticks = dict(curr_ticks)
     curr_pose = kinematics.fk_ticks(ticks)
     px, py = _clamp_xy(curr_pose["x_mm"], curr_pose["y_mm"])
     if target_xy_mm is not None:
         tx_cand, ty_cand = _clamp_xy(target_xy_mm[0], target_xy_mm[1])
-        # 仅补偿悬停到位后的小幅舵机欠程（<=12mm），防止丢失定爪退让安全间隙
-        if math.hypot(tx_cand - px, ty_cand - py) <= 12.0:
+        # 常规模式仅补偿悬停欠程（<=12mm）；启用近距 3D 伺服精对准时放宽至 <=28mm
+        if math.hypot(tx_cand - px, ty_cand - py) <= max(12.0, float(max_target_xy_shift_mm)):
             px, py = tx_cand, ty_cand
     use_roll = float(roll_deg) if roll_deg is not None else float(curr_pose["roll_deg"])
     curr_pitch = float(curr_pose.get("pitch_deg", 90.0))
@@ -460,6 +475,23 @@ def execute_descend_and_pick(
             except Exception:
                 pass
             ticks = motion.read_arm_ticks(bus, ticks)
+
+    # 1.5 若近距 3D 悬停伺服修正了目标 XY (>4mm) 或自动主轴旋转了 roll_deg (>10°)，先在悬停净空高度完成水平与腕角对齐，避免斜插撞物
+    align_xy_err = math.hypot(px - float(curr_pose["x_mm"]), py - float(curr_pose["y_mm"]))
+    align_roll_err = abs(use_roll - float(curr_pose.get("roll_deg", use_roll)))
+    if (align_xy_err > 4.0 or align_roll_err > 10.0) and float(curr_pose["z_mm"]) > grasp_z + 25.0 and not abort():
+        try:
+            ticks, dt_al, ab_al, _, _ = _move_cartesian_linear(
+                bus, ticks,
+                tx=px, ty=py, tz=float(curr_pose["z_mm"]),
+                pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
+                timeout_s=3.5, settle_after_s=0.04, max_speed_rad_s=1.65,
+            )
+            total_s += dt_al
+            if ab_al:
+                return {"ok": False, "aborted": True, "holding": False, "achieved": kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
+        except RuntimeError:
+            pass
 
     # 2. 笛卡尔直线分段垂直下探到抓取深度（保持自适应预张口温和下探防碰滚，下探后立即闭爪）
     try:
@@ -760,6 +792,7 @@ def execute_place_xy(
     abort_fn: Callable[[], bool] | None = None,
     refine_xy_callback: Callable[[], tuple[float, float, dict[str, Any] | None] | None] | None = None,
     post_release_scan_ticks: dict[int, int] | None = None,
+    corridor_obstacle_z_mm: float | None = None,
 ) -> dict[str, Any]:
     """通用放置：自动按持物宽度补偿单动爪偏置，支持飞行与后台 3x 精读并行重叠，以及多子任务松爪后无缝融合回扫。"""
     abort = abort_fn or (lambda: False)
@@ -802,6 +835,8 @@ def execute_place_xy(
     # 通用连续越障净空模型：由被夹物体宽度与高度共同推导指尖下方的真实悬垂长度，
     # 连续适配任意尺寸物体（薄件/圆球/高容器/堆叠块），不依赖特定物体硬编码；远端不可达时自动阶梯回退。
     held_protrusion_mm = max(15.0, eff_held_w * 0.50, eff_held_h * 0.58)
+    corridor_obs = float(corridor_obstacle_z_mm) if (corridor_obstacle_z_mm is not None and float(corridor_obstacle_z_mm) > 15.0) else 0.0
+    corridor_clear_z = (local_z + corridor_obs + held_protrusion_mm + 22.0) if corridor_obs > 0.0 else 0.0
     min_clear_z = min(kinematics.Z_MAX_MM, max(curr_pose["z_mm"], local_z + 115.0, drop_z + 30.0))
     desired_clear_z = min(
         kinematics.Z_MAX_MM,
@@ -809,6 +844,7 @@ def execute_place_xy(
             min_clear_z,
             drop_z + held_protrusion_mm + 45.0,
             local_z + held_protrusion_mm + max(80.0, eff_held_h * 0.90),
+            corridor_clear_z,
         ),
     )
     clear_z = min_clear_z

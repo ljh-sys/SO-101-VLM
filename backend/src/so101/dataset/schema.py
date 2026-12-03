@@ -15,6 +15,7 @@ IMAGE_HEIGHT = 480
 IMAGE_CHANNELS = 3
 CHUNKS_SIZE = 1000
 CAMERA_KEY = "observation.images.wrist"
+DEPTH_CAMERA_KEY = "observation.images.wrist_depth"
 JOINT_NAMES: list[str] = [
     "shoulder_pan",
     "shoulder_lift",
@@ -36,6 +37,7 @@ class RecordedFrame:
     state: list[float]  # 6D: J1..J5 deg, J6 gripper_pct [0..100]
     gripper_goal_pct: float | None  # 夹爪下发目标开度 [0..100]，用于保留夹紧过冲力
     jpeg_bytes: bytes
+    depth_jpeg_bytes: bytes | None = None  # 可选：配对深度相机对齐伪彩深度帧
 
 
 def ticks_to_state_vec(ticks: dict[int, int]) -> list[float]:
@@ -109,8 +111,9 @@ def build_lerobot_info(
     fps: int = DEFAULT_FPS,
     width: int = IMAGE_WIDTH,
     height: int = IMAGE_HEIGHT,
+    include_depth: bool = False,
 ) -> dict[str, Any]:
-    """生成严格符合 LeRobot Dataset v2.1 规范的 meta/info.json。"""
+    """生成严格符合 LeRobot Dataset v2.1 规范的 meta/info.json（支持可选腕部深度图轨道）。"""
     total_chunks = max(1, (max(total_episodes, 1) - 1) // CHUNKS_SIZE + 1) if total_episodes > 0 else 0
     return {
         "codebase_version": LEROBOT_CODEBASE_VERSION,
@@ -151,6 +154,27 @@ def build_lerobot_info(
                     "has_audio": False,
                 },
             },
+            **(
+                {
+                    DEPTH_CAMERA_KEY: {
+                        "dtype": "video",
+                        "shape": [int(height), int(width), IMAGE_CHANNELS],
+                        "names": ["height", "width", "channels"],
+                        "info": {
+                            "video.fps": float(fps),
+                            "video.height": int(height),
+                            "video.width": int(width),
+                            "video.channels": IMAGE_CHANNELS,
+                            "video.codec": "h264",
+                            "video.pix_fmt": "yuv420p",
+                            "video.is_depth_map": True,
+                            "has_audio": False,
+                        },
+                    }
+                }
+                if include_depth
+                else {}
+            ),
             "timestamp": {"dtype": "float32", "shape": [1], "names": None},
             "frame_index": {"dtype": "int64", "shape": [1], "names": None},
             "episode_index": {"dtype": "int64", "shape": [1], "names": None},

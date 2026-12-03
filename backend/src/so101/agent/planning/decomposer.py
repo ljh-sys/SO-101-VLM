@@ -104,6 +104,7 @@ def plan_complex_task(
     cfg: dict[str, str],
     abort_event: threading.Event | None = None,
     llm_caller: Callable[..., dict[str, Any]] | None = None,
+    scene_3d_summary: list[dict[str, float]] | None = None,
 ) -> TaskPlan:
     """调用一次轻量 Planner 拆解复杂任务；任何异常均安全降级为直接执行原指令。"""
     if abort_event is not None and abort_event.is_set():
@@ -118,7 +119,17 @@ def plan_complex_task(
                     "type": "text",
                     "text": (
                         f"用户原始指令：「{instruction}」\n"
-                        "请观察当前桌面全景图，判断物理可行性并调用 `submit_task_plan` 输出极简拆解方案。"
+                        + (
+                            "【深度相机实测桌面 3D 凸起物体/容器摘要（客观几何参考，单位 mm）】\n"
+                            + "\n".join(
+                                f"- 位置(X≈{b['x_mm']:.0f}, Y≈{b['y_mm']:.0f})：实测顶高 {b['height_mm']:.0f}mm，水平跨度约 {b['span_mm']:.0f}mm"
+                                for b in scene_3d_summary[:6]
+                            )
+                            + "\n"
+                            if scene_3d_summary
+                            else ""
+                        )
+                        + "请观察当前桌面全景图，判断物理可行性并调用 `submit_task_plan` 输出极简拆解方案。"
                     ),
                 },
                 {

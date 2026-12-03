@@ -5,6 +5,16 @@
       <span class="loading-dot">●</span> {{ loadingProgressText || '加载 3D 模型…' }}
     </div>
     <canvas ref="canvas" class="viewer-canvas" />
+    <button
+      v-if="depthCloudAvailable"
+      type="button"
+      class="viewer-pc-btn"
+      :class="{ active: showPointCloud }"
+      title="叠加 D405 深度相机实时 3D 桌面点云"
+      @click="togglePointCloud"
+    >
+      {{ showPointCloud ? `3D点云 (${pointCloudCount})` : '3D点云' }}
+    </button>
     <div class="viewer-hint">拖拽旋转 · 滚轮缩放</div>
   </div>
 </template>
@@ -14,6 +24,7 @@ import { onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } fr
 import * as THREE from 'three'
 import URDFLoader from 'urdf-loader'
 import type { URDFRobot } from 'urdf-loader'
+import { api } from '../api'
 import {
   GRIPPER_OPEN_TICK,
   calibratedJointValues,
@@ -50,6 +61,11 @@ const canvas = ref<HTMLCanvasElement | null>(null)
 const ready = ref(false)
 const loadError = ref('')
 const loadingProgressText = ref('')
+const depthCloudAvailable = ref(false)
+const showPointCloud = ref(false)
+const pointCloudCount = ref(0)
+let pointCloudObj: THREE.Points | null = null
+let pointCloudTimer: ReturnType<typeof setTimeout> | null = null
 
 // 未连接时的可视化基准位（与后端 SAFE_HOME_TICKS 一致），避免零位水平伸展的怪异姿态
 const DEFAULT_TICKS: Record<string, number> = {
@@ -204,6 +220,99 @@ function maybeAutoFit(): void {
 }
 
 defineExpose({ setView, resetView, fitView })
+
+interface PointCloudResponse {
+  ok: boolean
+  count: number
+  positions: number[]
+  colors: number[]
+}
+
+function stopPointCloudPolling(): void {
+  if (pointCloudTimer !== null) {
+    clearTimeout(pointCloudTimer)
+    pointCloudTimer = null
+  }
+}
+
+function clearPointCloudMesh(): void {
+  if (pointCloudObj && robotGroup) {
+    robotGroup.remove(pointCloudObj)
+  }
+  if (pointCloudObj) {
+    pointCloudObj.geometry.dispose()
+    if (Array.isArray(pointCloudObj.material)) {
+      pointCloudObj.material.forEach((m) => m.dispose())
+    } else {
+      pointCloudObj.material.dispose()
+    }
+    pointCloudObj = null
+  }
+  pointCloudCount.value = 0
+  scheduleRender()
+}
+
+async function pollPointCloudOnce(): Promise<void> {
+  if (disposed || !showPointCloud.value || !isActiveView || !isVisible || document.hidden) {
+    return
+  }
+  try {
+    const res = await api<PointCloudResponse>('/api/camera/depth/pointcloud?max_points=2200')
+    if (disposed || !showPointCloud.value) return
+    if (res.ok && res.count > 0 && robotGroup) {
+      const posArr = new Float32Array(res.positions)
+      const colArr = new Float32Array(res.colors)
+      if (!pointCloudObj) {
+        const geom = new THREE.BufferGeometry()
+        geom.setAttribute('position', new THREE.BufferAttribute(posArr, 3))
+        geom.setAttribute('color', new THREE.BufferAttribute(colArr, 3))
+        const mat = new THREE.PointsMaterial({
+          size: 0.0055,
+          vertexColors: true,
+          sizeAttenuation: true,
+          transparent: true,
+          opacity: 0.88,
+        })
+        pointCloudObj = new THREE.Points(geom, mat)
+        robotGroup.add(pointCloudObj)
+      } else {
+        const geom = pointCloudObj.geometry
+        geom.setAttribute('position', new THREE.BufferAttribute(posArr, 3))
+        geom.setAttribute('color', new THREE.BufferAttribute(colArr, 3))
+        geom.computeBoundingSphere()
+      }
+      pointCloudCount.value = res.count
+      scheduleRender()
+    }
+  } catch {
+    // 忽略偶发帧失败
+  } finally {
+    if (!disposed && showPointCloud.value && isActiveView && isVisible && !document.hidden) {
+      pointCloudTimer = setTimeout(() => {
+        void pollPointCloudOnce()
+      }, 650)
+    }
+  }
+}
+
+function togglePointCloud(): void {
+  showPointCloud.value = !showPointCloud.value
+  if (showPointCloud.value) {
+    void pollPointCloudOnce()
+  } else {
+    stopPointCloudPolling()
+    clearPointCloudMesh()
+  }
+}
+
+async function checkDepthCloudSupport(): Promise<void> {
+  try {
+    const res = await api<{ available?: boolean }>('/api/camera/depth/status')
+    depthCloudAvailable.value = Boolean(res?.available)
+  } catch {
+    depthCloudAvailable.value = false
+  }
+}
 
 function syncTargetMarker(): void {
   if (!markerGroup) return
@@ -541,6 +650,7 @@ async function initScene(): Promise<void> {
     applyJointTargets(buildJointValues(props.ticks), true)
     ready.value = true
     finishIfReady()
+    void checkDepthCloudSupport()
   } catch (err: unknown) {
     if (!disposed) {
       loadError.value = `URDF 加载失败: ${String(err)}`
@@ -638,10 +748,14 @@ onMounted(() => {
 onActivated(() => {
   isActiveView = true
   scheduleRender()
+  if (showPointCloud.value) {
+    void pollPointCloudOnce()
+  }
 })
 
 onDeactivated(() => {
   isActiveView = false
+  stopPointCloudPolling()
   stopRenderLoop()
 })
 
@@ -678,6 +792,8 @@ onBeforeUnmount(() => {
     })
     materialPool = null
   }
+  stopPointCloudPolling()
+  clearPointCloudMesh()
   renderer?.dispose()
   renderer = null
   scene = null
@@ -776,4 +892,34 @@ watch(() => props.targetMarker, () => {
   color: #475569;
   pointer-events: none;
 }
+
+.viewer-pc-btn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 6;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  background: rgba(255, 255, 255, 0.88);
+  color: #334155;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+  transition: all 0.15s ease;
+}
+
+.viewer-pc-btn:hover {
+  border-color: #2563eb;
+  color: #1d4ed8;
+}
+
+.viewer-pc-btn.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
 </style>

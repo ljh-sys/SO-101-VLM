@@ -42,6 +42,16 @@
             <span>{{ saving ? '保存中...' : (hasUnsavedChanges ? '保存' : '已保存') }}</span>
           </button>
           <button
+            v-if="index === 1 && depthAvailable"
+            type="button"
+            class="depth-toggle-btn"
+            :class="{ active: showDepth }"
+            :title="depthInfoTitle"
+            @click="toggleDepthPreview"
+          >
+            {{ showDepth ? '返回彩色' : '深度图' }}
+          </button>
+          <button
             type="button"
             class="cam-icon-btn"
             title="拍照保存"
@@ -66,10 +76,26 @@
 
     <div class="camera-stage" :style="stageStyle">
       <canvas
-        v-show="mode === 'server' && hasFrame"
+        v-show="mode === 'server' && hasFrame && !showDepth"
         ref="canvasEl"
         class="preview-media"
       />
+      <img
+        v-if="showDepth && depthImgUrl"
+        :src="depthImgUrl"
+        alt="深度伪彩图"
+        class="preview-media depth-preview-img"
+        @click="onDepthStageClick"
+      />
+      <div
+        v-if="showDepth && depthProbePoint"
+        class="depth-probe-crosshair"
+        :style="{ left: `${depthProbePoint.pctX}%`, top: `${depthProbePoint.pctY}%` }"
+      />
+      <div v-if="showDepth" class="depth-hud-bar">
+        <span v-if="depthProbeText">{{ depthProbeText }}</span>
+        <span v-else>点击画面任意位置测距（{{ depthUsbHint }}）</span>
+      </div>
       <div v-if="mode === 'idle' || !hasFrame" class="placeholder">
         <VideoCameraOutlined class="placeholder-icon" />
         <p>{{ selectedDevice ? (mode === 'server' ? '正在连接相机画面...' : '已保存的相机未连接') : '未配置相机' }}</p>
@@ -126,8 +152,39 @@ const resolution = ref('640x480')
 const rotation = ref(0)
 const mode = ref<PreviewMode>('idle')
 const hasFrame = ref(false)
+interface DepthStatusResponse {
+  available: boolean
+  depth_device?: string
+  product?: string
+  usb_speed_mbps?: number
+  depth_scale_mm?: number
+}
+
+interface DepthProbeResponse {
+  ok: boolean
+  u: number
+  v: number
+  distance_mm: number | null
+  height_above_table_mm: number | null
+  valid_ratio: number
+}
+
 const loadingDevices = ref(false)
 const saving = ref(false)
+const depthAvailable = ref(false)
+const depthProduct = ref('')
+const depthUsbMbps = ref(480)
+const showDepth = ref(false)
+const depthImgUrl = ref('')
+const depthProbePoint = ref<{ pctX: number; pctY: number } | null>(null)
+const depthProbeText = ref('')
+let depthTimer: ReturnType<typeof setTimeout> | null = null
+let depthAbortCtrl: AbortController | null = null
+
+const depthUsbHint = computed(() => (depthUsbMbps.value >= 5000 ? 'USB 3.0' : 'USB 2.0 15fps'))
+const depthInfoTitle = computed(() =>
+  depthProduct.value ? `${depthProduct.value} 实时深度图与点选测距` : '切换深度伪彩预览与点选测距',
+)
 const snapping = ref(false)
 const error = ref('')
 const resolutionText = ref('')
@@ -551,6 +608,114 @@ function openCamera(): void {
   void connectStream(sid)
 }
 
+function stopDepthPreview(): void {
+  if (depthTimer !== null) {
+    clearTimeout(depthTimer)
+    depthTimer = null
+  }
+  if (depthAbortCtrl) {
+    depthAbortCtrl.abort()
+    depthAbortCtrl = null
+  }
+  if (depthImgUrl.value) {
+    URL.revokeObjectURL(depthImgUrl.value)
+    depthImgUrl.value = ''
+  }
+}
+
+async function checkDepthStatus(): Promise<void> {
+  if (props.compact || props.index !== 1 || !selectedDevice.value) {
+    depthAvailable.value = false
+    showDepth.value = false
+    stopDepthPreview()
+    return
+  }
+  try {
+    const res = await api<DepthStatusResponse>(
+      `/api/camera/depth/status?device=${encodeURIComponent(selectedDevice.value)}`,
+    )
+    depthAvailable.value = Boolean(res.available)
+    depthProduct.value = res.product || ''
+    depthUsbMbps.value = Number(res.usb_speed_mbps || 480)
+    if (!depthAvailable.value && showDepth.value) {
+      showDepth.value = false
+      stopDepthPreview()
+    }
+  } catch {
+    depthAvailable.value = false
+  }
+}
+
+async function pollDepthFrame(): Promise<void> {
+  if (unmounted || !showDepth.value || !selectedDevice.value || !isActiveView || document.visibilityState === 'hidden') {
+    return
+  }
+  const ctrl = new AbortController()
+  depthAbortCtrl = ctrl
+  try {
+    const url = `/api/camera/depth/preview?device=${encodeURIComponent(selectedDevice.value)}&rotate=${rotation.value}&t=${Date.now()}`
+    const resp = await fetch(url, { signal: ctrl.signal, cache: 'no-store' })
+    if (resp.ok) {
+      const blob = await resp.blob()
+      if (!unmounted && showDepth.value && !ctrl.signal.aborted) {
+        const nextUrl = URL.createObjectURL(blob)
+        const prevUrl = depthImgUrl.value
+        depthImgUrl.value = nextUrl
+        if (prevUrl) URL.revokeObjectURL(prevUrl)
+      }
+    }
+  } catch {
+    // 忽略取消或偶发单帧失败
+  } finally {
+    if (depthAbortCtrl === ctrl) {
+      depthAbortCtrl = null
+    }
+    if (!unmounted && showDepth.value && isActiveView && !document.hidden) {
+      depthTimer = setTimeout(() => {
+        void pollDepthFrame()
+      }, 320)
+    }
+  }
+}
+
+function toggleDepthPreview(): void {
+  if (!depthAvailable.value) return
+  showDepth.value = !showDepth.value
+  depthProbePoint.value = null
+  depthProbeText.value = ''
+  if (showDepth.value) {
+    void pollDepthFrame()
+  } else {
+    stopDepthPreview()
+  }
+}
+
+async function onDepthStageClick(ev: MouseEvent): Promise<void> {
+  const el = ev.currentTarget as HTMLElement | null
+  if (!el || !selectedDevice.value) return
+  const rect = el.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return
+  const rx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width))
+  const ry = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height))
+  depthProbePoint.value = { pctX: rx * 100, pctY: ry * 100 }
+  depthProbeText.value = '测距中...'
+  try {
+    const u = Math.round(rx * 1000)
+    const v = Math.round(ry * 1000)
+    const res = await api<DepthProbeResponse>(
+      `/api/camera/depth/probe?u=${u}&v=${v}&device=${encodeURIComponent(selectedDevice.value)}&rotate=${rotation.value}`,
+    )
+    if (!res.ok || res.distance_mm === null) {
+      depthProbeText.value = `(${u}, ${v}) 无有效深度（透明表面或近距盲区，有效率 ${Math.round(res.valid_ratio * 100)}%）`
+      return
+    }
+    const hPart = res.height_above_table_mm !== null ? ` | 距桌高 ${res.height_above_table_mm}mm` : ''
+    depthProbeText.value = `(${u}, ${v}) 距镜头 ${res.distance_mm}mm${hPart} | 有效率 ${Math.round(res.valid_ratio * 100)}%`
+  } catch (err) {
+    depthProbeText.value = `测距失败: ${errorMessage(err)}`
+  }
+}
+
 function closePreview(): void {
   streamSessionId += 1
   clearTimers()
@@ -561,6 +726,7 @@ function closePreview(): void {
 }
 
 function pauseStreamKeepFrame(): void {
+  stopDepthPreview()
   if (mode.value !== 'server') return
   pausedByVisibility = true
   streamSessionId += 1
@@ -573,6 +739,9 @@ function resumeStreamIfPaused(): void {
   pausedByVisibility = false
   if (selectedDevice.value) {
     openCamera()
+    if (showDepth.value) {
+      void pollDepthFrame()
+    }
   }
 }
 
@@ -634,6 +803,7 @@ function onDeviceChange(): void {
   }
   // 切换下拉框先实时预览确认画面，点击「保存」后再持久写入配置
   openCamera()
+  void checkDepthStatus()
 }
 
 function onResolutionChange(): void {
@@ -644,6 +814,10 @@ function onResolutionChange(): void {
 function onRotationChange(): void {
   if (!selectedDevice.value) return
   openCamera()
+  if (showDepth.value) {
+    stopDepthPreview()
+    void pollDepthFrame()
+  }
 }
 
 function takeSnapshot(): void {
@@ -675,8 +849,12 @@ async function reload(): Promise<void> {
   await Promise.all([loadSettings(), loadDevices()])
   if (selectedDevice.value && devices.value.some((item) => item.device === selectedDevice.value)) {
     openCamera()
+    void checkDepthStatus()
   } else {
     closePreview()
+    depthAvailable.value = false
+    showDepth.value = false
+    stopDepthPreview()
   }
 }
 
@@ -686,6 +864,7 @@ onMounted(async () => {
   await Promise.all([loadSettings(), loadDevices()])
   if (unmounted) return
   if (selectedDevice.value && devices.value.some((item) => item.device === selectedDevice.value)) {
+    void checkDepthStatus()
     if (isActiveView && document.visibilityState !== 'hidden') {
       openCamera()
     } else {
@@ -713,6 +892,7 @@ onBeforeUnmount(() => {
   cachedCtx = null
   cachedCanvasEl = null
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  stopDepthPreview()
   closePreview()
 })
 </script>
@@ -951,4 +1131,60 @@ onBeforeUnmount(() => {
   .rotation-select { width: 100%; }
   .camera-panel:not(.compact) .camera-panel-actions { width: 100%; }
 }
+
+.depth-toggle-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.depth-toggle-btn:hover {
+  border-color: #2563eb;
+  color: #1d4ed8;
+}
+
+.depth-toggle-btn.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+.depth-preview-img {
+  cursor: crosshair;
+}
+
+.depth-probe-crosshair {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  margin-left: -7px;
+  margin-top: -7px;
+  border: 2px solid #ffffff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1.5px rgba(15, 23, 42, 0.75);
+  pointer-events: none;
+}
+
+.depth-hud-bar {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.78);
+  color: #f8fafc;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  backdrop-filter: blur(4px);
+}
+
 </style>

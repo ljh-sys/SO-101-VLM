@@ -71,8 +71,13 @@ def _check_camera_device(device: str) -> str:
 
 
 async def shutdown_camera() -> None:
-    """关闭所有相机管线。"""
+    """关闭所有相机与配对深度采集管线。"""
     camera_hub.shutdown()
+    try:
+        from so101.hardware.depth_cam import depth_hub
+        depth_hub.shutdown()
+    except Exception:
+        pass
 
 
 def _camera_fourccs(path: str) -> list[str]:
@@ -357,4 +362,151 @@ def update_camera_controls(req: CameraLockControlsRequest) -> dict[str, Any]:
         "lock_config": cfg,
         "apply_result": apply_res,
         "controls": probe_v4l2_controls(dev) if dev else {},
+    }
+
+
+@router.get("/api/camera/depth/status")
+def camera_depth_status(device: str | None = Query(None)) -> dict[str, Any]:
+    """查询指定 RGB 相机是否具备自动配对的 Z16 深度通道及运行状态。"""
+    from so101.hardware.depth_cam import depth_hub
+
+    dev = device or camera_hub.get_default_camera_params(1)[0]
+    if dev:
+        _check_camera_device(dev)
+    return depth_hub.status_for_rgb(dev)
+
+
+@router.get("/api/camera/depth/preview")
+def camera_depth_preview(
+    device: str | None = Query(None),
+    rotate: int | None = Query(None),
+    min_mm: float = Query(70.0, ge=40.0, le=500.0),
+    max_mm: float = Query(420.0, ge=120.0, le=1200.0),
+    quality: int = Query(78, ge=40, le=95),
+) -> Response:
+    """抓取一帧对齐深度图并渲染为伪彩 JPEG 预览（支持透传未保存旋转角）。"""
+    from so101.domain.rgbd_perception import render_depth_colormap_jpeg
+    from so101.hardware.depth_cam import depth_hub
+
+    dev = device or camera_hub.get_default_camera_params(1)[0]
+    if not dev:
+        raise HTTPException(status_code=404, detail="尚未配置腕部相机")
+    _check_camera_device(dev)
+    _, cam_w, cam_h, cam_rot = camera_hub.get_camera_params_for_device(dev)
+    eff_rot = (int(rotate) % 360) if rotate is not None else cam_rot
+    frame = depth_hub.capture_for_rgb(
+        dev, width=cam_w, height=cam_h, rotate=eff_rot, timeout_s=2.5, temporal_frames=2
+    )
+    if frame is None:
+        raise HTTPException(status_code=503, detail="当前相机不支持或未能获取配对深度图")
+    jpg = render_depth_colormap_jpeg(frame, min_mm=min_mm, max_mm=max_mm, quality=quality)
+    return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/camera/depth/probe")
+def camera_depth_probe(
+    u: float = Query(..., ge=0.0, le=1000.0),
+    v: float = Query(..., ge=0.0, le=1000.0),
+    device: str | None = Query(None),
+    rotate: int | None = Query(None),
+) -> dict[str, Any]:
+    """探测指定归一化坐标 (u, v) 处的实测深度距离与扫描位 3D 高度（支持透传未保存旋转角）。"""
+    import json as _json
+    from so101.domain.rgbd_perception import probe_pixel_3d
+    from so101.hardware.depth_cam import depth_hub
+    from so101.repositories import settings_repo
+
+    dev = device or camera_hub.get_default_camera_params(1)[0]
+    if not dev:
+        raise HTTPException(status_code=404, detail="尚未配置腕部相机")
+    _check_camera_device(dev)
+    _, cam_w, cam_h, cam_rot = camera_hub.get_camera_params_for_device(dev)
+    eff_rot = (int(rotate) % 360) if rotate is not None else cam_rot
+    frame = depth_hub.capture_for_rgb(
+        dev, width=cam_w, height=cam_h, rotate=eff_rot, timeout_s=2.5, temporal_frames=3
+    )
+    if frame is None:
+        raise HTTPException(status_code=503, detail="当前相机不支持或未能获取配对深度图")
+    calib = None
+    try:
+        raw_cal = settings_repo.get("handeye_calibration_json")
+        if raw_cal:
+            calib = _json.loads(raw_cal)
+    except Exception:
+        calib = None
+    return probe_pixel_3d(frame, calib, u, v)
+
+
+@router.get("/api/camera/depth/pointcloud")
+def camera_depth_pointcloud(
+    device: str | None = Query(None),
+    max_points: int = Query(2200, ge=200, le=5000),
+) -> dict[str, Any]:
+    """获取当前深度帧投影至机械臂基坐标系（米）的轻量 3D 点云，供前端 3D 控制台叠加渲染。"""
+    import json as _json
+    from so101.domain.rgbd_perception import extract_pointcloud_for_viewer
+    from so101.hardware.depth_cam import depth_hub
+    from so101.hardware.runtime import runtime as _rt
+    from so101.repositories import settings_repo
+
+    dev = device or camera_hub.get_default_camera_params(1)[0]
+    if not dev:
+        raise HTTPException(status_code=404, detail="尚未配置腕部相机")
+    _check_camera_device(dev)
+    _, cam_w, cam_h, cam_rot = camera_hub.get_camera_params_for_device(dev)
+    frame = depth_hub.capture_for_rgb(
+        dev, width=cam_w, height=cam_h, rotate=cam_rot, timeout_s=2.5, temporal_frames=2
+    )
+    if frame is None:
+        raise HTTPException(status_code=503, detail="当前相机不支持或未能获取配对深度图")
+    calib = None
+    try:
+        raw_cal = settings_repo.get("handeye_calibration_json")
+        if raw_cal:
+            calib = _json.loads(raw_cal)
+    except Exception:
+        calib = None
+    live_ticks: dict[int, int] | None = None
+    try:
+        t_snap, _ = _rt.get_live_motion_snapshot()
+        if isinstance(t_snap, dict) and len(t_snap) >= 5:
+            live_ticks = {int(k): int(v) for k, v in t_snap.items()}
+    except Exception:
+        live_ticks = None
+    return extract_pointcloud_for_viewer(frame, calib, curr_ticks=live_ticks, max_points=max_points)
+
+
+@router.get("/api/camera/depth/elevation")
+def camera_depth_elevation(device: str | None = Query(None)) -> dict[str, Any]:
+    """返回当前扫描位工作区 2.5D 高度图中的凸起物体/容器高度摘要。"""
+    import json as _json
+    from so101.domain.rgbd_perception import build_elevation_map
+    from so101.hardware.depth_cam import depth_hub
+    from so101.repositories import settings_repo
+
+    dev = device or camera_hub.get_default_camera_params(1)[0]
+    if not dev:
+        raise HTTPException(status_code=404, detail="尚未配置腕部相机")
+    _check_camera_device(dev)
+    _, cam_w, cam_h, cam_rot = camera_hub.get_camera_params_for_device(dev)
+    frame = depth_hub.capture_for_rgb(
+        dev, width=cam_w, height=cam_h, rotate=cam_rot, timeout_s=2.5, temporal_frames=3
+    )
+    if frame is None:
+        raise HTTPException(status_code=503, detail="当前相机不支持或未能获取配对深度图")
+    calib = None
+    try:
+        raw_cal = settings_repo.get("handeye_calibration_json")
+        if raw_cal:
+            calib = _json.loads(raw_cal)
+    except Exception:
+        calib = None
+    emap = build_elevation_map(frame, calib)
+    if emap is None:
+        return {"ok": False, "objects": []}
+    return {
+        "ok": True,
+        "valid_cells": emap.valid_cells,
+        "cell_mm": emap.cell_mm,
+        "objects": emap.extract_scene_height_summary(),
     }

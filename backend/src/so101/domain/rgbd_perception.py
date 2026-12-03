@@ -1,0 +1,1128 @@
+"""通用 RGB-D 3D 几何感知模块（纯 NumPy + Pillow，零特定物体过拟合）。
+
+核心能力（阶段 1）：
+- 从现有标定单应矩阵导出扫描位针孔内参 (fx, fy, cx, cy) 与 6-DoF 相机位姿 (R_c2b, t_c2b)；
+- 深度尺度自校验（防 0.1mm vs 1.0mm 数量级错配）；
+- 扫描位任意像素 3D 探针（距离、基坐标系 XYZ、距桌面高度）；
+- 目标物体通用 3D 实测（真实顶高 height_mm、PCA 短/长边宽度 width_mm/length_mm、3D 质心）；
+- 容器口沿通用 3D 实测（rim_height_mm、口沿外径与中心），遇透明表面深度空洞自动标记 reliable=False 触发无感降级；
+- 轻量深度伪彩预览图渲染（纯 NumPy + Pillow）。
+"""
+from __future__ import annotations
+
+import io
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+from so101.domain.handeye import eval_table_z, pixel_to_robot_xy
+from so101.hardware.depth_cam import DepthFrame
+
+# D405 近距有效深度范围（mm）：<65mm 为双目近距盲区，>750mm 超出桌面工作区
+DEPTH_MIN_VALID_MM = 65.0
+DEPTH_MAX_VALID_MM = 750.0
+MIN_RELIABLE_VALID_RATIO = 0.35
+
+
+@dataclass(frozen=True)
+class ScanDepthGeometry:
+    """扫描位相机针孔内参与基坐标系位姿（从手眼单应矩阵实时反解）。"""
+
+    fx: float
+    fy: float
+    cx: float
+    cy: float
+    img_w: float
+    img_h: float
+    r_c2b: np.ndarray  # (3, 3) 相机坐标系 -> 机器人基坐标系
+    c_base: np.ndarray  # (3,) 相机光心在机器人基坐标系的位置 (mm)
+    z_table: float
+    table_plane: list[float] | None
+
+
+def build_scan_depth_geometry(calib: dict[str, Any] | None) -> ScanDepthGeometry | None:
+    """结合手眼单应矩阵与 URDF 扫描位相机高度先验，反解扫描位 3D 反投影几何参数。"""
+    if not isinstance(calib, dict) or not calib.get("homography"):
+        return None
+    try:
+        h_p2w = np.asarray(calib["homography"], dtype=np.float64).reshape(3, 3)
+        h_w2p = np.linalg.inv(h_p2w)
+        img_w = float(calib.get("image_width") or 640.0)
+        img_h = float(calib.get("image_height") or 480.0)
+        if img_w < 80.0 or img_h < 60.0:
+            return None
+        cx, cy = img_w * 0.5, img_h * 0.5
+        z_table = float(calib.get("surface_z_mm") or 0.0)
+        table_plane = calib.get("table_plane") if isinstance(calib.get("table_plane"), list) else None
+
+        # 获取 URDF 扫描位相机高度先验 dz_prior
+        dz_prior = 215.0
+        raw_st = calib.get("scan_ticks")
+        if isinstance(raw_st, dict) and raw_st:
+            try:
+                from so101.kinematics.fk import wrist_camera_pos_mm
+
+                scan_ticks = {int(k): int(v) for k, v in raw_st.items()}
+                _, _, zc_urdf = wrist_camera_pos_mm(scan_ticks)
+                if float(zc_urdf) - z_table > 50.0:
+                    dz_prior = float(zc_urdf) - z_table
+            except Exception:
+                pass
+
+        # 用图像中心在桌面上的投影点校验相机前方符号（Z_cam > 0）
+        x_mid, y_mid = pixel_to_robot_xy(h_p2w, cx, cy)
+        mid_vec = np.array([x_mid, y_mid, 1.0], dtype=np.float64)
+
+        f = img_w * 0.65
+        r_mat: np.ndarray | None = None
+        c_est: np.ndarray | None = None
+        for _ in range(4):
+            k_inv = np.array(
+                [[1.0 / f, 0.0, -cx / f], [0.0, 1.0 / f, -cy / f], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            b_mat = k_inv @ h_w2p
+            n1 = float(np.linalg.norm(b_mat[:, 0]))
+            n2 = float(np.linalg.norm(b_mat[:, 1]))
+            if n1 < 1e-12 or n2 < 1e-12:
+                return None
+            ratio = n1 / n2
+            if not (0.78 <= ratio <= 1.28):
+                return None
+            s = 0.5 * (n1 + n2)
+            # 确保图像中心对应的桌面点落在相机正前方 (z_cam > 0)
+            if float((b_mat @ mid_vec)[2]) < 0.0:
+                s = -s
+            r1 = b_mat[:, 0] / s
+            r2 = b_mat[:, 1] / s
+            t_vec = b_mat[:, 2] / s
+            cos_orth = abs(float(np.dot(r1, r2)) / max(1e-12, float(np.linalg.norm(r1) * np.linalg.norm(r2))))
+            if cos_orth > 0.22:
+                return None
+            r3 = np.cross(r1, r2)
+            u_m, _, vt_m = np.linalg.svd(np.column_stack([r1, r2, r3]))
+            r_cur = u_m @ vt_m
+            if float(np.linalg.det(r_cur)) < 0.0:
+                r_cur[:, 2] *= -1.0
+            c_cur = -r_cur.T @ t_vec
+            dz_cur = abs(float(c_cur[2]))
+            if dz_cur < 25.0:
+                return None
+            r_mat = r_cur
+            c_est = c_cur
+            f_next = max(img_w * 0.35, min(img_w * 1.65, f * (dz_prior / dz_cur)))
+            if abs(f_next - f) < 0.4:
+                f = f_next
+                break
+            f = f_next
+
+        if r_mat is None or c_est is None or not np.all(np.isfinite(c_est)):
+            return None
+
+        # 确保光心 Z 在桌面上方（c_est[2] > 0）；若法向翻转则调整基座 Z 轴方向
+        r_c2b = r_mat.T.copy()
+        c_base = np.array([float(c_est[0]), float(c_est[1]), z_table + float(c_est[2])], dtype=np.float64)
+        if float(c_est[2]) < 0.0:
+            r_c2b[2, :] *= -1.0
+            c_base[2] = z_table + abs(float(c_est[2]))
+
+        return ScanDepthGeometry(
+            fx=float(f),
+            fy=float(f),
+            cx=float(cx),
+            cy=float(cy),
+            img_w=img_w,
+            img_h=img_h,
+            r_c2b=r_c2b,
+            c_base=c_base,
+            z_table=z_table,
+            table_plane=table_plane,
+        )
+    except Exception:
+        return None
+
+
+def verify_depth_scale_mm(
+    depth_u16: np.ndarray,
+    nominal_scale_mm: float,
+    calib: dict[str, Any] | None = None,
+) -> float:
+    """结合已知扫描位相机距桌高度对 Z16 深度单位做数量级自校验（防 0.1mm vs 1.0mm 误配）。"""
+    scale = float(nominal_scale_mm) if nominal_scale_mm > 0 else 1.0
+    if depth_u16.size == 0 or calib is None:
+        return scale
+    geom = build_scan_depth_geometry(calib)
+    if geom is None:
+        return scale
+    expected_dz = float(geom.c_base[2] - geom.z_table)
+    if expected_dz < 60.0 or expected_dz > 550.0:
+        return scale
+    h, w = depth_u16.shape
+    patch = depth_u16[int(h * 0.25) : int(h * 0.75), int(w * 0.25) : int(w * 0.75)]
+    valid = patch[patch > 0]
+    if valid.size < 50:
+        return scale
+    med_raw = float(np.median(valid))
+    med_mm = med_raw * scale
+    # 若与预期距离相差超过 4 倍，尝试 0.1 / 1.0 常见尺度并选最接近者
+    if med_mm < expected_dz * 0.25 or med_mm > expected_dz * 4.0:
+        cand_scales = (0.1, 1.0)
+        best = min(cand_scales, key=lambda s: abs(math.log(max(1e-3, (med_raw * s) / expected_dz))))
+        if expected_dz * 0.35 <= med_raw * best <= expected_dz * 3.0:
+            return best
+    return scale
+
+
+def _project_roi_to_base(
+    depth_frame: DepthFrame,
+    geom: ScanDepthGeometry,
+    u_px_min: int,
+    u_px_max: int,
+    v_px_min: int,
+    v_px_max: int,
+    *,
+    scale_mm: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """将深度图局部矩形区域的有效像素反投影到机器人基坐标系 (N, 3)，返回 (xyz, u_arr, v_arr, valid_ratio)。"""
+    dh, dw = depth_frame.depth_u16.shape
+    x0 = max(0, min(dw - 1, int(u_px_min)))
+    x1 = max(x0 + 1, min(dw, int(u_px_max)))
+    y0 = max(0, min(dh - 1, int(v_px_min)))
+    y1 = max(y0 + 1, min(dh, int(v_px_max)))
+
+    patch_u16 = depth_frame.depth_u16[y0:y1, x0:x1]
+    total_px = max(1, int(patch_u16.size))
+    d_mm = patch_u16.astype(np.float64) * float(scale_mm)
+    mask = (d_mm >= DEPTH_MIN_VALID_MM) & (d_mm <= DEPTH_MAX_VALID_MM)
+    valid_cnt = int(np.count_nonzero(mask))
+    valid_ratio = valid_cnt / float(total_px)
+    if valid_cnt == 0:
+        return np.empty((0, 3), dtype=np.float64), np.empty(0), np.empty(0), 0.0
+
+    vs, us = np.nonzero(mask)
+    # 若深度分辨率与标定图像分辨率不同，按比例映射回标定像素坐标系
+    sx = geom.img_w / float(dw)
+    sy = geom.img_h / float(dh)
+    u_cal = (us.astype(np.float64) + x0) * sx
+    v_cal = (vs.astype(np.float64) + y0) * sy
+    z_c = d_mm[mask]
+    x_c = (u_cal - geom.cx) * z_c / geom.fx
+    y_c = (v_cal - geom.cy) * z_c / geom.fy
+    p_cam = np.column_stack([x_c, y_c, z_c])
+    xyz_base = (p_cam @ geom.r_c2b.T) + geom.c_base
+    return xyz_base, u_cal, v_cal, valid_ratio
+
+
+def _scan_ticks_from_calib(calib: dict[str, Any] | None) -> dict[int, int] | None:
+    if not isinstance(calib, dict):
+        return None
+    raw_st = calib.get("scan_ticks")
+    if not isinstance(raw_st, dict) or not raw_st:
+        return None
+    try:
+        return {int(k): int(v) for k, v in raw_st.items()}
+    except Exception:
+        return None
+
+
+def filter_robot_self_points(
+    xyz_base: np.ndarray,
+    ticks: dict[int, int] | None,
+    *,
+    is_hover: bool = False,
+) -> np.ndarray:
+    """基于机械臂正运动学 (FK) 剔除落入腕部与夹爪包络内的自身点云（返回保留布尔掩膜）。
+
+    - 在腕部坐标系 (wrist_roll_follower) 中，夹爪定爪、动爪、6 号舵机与线缆始终位于
+      x_w∈[-75, +135]mm、y_w∈[-65, +85]mm、z_w >= tip_z_mm - 14mm 范围内；
+    - 悬停模式 (is_hover=True) 额外剔除基坐标系下高于指尖 (z_base >= tip_z - 6mm) 的点，
+      杜绝张开的黑爪尖被误识别为前景物体、中空容器或空中障碍物。
+    """
+    n = int(xyz_base.shape[0])
+    if n == 0 or not ticks:
+        return np.ones(n, dtype=bool)
+    try:
+        from so101.kinematics.fk import fk_ticks
+        from so101.kinematics.gripper import get_end_effector_calib
+
+        t_b_w = _wrist_tf_mm(ticks)
+        r_b_w = t_b_w[:3, :3]
+        p_w_origin = t_b_w[:3, 3]
+        # 转换到腕部局部坐标系: p_w = R_b_w^T @ (p_base - t_b_w)
+        p_w = (xyz_base - p_w_origin) @ r_b_w
+
+        ee_cal = get_end_effector_calib()
+        tip_z_local = float(ee_cal.get("tip_z_mm", -98.0))
+        in_gripper_box = (
+            (p_w[:, 0] >= -75.0)
+            & (p_w[:, 0] <= 135.0)
+            & (p_w[:, 1] >= -65.0)
+            & (p_w[:, 1] <= 85.0)
+            & (p_w[:, 2] >= tip_z_local - 14.0)
+            & (p_w[:, 2] <= 120.0)
+        )
+        keep = ~in_gripper_box
+        if is_hover:
+            tip_z_base = float(fk_ticks(ticks)["z_mm"])
+            keep &= xyz_base[:, 2] <= (tip_z_base - 6.0)
+        return keep
+    except Exception:
+        return np.ones(n, dtype=bool)
+
+
+def _relative_heights_mm(xyz_base: np.ndarray, geom: ScanDepthGeometry) -> np.ndarray:
+    """计算基坐标系点云相对拟合桌面平面的高度 h_mm。"""
+    if xyz_base.shape[0] == 0:
+        return np.empty(0, dtype=np.float64)
+    if geom.table_plane is not None and len(geom.table_plane) == 3:
+        a, b, c = float(geom.table_plane[0]), float(geom.table_plane[1]), float(geom.table_plane[2])
+        table_z = a * xyz_base[:, 0] + b * xyz_base[:, 1] + c
+    else:
+        table_z = np.full(xyz_base.shape[0], geom.z_table, dtype=np.float64)
+    return xyz_base[:, 2] - table_z
+
+
+def _estimate_local_table_bias(
+    depth_frame: DepthFrame,
+    geom: ScanDepthGeometry,
+    u_px: float,
+    v_px: float,
+    outer_radius_px: int,
+    *,
+    scale_mm: float,
+) -> float:
+    """用目标外环低点（下 15% 分位）消除扫描位深度与 URDF 相机高度先验之间的常数 Z 漂移。"""
+    xyz, _, _, valid_ratio = _project_roi_to_base(
+        depth_frame,
+        geom,
+        int(u_px - outer_radius_px),
+        int(u_px + outer_radius_px),
+        int(v_px - outer_radius_px),
+        int(v_px + outer_radius_px),
+        scale_mm=scale_mm,
+    )
+    if valid_ratio < 0.25 or xyz.shape[0] < 80:
+        return 0.0
+    h_raw = _relative_heights_mm(xyz, geom)
+    # 取最低 15% 分位作为局部桌面真实基准（排除桌下噪点）
+    q15 = float(np.percentile(h_raw, 15))
+    if -45.0 <= q15 <= 45.0:
+        return q15
+    return 0.0
+
+
+def probe_pixel_3d(
+    depth_frame: DepthFrame,
+    calib: dict[str, Any] | None,
+    u_norm: float,
+    v_norm: float,
+    *,
+    patch_radius_px: int = 5,
+) -> dict[str, Any]:
+    """探测单个归一化像素 (u, v) 处的真实深度距离（mm）与基坐标系 3D 坐标。"""
+    dh, dw = depth_frame.depth_u16.shape
+    u_c = max(0.0, min(1000.0, float(u_norm)))
+    v_c = max(0.0, min(1000.0, float(v_norm)))
+    u_px = u_c / 1000.0 * dw
+    v_px = v_c / 1000.0 * dh
+    scale = verify_depth_scale_mm(depth_frame.depth_u16, depth_frame.depth_scale_mm, calib)
+
+    x0 = max(0, int(round(u_px)) - patch_radius_px)
+    x1 = min(dw, int(round(u_px)) + patch_radius_px + 1)
+    y0 = max(0, int(round(v_px)) - patch_radius_px)
+    y1 = min(dh, int(round(v_px)) + patch_radius_px + 1)
+    patch = depth_frame.depth_u16[y0:y1, x0:x1].astype(np.float64) * scale
+    valid = patch[(patch >= DEPTH_MIN_VALID_MM) & (patch <= DEPTH_MAX_VALID_MM)]
+    valid_ratio = float(valid.size) / float(max(1, patch.size))
+
+    out: dict[str, Any] = {
+        "ok": valid.size >= 3 and valid_ratio >= 0.25,
+        "u": round(u_c, 1),
+        "v": round(v_c, 1),
+        "depth_scale_mm": scale,
+        "valid_ratio": round(valid_ratio, 3),
+        "distance_mm": round(float(np.median(valid)), 1) if valid.size > 0 else None,
+        "x_mm": None,
+        "y_mm": None,
+        "z_mm": None,
+        "height_above_table_mm": None,
+    }
+    if not out["ok"]:
+        return out
+
+    geom = build_scan_depth_geometry(calib)
+    if geom is None:
+        return out
+
+    xyz, _, _, _ = _project_roi_to_base(depth_frame, geom, x0, x1, y0, y1, scale_mm=scale)
+    if xyz.shape[0] >= 3:
+        med_xyz = np.median(xyz, axis=0)
+        bias = _estimate_local_table_bias(depth_frame, geom, u_px, v_px, outer_radius_px=90, scale_mm=scale)
+        tz = eval_table_z(geom.table_plane, float(med_xyz[0]), float(med_xyz[1]), geom.z_table)
+        h_mm = float(med_xyz[2]) - tz - bias
+        out["x_mm"] = round(float(med_xyz[0]), 1)
+        out["y_mm"] = round(float(med_xyz[1]), 1)
+        out["z_mm"] = round(float(med_xyz[2]) - bias, 1)
+        out["height_above_table_mm"] = round(max(0.0, h_mm), 1)
+    return out
+
+
+def measure_scan_target_3d(
+    depth_frame: DepthFrame | None,
+    calib: dict[str, Any] | None,
+    u_norm: float,
+    v_norm: float,
+    *,
+    span_u_norm: float | None = None,
+    span_v_norm: float | None = None,
+) -> dict[str, Any]:
+    """在扫描位对 (u, v) 处任意未知物体做通用 3D 尺寸与高度实测。
+
+    - 自动扣除局部桌面基准，提取前景聚类计算真实顶高 height_mm、PCA 短边 width_mm、长边 length_mm；
+    - 遇到深度空洞/透明表面或有效率不足时返回 reliable=False，调用方无缝回退既有 2D 单应管线。
+    """
+    if depth_frame is None or calib is None:
+        return {"reliable": False, "reason": "no_depth_or_calib"}
+    geom = build_scan_depth_geometry(calib)
+    if geom is None:
+        return {"reliable": False, "reason": "invalid_geometry"}
+
+    dh, dw = depth_frame.depth_u16.shape
+    scale = verify_depth_scale_mm(depth_frame.depth_u16, depth_frame.depth_scale_mm, calib)
+    u_c = max(0.0, min(1000.0, float(u_norm)))
+    v_c = max(0.0, min(1000.0, float(v_norm)))
+    u_px = u_c / 1000.0 * dw
+    v_px = v_c / 1000.0 * dh
+
+    su = float(span_u_norm) if (span_u_norm is not None and float(span_u_norm) > 10.0) else 110.0
+    sv = float(span_v_norm) if (span_v_norm is not None and float(span_v_norm) > 10.0) else 110.0
+    rx = int(max(36, min(115, round((su * 0.72) / 1000.0 * dw))))
+    ry = int(max(36, min(115, round((sv * 0.72) / 1000.0 * dh))))
+
+    xyz, u_cal, v_cal, valid_ratio = _project_roi_to_base(
+        depth_frame, geom, int(u_px - rx), int(u_px + rx), int(v_px - ry), int(v_px + ry), scale_mm=scale
+    )
+    scan_ticks = _scan_ticks_from_calib(calib)
+    if xyz.shape[0] > 0 and scan_ticks is not None:
+        self_keep = filter_robot_self_points(xyz, scan_ticks, is_hover=False)
+        xyz = xyz[self_keep]
+        u_cal = u_cal[self_keep]
+        v_cal = v_cal[self_keep]
+    if valid_ratio < MIN_RELIABLE_VALID_RATIO or xyz.shape[0] < 40:
+        return {
+            "reliable": False,
+            "reason": "low_valid_ratio",
+            "valid_ratio": round(valid_ratio, 3),
+            "depth_scale_mm": scale,
+        }
+
+    # 用更宽的外环低点求局部桌面真实 Z 偏置，消除系统高度偏移
+    outer_r = int(max(rx, ry) + 45)
+    table_bias = _estimate_local_table_bias(depth_frame, geom, u_px, v_px, outer_r, scale_mm=scale)
+    h_rel = _relative_heights_mm(xyz, geom) - table_bias
+
+    # 先在目标中心紧邻窗口内确认中心高度，再提取同一目标的前景点云（防邻近杂物混入）
+    u_target_cal = u_c / 1000.0 * geom.img_w
+    v_target_cal = v_c / 1000.0 * geom.img_h
+    dist_px = np.hypot(u_cal - u_target_cal, v_cal - v_target_cal)
+    core_mask = (dist_px <= max(18.0, min(rx, ry) * 0.48)) & (h_rel >= 3.5)
+    if int(np.count_nonzero(core_mask)) < 12:
+        return {
+            "reliable": False,
+            "reason": "no_foreground_at_target",
+            "valid_ratio": round(valid_ratio, 3),
+            "depth_scale_mm": scale,
+        }
+
+    core_xy = np.median(xyz[core_mask, :2], axis=0)
+    core_h = float(np.percentile(h_rel[core_mask], 85))
+    # 聚类半径上限：按估算跨度自适应，防止把旁边另一个物体合并进来
+    cluster_radius_mm = max(32.0, min(75.0, max(core_h * 1.15, 42.0)))
+    xy_dist_mm = np.hypot(xyz[:, 0] - core_xy[0], xyz[:, 1] - core_xy[1])
+    fg_mask = (h_rel >= 3.5) & (xy_dist_mm <= cluster_radius_mm)
+    fg_cnt = int(np.count_nonzero(fg_mask))
+    if fg_cnt < 25:
+        return {
+            "reliable": False,
+            "reason": "too_few_fg_points",
+            "valid_ratio": round(valid_ratio, 3),
+            "fg_points": fg_cnt,
+            "depth_scale_mm": scale,
+        }
+
+    fg_xyz = xyz[fg_mask]
+    fg_h = h_rel[fg_mask]
+    height_mm = float(max(4.0, min(160.0, np.percentile(fg_h, 95))))
+
+    # 2D PCA 计算旋转无关的真实外接短边 (width_mm) 与长边 (length_mm)
+    xy_pts = fg_xyz[:, :2]
+    xy_mean = np.mean(xy_pts, axis=0)
+    centered = xy_pts - xy_mean
+    cov = np.cov(centered.T)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    major_vec = eigvecs[:, 1]
+    minor_vec = eigvecs[:, 0]
+    proj_major = centered @ major_vec
+    proj_minor = centered @ minor_vec
+    length_mm = float(np.percentile(proj_major, 96) - np.percentile(proj_major, 4))
+    width_mm = float(np.percentile(proj_minor, 96) - np.percentile(proj_minor, 4))
+    if width_mm > length_mm:
+        width_mm, length_mm = length_mm, width_mm
+    width_mm = float(max(6.0, min(110.0, width_mm)))
+    length_mm = float(max(width_mm, min(220.0, length_mm)))
+
+    center_x = float(np.median(xy_pts[:, 0]))
+    center_y = float(np.median(xy_pts[:, 1]))
+    return {
+        "reliable": True,
+        "height_mm": round(height_mm, 1),
+        "width_mm": round(width_mm, 1),
+        "length_mm": round(length_mm, 1),
+        "center_xy_mm": [round(center_x, 1), round(center_y, 1)],
+        "major_axis_xy": [round(float(major_vec[0]), 4), round(float(major_vec[1]), 4)],
+        "valid_ratio": round(valid_ratio, 3),
+        "fg_points": fg_cnt,
+        "depth_scale_mm": scale,
+    }
+
+
+def measure_container_rim_3d(
+    depth_frame: DepthFrame | None,
+    calib: dict[str, Any] | None,
+    u_norm: float,
+    v_norm: float,
+) -> dict[str, Any]:
+    """在扫描位对目标放置点 (u, v) 邻域做通用 3D 口沿高度分析（高容器自动测口沿，桌面平放自动返回 0）。"""
+    if depth_frame is None or calib is None:
+        return {"reliable": False, "reason": "no_depth_or_calib"}
+    geom = build_scan_depth_geometry(calib)
+    if geom is None:
+        return {"reliable": False, "reason": "invalid_geometry"}
+
+    dh, dw = depth_frame.depth_u16.shape
+    scale = verify_depth_scale_mm(depth_frame.depth_u16, depth_frame.depth_scale_mm, calib)
+    u_c = max(0.0, min(1000.0, float(u_norm)))
+    v_c = max(0.0, min(1000.0, float(v_norm)))
+    u_px = u_c / 1000.0 * dw
+    v_px = v_c / 1000.0 * dh
+
+    rad_x = int(round(0.11 * dw))
+    rad_y = int(round(0.11 * dh))
+    xyz, _, _, valid_ratio = _project_roi_to_base(
+        depth_frame, geom, int(u_px - rad_x), int(u_px + rad_x), int(v_px - rad_y), int(v_px + rad_y), scale_mm=scale
+    )
+    scan_ticks_rim = _scan_ticks_from_calib(calib)
+    if xyz.shape[0] > 0 and scan_ticks_rim is not None:
+        xyz = xyz[filter_robot_self_points(xyz, scan_ticks_rim, is_hover=False)]
+    if valid_ratio < MIN_RELIABLE_VALID_RATIO or xyz.shape[0] < 60:
+        return {
+            "reliable": False,
+            "reason": "low_valid_ratio",
+            "valid_ratio": round(valid_ratio, 3),
+            "depth_scale_mm": scale,
+        }
+
+    table_bias = _estimate_local_table_bias(
+        depth_frame, geom, u_px, v_px, max(rad_x, rad_y) + 55, scale_mm=scale
+    )
+    h_rel = _relative_heights_mm(xyz, geom) - table_bias
+    p90 = float(np.percentile(h_rel, 90))
+    if p90 < 12.0:
+        return {
+            "reliable": True,
+            "is_elevated": False,
+            "rim_height_mm": 0.0,
+            "valid_ratio": round(valid_ratio, 3),
+            "depth_scale_mm": scale,
+        }
+
+    rim_thresh = max(12.0, p90 * 0.72)
+    rim_mask = h_rel >= rim_thresh
+    if int(np.count_nonzero(rim_mask)) < 20:
+        return {
+            "reliable": False,
+            "reason": "too_few_rim_points",
+            "valid_ratio": round(valid_ratio, 3),
+            "depth_scale_mm": scale,
+        }
+    rim_xyz = xyz[rim_mask]
+    rim_h = float(max(12.0, min(180.0, np.percentile(h_rel[rim_mask], 92))))
+    x_lo, x_hi = float(np.percentile(rim_xyz[:, 0], 5)), float(np.percentile(rim_xyz[:, 0], 95))
+    y_lo, y_hi = float(np.percentile(rim_xyz[:, 1], 5)), float(np.percentile(rim_xyz[:, 1], 95))
+    return {
+        "reliable": True,
+        "is_elevated": True,
+        "rim_height_mm": round(rim_h, 1),
+        "rim_center_xy_mm": [round(0.5 * (x_lo + x_hi), 1), round(0.5 * (y_lo + y_hi), 1)],
+        "rim_span_xy_mm": [round(max(0.0, x_hi - x_lo), 1), round(max(0.0, y_hi - y_lo), 1)],
+        "valid_ratio": round(valid_ratio, 3),
+        "depth_scale_mm": scale,
+    }
+
+
+def render_depth_colormap_jpeg(
+    depth_frame: DepthFrame,
+    *,
+    min_mm: float = 70.0,
+    max_mm: float = 420.0,
+    quality: int = 78,
+) -> bytes:
+    """用纯 NumPy + Pillow 将 16-bit 深度帧渲染为直观伪彩预览 JPEG（近暖红黄、中绿青、远深蓝、空洞深灰）。"""
+    d_mm = depth_frame.depth_mm()
+    valid = (d_mm >= DEPTH_MIN_VALID_MM) & (d_mm <= DEPTH_MAX_VALID_MM)
+    span = max(10.0, float(max_mm) - float(min_mm))
+    # 归一化到 [0, 1]：0 = 最近（暖红），1 = 最远（深蓝）
+    t = np.clip((d_mm - float(min_mm)) / span, 0.0, 1.0)
+
+    r = np.clip(1.5 - np.abs(4.0 * t - 1.0), 0.0, 1.0)
+    g = np.clip(1.5 - np.abs(4.0 * t - 2.0), 0.0, 1.0)
+    b = np.clip(1.5 - np.abs(4.0 * t - 3.0), 0.0, 1.0)
+    # t 接近 0 时保持偏红亮色
+    r = np.where(t < 0.25, 0.85 + 0.6 * t, r)
+
+    rgb = np.zeros((d_mm.shape[0], d_mm.shape[1], 3), dtype=np.uint8)
+    rgb[:, :, 0] = np.where(valid, (r * 255.0).astype(np.uint8), 26)
+    rgb[:, :, 1] = np.where(valid, (g * 255.0).astype(np.uint8), 30)
+    rgb[:, :, 2] = np.where(valid, (b * 255.0).astype(np.uint8), 38)
+
+    img = Image.fromarray(rgb, mode="RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=max(40, min(95, int(quality))))
+    return buf.getvalue()
+
+
+# ==============================================================================
+# 阶段 2 / 3 / 4：6-DoF 外参、悬停近距 3D 自动精对准、2.5D 高度图避障与点云导出
+# ==============================================================================
+
+
+def _wrist_tf_mm(ticks: dict[int, int]) -> np.ndarray:
+    """获取指定关节刻度下的 J5 腕部 4x4 齐次变换矩阵（平移单位换算为 mm）。"""
+    from so101.kinematics.fk import fk_wrist_tf_ticks
+
+    raw = np.asarray(fk_wrist_tf_ticks(ticks), dtype=np.float64).reshape(4, 4)
+    out = raw.copy()
+    out[:3, 3] *= 1000.0
+    return out
+
+
+def compute_cam_in_wrist_tf(calib: dict[str, Any] | None) -> np.ndarray | None:
+    """推导或读取 6-DoF 眼在手上外参 T_wrist_cam（4x4，平移单位 mm）。
+
+    - 若标定数据已存储显式 cam_in_ee_tf 则直接复用；
+    - 否则自动由扫描位单应反解的 T_base_cam(scan) 与 FK T_base_wrist(scan) 刚体求逆推导，
+      零额外标定步骤即可支持任意机械臂位姿（如正上方 7-15cm 悬停位）的实时 3D 反投影。
+    """
+    if not isinstance(calib, dict):
+        return None
+    explicit = calib.get("cam_in_ee_tf")
+    if explicit is not None:
+        try:
+            mat = np.asarray(explicit, dtype=np.float64).reshape(4, 4)
+            if np.all(np.isfinite(mat)) and abs(float(np.linalg.det(mat[:3, :3])) - 1.0) < 0.08:
+                return mat
+        except Exception:
+            pass
+
+    geom = build_scan_depth_geometry(calib)
+    raw_st = calib.get("scan_ticks")
+    if geom is None or not isinstance(raw_st, dict) or not raw_st:
+        return None
+    try:
+        scan_ticks = {int(k): int(v) for k, v in raw_st.items()}
+        t_b_w = _wrist_tf_mm(scan_ticks)
+        t_b_c = np.eye(4, dtype=np.float64)
+        t_b_c[:3, :3] = geom.r_c2b
+        t_b_c[:3, 3] = geom.c_base
+        t_w_c = np.linalg.inv(t_b_w) @ t_b_c
+        if not np.all(np.isfinite(t_w_c)):
+            return None
+        return t_w_c
+    except Exception:
+        return None
+
+
+def camera_pose_at_ticks(
+    calib: dict[str, Any] | None,
+    curr_ticks: dict[int, int] | None,
+) -> ScanDepthGeometry | None:
+    """将扫描位内参与 6-DoF 外参 T_wrist_cam 推广到机械臂任意关节刻度 curr_ticks。"""
+    base_geom = build_scan_depth_geometry(calib)
+    if base_geom is None:
+        return None
+    if not curr_ticks:
+        return base_geom
+    t_w_c = compute_cam_in_wrist_tf(calib)
+    if t_w_c is None:
+        return base_geom
+    try:
+        t_b_w = _wrist_tf_mm(curr_ticks)
+        t_b_c = t_b_w @ t_w_c
+        return ScanDepthGeometry(
+            fx=base_geom.fx,
+            fy=base_geom.fy,
+            cx=base_geom.cx,
+            cy=base_geom.cy,
+            img_w=base_geom.img_w,
+            img_h=base_geom.img_h,
+            r_c2b=t_b_c[:3, :3].copy(),
+            c_base=t_b_c[:3, 3].copy(),
+            z_table=base_geom.z_table,
+            table_plane=base_geom.table_plane,
+        )
+    except Exception:
+        return base_geom
+
+
+def analyze_hover_target_3d(
+    depth_frame: DepthFrame | None,
+    curr_ticks: dict[int, int],
+    calib: dict[str, Any] | None,
+    expected_obj_xy_mm: tuple[float, float],
+    *,
+    preferred_roll_deg: float = -90.0,
+    expected_obj_height_mm: float | None = None,
+) -> dict[str, Any]:
+    """在正上方 7-15cm 悬停黄金区对目标做亚毫米级 3D 质心纠偏、真实尺寸复核与自动主轴 roll_deg 求解。
+
+    - 自动过滤近距盲区与高于指尖的夹爪自身遮挡点；
+    - 对细长/非对称物体做 2D PCA 主轴提取并自动解算垂直短边抓取角，无需 VLM 手动标注首尾端点；
+    - 识别中空开口容器（杯/碗/盒）特征；深度不可靠时返回 reliable=False 零影响回退。
+    """
+    if depth_frame is None or calib is None:
+        return {"reliable": False, "reason": "no_depth_or_calib"}
+    geom = camera_pose_at_ticks(calib, curr_ticks)
+    if geom is None:
+        return {"reliable": False, "reason": "invalid_pose_geometry"}
+
+    dh, dw = depth_frame.depth_u16.shape
+    scale = float(depth_frame.depth_scale_mm) if depth_frame.depth_scale_mm > 0 else 0.1
+    # 悬停视角聚焦画面中核 76%，规避边缘畸变
+    xyz, _, _, valid_ratio = _project_roi_to_base(
+        depth_frame,
+        geom,
+        int(dw * 0.12),
+        int(dw * 0.88),
+        int(dh * 0.12),
+        int(dh * 0.88),
+        scale_mm=scale,
+    )
+    if valid_ratio < 0.28 or xyz.shape[0] < 80:
+        return {"reliable": False, "reason": "low_valid_ratio", "valid_ratio": round(valid_ratio, 3)}
+
+    # 若预期物体顶面距镜头已逼近或进入 D405 70mm 最小立体测距盲区，主动放弃悬停 3D 改写，避免盲区噪点拉偏抓点
+    if expected_obj_height_mm is not None and float(expected_obj_height_mm) > 0.0:
+        est_cam_to_top = float(geom.c_base[2]) - (float(geom.z_table) + float(expected_obj_height_mm))
+        if est_cam_to_top < 72.0:
+            return {
+                "reliable": False,
+                "reason": "inside_min_stereo_range",
+                "est_cam_to_top_mm": round(est_cam_to_top, 1),
+                "valid_ratio": round(valid_ratio, 3),
+            }
+
+    # 剔除距离相机光心过近（<72mm）、高度超出相机下方安全区以及机械臂自身夹爪包络内的点
+    cam_dists = np.linalg.norm(xyz - geom.c_base, axis=1)
+    max_obj_z = float(geom.c_base[2]) - 55.0
+    keep_mask = (cam_dists >= 72.0) & (cam_dists <= 360.0) & (xyz[:, 2] <= max_obj_z)
+    keep_mask &= filter_robot_self_points(xyz, curr_ticks, is_hover=True)
+    xyz = xyz[keep_mask]
+    if xyz.shape[0] < 60:
+        return {"reliable": False, "reason": "too_few_valid_points", "valid_ratio": round(valid_ratio, 3)}
+
+    h_raw = _relative_heights_mm(xyz, geom)
+    # 用悬停视场内最低 12% 桌面点消除残余 Z 偏置
+    q12 = float(np.percentile(h_raw, 12))
+    table_bias = q12 if (-40.0 <= q12 <= 40.0) else 0.0
+    h_rel = h_raw - table_bias
+
+    exp_x, exp_y = float(expected_obj_xy_mm[0]), float(expected_obj_xy_mm[1])
+    xy_dist_exp = np.hypot(xyz[:, 0] - exp_x, xyz[:, 1] - exp_y)
+    near_fg = (h_rel >= 3.0) & (xy_dist_exp <= 68.0)
+    if int(np.count_nonzero(near_fg)) < 35:
+        return {"reliable": False, "reason": "no_hover_foreground", "valid_ratio": round(valid_ratio, 3)}
+
+    # 以近邻前景质心二次收紧聚类，避免旁边其他物体拖偏质心
+    rough_xy = np.median(xyz[near_fg, :2], axis=0)
+    fg_mask = (h_rel >= 3.0) & (np.hypot(xyz[:, 0] - rough_xy[0], xyz[:, 1] - rough_xy[1]) <= 58.0)
+    fg_cnt = int(np.count_nonzero(fg_mask))
+    if fg_cnt < 35:
+        return {"reliable": False, "reason": "too_few_cluster_points", "fg_points": fg_cnt}
+
+    fg_xyz = xyz[fg_mask]
+    fg_h = h_rel[fg_mask]
+    height_mm = float(max(4.0, min(160.0, np.percentile(fg_h, 95))))
+    # 物理高度一致性护栏：悬停时物体顶部绝不可能高于当前指尖高度
+    try:
+        from so101.kinematics.fk import fk_ticks
+
+        tip_h_above_table = float(fk_ticks(curr_ticks)["z_mm"]) - float(geom.z_table)
+        if tip_h_above_table > 15.0 and height_mm > tip_h_above_table - 4.0:
+            return {
+                "reliable": False,
+                "reason": "height_exceeds_tip_z",
+                "height_mm": round(height_mm, 1),
+                "tip_h_above_table_mm": round(tip_h_above_table, 1),
+            }
+    except Exception:
+        pass
+
+    xy_pts = fg_xyz[:, :2]
+    xy_mean = np.mean(xy_pts, axis=0)
+    centered = xy_pts - xy_mean
+    cov = np.cov(centered.T)
+    _, eigvecs = np.linalg.eigh(cov)
+    major_vec = eigvecs[:, 1]
+    minor_vec = eigvecs[:, 0]
+    proj_major = centered @ major_vec
+    proj_minor = centered @ minor_vec
+    length_mm = float(np.percentile(proj_major, 96) - np.percentile(proj_major, 4))
+    width_mm = float(np.percentile(proj_minor, 96) - np.percentile(proj_minor, 4))
+    if width_mm > length_mm:
+        width_mm, length_mm = length_mm, width_mm
+        major_vec, minor_vec = minor_vec, major_vec
+    width_mm = float(max(6.0, min(110.0, width_mm)))
+    length_mm = float(max(width_mm, min(220.0, length_mm)))
+    elongation = round(length_mm / max(1.0, width_mm), 2)
+
+    cx = float(np.median(xy_pts[:, 0]))
+    cy = float(np.median(xy_pts[:, 1]))
+    dx = cx - exp_x
+    dy = cy - exp_y
+    delta_norm = float(math.hypot(dx, dy))
+
+    # 中空容器识别：中心区域明显低于外环高度
+    r_from_c = np.hypot(xyz[:, 0] - cx, xyz[:, 1] - cy)
+    inner_pts = h_rel[r_from_c <= max(8.0, width_mm * 0.24)]
+    outer_pts = h_rel[(r_from_c >= max(12.0, width_mm * 0.32)) & (r_from_c <= max(20.0, width_mm * 0.58))]
+    is_hollow = False
+    if inner_pts.size >= 10 and outer_pts.size >= 15:
+        if float(np.percentile(outer_pts, 85)) - float(np.median(inner_pts)) >= 12.0:
+            is_hollow = True
+
+    # 细长物体自动解算垂直短边抓取角 roll_deg
+    rec_roll: float | None = None
+    if elongation >= 1.55 and length_mm >= 28.0 and width_mm <= 65.0 and not is_hollow:
+        try:
+            from so101 import kinematics
+
+            solved_r, rotated, _ = kinematics.solve_perpendicular_roll_deg(
+                cx,
+                cy,
+                float(geom.z_table) + max(35.0, height_mm + 20.0),
+                float(major_vec[0]) * length_mm,
+                float(major_vec[1]) * length_mm,
+                pitch_deg=90.0,
+                preferred_roll_deg=float(preferred_roll_deg),
+                seed_ticks=curr_ticks,
+            )
+            if rotated:
+                rec_roll = float(solved_r)
+        except Exception:
+            rec_roll = None
+
+    return {
+        "reliable": True,
+        "center_xy_mm": [round(cx, 1), round(cy, 1)],
+        "delta_xy_mm": [round(dx, 1), round(dy, 1)],
+        "delta_norm_mm": round(delta_norm, 1),
+        "height_mm": round(height_mm, 1),
+        "width_mm": round(width_mm, 1),
+        "length_mm": round(length_mm, 1),
+        "elongation": elongation,
+        "recommended_roll_deg": rec_roll,
+        "is_hollow_container": is_hollow,
+        "valid_ratio": round(valid_ratio, 3),
+        "fg_points": fg_cnt,
+    }
+
+
+@dataclass(frozen=True)
+class WorkspaceElevationMap:
+    """工作区 2.5D 高度栅格图（5mm 分辨率），用于任意路径动态避障与复杂规划器 3D 场景摘要。"""
+
+    grid_h_mm: np.ndarray  # shape (nx, ny), 相对桌面高度 (mm)，无观测格为 0.0
+    x_min_mm: float
+    y_min_mm: float
+    cell_mm: float
+    z_table_mm: float
+    valid_cells: int
+
+    def query_corridor_max_z(
+        self,
+        xy_start: tuple[float, float],
+        xy_end: tuple[float, float],
+        *,
+        half_width_mm: float = 36.0,
+        end_exclusion_mm: float = 26.0,
+    ) -> float:
+        """查询从 xy_start 到 xy_end 直线飞行走廊内的最高障碍物高度（相对桌面 mm）。"""
+        nx, ny = self.grid_h_mm.shape
+        x0, y0 = float(xy_start[0]), float(xy_start[1])
+        x1, y1 = float(xy_end[0]), float(xy_end[1])
+        seg_dx, seg_dy = x1 - x0, y1 - y0
+        seg_len2 = seg_dx * seg_dx + seg_dy * seg_dy
+        if seg_len2 < 25.0:
+            return 0.0
+
+        ix_arr, iy_arr = np.nonzero(self.grid_h_mm >= 10.0)
+        if ix_arr.size == 0:
+            return 0.0
+        cx = self.x_min_mm + (ix_arr.astype(np.float64) + 0.5) * self.cell_mm
+        cy = self.y_min_mm + (iy_arr.astype(np.float64) + 0.5) * self.cell_mm
+
+        # 排除起终点自身紧邻区域，仅关注途经走廊中的障碍物
+        d_start = np.hypot(cx - x0, cy - y0)
+        d_end = np.hypot(cx - x1, cy - y1)
+        t = np.clip(((cx - x0) * seg_dx + (cy - y0) * seg_dy) / seg_len2, 0.0, 1.0)
+        px = x0 + t * seg_dx
+        py = y0 + t * seg_dy
+        d_seg = np.hypot(cx - px, cy - py)
+
+        in_corridor = (d_seg <= float(half_width_mm)) & (d_start >= float(end_exclusion_mm)) & (d_end >= float(end_exclusion_mm))
+        if not np.any(in_corridor):
+            return 0.0
+        hs = self.grid_h_mm[ix_arr[in_corridor], iy_arr[in_corridor]]
+        # 取 95% 分位防单个毛刺像素引发无效过高抬升
+        return round(float(np.percentile(hs, 95)), 1)
+
+    def extract_scene_height_summary(
+        self,
+        *,
+        min_height_mm: float = 14.0,
+        max_items: int = 6,
+    ) -> list[dict[str, float]]:
+        """提取桌面显著凸起物体/容器的通用 3D 位置与真实顶高摘要（供复杂任务 Planner 使用）。"""
+        nx, ny = self.grid_h_mm.shape
+        mask = self.grid_h_mm >= float(min_height_mm)
+        visited = np.zeros((nx, ny), dtype=bool)
+        blobs: list[dict[str, float]] = []
+        for ix in range(nx):
+            for iy in range(ny):
+                if not mask[ix, iy] or visited[ix, iy]:
+                    continue
+                stack = [(ix, iy)]
+                visited[ix, iy] = True
+                cells: list[tuple[int, int]] = []
+                while stack:
+                    cx_i, cy_i = stack.pop()
+                    cells.append((cx_i, cy_i))
+                    for dx_i, dy_i in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        nx_i, ny_i = cx_i + dx_i, cy_i + dy_i
+                        if 0 <= nx_i < nx and 0 <= ny_i < ny and mask[nx_i, ny_i] and not visited[nx_i, ny_i]:
+                            visited[nx_i, ny_i] = True
+                            stack.append((nx_i, ny_i))
+                # 至少 4 个 5mm 网格（约 >=100mm²）才视为真实物体，过滤孤立噪点
+                if len(cells) < 4:
+                    continue
+                xs = np.array([self.x_min_mm + (c[0] + 0.5) * self.cell_mm for c in cells])
+                ys = np.array([self.y_min_mm + (c[1] + 0.5) * self.cell_mm for c in cells])
+                hs = np.array([float(self.grid_h_mm[c[0], c[1]]) for c in cells])
+                span = float(max(np.ptp(xs) + self.cell_mm, np.ptp(ys) + self.cell_mm))
+                blobs.append(
+                    {
+                        "x_mm": round(float(np.mean(xs)), 1),
+                        "y_mm": round(float(np.mean(ys)), 1),
+                        "height_mm": round(float(np.percentile(hs, 92)), 1),
+                        "span_mm": round(span, 1),
+                    }
+                )
+        blobs.sort(key=lambda b: b["height_mm"], reverse=True)
+        return blobs[:max_items]
+
+
+def build_elevation_map(
+    depth_frame: DepthFrame | None,
+    calib: dict[str, Any] | None,
+    *,
+    cell_mm: float = 5.0,
+    x_bounds_mm: tuple[float, float] = (90.0, 345.0),
+    y_bounds_mm: tuple[float, float] = (-195.0, 195.0),
+) -> WorkspaceElevationMap | None:
+    """将扫描位深度帧快速投影为工作区 2.5D 高度栅格图（约 3~5ms）。"""
+    if depth_frame is None or calib is None:
+        return None
+    geom = build_scan_depth_geometry(calib)
+    if geom is None:
+        return None
+
+    scale = verify_depth_scale_mm(depth_frame.depth_u16, depth_frame.depth_scale_mm, calib)
+    dh, dw = depth_frame.depth_u16.shape
+    step = 2 if dw >= 480 else 1
+    sub_u16 = depth_frame.depth_u16[::step, ::step]
+    d_mm = sub_u16.astype(np.float64) * scale
+    mask = (d_mm >= DEPTH_MIN_VALID_MM) & (d_mm <= DEPTH_MAX_VALID_MM)
+    if int(np.count_nonzero(mask)) < 200:
+        return None
+
+    vs, us = np.nonzero(mask)
+    sx = geom.img_w / float(dw)
+    sy = geom.img_h / float(dh)
+    u_cal = (us.astype(np.float64) * step) * sx
+    v_cal = (vs.astype(np.float64) * step) * sy
+    z_c = d_mm[mask]
+    x_c = (u_cal - geom.cx) * z_c / geom.fx
+    y_c = (v_cal - geom.cy) * z_c / geom.fy
+    p_cam = np.column_stack([x_c, y_c, z_c])
+    xyz = (p_cam @ geom.r_c2b.T) + geom.c_base
+
+    x_lo, x_hi = float(x_bounds_mm[0]), float(x_bounds_mm[1])
+    y_lo, y_hi = float(y_bounds_mm[0]), float(y_bounds_mm[1])
+    in_ws = (xyz[:, 0] >= x_lo) & (xyz[:, 0] < x_hi) & (xyz[:, 1] >= y_lo) & (xyz[:, 1] < y_hi)
+    scan_ticks_em = _scan_ticks_from_calib(calib)
+    if scan_ticks_em is not None:
+        in_ws &= filter_robot_self_points(xyz, scan_ticks_em, is_hover=False)
+    xyz = xyz[in_ws]
+    if xyz.shape[0] < 150:
+        return None
+
+    h_raw = _relative_heights_mm(xyz, geom)
+    q20 = float(np.percentile(h_raw, 20))
+    bias = q20 if (-45.0 <= q20 <= 45.0) else 0.0
+    h_rel = np.clip(h_raw - bias, 0.0, 200.0)
+
+    nx = max(1, int(math.ceil((x_hi - x_lo) / cell_mm)))
+    ny = max(1, int(math.ceil((y_hi - y_lo) / cell_mm)))
+    ix = np.clip(((xyz[:, 0] - x_lo) / cell_mm).astype(np.int32), 0, nx - 1)
+    iy = np.clip(((xyz[:, 1] - y_lo) / cell_mm).astype(np.int32), 0, ny - 1)
+
+    # 向量化统计每格计数与最大高度，剔除仅 1 个孤立点构成的飞点噪点
+    flat_idx = ix * ny + iy
+    counts = np.bincount(flat_idx, minlength=nx * ny)
+    grid_max = np.zeros(nx * ny, dtype=np.float32)
+    np.maximum.at(grid_max, flat_idx, h_rel.astype(np.float32))
+    grid_max[counts < 2] = 0.0
+    grid_2d = grid_max.reshape((nx, ny))
+    return WorkspaceElevationMap(
+        grid_h_mm=grid_2d,
+        x_min_mm=x_lo,
+        y_min_mm=y_lo,
+        cell_mm=float(cell_mm),
+        z_table_mm=float(geom.z_table),
+        valid_cells=int(np.count_nonzero(counts >= 2)),
+    )
+
+
+def verify_depth_region_delta(
+    before_frame: DepthFrame | None,
+    after_frame: DepthFrame | None,
+    calib: dict[str, Any] | None,
+    center_xy_mm: tuple[float, float],
+    *,
+    radius_mm: float = 34.0,
+    ticks: dict[int, int] | None = None,
+) -> dict[str, Any]:
+    """对比抓放前后同一工作区局部的深度高度差分，实现毫秒级物理离桌/入容器校验。"""
+    if before_frame is None or after_frame is None or calib is None:
+        return {"reliable": False, "reason": "missing_frame_or_calib"}
+    geom = camera_pose_at_ticks(calib, ticks) if ticks else build_scan_depth_geometry(calib)
+    if geom is None:
+        return {"reliable": False, "reason": "invalid_geometry"}
+
+    cx, cy = float(center_xy_mm[0]), float(center_xy_mm[1])
+    res_h: list[float] = []
+    for frame in (before_frame, after_frame):
+        scale = verify_depth_scale_mm(frame.depth_u16, frame.depth_scale_mm, calib)
+        dh, dw = frame.depth_u16.shape
+        xyz, _, _, vr = _project_roi_to_base(frame, geom, 0, dw, 0, dh, scale_mm=scale)
+        if vr < 0.20 or xyz.shape[0] < 100:
+            return {"reliable": False, "reason": "low_valid_ratio"}
+        h_raw = _relative_heights_mm(xyz, geom)
+        q15 = float(np.percentile(h_raw, 15))
+        bias = q15 if (-45.0 <= q15 <= 45.0) else 0.0
+        h_rel = h_raw - bias
+        in_r = np.hypot(xyz[:, 0] - cx, xyz[:, 1] - cy) <= float(radius_mm)
+        if int(np.count_nonzero(in_r)) < 18:
+            return {"reliable": False, "reason": "too_few_region_points"}
+        res_h.append(float(np.percentile(h_rel[in_r], 90)))
+
+    h_before, h_after = res_h[0], res_h[1]
+    delta = h_after - h_before
+    confirmed_removed = h_before >= 10.0 and delta <= -max(6.0, h_before * 0.40)
+    confirmed_added = delta >= 8.0
+    return {
+        "reliable": True,
+        "before_h90_mm": round(h_before, 1),
+        "after_h90_mm": round(h_after, 1),
+        "delta_mm": round(delta, 1),
+        "confirmed_removed": confirmed_removed,
+        "confirmed_added": confirmed_added,
+    }
+
+
+def extract_pointcloud_for_viewer(
+    depth_frame: DepthFrame | None,
+    calib: dict[str, Any] | None,
+    curr_ticks: dict[int, int] | None = None,
+    *,
+    max_points: int = 2400,
+) -> dict[str, Any]:
+    """将当前深度帧投影到机械臂基坐标系并降采样，供前端 3D 控制台 Three.js 轻量渲染。
+
+    坐标单位输出为米（与 RobotViewer.vue 中 URDF 机械臂世界系完全一致）。
+    """
+    if depth_frame is None or calib is None:
+        return {"ok": False, "reason": "no_depth_or_calib", "count": 0, "positions": [], "colors": []}
+    geom = camera_pose_at_ticks(calib, curr_ticks) if curr_ticks else build_scan_depth_geometry(calib)
+    if geom is None:
+        return {"ok": False, "reason": "invalid_geometry", "count": 0, "positions": [], "colors": []}
+
+    scale = verify_depth_scale_mm(depth_frame.depth_u16, depth_frame.depth_scale_mm, calib)
+    dh, dw = depth_frame.depth_u16.shape
+    step = max(2, int(round(math.sqrt((dh * dw) / max(400.0, float(max_points) * 1.6)))))
+    sub_u16 = depth_frame.depth_u16[::step, ::step]
+    d_mm = sub_u16.astype(np.float64) * scale
+    mask = (d_mm >= DEPTH_MIN_VALID_MM) & (d_mm <= 560.0)
+    if int(np.count_nonzero(mask)) < 20:
+        return {"ok": False, "reason": "no_valid_points", "count": 0, "positions": [], "colors": []}
+
+    vs, us = np.nonzero(mask)
+    sx = geom.img_w / float(dw)
+    sy = geom.img_h / float(dh)
+    u_cal = (us.astype(np.float64) * step) * sx
+    v_cal = (vs.astype(np.float64) * step) * sy
+    z_c = d_mm[mask]
+    x_c = (u_cal - geom.cx) * z_c / geom.fx
+    y_c = (v_cal - geom.cy) * z_c / geom.fy
+    p_cam = np.column_stack([x_c, y_c, z_c])
+    xyz = (p_cam @ geom.r_c2b.T) + geom.c_base
+
+    # 仅保留机械臂前方合理桌面区域内的点，剔除远处背景杂点
+    in_box = (
+        (xyz[:, 0] >= 40.0)
+        & (xyz[:, 0] <= 420.0)
+        & (xyz[:, 1] >= -260.0)
+        & (xyz[:, 1] <= 260.0)
+        & (xyz[:, 2] >= geom.z_table - 40.0)
+        & (xyz[:, 2] <= geom.z_table + 240.0)
+    )
+    self_ticks_pc = curr_ticks or _scan_ticks_from_calib(calib)
+    if self_ticks_pc is not None:
+        in_box &= filter_robot_self_points(xyz, self_ticks_pc, is_hover=False)
+    xyz = xyz[in_box]
+    if xyz.shape[0] == 0:
+        return {"ok": False, "reason": "empty_workspace_points", "count": 0, "positions": [], "colors": []}
+
+    if xyz.shape[0] > max_points:
+        stride = max(1, xyz.shape[0] // max_points)
+        xyz = xyz[::stride][:max_points]
+
+    h_rel = np.clip(_relative_heights_mm(xyz, geom), 0.0, 140.0)
+    t = h_rel / 140.0
+    # 高度着色：桌面浅蓝灰 -> 中低物体青绿 -> 高物体暖橙红，清晰突出桌面凸起目标
+    r = np.clip(0.32 + 0.68 * np.clip((t - 0.12) * 1.8, 0.0, 1.0), 0.0, 1.0)
+    g = np.clip(0.58 + 0.35 * (1.0 - np.abs(t - 0.45) * 2.0), 0.0, 1.0)
+    b = np.clip(0.85 - 0.72 * t, 0.0, 1.0)
+
+    pos_m = np.round(xyz / 1000.0, 4)
+    col_rgb = np.round(np.column_stack([r, g, b]), 3)
+    return {
+        "ok": True,
+        "count": int(pos_m.shape[0]),
+        "positions": pos_m.reshape(-1).tolist(),
+        "colors": col_rgb.reshape(-1).tolist(),
+        "z_table_m": round(float(geom.z_table) / 1000.0, 4),
+    }

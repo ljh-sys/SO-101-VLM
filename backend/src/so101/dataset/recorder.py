@@ -289,6 +289,26 @@ class EpisodeRecorderHook:
         if jpg is None:
             return
 
+        depth_jpg: bytes | None = None
+        if not self.dry_run and self._primary_camera:
+            try:
+                from so101.domain.rgbd_perception import render_depth_colormap_jpeg
+                from so101.hardware.depth_cam import depth_hub
+
+                _, dw_c, dh_c, drot_c = camera_hub.get_camera_params_for_device(self._primary_camera)
+                d_fr = depth_hub.peek_latest_for_rgb(
+                    self._primary_camera,
+                    width=dw_c,
+                    height=dh_c,
+                    rotate=drot_c,
+                    ensure_running=False,
+                    max_age_s=0.6,
+                )
+                if d_fr is not None:
+                    depth_jpg = render_depth_colormap_jpeg(d_fr, quality=72)
+            except Exception:
+                depth_jpg = None
+
         with self._lock:
             self._frames.append(
                 RecordedFrame(
@@ -296,6 +316,7 @@ class EpisodeRecorderHook:
                     state=state_vec,
                     gripper_goal_pct=g_goal_pct,
                     jpeg_bytes=jpg,
+                    depth_jpeg_bytes=depth_jpg,
                 )
             )
 

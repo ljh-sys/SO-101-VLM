@@ -27,6 +27,8 @@ from so101.domain.vision import (
     load_handeye_calibration,
 )
 from so101.hardware.camera_hub import camera_hub
+from so101.domain.rgbd_perception import build_elevation_map, verify_depth_region_delta
+from so101.hardware.depth_cam import depth_hub
 from so101.hardware.runtime import runtime
 from so101.hardware.servo_bus import ServoBus
 from so101.integrations.llm import call_llm_step
@@ -549,6 +551,7 @@ def run_closed_loop(
             ever_held=init_holding and not is_pick_only,
             held_object_width_mm=kinematics.estimate_jaw_opening_mm(init_g_tick) if init_holding else None,
             has_initial_empty_scan=bool(at_scan_pose and not init_holding),
+            primary_camera=primary_camera,
             abort_event=abort_event,
             active_instruction=spec.instruction,
             refine_pixel_fn=(
@@ -677,25 +680,63 @@ def run_closed_loop(
                 last_holding=ctx.last_holding,
             )
             last_seq_primary = obs.seq_primary
-            # 缓存最新标定扫描位原图供 place_pixel 局部 3x 放大精读（优先永久保留空爪无遮挡扫描图）
+            # 缓存最新标定扫描位原图供 place_pixel 局部 3x 放大精读，并同步采一帧配对深度图供真实 3D 测高/测宽
             if ctx.at_scan_pose and obs.raw_primary:
+                need_scan_depth = False
                 if not obs.holding_est:
                     ctx.scan_raw_primary = obs.raw_primary
+                    need_scan_depth = True
                     if first_empty_scan_b64 is None and obs.img_primary:
                         first_empty_scan_b64 = base64.b64encode(obs.img_primary).decode("ascii")
                 elif ctx.scan_raw_primary is None:
                     ctx.scan_raw_primary = obs.raw_primary
+                    need_scan_depth = ctx.scan_depth_frame is None
+                if need_scan_depth and not spec.dry_run and primary_camera:
+                    try:
+                        _, cam_w, cam_h, cam_rot = camera_hub.get_camera_params_for_device(primary_camera)
+                        d_frame = depth_hub.capture_for_rgb(
+                            primary_camera,
+                            width=cam_w,
+                            height=cam_h,
+                            rotate=cam_rot,
+                            timeout_s=1.2,
+                            temporal_frames=3,
+                        )
+                        if d_frame is not None:
+                            prev_d = ctx.scan_depth_frame
+                            ctx.scan_depth_frame = d_frame
+                            ctx.elevation_map = build_elevation_map(d_frame, ctx.handeye_calib)
+                            if prev_d is not None and ctx.last_pick_obj_xy_mm is not None:
+                                delta_chk = verify_depth_region_delta(
+                                    prev_d, d_frame, ctx.handeye_calib, ctx.last_pick_obj_xy_mm
+                                )
+                                if delta_chk.get("reliable"):
+                                    logger.info(
+                                        "扫描位 3D 深度差分校验: before=%.1fmm after=%.1fmm removed=%s added=%s",
+                                        delta_chk["before_h90_mm"],
+                                        delta_chk["after_h90_mm"],
+                                        delta_chk["confirmed_removed"],
+                                        delta_chk["confirmed_added"],
+                                    )
+                    except Exception as exc:
+                        logger.debug("扫描位深度采集跳过（已自动回退 2D 单应）: %s", exc)
 
             # 仅对复杂指令（如盖/罩/堆叠/多阶段顺序任务）在首帧跑一次轻量高层拆解；简单任务严格零开销直通
             if needs_planner and not planner_checked:
                 planner_checked = True
                 scan_b64 = base64.b64encode(obs.img_primary).decode("ascii")
+                scene_3d = (
+                    ctx.elevation_map.extract_scene_height_summary()
+                    if ctx.elevation_map is not None
+                    else None
+                )
                 plan = plan_complex_task(
                     instruction=spec.instruction,
                     scan_image_b64=scan_b64,
                     cfg=cfg,
                     abort_event=abort_event,
                     llm_caller=lambda c, m, t, **kw: _call_llm_abortable(c, m, abort_event, tools=t, **kw),
+                    scene_3d_summary=scene_3d,
                 )
                 if abort_event.is_set():
                     final_status = "aborted"
@@ -954,6 +995,10 @@ def run_closed_loop(
                         first_empty_scan_b64 = None
                     if handover.need_rescan and ctx.scan_ticks_map is not None and not abort_event.is_set():
                         ctx.scan_raw_primary = None
+                        ctx.scan_depth_frame = None
+                        ctx.elevation_map = None
+                        ctx.hover_depth_frame = None
+                        ctx.hover_3d_refinement = None
                         # 若上一步 execute_place_xy 已在松爪后融合直返标定扫描位，则跳过重复回扫，直接拍新帧！
                         if not ctx.at_scan_pose:
                             cur_t = ctx.read_ticks_now()
