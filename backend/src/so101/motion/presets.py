@@ -8,7 +8,7 @@ from so101.hardware.servo_bus import ServoBus
 from so101.kinematics.fk import fk_ticks, joint_deg_to_tick, joint_tick_to_deg
 from so101.kinematics.gripper import gripper_open_tick
 from so101.kinematics.ik import solve_ik_flexible_pitch
-from so101.motion.trajectory import execute_safe_trajectory
+from so101.motion.trajectory import execute_cartesian_path, execute_safe_trajectory
 
 # 防自碰过渡位姿：先展平腕部并安全收臂，再折叠到 home/park，避免高腕俯仰（如 70°~98°）直接折撞底座或桌面
 PRE_PARK_JOINT_DEG: dict[int, float] = {
@@ -61,41 +61,36 @@ def safe_move_to_preset(
 
     bus.sync_set_torque([1, 2, 3, 4, 5, 6], True)
     pose = fk_ticks(ticks)
+    waypoints: list[dict[int, int]] = []
+    cur_ref = dict(ticks)
     if pose["z_mm"] < 35.0:
         lift_z = min(95.0, max(55.0, pose["z_mm"] + 65.0))
         sol_up, _, _ = solve_ik_flexible_pitch(
-            pose["x_mm"], pose["y_mm"], lift_z, preferred_pitch_deg=85.0, roll_deg=pose["roll_deg"], seed_ticks=ticks
+            pose["x_mm"], pose["y_mm"], lift_z, preferred_pitch_deg=85.0, roll_deg=pose["roll_deg"], seed_ticks=cur_ref
         )
         if sol_up is not None:
-            mr_lift = execute_safe_trajectory(
-                bus,
-                ticks,
-                {**sol_up, 6: ticks.get(6, gripper_open_tick())},
-                timeout_s=3.0,
-                keep_vertical=False,
-                abort_fn=abort_fn,
-            )
-            ticks = mr_lift.achieved_ticks
-            if mr_lift.aborted:
-                return False, mr_lift
+            up_wp = {**sol_up, 6: cur_ref.get(6, gripper_open_tick())}
+            waypoints.append(up_wp)
+            cur_ref = up_wp
 
-    should_pre_park = use_pre_park if use_pre_park is not None else _needs_pre_park(ticks, preset_ticks)
+    should_pre_park = use_pre_park if use_pre_park is not None else _needs_pre_park(cur_ref, preset_ticks)
     if should_pre_park:
-        pre_ticks = build_pre_park_ticks(ticks)
-        if any(abs(ticks.get(sid, 0) - pre_ticks[sid]) > 45 for sid in (2, 3, 4, 5)):
-            mr_pre = execute_safe_trajectory(
-                bus,
-                ticks,
-                pre_ticks,
-                timeout_s=3.5,
-                keep_vertical=False,
-                abort_fn=abort_fn,
-            )
-            ticks = mr_pre.achieved_ticks
-            if mr_pre.aborted:
-                return False, mr_pre
+        pre_ticks = build_pre_park_ticks(cur_ref)
+        if any(abs(cur_ref.get(sid, 0) - pre_ticks[sid]) > 45 for sid in (2, 3, 4, 5)):
+            waypoints.append(pre_ticks)
 
-    mr = execute_safe_trajectory(
-        bus, ticks, preset_ticks, timeout_s=timeout_s, keep_vertical=False, abort_fn=abort_fn
+    waypoints.append(dict(preset_ticks))
+    # 合并抬升 / pre-park / 最终预设位为单次连续融合轨迹（不中途刹停、不触发重力静差反复抽动）
+    total_timeout = max(float(timeout_s), 3.0 * len(waypoints))
+    mr = execute_cartesian_path(
+        bus,
+        ticks,
+        waypoints,
+        timeout_s=total_timeout,
+        keep_vertical=False,
+        abort_fn=abort_fn,
+        settle_after_s=0.06,
+        blend_ticks=85,
+        enable_gravity_trim=False,
     )
     return False, mr

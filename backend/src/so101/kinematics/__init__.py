@@ -66,6 +66,7 @@ from so101.kinematics.gripper import (
     reset_end_effector_calib,
     save_end_effector_calib,
     solve_tcp_pivot,
+    solve_tcp_pivot_detailed,
 )
 from so101.kinematics.ik import (
     clamp_joint_targets,
@@ -150,6 +151,7 @@ __all__ = [
     "solve_ik_flexible_pitch",
     "solve_perpendicular_roll_deg",
     "solve_tcp_pivot",
+    "solve_tcp_pivot_detailed",
     "solve_vertical_descent_ik",
     "tick_to_deg",
 ]

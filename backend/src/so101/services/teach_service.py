@@ -104,6 +104,34 @@ class TeachService:
         assert action is not None
         return action
 
+    def _send_smooth_pose(self, bus: ServoBus, pos_dict: dict[int, int]) -> None:
+        """为示教跳转/回放配置硬件柔顺加减速与按轴比例同步速度，避免各轴抢跑或启停猛冲。"""
+        if not pos_dict:
+            return
+        sids = list(pos_dict.keys())
+        try:
+            if hasattr(bus, "sync_set_acceleration"):
+                bus.sync_set_acceleration(sids, 24)
+            if self._get_servos is not None and hasattr(bus, "sync_set_goal_speeds"):
+                cached = self._get_servos()
+                deltas: dict[int, int] = {}
+                for sid, tgt in pos_dict.items():
+                    cur = (cached.get(str(sid)) or {}).get("position")
+                    if isinstance(cur, (int, float)):
+                        deltas[sid] = abs(int(tgt) - int(cur))
+                max_span = max(deltas.values(), default=0)
+                if max_span > 25:
+                    peak = 1200
+                    speeds = {
+                        sid: max(280, int(round(peak * (deltas.get(sid, max_span) / float(max_span)))))
+                        for sid in sids
+                    }
+                    bus.sync_set_goal_speeds(speeds)
+        except ServoError:
+            pass
+        bus.sync_set_torque(sids, True)
+        bus.sync_set_goals(pos_dict)
+
     def goto(self, action_id: str) -> dict[str, Any]:
         if self._is_teach_mode():
             raise HTTPException(status_code=409, detail="示教模式下不允许执行动作,请先退出示教模式")
@@ -115,8 +143,7 @@ class TeachService:
         self._assert_servos_ready(bus, ids)
         try:
             pos_dict = {int(k): int(v) for k, v in action["positions"].items() if int(k) in ids}
-            bus.sync_set_torque(list(pos_dict.keys()), True)
-            bus.sync_set_goals(pos_dict)
+            self._send_smooth_pose(bus, pos_dict)
         except ServoError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return {"ok": True, "id": action_id}
@@ -156,8 +183,7 @@ class TeachService:
                             if self._state["stop"]:
                                 raise _Stopped()
                             pos_dict = {int(k): int(v) for k, v in action["positions"].items() if int(k) in ids}
-                            bus.sync_set_torque(list(pos_dict.keys()), True)
-                            bus.sync_set_goals(pos_dict)
+                            self._send_smooth_pose(bus, pos_dict)
                             self._state["index"] = step
                             step += 1
                             time.sleep(max(action.get("duration_ms", 1200), interval_ms) / 1000.0)

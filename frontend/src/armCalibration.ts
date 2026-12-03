@@ -38,8 +38,7 @@ export interface ArmViewCalibration {
   gripper: GripperViewCalibration
 }
 
-// 默认值按 URDF 的 new-calib 零位约定：J1-J4 行程中点即 0°，
-// J5 行程 [-2.74385, 2.84121] 的中点约 +2.789°；
+// 默认值与后端 fk.py 完全一致（J1-J5 初始零位偏移均为 0°）；
 // 夹爪按 URDF 机械极限 [-10°, 100°] 映射物理闭合/张开刻度。
 export function defaultArmViewCalibration(): ArmViewCalibration {
   return {
@@ -48,7 +47,7 @@ export function defaultArmViewCalibration(): ArmViewCalibration {
       '2': { sign: 1, offset_deg: 0 },
       '3': { sign: 1, offset_deg: 0 },
       '4': { sign: 1, offset_deg: 0 },
-      '5': { sign: 1, offset_deg: 2.789 },
+      '5': { sign: 1, offset_deg: 0 },
     },
     gripper: {
       closed_tick: GRIPPER_CLOSE_TICK,

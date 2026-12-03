@@ -1,8 +1,10 @@
 """设置与标定路由。"""
 from __future__ import annotations
 
+import json
 import logging
 import re
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -108,26 +110,28 @@ def update_camera_settings(req: CameraSettingsRequest) -> dict[str, Any]:
 
 @router.get("/api/settings/arm-view")
 def get_arm_view_calibration() -> dict[str, Any]:
-    """读取仅用于三维显示的姿态标定；缺失或损坏时返回 null，由前端使用默认值。"""
+    """读取机械臂关节零位与方向姿态校准（供正逆解与 3D 显示共享）；缺失或损坏时返回 null。"""
     raw = settings_repo.get(ARM_VIEW_CALIBRATION_KEY)
     if not raw:
-        return {"ok": True, "calibration": None}
+        return {"ok": True, "configured": False, "calibration": None}
     try:
         calibration = ArmViewCalibrationRequest.model_validate_json(raw)
     except ValidationError:
         logger.warning("存储的三维姿态标定数据无效，已忽略")
-        return {"ok": True, "calibration": None}
-    return {"ok": True, "calibration": calibration.model_dump()}
+        return {"ok": True, "configured": False, "calibration": None}
+    return {"ok": True, "configured": True, "calibration": calibration.model_dump()}
 
 
 @router.post("/api/settings/arm-view")
 def update_arm_view_calibration(req: ArmViewCalibrationRequest) -> dict[str, Any]:
+    payload = req.model_dump()
+    payload["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     try:
-        settings_repo.set(ARM_VIEW_CALIBRATION_KEY, req.model_dump_json())
+        settings_repo.set(ARM_VIEW_CALIBRATION_KEY, json.dumps(payload, ensure_ascii=False))
         kinematics.refresh_arm_calib()
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"保存姿态标定失败: {exc}") from exc
-    return {"ok": True, "calibration": req.model_dump()}
+    return {"ok": True, "configured": True, "calibration": payload}
 
 
 @router.post("/api/settings")

@@ -68,8 +68,10 @@ def solve_ik(
 
     q1_init = -math.degrees(math.atan2(target_y_mm, target_x_mm)) if r_target > 10.0 else 0.0
     seeds: list[list[float]] = []
+    seed0_q: list[float] | None = None
     if seed_ticks is not None:
-        seeds.append([joint_tick_to_deg(sid, seed_ticks.get(sid, POSITION_CENTER)) for sid in range(1, 5)])
+        seed0_q = [joint_tick_to_deg(sid, seed_ticks.get(sid, POSITION_CENTER)) for sid in range(1, 5)]
+        seeds.append(seed0_q)
     # 肘部朝上的典型初值，覆盖近中远
     seeds.extend([
         [q1_init, 0.0, 20.0, t_pitch - 20.0],
@@ -85,17 +87,13 @@ def solve_ik(
     eps = 0.05
     lam = 0.015
 
-    for seed in seeds:
+    for seed_idx, seed in enumerate(seeds):
         q = [max(JOINT_LIMITS_DEG[i][0], min(JOINT_LIMITS_DEG[i][1], seed[i])) for i in range(4)]
         for _ in range(40):
             x, y, z, p, _ = fk_deg(q + [q5_clamped])
             pos_err = math.sqrt((target_x_mm - x) ** 2 + (target_y_mm - y) ** 2 + (target_z_mm - z) ** 2)
             ang_err = abs(t_pitch - p)
             if pos_err < 0.25 and ang_err < 0.3:
-                best_q = q
-                best_pos_err = pos_err
-                best_ang_err = ang_err
-                best_score = pos_err
                 break
 
             e = [target_x_mm - x, target_y_mm - y, target_z_mm - z, (t_pitch - p) * 2.0]
@@ -137,13 +135,21 @@ def solve_ik(
         x, y, z, p, _ = fk_deg(q + [q5_clamped])
         pos_err = math.sqrt((target_x_mm - x) ** 2 + (target_y_mm - y) ** 2 + (target_z_mm - z) ** 2)
         ang_err = abs(t_pitch - p)
-        score = pos_err + ang_err * 1.5
+        # 若提供了连续路点初值，加入轻微关节连续性偏好，避免多解区域在中途突然翻枝抽动
+        jump_pen = (
+            0.035 * max(abs(q[j] - seed0_q[j]) for j in range(4))
+            if seed0_q is not None
+            else 0.0
+        )
+        score = pos_err + ang_err * 1.5 + jump_pen
         if score < best_score:
             best_score = score
             best_q = list(q)
             best_pos_err = pos_err
             best_ang_err = ang_err
-        if best_pos_err < 0.25 and best_ang_err < 0.3:
+        if seed_idx == 0 and seed0_q is not None and pos_err < 0.6 and ang_err < 0.8:
+            break
+        if best_pos_err < 0.25 and best_ang_err < 0.3 and seed0_q is None:
             break
 
     if best_q is None or best_pos_err > 12.0:
@@ -163,15 +169,20 @@ def solve_ik_flexible_pitch(
     roll_deg: float = 0.0,
     seed_ticks: dict[int, int] | None = None,
 ) -> tuple[dict[int, int] | None, float, str]:
-    """优先用给定俯仰角；若靠近关节限位（wrist_flex 逼近 102° 导致堵转/超调）或误差 > 2.5mm，自动小步放宽俯仰角择优。"""
+    """优先用给定俯仰角；若靠近关节限位（wrist_flex 逼近 102° 导致堵转/超调）或误差 > 2.5mm，以 2° 细步平滑放宽俯仰角择优。"""
     candidates = [float(preferred_pitch_deg)]
-    for fallback in (86.0, 82.0, 78.0, 74.0, 70.0, 62.0, 52.0, 42.0, 32.0):
-        if fallback < preferred_pitch_deg - 2.0:
+    for fallback in (88.0, 86.0, 84.0, 82.0, 80.0, 78.0, 76.0, 74.0, 70.0, 66.0, 62.0, 56.0, 50.0, 42.0, 32.0):
+        if fallback < preferred_pitch_deg - 1.0:
             candidates.append(fallback)
     best_score = float("inf")
     best_sol: dict[int, int] | None = None
     best_err = float("inf")
     best_msg = ""
+    seed_deg = (
+        [joint_tick_to_deg(sid, seed_ticks.get(sid, POSITION_CENTER)) for sid in range(1, 5)]
+        if seed_ticks is not None
+        else None
+    )
     for p in candidates:
         sol, err, msg = solve_ik(
             target_x_mm, target_y_mm, target_z_mm, pitch_deg=p, roll_deg=roll_deg, seed_ticks=seed_ticks
@@ -182,7 +193,12 @@ def solve_ik_flexible_pitch(
             if err <= 2.5 and wf_abs <= 96.5:
                 return sol, err, msg
             limit_pen = max(0.0, wf_abs - 96.5) * 1.2
-            score = err + limit_pen + abs(preferred_pitch_deg - p) * 0.05
+            jump_pen = (
+                0.03 * max(abs(joint_tick_to_deg(sid, sol[sid]) - seed_deg[sid - 1]) for sid in range(1, 5))
+                if seed_deg is not None
+                else 0.0
+            )
+            score = err + limit_pen + abs(preferred_pitch_deg - p) * 0.05 + jump_pen
             if score < best_score:
                 best_score = score
                 best_sol, best_err, best_msg = sol, err, msg

@@ -189,7 +189,7 @@ def test_joint_limit_clamp_and_hardware_smooth_profile():
     )
     assert not mr.aborted and not mr.blocked
     assert abs(mr.achieved_ticks[1] - 2448) <= 9
-    assert accel_calls and accel_calls[0] == 40
+    assert accel_calls and accel_calls[0] == 24
     assert speed_calls and speed_calls[0][1] > speed_calls[0][2] >= 240  # 长行程轴快、短行程轴同步且不低于下限
 
 
@@ -246,6 +246,130 @@ def test_slow_synchronized_motion_never_winds_up_trim_or_overshoots():
     assert all(g[5] <= 2090 for g in sent_goals)
     # 目标在 LEAD_TICKS 内只需发 1 次 sync_set_goals，不重复刷写打断舵机内部减速曲线
     assert len(sent_goals) == 1
+
+
+    # 同样验证大行程（450 ticks > 旧 240 LEAD_TICKS）在放宽牵引绳后只需发 1 次 Goal_Position，不打断硬件 S 曲线
+    big_goals: list[dict[int, int]] = []
+    pos_big = {sid: 2048 for sid in range(1, 7)}
+
+    class BigGlideBus(SlowSimBus):
+        def read_status(self, sid):
+            if big_goals:
+                g = big_goals[-1][sid]
+                diff = g - pos_big[sid]
+                pos_big[sid] += max(-35, min(35, diff))
+            return SimpleNamespace(position=pos_big[sid], load=80)
+
+        def sync_set_goals(self, goals):
+            big_goals.append(dict(goals))
+
+    mr_big = execute_safe_trajectory(
+        BigGlideBus(),
+        dict(pos_big),
+        {**pos_big, 2: 2498},
+        timeout_s=3.0,
+        keep_vertical=False,
+        settle_after_s=0.0,
+        enable_gravity_trim=False,
+    )
+    assert not mr_big.aborted and not mr_big.blocked
+    assert len(big_goals) == 1
+
+
+def test_gravity_trim_overshoot_damps_without_halving_bounce():
+    """重力补偿在突破静摩擦轻微过冲后，绝不可把 trim 直接砍半造成反向回弹抽动。"""
+    sent_j2: list[int] = []
+    pos = {sid: 2048 for sid in range(1, 7)}
+    target = {**pos, 2: 2048}
+
+    class StictionBus:
+        def __init__(self):
+            self.goal = dict(pos)
+            self.broken = False
+
+        def sync_set_torque(self, ids, en):
+            pass
+
+        def sync_set_acceleration(self, ids, accel):
+            pass
+
+        def sync_set_goal_speeds(self, speeds):
+            pass
+
+        def sync_set_goals(self, goals):
+            self.goal.update(goals)
+            sent_j2.append(int(goals[2]))
+
+        def read_status(self, sid):
+            if sid == 2:
+                # 模拟粘滑静摩擦：goal 达到 2048+18 前纹丝不动（差 16 ticks），突破后冲过头到 2060（过冲 +12 ticks）
+                if not self.broken:
+                    if self.goal[2] >= 2048 + 18:
+                        self.broken = True
+                        pos[2] = 2060
+                    else:
+                        pos[2] = 2032
+                else:
+                    pos[2] = max(2046, self.goal[2] - 6)
+            else:
+                pos[sid] = self.goal[sid]
+            return SimpleNamespace(position=pos[sid], load=150)
+
+    mr = execute_safe_trajectory(
+        StictionBus(),
+        dict(pos),
+        target,
+        timeout_s=2.5,
+        keep_vertical=False,
+        settle_after_s=0.0,
+    )
+    assert not mr.aborted and not mr.blocked
+    # 相邻两拍目标回撤幅度不得超过 2 ticks（彻底杜绝旧版 trim*0.5 瞬间掉 10+ ticks 的回弹抽动）
+    max_drop = max((sent_j2[i] - sent_j2[i + 1] for i in range(len(sent_j2) - 1)), default=0)
+    assert max_drop <= 2, f"unexpected recoil drop {max_drop} in {sent_j2}"
+
+
+def test_cartesian_linear_lift_has_no_branch_flip_or_reversal(monkeypatch):
+    """垂直直线抬升应使用起点→终点插值初值与平滑俯仰过渡，相邻路点不得出现关节反向猛甩。"""
+    sol_start, _, _ = kinematics.solve_ik_flexible_pitch(200.0, 105.0, 4.0, 90.0, -90.0)
+    assert sol_start is not None
+    start_ticks = {**sol_start, 6: kinematics.gripper_close_tick()}
+
+    captured_wps: list[dict[int, int]] = []
+
+    def fake_path(bus, start, waypoints, **kw):
+        captured_wps.extend(waypoints)
+        return SimpleNamespace(
+            achieved_ticks=dict(waypoints[-1]),
+            achieved_pose=kinematics.fk_ticks(waypoints[-1]),
+            elapsed_s=0.6,
+            blocked=False,
+            aborted=False,
+        )
+
+    monkeypatch.setattr("so101.motion.calibrated_pick.motion.execute_cartesian_path", fake_path)
+    _, _, aborted, blocked, _ = _move_cartesian_linear(
+        MagicMock(),
+        start_ticks,
+        tx=200.0,
+        ty=105.0,
+        tz=104.0,
+        pitch_deg=83.0,
+        roll_deg=-90.0,
+        keep_grip=True,
+        abort=lambda: False,
+        enable_gravity_trim=False,
+    )
+    assert not aborted and not blocked
+    assert len(captured_wps) >= 4
+    prev = start_ticks
+    j2_deltas: list[int] = []
+    for wp in captured_wps:
+        j2_deltas.append(wp[2] - prev[2])
+        assert max(abs(wp[sid] - prev[sid]) for sid in range(1, 6)) < 140
+        prev = wp
+    # J2 在垂直抬升过程中单调同向变化，不出现先正向再猛反折
+    assert all(d <= 5 for d in j2_deltas) or all(d >= -5 for d in j2_deltas), f"non-monotonic J2 deltas: {j2_deltas}"
 
 
 def test_gravity_droop_over_55_ticks_compensates_without_false_blocked():

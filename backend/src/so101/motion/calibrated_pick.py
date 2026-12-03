@@ -109,8 +109,10 @@ def _move_cartesian_linear(
     max_segments: int = 5,
     settle_after_s: float = 0.14,
     max_speed_rad_s: float | None = None,
+    enable_gravity_trim: bool = True,
+    blend_ticks: int | None = None,
 ) -> tuple[dict[int, int], float, bool, bool, float]:
-    """笛卡尔直线连续融合轨迹：先一次性逐点求解直线路点 IK，再由 execute_cartesian_path 单次无缝平滑走完（绝不中途刹停顿挫）。"""
+    """笛卡尔直线连续融合轨迹：先预解终点可行俯仰角并线性规划逐点 IK，再由 execute_cartesian_path 单次无缝平滑走完。"""
     if abort():
         return ticks, 0.0, True, False, 0.0
     start_pose = kinematics.fk_ticks(ticks)
@@ -118,6 +120,19 @@ def _move_cartesian_linear(
     sp = float(start_pose.get("pitch_deg", pitch_deg))
     dist = math.sqrt((tx - sx) ** 2 + (ty - sy) ** 2 + (tz - sz) ** 2)
     n_seg = max(1, min(max_segments, int(math.ceil(dist / max(12.0, float(step_mm))))))
+
+    # 先预解终点真实可达俯仰角与关节姿态：
+    # 1) 从起点俯仰平滑线性过渡到终点俯仰，避免抬升前几段硬顶 90° 到最后一段撞 J4 限位突然甩动；
+    # 2) 中间路点使用起点→终点的关节线性插值作为 IK 初值，彻底杜绝中途误入另一支逆解而在最后两段翻枝反转。
+    end_pitch = float(pitch_deg)
+    end_sol: dict[int, int] | None = None
+    end_err = 0.0
+    if n_seg > 1:
+        end_sol, end_err, _ = kinematics.solve_ik_flexible_pitch(
+            tx, ty, tz, preferred_pitch_deg=pitch_deg, roll_deg=roll_deg, seed_ticks=ticks
+        )
+        if end_sol is not None:
+            end_pitch = float(kinematics.fk_ticks(end_sol).get("pitch_deg", pitch_deg))
 
     waypoints: list[dict[int, int]] = []
     seed = dict(ticks)
@@ -128,10 +143,21 @@ def _move_cartesian_linear(
         wx = sx + (tx - sx) * frac
         wy = sy + (ty - sy) * frac
         wz = sz + (tz - sz) * frac
-        wp = sp + (pitch_deg - sp) * frac
-        sol, err_mm, msg = kinematics.solve_ik_flexible_pitch(
-            wx, wy, wz, preferred_pitch_deg=wp, roll_deg=roll_deg, seed_ticks=seed
-        )
+        wp = sp + (end_pitch - sp) * frac
+        if i == n_seg and end_sol is not None:
+            sol, err_mm, msg = dict(end_sol), end_err, "ok"
+        else:
+            if end_sol is not None:
+                ik_seed = {
+                    sid: int(round(int(ticks.get(sid, seed[sid])) + (int(end_sol[sid]) - int(ticks.get(sid, seed[sid]))) * frac))
+                    for sid in range(1, 6)
+                }
+                ik_seed[6] = grip_val
+            else:
+                ik_seed = seed
+            sol, err_mm, msg = kinematics.solve_ik_flexible_pitch(
+                wx, wy, wz, preferred_pitch_deg=wp, roll_deg=roll_deg, seed_ticks=ik_seed
+            )
         if sol is None:
             raise RuntimeError(f"直线路点 ({wx:.1f}, {wy:.1f}, {wz:.1f})mm 逆解不可达: {msg}")
         wp_ticks = dict(seed)
@@ -141,7 +167,11 @@ def _move_cartesian_linear(
         seed = wp_ticks
         last_err = err_mm
 
-    speed_kw = {"max_speed_rad_s": max_speed_rad_s} if max_speed_rad_s is not None else {}
+    extra_kw: dict[str, Any] = {}
+    if max_speed_rad_s is not None:
+        extra_kw["max_speed_rad_s"] = max_speed_rad_s
+    if blend_ticks is not None:
+        extra_kw["blend_ticks"] = blend_ticks
     mr = motion.execute_cartesian_path(
         bus,
         ticks,
@@ -150,7 +180,8 @@ def _move_cartesian_linear(
         keep_vertical=False,
         abort_fn=abort,
         settle_after_s=settle_after_s,
-        **speed_kw,
+        enable_gravity_trim=enable_gravity_trim,
+        **extra_kw,
     )
     return dict(mr.achieved_ticks), mr.elapsed_s, mr.aborted, mr.blocked, round(last_err, 1)
 
@@ -227,26 +258,50 @@ def execute_hover_xy(
     # 夹爪张开与机械臂平移到悬停位同步联动（_move_cart_step 在 keep_grip=False 时会自动置位 J6=open_tick），
     # 无需在起飞前额外串行等待一次独立的 execute_gripper
 
-    # 若当前高度低于悬停净空且水平位移较大，先垂直抬升避免横扫桌面物体（中间段不拍照，无需静置）
+    # 若当前高度低于悬停净空且水平位移较大，将“原地垂直抬升 + 高位平移到目标正上方”合并为单次连续融合轨迹，
+    # 既避免低空横扫桌面物体，又消除中途刹停顿挫与抬升抽动
     xy_dist = math.hypot(tx - curr_pose["x_mm"], ty - curr_pose["y_mm"])
+    hover_wps: list[dict[int, int]] = []
+    seed_h = dict(ticks)
+    grip_val = ticks.get(6, kinematics.gripper_open_tick()) if not open_gripper else kinematics.gripper_open_tick()
     if xy_dist > 20.0 and curr_pose["z_mm"] < hover_z - 12.0:
-        ticks, dt, aborted, blk, _ = _move_cart_step(
-            bus, ticks,
-            tx=curr_pose["x_mm"], ty=curr_pose["y_mm"], tz=hover_z,
-            pitch_deg=90.0, roll_deg=roll_deg, keep_grip=not open_gripper, abort=abort, timeout_s=4.0, settle_after_s=0.0,
+        sol_lift, _, _ = kinematics.solve_ik_flexible_pitch(
+            curr_pose["x_mm"], curr_pose["y_mm"], hover_z,
+            preferred_pitch_deg=90.0, roll_deg=roll_deg, seed_ticks=seed_h,
         )
-        total_s += dt
-        blocked = blocked or blk
-        if aborted:
-            return {"ok": False, "aborted": True, "achieved": kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
+        if sol_lift is not None:
+            wp_lift = dict(seed_h)
+            wp_lift.update(sol_lift)
+            wp_lift[6] = grip_val
+            hover_wps.append(wp_lift)
+            seed_h = wp_lift
 
-    ticks, dt, aborted, blk, ik_err = _move_cart_step(
-        bus, ticks,
-        tx=tx, ty=ty, tz=hover_z,
-        pitch_deg=90.0, roll_deg=roll_deg, keep_grip=not open_gripper, abort=abort, timeout_s=5.0,
+    sol_hover, ik_err_raw, msg_h = kinematics.solve_ik_flexible_pitch(
+        tx, ty, hover_z, preferred_pitch_deg=90.0, roll_deg=roll_deg, seed_ticks=seed_h
     )
-    total_s += dt
-    blocked = blocked or blk
+    if sol_hover is None:
+        raise RuntimeError(f"目标 ({tx:.1f}, {ty:.1f}, {hover_z:.1f})mm 逆解不可达: {msg_h}")
+    wp_hover = dict(seed_h)
+    wp_hover.update(sol_hover)
+    wp_hover[6] = grip_val
+    hover_wps.append(wp_hover)
+
+    mr_hover = motion.execute_cartesian_path(
+        bus,
+        ticks,
+        hover_wps,
+        timeout_s=7.0 if len(hover_wps) > 1 else 5.0,
+        keep_vertical=False,
+        abort_fn=abort,
+        settle_after_s=0.08,
+        blend_ticks=85,
+        enable_gravity_trim=True,
+    )
+    ticks = dict(mr_hover.achieved_ticks)
+    total_s += mr_hover.elapsed_s
+    aborted = mr_hover.aborted
+    blocked = blocked or mr_hover.blocked
+    ik_err = round(ik_err_raw, 1)
     achieved = kinematics.fk_ticks(ticks)
     return {
         "ok": not aborted,
@@ -362,12 +417,13 @@ def execute_descend_and_pick(
     holding_pre_lift = bool(g_close.get("holding", False))
     ticks = motion.read_arm_ticks(bus, ticks)
 
-    # 4. 笛卡尔直线分段垂直抬升（若未抓到也安全抬回悬停高度，防止低空拖碰）
+    # 4. 笛卡尔直线分段垂直抬升（若未抓到也安全抬回悬停高度，关闭重力积分微调杜绝抬升到位抽动晃落物体）
     ticks, dt, aborted, blk_lift, _ = _move_cartesian_linear(
         bus, ticks,
         tx=px, ty=py, tz=lift_z,
         pitch_deg=lift_pitch, roll_deg=use_roll, keep_grip=holding_pre_lift, abort=abort, timeout_s=5.0,
         settle_after_s=settle_after_lift_s,
+        enable_gravity_trim=False,
     )
     total_s += dt
 
@@ -547,11 +603,13 @@ def execute_place_here(
     total_s += float(g_rel["elapsed_s"])
     ticks = motion.read_arm_ticks(bus, ticks)
 
-    # 3. 纯垂直笛卡尔直线抬起离开物体，避免碰倒或碰滚（已释放后的退回微阻不视为放置失败）
+    # 3. 纯垂直笛卡尔直线抬起离开物体，避免碰倒或碰滚（已释放后的退回微阻不视为放置失败，关闭重力积分防抽动）
     ticks, dt, aborted, _, _ = _move_cartesian_linear(
         bus, ticks,
         tx=px, ty=py, tz=retreat_z,
         pitch_deg=85.0, roll_deg=use_roll, keep_grip=False, abort=abort, timeout_s=5.0,
+        settle_after_s=0.06,
+        enable_gravity_trim=False,
     )
     total_s += dt
     achieved = kinematics.fk_ticks(ticks)
@@ -686,6 +744,7 @@ def execute_place_xy(
             abort=abort,
             timeout_s=4.5,
             settle_after_s=0.0,
+            enable_gravity_trim=False,
         )
         total_s += dt_up
         blocked = blocked or blk_up
@@ -730,7 +789,8 @@ def execute_place_xy(
         keep_vertical=False,
         abort_fn=abort,
         settle_after_s=0.0,
-        blend_ticks=55,
+        blend_ticks=80,
+        enable_gravity_trim=False,
     )
     ticks = dict(mr_transit.achieved_ticks)
     total_s += mr_transit.elapsed_s
@@ -820,6 +880,8 @@ def execute_place_xy(
         bus, ticks,
         tx=dx, ty=dy, tz=retreat_z,
         pitch_deg=85.0, roll_deg=use_roll, keep_grip=False, abort=abort, timeout_s=5.0,
+        settle_after_s=0.06,
+        enable_gravity_trim=False,
     )
     total_s += dt
     achieved = kinematics.fk_ticks(ticks)

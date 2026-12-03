@@ -113,22 +113,27 @@ def test_pre_park_inserted_before_folding_home(monkeypatch):
     assert abs(kinematics.joint_tick_to_deg(4, pre[4]) - PRE_PARK_JOINT_DEG[4]) < 0.5
     assert pre[6] == curr[6]
 
-    waypoints: list[dict[int, int]] = []
+    captured_calls: list[tuple[list[dict[int, int]], dict]] = []
 
-    def fake_exec(bus, start, target, **kw):
-        waypoints.append(dict(target))
+    def fake_path(bus, start, wps, **kw):
+        captured_calls.append(([dict(w) for w in wps], dict(kw)))
+        last = dict(wps[-1])
         return SimpleNamespace(
-            achieved_ticks=dict(target),
-            achieved_pose=kinematics.fk_ticks(target),
+            achieved_ticks=last,
+            achieved_pose=kinematics.fk_ticks(last),
             elapsed_s=0.1,
             blocked=False,
             aborted=False,
         )
 
-    monkeypatch.setattr("so101.motion.presets.execute_safe_trajectory", fake_exec)
+    monkeypatch.setattr("so101.motion.presets.execute_cartesian_path", fake_path)
     bus = MagicMock()
     already, _ = safe_move_to_preset(bus, curr, home)
     assert already is False
+    # 抬升 + pre-park + 最终归位合并为单次连续融合轨迹，不中途刹停、不触发重力补偿抽动
+    assert len(captured_calls) == 1
+    waypoints, kw = captured_calls[0]
+    assert kw.get("enable_gravity_trim") is False
     assert len(waypoints) >= 2
     assert waypoints[-2][4] == pre[4]
     assert waypoints[-1] == home
@@ -159,6 +164,34 @@ def test_gripper_timeout_triggers_relief_and_warning():
     assert res["timed_out"] is True
     assert "超时" in res["warning"]
     assert len(goals) >= 2  # 初次目标 + 超时泄压回退
+
+
+def test_gripper_close_timeout_does_not_rebound_open(monkeypatch):
+    """闭爪即使超时也不得向张开方向反向回退（避免空爪被弹进持物区间或松脱小物体）。"""
+    monkeypatch.setattr("so101.motion.gripper.gripper_open_tick", lambda: 3054)
+    monkeypatch.setattr("so101.motion.gripper.gripper_close_tick", lambda: 1589)
+    monkeypatch.setattr("so101.motion.gripper.gripper_relief_ticks", lambda: 40)
+    monkeypatch.setattr("so101.motion.gripper.is_gripper_holding", lambda tick, load=None: tick >= 1625)
+
+    goals: list[int] = []
+    # 模拟低速下尚未到 1589 就触发短超时（持续缓慢下降到 1607）
+    pos_seq = iter([1700, 1680, 1660, 1640, 1620, 1607])
+
+    class SlowCloseBus:
+        def set_torque(self, *a, **kw):
+            pass
+
+        def set_goal(self, sid, pos, **kw):
+            goals.append(pos)
+
+        def read_status(self, sid):
+            return SimpleNamespace(position=next(pos_seq, 1607), load=89)
+
+    res = execute_gripper(SlowCloseBus(), open_gripper=False, timeout_s=0.15)
+    assert res["timed_out"] is True
+    assert res["holding"] is False
+    # 最终下发的目标绝不能大于最后实测位置（严禁反向张开 +40 弹到 1647）
+    assert goals[-1] <= 1607
 
 
 def test_calibration_stroke_health_70_to_130_pct():

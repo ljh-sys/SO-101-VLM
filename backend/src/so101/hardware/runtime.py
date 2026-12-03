@@ -297,6 +297,7 @@ class ArmRuntime:
         try:
             found = bus.scan(1, 20)
             if found:
+                bus.sync_set_acceleration(found, 24)
                 bus.sync_set_goal_speed(found, goal_speed_limit(speed_percent))
         except Exception:
             with contextlib.suppress(Exception):

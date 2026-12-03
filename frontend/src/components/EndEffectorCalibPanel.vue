@@ -310,6 +310,13 @@
               <template v-if="calib.tcp_samples[slot]">
                 <span class="sample-val ok">
                   Pitch {{ calib.tcp_samples[slot]!.pitch_deg }}° · Roll {{ calib.tcp_samples[slot]!.roll_deg }}°
+                  <em
+                    v-if="calib.tcp_samples[slot]!.error_mm != null"
+                    class="sample-err-tag"
+                    :class="{ warn: (calib.tcp_samples[slot]!.error_mm ?? 0) > 4.0 }"
+                  >
+                    误差 {{ calib.tcp_samples[slot]!.error_mm }}mm
+                  </em>
                 </span>
               </template>
               <span v-else class="sample-val">待录姿态</span>
@@ -379,6 +386,17 @@
           <span class="res-k">夹爪持物区间</span>
           <span class="res-v">{{ calib.hold_min_tick }} ~ {{ calib.hold_max_tick }} tick</span>
         </div>
+      </div>
+
+      <div v-if="!calib.gripper_calibrated" class="ee-warn-strip">
+        <span>尚未完成第 1 步「夹爪行程标定」，直接锁定会沿用出厂默认空闭刻度（{{ defaults.close_tick }}），可能导致空爪误判持物。</span>
+        <a-button size="small" type="link" @click="goStep(0)">返回第 1 步</a-button>
+      </div>
+      <div v-else-if="(calib.tcp_fit_error_mm ?? 0) > 3.0" class="ee-warn-strip">
+        <span>
+          当前 TCP 拟合残差偏大（{{ calib.tcp_fit_error_mm }} mm > 3.0 mm）{{ worstTcpSlotLabel }}，建议返回重采该姿态以提升手眼标定精度。
+        </span>
+        <a-button size="small" type="link" @click="goStep(1)">返回重采</a-button>
       </div>
 
       <div class="manual-toggle-row">
@@ -763,7 +781,7 @@ async function restoreDefaultTcp(): Promise<void> {
 async function recordTcpSample(slot: TcpSlot): Promise<void> {
   busy.value = `tcp_${slot}`
   try {
-    const res = await api<{ calibration: EndEffectorCalibrationData }>(
+    const res = await api<{ calibration: EndEffectorCalibrationData; warning?: string }>(
       '/api/calibration/end-effector/tcp/record',
       'POST',
       { slot },
@@ -773,7 +791,11 @@ async function recordTcpSample(slot: TcpSlot): Promise<void> {
     if (nextMissing) {
       activeDemoSlot.value = nextMissing
     }
-    message.success(`已录入姿态 ${slot}`)
+    if (res.warning) {
+      message.warning(res.warning, 5)
+    } else {
+      message.success(`已录入姿态 ${slot}`)
+    }
   } catch (err) {
     message.error(errorMessage(err))
   } finally {
@@ -781,18 +803,36 @@ async function recordTcpSample(slot: TcpSlot): Promise<void> {
   }
 }
 
+const worstTcpSlotLabel = computed(() => {
+  let worstSlot: TcpSlot | null = null
+  let worstErr = -1
+  for (const slot of TCP_SLOTS) {
+    const e = calib.tcp_samples[slot]?.error_mm
+    if (typeof e === 'number' && e > worstErr) {
+      worstErr = e
+      worstSlot = slot
+    }
+  }
+  return worstSlot ? `，误差最大点为 ${worstSlot}（${worstErr} mm）` : ''
+})
+
 async function solveTcpAndNext(): Promise<void> {
   busy.value = 'solve_tcp'
   try {
     const res = await api<{
       tip_mm: { x: number; y: number; z: number }
       mean_error_mm: number
+      warning?: string
       calibration: EndEffectorCalibrationData
     }>('/api/calibration/end-effector/tcp/solve', 'POST')
     Object.assign(calib, res.calibration)
     syncFormFromCalib(res.calibration)
     formDirty.value = false
-    message.success(`TCP 反算完成：(${res.tip_mm.x}, ${res.tip_mm.y}, ${res.tip_mm.z}) mm，残差 ${res.mean_error_mm} mm`)
+    if (res.warning) {
+      message.warning(res.warning, 6)
+    } else {
+      message.success(`TCP 反算完成：(${res.tip_mm.x}, ${res.tip_mm.y}, ${res.tip_mm.z}) mm，残差 ${res.mean_error_mm} mm`)
+    }
     activeStep.value = 2
   } catch (err) {
     message.error(errorMessage(err))
@@ -922,10 +962,11 @@ async function handleImportFileChange(ev: Event): Promise<void> {
   await applyEeImport(parsed)
 }
 
-async function finalizeEndEffector(): Promise<void> {
+async function runFinalizeEndEffector(): Promise<void> {
   busy.value = 'finalize'
   try {
     const res = await api<{
+      warning?: string
       calibration: EndEffectorCalibrationData
       robot: EndEffectorStateResponse['robot']
     }>('/api/calibration/end-effector/finalize', 'POST')
@@ -937,12 +978,33 @@ async function finalizeEndEffector(): Promise<void> {
       finalized: Boolean(res.calibration.finalized),
       updated_at: res.calibration.updated_at ?? null,
     })
-    message.success('末端标定已完成并锁定生效')
+    if (res.warning) {
+      message.warning(res.warning, 5)
+    } else {
+      message.success('末端标定已完成并锁定生效')
+    }
   } catch (err) {
     message.error(errorMessage(err))
   } finally {
     busy.value = null
   }
+}
+
+async function finalizeEndEffector(): Promise<void> {
+  if (!calib.gripper_calibrated) {
+    modal.confirm({
+      title: '尚未完成第 1 步「夹爪行程标定」',
+      content: '直接锁定会沿用出厂默认空闭/张开刻度，可能导致空爪被误判为持物。建议先返回第 1 步记录夹爪张开与空闭位，确认仍要直接锁定吗？',
+      okText: '仍要锁定',
+      cancelText: '返回第 1 步',
+      onCancel: () => {
+        activeStep.value = 0
+      },
+      onOk: () => runFinalizeEndEffector(),
+    })
+    return
+  }
+  await runFinalizeEndEffector()
 }
 
 async function resetAll(): Promise<void> {
@@ -974,7 +1036,7 @@ async function resetAll(): Promise<void> {
 defineExpose({ resetAll, exportEndEffector, triggerImport, handleImportFileChange })
 
 onMounted(async () => {
-  void api<{ calibration?: unknown }>('/api/settings/arm_view_calibration')
+  void api<{ calibration?: unknown }>('/api/settings/arm-view')
     .then((res) => {
       if (res?.calibration) {
         liveArmCalib.value = normalizeArmViewCalibration(res.calibration)
@@ -1456,6 +1518,36 @@ onBeforeUnmount(() => {
 .sample-val.ok {
   color: #0f172a;
   font-weight: 500;
+}
+
+.sample-err-tag {
+  font-style: normal;
+  margin-left: 6px;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #ecfdf5;
+  color: #059669;
+}
+
+.sample-err-tag.warn {
+  background: #fffbeb;
+  color: #d97706;
+}
+
+.ee-warn-strip {
+  margin-top: 12px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(217, 119, 6, 0.25);
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 12px;
+  line-height: 1.5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .result-grid {

@@ -24,24 +24,22 @@ from so101.kinematics.vertical import compute_vertical_wrist_tick
 logger = logging.getLogger(__name__)
 
 # 显式关节角速度软上限（rad/s），通过舵机硬件 Goal_Speed + Acceleration 平滑执行，杜绝软件微步顿挫
-DEFAULT_MAX_JOINT_SPEED_RAD_S = 2.05
-DEFAULT_SERVO_ACCEL = 40  # 4000 ticks/s²，STS3215 内部 1kHz 平滑加减速，兼顾顺滑与响应速度
-WAYPOINT_BLEND_TICKS = 105  # 连续路径中间路点融合半径（约 9.2°），到区即切下一点不停顿
+DEFAULT_MAX_JOINT_SPEED_RAD_S = 1.90
+DEFAULT_SERVO_ACCEL = 24  # 2400 ticks/s²，STS3215 内部 1kHz 柔顺 S 启停，消除 3D 打印臂启停弹性回弹
+WAYPOINT_BLEND_TICKS = 125  # 连续路径中间路点融合半径（约 11°），在舵机进入减速段前无缝切到下一路点
 TRIM_MAX_TICKS = 85  # 重力静差补偿上限（用于承重俯仰轴 J2/J3/J4）
 J1_TRIM_MAX_TICKS = 32  # 底座旋转轴 J1 停稳静摩擦/线缆扭力微补上限（严禁滑行中积分）
 TICKS_PER_RAD = TICKS_PER_DEG * (180.0 / math.pi)
 
 
-def _apply_smooth_hardware_profile(
-    bus: ServoBus,
+def _compute_proportional_speeds(
     start_ticks: dict[int, int],
     waypoints_ticks: list[dict[int, int]],
     max_speed_rad_s: float,
-) -> None:
-    """将显式角速度上限与平滑加速度写入舵机硬件寄存器，并按各轴总路程比例分配同步速度。"""
+) -> dict[int, int]:
+    """按各轴行程比例分配同步到达速度（多段路径下承重俯仰轴保底速度防止卡滞）。"""
     eff_rad = max(0.45, min(2.8, float(max_speed_rad_s)))
     peak_ticks_s = max(320, min(2200, int(round(eff_rad * TICKS_PER_RAD))))
-    # 累加相邻路点总行程（防止多路点中段折返导致起终净差极小、单轴被错误限成蜗牛速）
     deltas = {sid: 0 for sid in range(1, 6)}
     prev = start_ticks
     for wp in waypoints_ticks:
@@ -53,15 +51,28 @@ def _apply_smooth_hardware_profile(
     speeds: dict[int, int] = {}
     for sid in range(1, 6):
         if max_span > 20 and deltas[sid] > 0:
-            # 同步比例速度；多段融合路径（如先垂直抬升再水平摆动）中，承重俯仰轴 J2/J3/J4 保持 >=480 ticks/s 下限，
-            # 避免因其他段 J1 大摆角把抬升轴连坐限成低速导致重力静差卡死
-            floor_spd = 480 if (is_multi_wp and sid in (2, 3, 4)) else 240
+            floor_spd = 420 if (is_multi_wp and sid in (2, 3, 4)) else 240
             speeds[sid] = max(floor_spd, int(round(peak_ticks_s * (deltas[sid] / float(max_span)))))
         else:
             speeds[sid] = peak_ticks_s
+    return speeds
+
+
+def _apply_smooth_hardware_profile(
+    bus: ServoBus,
+    start_ticks: dict[int, int],
+    waypoints_ticks: list[dict[int, int]],
+    max_speed_rad_s: float,
+    *,
+    accel: int = DEFAULT_SERVO_ACCEL,
+) -> None:
+    """将显式角速度上限与平滑加速度写入舵机硬件寄存器，并按各轴总路程比例分配同步速度。"""
+    speeds = _compute_proportional_speeds(start_ticks, waypoints_ticks, max_speed_rad_s)
+    move_gripper = any(int(wp.get(6, start_ticks.get(6, 0))) != int(start_ticks.get(6, 0)) for wp in waypoints_ticks)
+    accel_ids = [1, 2, 3, 4, 5, 6] if move_gripper else [1, 2, 3, 4, 5]
     try:
         if hasattr(bus, "sync_set_acceleration"):
-            bus.sync_set_acceleration([1, 2, 3, 4, 5], DEFAULT_SERVO_ACCEL)
+            bus.sync_set_acceleration(accel_ids, accel)
         if hasattr(bus, "sync_set_goal_speeds"):
             bus.sync_set_goal_speeds(speeds)
     except ServoError:
@@ -159,6 +170,7 @@ def execute_cartesian_path(
 
     history: list[tuple[float, dict[int, int]]] = []
     trim = {sid: 0 for sid in range(1, 7)}
+    trim_moved_once = {sid: False for sid in range(1, 7)}
     trim_anchor_pos = dict(start_ref)
     trim_anchor_bias = {sid: 0 for sid in range(1, 7)}
     trim_stuck_since: dict[int, float | None] = {sid: None for sid in range(1, 7)}
@@ -196,14 +208,25 @@ def execute_cartesian_path(
         # 避免中间路点（无重力积分补偿）因承重重力静差死锁直到超时
         eff_blend = max(12, int(blend_ticks))
         arm_settled_mid = all(stopped_streak[sid] >= 4 for sid in range(1, 6))
+        wp_advanced = False
         while wp_idx < len(norm_wps) - 1:
             wp_gap = max(abs(tgt[sid] - present[sid]) for sid in range(1, 6))
             if wp_gap <= eff_blend or (arm_settled_mid and wp_gap <= max(eff_blend, 95)):
                 wp_idx += 1
                 tgt = norm_wps[wp_idx]
                 arm_settled_mid = False
+                wp_advanced = True
             else:
                 break
+        if wp_advanced and hasattr(bus, "sync_set_goal_speeds"):
+            rem_span = max(abs(tgt[sid] - present[sid]) for sid in range(1, 6))
+            if rem_span > 80:
+                try:
+                    bus.sync_set_goal_speeds(
+                        _compute_proportional_speeds(present, norm_wps[wp_idx:], max_speed_rad_s)
+                    )
+                except ServoError:
+                    pass
 
         at_final_wp = wp_idx == len(norm_wps) - 1
         cmd_step: dict[int, int] = {}
@@ -218,6 +241,8 @@ def execute_cartesian_path(
             if step_moved <= 2:
                 stopped_streak[sid] += 1
             else:
+                if at_final_wp and trim[sid] != 0:
+                    trim_moved_once[sid] = True
                 stopped_streak[sid] = 0
 
             # 仅在到达最终路点且该轴已真正停稳后，才对承重俯仰轴 J2/J3/J4（>=3 拍）与底座 J1（>=4 拍）做静差补偿或堵转判定
@@ -225,7 +250,8 @@ def execute_cartesian_path(
             if at_final_wp and sid <= 5 and abs(tgt[sid] - nxt) <= 4 and step_start - t0 >= 0.30:
                 err = tgt[sid] - present[sid]
                 trim_streak_req = 4 if sid == 1 else 3
-                trim_err_thresh = 9 if sid == 1 else 8
+                # 首次突破静摩擦后抬高重触发死区至 12 ticks，防止“冲破静摩擦 → 差 9 ticks → 二次抽动”
+                trim_err_thresh = 9 if sid == 1 else (12 if trim_moved_once[sid] else 10)
                 axis_trim_cap = J1_TRIM_MAX_TICKS if sid == 1 else TRIM_MAX_TICKS
                 if loads[sid] >= 620 and abs(err) > 25 and stopped_streak[sid] >= 2:
                     hard_blocked = True
@@ -235,9 +261,11 @@ def execute_cartesian_path(
                     and stopped_streak[sid] >= trim_streak_req
                     and abs(err) > trim_err_thresh
                 ):
-                    # 抗积分饱和/防反向过冲：一旦误差与已有补偿异号，立即回收补偿不再摇摆
+                    # 抗积分饱和/防反向过冲：一旦误差与已有补偿异号，仅做 1~2 tick 阻尼微收（严禁砍半跳变引发回弹抽动）
                     if trim[sid] != 0 and (err * trim[sid]) < 0:
-                        trim[sid] = int(trim[sid] * 0.5)
+                        back = 2 if abs(err) > 16 else 1
+                        trim[sid] = trim[sid] - back if trim[sid] > 0 else trim[sid] + back
+                        trim_moved_once[sid] = True
                         trim_stuck_since[sid] = None
                     else:
                         if abs(present[sid] - trim_anchor_pos[sid]) >= 4:
@@ -261,9 +289,9 @@ def execute_cartesian_path(
                                 cmd_step[sid] = clamp_joint_tick_to_limits(sid, biased)
                                 continue
 
-                        # 稳步补偿静差（J1 仅小幅克服大摆角线缆/静摩擦死区 ±4 ticks/拍、上限 ±32；J2..J4 ±6 ticks/拍、上限 ±85）
-                        step_cap = 4 if sid == 1 else 6
-                        step_gain = 0.28 if sid == 1 else 0.24
+                        # 阻尼渐进补偿静差（J1 ±4 ticks/拍、上限 ±32；J2..J4 ±5 ticks/拍、上限 ±85）
+                        step_cap = 4 if sid == 1 else 5
+                        step_gain = 0.25 if sid == 1 else 0.22
                         bias_step = int(round(err * step_gain))
                         if bias_step == 0:
                             bias_step = 1 if err > 0 else -1
@@ -306,8 +334,11 @@ def execute_cartesian_path(
                 and cmd_at_target
                 and step_start - t0 >= 0.14
                 and (
-                    (max(arm_gaps) <= 12 and arm_delta <= 3)
-                    or all(stopped_streak[sid] >= 3 for sid in range(1, 6))
+                    (max(arm_gaps) <= 16 and arm_delta <= 3)
+                    or (
+                        all(stopped_streak[sid] >= 3 for sid in range(1, 6))
+                        and (max(arm_gaps) <= 28 or step_start - t0 >= 0.45)
+                    )
                 )
             ):
                 break

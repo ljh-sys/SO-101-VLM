@@ -23,7 +23,7 @@ GRIPPER_CLOSE_TOL_TICKS = 8
 def execute_gripper(
     bus: ServoBus,
     open_gripper: bool,
-    timeout_s: float = 2.0,
+    timeout_s: float = 4.0,
     abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """开合夹爪、检测持物并在硬顶限位超时/高负载时自动泄压告警。"""
@@ -80,8 +80,9 @@ def execute_gripper(
         if abs(last_pos - target_tick) <= tol:
             converged = True
             break
-        if len(hist) >= 6 and max(abs(hist[-1] - x) for x in hist[-6:]) <= 6:
-            # 停止移动：到位或夹住物体（约 0.21s 静止即可稳定确认）
+        stall_window = 6 if abs(last_pos - start_pos) > 10 else 12
+        if len(hist) >= stall_window and max(abs(hist[-1] - x) for x in hist[-stall_window:]) <= 6:
+            # 停止移动：到位或夹住物体（已起动后约 0.21s 静止即可稳定确认，未起动时放宽至 0.42s 防加速段误判）
             converged = True
             break
         time.sleep(0.035)
@@ -95,23 +96,33 @@ def execute_gripper(
 
     timed_out = (not aborted) and (not converged)
     limit_warning = ""
-    # 硬顶限位超时或张爪高负载硬顶限位时，向目标反方向微回退泄压，防止单电机热保护拖垮总线
-    # （闭爪夹住硬物时的高负载属正常夹持力，由下方持物泄压 relief_goal 保持温和夹紧，不反向张爪）
+    # 张爪超时或高负载硬顶限位时，向目标反方向微回退泄压，防止单电机热保护拖垮总线；
+    # 闭爪超时绝不向张开方向反向弹回（否则会把空爪弹进持物区间造成误判，或把已夹住的小物体松脱），仅原地保持卸压
     if timed_out or (
         not aborted
         and open_gripper
         and settled_load >= GRIPPER_HIGH_LOAD_THRESHOLD
         and abs(last_pos - target_tick) > 25
     ):
-        relief = gripper_relief_ticks()
-        step_back = -relief if target_tick >= last_pos else relief
-        safe_goal = max(min(open_tick, close_tick), min(max(open_tick, close_tick), last_pos + step_back))
+        if open_gripper:
+            relief = gripper_relief_ticks()
+            step_back = -relief if target_tick >= last_pos else relief
+            safe_goal = max(min(open_tick, close_tick), min(max(open_tick, close_tick), last_pos + step_back))
+        else:
+            safe_goal = last_pos
         try:
             bus.set_goal(6, safe_goal, ignore_status=True)
+            from so101.hardware.runtime import runtime as _rt
+            _rt.note_live_motion({6: last_pos}, gripper_goal_tick=safe_goal)
         except ServoError:
             pass
+        except Exception:
+            pass
         if timed_out:
-            limit_warning = f"夹爪动作超时未收敛（load={settled_load}, tick={last_pos}），已自动回退泄压防过热"
+            limit_warning = (
+                f"夹爪动作超时未收敛（load={settled_load}, tick={last_pos}），"
+                + ("已自动回退泄压防过热" if open_gripper else "已原地保持防反弹过热")
+            )
             logger.warning(limit_warning)
         elif open_gripper:
             limit_warning = f"张爪高负载硬顶限位（load={settled_load}, tick={last_pos}），已微退泄压"

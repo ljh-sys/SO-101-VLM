@@ -5,6 +5,7 @@ import json
 import math
 import threading
 
+from so101.core.auth import get_current_user_id
 from so101.domain.servo import (
     DEG_PER_TICK,
     POSITION_CENTER,
@@ -23,7 +24,7 @@ from so101.repositories import settings_repo
 
 _ARM_CALIB_KEY = "arm_view_calibration"
 _calib_lock = threading.Lock()
-_joint_calib_cache: dict[int, tuple[int, float]] | None = None
+_joint_calib_cache: dict[str, dict[int, tuple[int, float]]] = {}
 
 
 def _default_joint_calib() -> dict[int, tuple[int, float]]:
@@ -56,20 +57,22 @@ def _load_joint_calib() -> dict[int, tuple[int, float]]:
 
 
 def get_arm_joint_calib() -> dict[int, tuple[int, float]]:
-    """获取缓存的 1..5 轴姿态校准 (sign, offset_deg)。"""
-    global _joint_calib_cache
+    """获取当前账号缓存的 1..5 轴姿态校准 (sign, offset_deg)。"""
+    uid = get_current_user_id()
     with _calib_lock:
-        if _joint_calib_cache is None:
-            _joint_calib_cache = _load_joint_calib()
-        return dict(_joint_calib_cache)
+        cached = _joint_calib_cache.get(uid)
+        if cached is None:
+            cached = _load_joint_calib()
+            _joint_calib_cache[uid] = cached
+        return dict(cached)
 
 
 def refresh_arm_calib() -> dict[int, tuple[int, float]]:
-    """保存姿态校准后立即刷新内存缓存。"""
-    global _joint_calib_cache
+    """保存姿态校准后立即刷新当前账号内存缓存。"""
+    uid = get_current_user_id()
     fresh = _load_joint_calib()
     with _calib_lock:
-        _joint_calib_cache = fresh
+        _joint_calib_cache[uid] = fresh
     return dict(fresh)
 
 

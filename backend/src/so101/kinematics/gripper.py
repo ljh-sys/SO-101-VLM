@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from so101.core.auth import get_current_user_id
 from so101.domain.servo import (
     GRIPPER_CLOSE,
     GRIPPER_HOLD_MAX,
@@ -38,8 +39,8 @@ def default_hold_min_margin(span_ticks: int) -> int:
     return max(30, min(40, int(max(1, int(span_ticks)) * 0.025)))
 
 _lock = threading.Lock()
-_cache: dict[str, Any] | None = None
-_tip_tf_cache: list[list[float]] | None = None
+_cache: dict[str, dict[str, Any]] = {}
+_tip_tf_cache: dict[str, list[list[float]]] = {}
 
 
 def default_end_effector_calib() -> dict[str, Any]:
@@ -134,7 +135,7 @@ def _sanitize_calib(raw_dict: dict[str, Any] | None) -> dict[str, Any]:
                         continue
                 if len(clean_ticks) >= 5:
                     clean_item: dict[str, Any] = {"ticks": clean_ticks}
-                    for fk in ("pitch_deg", "roll_deg", "x_mm", "y_mm", "z_mm"):
+                    for fk in ("pitch_deg", "roll_deg", "x_mm", "y_mm", "z_mm", "error_mm"):
                         try:
                             fv = float(item[fk])
                             if math.isfinite(fv):
@@ -178,92 +179,91 @@ def _build_tip_tf(calib: dict[str, Any]) -> list[list[float]]:
     return transform(xyz_m, _FIXED_TIP_RPY)
 
 
+def _ensure_user_cache_locked(uid: str) -> tuple[dict[str, Any], list[list[float]]]:
+    cached = _cache.get(uid)
+    tip_tf = _tip_tf_cache.get(uid)
+    if cached is None or tip_tf is None:
+        cached = _load_from_repo()
+        tip_tf = _build_tip_tf(cached)
+        _cache[uid] = cached
+        _tip_tf_cache[uid] = tip_tf
+    return cached, tip_tf
+
+
 def get_end_effector_calib() -> dict[str, Any]:
-    global _cache, _tip_tf_cache
+    uid = get_current_user_id()
     with _lock:
-        if _cache is None:
-            _cache = _load_from_repo()
-            _tip_tf_cache = _build_tip_tf(_cache)
-        return json.loads(json.dumps(_cache))
+        cached, _ = _ensure_user_cache_locked(uid)
+        return json.loads(json.dumps(cached))
 
 
 def refresh_end_effector_calib() -> dict[str, Any]:
-    global _cache, _tip_tf_cache
+    uid = get_current_user_id()
     fresh = _load_from_repo()
     tf = _build_tip_tf(fresh)
     with _lock:
-        _cache = fresh
-        _tip_tf_cache = tf
+        _cache[uid] = fresh
+        _tip_tf_cache[uid] = tf
     return json.loads(json.dumps(fresh))
 
 
 def save_end_effector_calib(data: dict[str, Any]) -> dict[str, Any]:
-    global _cache, _tip_tf_cache
+    uid = get_current_user_id()
     clean = _sanitize_calib(data)
     clean["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     settings_repo.set(END_EFFECTOR_CALIB_KEY, json.dumps(clean, ensure_ascii=False))
     tf = _build_tip_tf(clean)
     with _lock:
-        _cache = clean
-        _tip_tf_cache = tf
+        _cache[uid] = clean
+        _tip_tf_cache[uid] = tf
     return json.loads(json.dumps(clean))
 
 
 def reset_end_effector_calib() -> dict[str, Any]:
-    global _cache, _tip_tf_cache
+    uid = get_current_user_id()
     clean = default_end_effector_calib()
     settings_repo.delete(END_EFFECTOR_CALIB_KEY)
     tf = _build_tip_tf(clean)
     with _lock:
-        _cache = clean
-        _tip_tf_cache = tf
+        _cache[uid] = clean
+        _tip_tf_cache[uid] = tf
     return json.loads(json.dumps(clean))
 
 
 def get_tcp_tip_tf() -> list[list[float]]:
-    """返回当前生效的末端指尖 4x4 静态变换（带线程安全缓存）。"""
-    global _cache, _tip_tf_cache
+    """返回当前账号生效的末端指尖 4x4 静态变换（带按账号隔离的线程安全缓存）。"""
+    uid = get_current_user_id()
     with _lock:
-        if _tip_tf_cache is None:
-            _cache = _load_from_repo()
-            _tip_tf_cache = _build_tip_tf(_cache)
-        return _tip_tf_cache
+        _, tip_tf = _ensure_user_cache_locked(uid)
+        return tip_tf
 
 
 def gripper_open_tick() -> int:
+    uid = get_current_user_id()
     with _lock:
-        global _cache, _tip_tf_cache
-        if _cache is None:
-            _cache = _load_from_repo()
-            _tip_tf_cache = _build_tip_tf(_cache)
-        return int(_cache["open_tick"])
+        cached, _ = _ensure_user_cache_locked(uid)
+        return int(cached["open_tick"])
 
 
 def gripper_close_tick() -> int:
+    uid = get_current_user_id()
     with _lock:
-        global _cache, _tip_tf_cache
-        if _cache is None:
-            _cache = _load_from_repo()
-            _tip_tf_cache = _build_tip_tf(_cache)
-        return int(_cache["close_tick"])
+        cached, _ = _ensure_user_cache_locked(uid)
+        return int(cached["close_tick"])
 
 
 def gripper_hold_range() -> tuple[int, int]:
+    uid = get_current_user_id()
     with _lock:
-        global _cache, _tip_tf_cache
-        if _cache is None:
-            _cache = _load_from_repo()
-            _tip_tf_cache = _build_tip_tf(_cache)
-        return int(_cache["hold_min_tick"]), int(_cache["hold_max_tick"])
+        cached, _ = _ensure_user_cache_locked(uid)
+        return int(cached["hold_min_tick"]), int(cached["hold_max_tick"])
 
 
 def gripper_relief_ticks() -> int:
+    uid = get_current_user_id()
     with _lock:
-        global _cache, _tip_tf_cache
-        if _cache is None:
-            _cache = _load_from_repo()
-            _tip_tf_cache = _build_tip_tf(_cache)
-        return int(_cache["relief_ticks"])
+        cached, _ = _ensure_user_cache_locked(uid)
+        return int(cached["relief_ticks"])
 
 
 # SO-101 标称夹爪行程（约 1475 ticks，即 3065 - 1590），用于 70%~130% 校准行程体检
@@ -357,15 +357,11 @@ def gripper_pct_to_tick(pct: float) -> int:
     return max(POSITION_MIN, min(POSITION_MAX, val))
 
 
-def solve_tcp_pivot(
+def solve_tcp_pivot_detailed(
     wrist_tfs: list[list[list[float]]],
     prior_tip_mm: tuple[float, float, float] = (DEFAULT_TIP_X_MM, DEFAULT_TIP_Y_MM, DEFAULT_TIP_Z_MM),
-) -> tuple[tuple[float, float, float], tuple[float, float, float], float]:
-    """多姿态定点（Pivot）反算末端 TCP 偏置: R_i * t_tip - P_world = -p_i。
-
-    返回 (tip_xyz_mm, pivot_world_mm, mean_residual_mm)。
-    带微弱先验正则，避免用户仅旋转单轴（如只转 J5）时轴向长度自由度病态发散。
-    """
+) -> tuple[tuple[float, float, float], tuple[float, float, float], float, list[float]]:
+    """多姿态定点（Pivot）反算末端 TCP 偏置，同时返回每组样本残差（mm）。"""
     if len(wrist_tfs) < 3:
         raise ValueError("至少需要录入 3 组不同姿态才能解算 TCP 偏置")
 
@@ -407,10 +403,24 @@ def solve_tcp_pivot(
     tip_mm = sol[:3]
     pivot_mm = sol[3:6]
 
-    errs = [float(np.linalg.norm(R @ tip_mm + p_mm - pivot_mm)) for R, p_mm in zip(rot_list, pos_list)]
+    errs = [round(float(np.linalg.norm(R @ tip_mm + p_mm - pivot_mm)), 2) for R, p_mm in zip(rot_list, pos_list)]
     mean_err = round(sum(errs) / len(errs), 2)
     return (
         (round(float(tip_mm[0]), 2), round(float(tip_mm[1]), 2), round(float(tip_mm[2]), 2)),
         (round(float(pivot_mm[0]), 1), round(float(pivot_mm[1]), 1), round(float(pivot_mm[2]), 1)),
         mean_err,
+        errs,
     )
+
+
+def solve_tcp_pivot(
+    wrist_tfs: list[list[list[float]]],
+    prior_tip_mm: tuple[float, float, float] = (DEFAULT_TIP_X_MM, DEFAULT_TIP_Y_MM, DEFAULT_TIP_Z_MM),
+) -> tuple[tuple[float, float, float], tuple[float, float, float], float]:
+    """多姿态定点（Pivot）反算末端 TCP 偏置: R_i * t_tip - P_world = -p_i。
+
+    返回 (tip_xyz_mm, pivot_world_mm, mean_residual_mm)。
+    带微弱先验正则，避免用户仅旋转单轴（如只转 J5）时轴向长度自由度病态发散。
+    """
+    tip_mm, pivot_mm, mean_err, _ = solve_tcp_pivot_detailed(wrist_tfs, prior_tip_mm=prior_tip_mm)
+    return tip_mm, pivot_mm, mean_err

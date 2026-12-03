@@ -222,3 +222,107 @@ def test_handeye_and_end_effector_calibration_export_import_roundtrip(monkeypatc
         cal_router.import_end_effector_calibration({"open_tick": 1600, "close_tick": 1590})
     with pytest.raises(HTTPException):
         cal_router.import_end_effector_calibration({"schema": "so101.handeye_calibration.v1", "calibration": {}})
+
+
+def test_handeye_refine_offset_preserves_reprojection_and_rejects_crossed_quad(monkeypatch):
+    """验证清残差同步更新 points 后回投自检仍通过，且角点顺序交叉会被拦截。"""
+    import pytest
+    from fastapi import HTTPException
+    from so101.api.routers import calibration as cal_router
+    from so101.domain.handeye import eval_table_z, pixel_to_robot_xy
+    from so101.domain.vision import check_handeye_reprojection
+
+    store: dict[str, str] = {}
+    monkeypatch.setattr(cal_router.settings_repo, "get", lambda k, default=None: store.get(k, default))
+    monkeypatch.setattr(cal_router.settings_repo, "set", lambda k, v: store.__setitem__(k, v))
+    monkeypatch.setattr(cal_router.settings_repo, "delete", lambda k: store.pop(k, None))
+
+    # 1. 合法矩形标定点解算 + 12mm 清残差：回投自检必须保持 ok=True 且桌面平面同步
+    cal_router.reset_calibration()
+    pts = {
+        "P1": (160.0, 340.0, 170.0, 90.0, 0.0),
+        "P2": (480.0, 340.0, 170.0, -70.0, 0.0),
+        "P3": (160.0, 140.0, 290.0, 90.0, -4.0),
+        "P4": (480.0, 140.0, 290.0, -70.0, -4.0),
+        "P0": (320.0, 240.0, 230.0, 10.0, -2.0),
+    }
+    for pid, (u, v, x, y, z) in pts.items():
+        cal_router.record_point_pixel(cal_router.PointPixelRequest(point_id=pid, u=u, v=v))
+        monkeypatch.setattr(cal_router.runtime, "get_servo_ticks", lambda: {1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 1024, 6: 1590})
+        monkeypatch.setattr(
+            cal_router.kinematics,
+            "fk_ticks",
+            lambda _t, x=x, y=y, z=z: {"x_mm": x, "y_mm": y, "z_mm": z, "pitch_deg": 89.0, "roll_deg": -90.0},
+        )
+        cal_router.record_point_robot(cal_router.PointRobotRequest(point_id=pid))
+
+    res_solve = cal_router.solve_calibration()
+    assert res_solve["calibration"]["record_roll_deg"] == -90.0
+    assert res_solve["diagnostics"]["quad_distortion_mm"] == 0.0
+
+    # 模拟 P0 处实测爪尖比预测偏 (+12, -10, +3) mm，执行清残差
+    monkeypatch.setattr(
+        cal_router.kinematics,
+        "fk_ticks",
+        lambda _t: {"x_mm": 242.0, "y_mm": 0.0, "z_mm": 1.0, "pitch_deg": 90.0, "roll_deg": -90.0},
+    )
+    res_ref = cal_router.refine_calibration_offset(cal_router.RefineOffsetRequest(u=320.0, v=240.0))
+    calib_after = res_ref["calibration"]
+    reproj = check_handeye_reprojection(calib_after)
+    assert reproj["ok"] is True
+    assert reproj["mean_error_mm"] < 1.0
+    px, py = pixel_to_robot_xy(calib_after["homography"], 320.0, 240.0)
+    pz = eval_table_z(calib_after["table_plane"], px, py, calib_after["surface_z_mm"])
+    assert abs(px - 242.0) < 0.2 and abs(py - 0.0) < 0.2 and abs(pz - 1.0) < 0.2
+
+    # 2. 交换 P3/P4 像素顺序制造交叉蝴蝶结，解算必须直接拦截报 400
+    cal_router.reset_calibration()
+    crossed = {
+        "P1": (160.0, 340.0, 170.0, 90.0, 0.0),
+        "P2": (480.0, 340.0, 170.0, -70.0, 0.0),
+        "P3": (480.0, 140.0, 290.0, 90.0, -4.0),  # 像素与 P4 互换
+        "P4": (160.0, 140.0, 290.0, -70.0, -4.0),
+    }
+    for pid, (u, v, x, y, z) in crossed.items():
+        cal_router.record_point_pixel(cal_router.PointPixelRequest(point_id=pid, u=u, v=v))
+        monkeypatch.setattr(
+            cal_router.kinematics,
+            "fk_ticks",
+            lambda _t, x=x, y=y, z=z: {"x_mm": x, "y_mm": y, "z_mm": z, "pitch_deg": 89.0, "roll_deg": -90.0},
+        )
+        cal_router.record_point_robot(cal_router.PointRobotRequest(point_id=pid))
+    with pytest.raises(HTTPException):
+        cal_router.solve_calibration()
+
+
+def test_kinematics_end_effector_cache_isolated_per_user(monkeypatch):
+    """验证不同账号的末端标定缓存按 user_id 严格隔离，互不串号。"""
+    from so101.core.auth import run_in_user_context
+    from so101.kinematics import gripper as g_mod
+
+    store: dict[tuple[str, str], str] = {}
+    monkeypatch.setattr(
+        g_mod.settings_repo,
+        "get",
+        lambda k, default=None: store.get((g_mod.get_current_user_id(), k), default),
+    )
+    monkeypatch.setattr(
+        g_mod.settings_repo,
+        "set",
+        lambda k, v: store.__setitem__((g_mod.get_current_user_id(), k), v),
+    )
+    monkeypatch.setattr(
+        g_mod.settings_repo,
+        "delete",
+        lambda k: store.pop((g_mod.get_current_user_id(), k), None),
+    )
+    g_mod._cache.clear()
+    g_mod._tip_tf_cache.clear()
+
+    run_in_user_context("u_alpha", "alpha", g_mod.save_end_effector_calib, {"open_tick": 3100, "close_tick": 1600, "tip_z_mm": -95.0})
+    run_in_user_context("u_beta", "beta", g_mod.save_end_effector_calib, {"open_tick": 2950, "close_tick": 1500, "tip_z_mm": -102.0})
+
+    assert run_in_user_context("u_alpha", "alpha", g_mod.gripper_open_tick) == 3100
+    assert run_in_user_context("u_beta", "beta", g_mod.gripper_open_tick) == 2950
+    assert abs(run_in_user_context("u_alpha", "alpha", g_mod.get_tcp_tip_tf)[2][3] - (-0.095)) < 1e-6
+    assert abs(run_in_user_context("u_beta", "beta", g_mod.get_tcp_tip_tf)[2][3] - (-0.102)) < 1e-6

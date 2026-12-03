@@ -10,15 +10,30 @@
       <button
         type="button"
         class="sidebar-nav-item"
+        :class="{ active: activeTab === 'posture' }"
+        @click="switchTab('posture')"
+      >
+        <span class="nav-item-main">
+          <span class="nav-step-num" :class="postureStatus.configured ? 'ok' : 'idle'">1</span>
+          <span class="nav-item-title">姿态校准</span>
+        </span>
+        <span class="status-text" :class="postureStatus.configured ? 'ok' : 'idle'">
+          {{ postureStatus.configured ? '已配置' : '默认' }}
+        </span>
+      </button>
+
+      <button
+        type="button"
+        class="sidebar-nav-item"
         :class="{ active: activeTab === 'end-effector' }"
         @click="switchTab('end-effector')"
       >
         <span class="nav-item-main">
-          <span class="nav-step-num" :class="eeStatus.finalized ? 'ok' : (eeStatus.calibrated ? 'warn' : 'idle')">1</span>
+          <span class="nav-step-num" :class="isEeStale ? 'warn' : (eeStatus.finalized ? 'ok' : (eeStatus.calibrated ? 'warn' : 'idle'))">2</span>
           <span class="nav-item-title">末端标定</span>
         </span>
-        <span class="status-text" :class="eeStatus.finalized ? 'ok' : (eeStatus.calibrated ? 'warn' : 'idle')">
-          {{ eeStatus.finalized ? '已完成' : (eeStatus.calibrated ? '进行中' : '未标定') }}
+        <span class="status-text" :class="isEeStale ? 'warn' : (eeStatus.finalized ? 'ok' : (eeStatus.calibrated ? 'warn' : 'idle'))">
+          {{ isEeStale ? '需重标' : (eeStatus.finalized ? '已完成' : (eeStatus.calibrated ? '进行中' : '未标定')) }}
         </span>
       </button>
 
@@ -29,7 +44,7 @@
         @click="switchTab('handeye')"
       >
         <span class="nav-item-main">
-          <span class="nav-step-num" :class="isHandeyeStale ? 'warn' : (isHandeyeLocked ? 'ok' : (calib.calibrated ? 'warn' : 'idle'))">2</span>
+          <span class="nav-step-num" :class="isHandeyeStale ? 'warn' : (isHandeyeLocked ? 'ok' : (calib.calibrated ? 'warn' : 'idle'))">3</span>
           <span class="nav-item-title">手眼标定</span>
         </span>
         <span class="status-text" :class="isHandeyeStale ? 'warn' : (isHandeyeLocked ? 'ok' : (calib.calibrated ? 'warn' : 'idle'))">
@@ -43,8 +58,8 @@
           <button
             type="button"
             class="sidebar-action-btn"
-            :disabled="(activeTab === 'handeye' ? busy : eeBusy) === 'import'"
-            @click="activeTab === 'handeye' ? triggerHandeyeImport() : triggerEeImportFromHeader()"
+            :disabled="activeIoBusy === 'import'"
+            @click="triggerCurrentImport"
           >
             <UploadOutlined />
             <span>导入</span>
@@ -52,8 +67,8 @@
           <button
             type="button"
             class="sidebar-action-btn"
-            :disabled="(activeTab === 'handeye' ? busy : eeBusy) === 'export'"
-            @click="activeTab === 'handeye' ? exportHandeye() : exportEeFromHeader()"
+            :disabled="activeIoBusy === 'export'"
+            @click="exportCurrent"
           >
             <DownloadOutlined />
             <span>导出</span>
@@ -61,22 +76,22 @@
         </div>
 
         <a-popconfirm
-          v-if="activeTab === 'handeye'"
-          title="确认清空当前手眼标定并重新开始？"
-          ok-text="确认清空"
+          v-if="activeTab === 'posture'"
+          title="确认将姿态校准恢复为出厂默认值？"
+          ok-text="确认恢复"
           cancel-text="取消"
           ok-type="danger"
           placement="topLeft"
-          @confirm="resetAll"
+          @confirm="resetPosture"
         >
-          <button type="button" class="sidebar-action-btn danger" :disabled="busy === 'reset'">
-            <DeleteOutlined />
-            <span>清空标定</span>
+          <button type="button" class="sidebar-action-btn danger">
+            <UndoOutlined />
+            <span>恢复默认</span>
           </button>
         </a-popconfirm>
 
         <a-popconfirm
-          v-else
+          v-else-if="activeTab === 'end-effector'"
           title="确认将末端标定恢复为出厂默认值？"
           ok-text="确认恢复"
           cancel-text="取消"
@@ -89,10 +104,32 @@
             <span>恢复默认</span>
           </button>
         </a-popconfirm>
+
+        <a-popconfirm
+          v-else
+          title="确认清空当前手眼标定并重新开始？"
+          ok-text="确认清空"
+          cancel-text="取消"
+          ok-type="danger"
+          placement="topLeft"
+          @confirm="resetAll"
+        >
+          <button type="button" class="sidebar-action-btn danger" :disabled="busy === 'reset'">
+            <DeleteOutlined />
+            <span>清空标定</span>
+          </button>
+        </a-popconfirm>
       </div>
     </aside>
 
     <div class="calib-shell-content">
+      <input
+        ref="postureImportInput"
+        type="file"
+        accept=".json,application/json"
+        class="hidden-file-input"
+        @change="onPostureImportFileChange"
+      >
       <input
         ref="handeyeImportInput"
         type="file"
@@ -107,24 +144,38 @@
         class="hidden-file-input"
         @change="onEeHeaderImportFileChange"
       >
-        <!-- 第 1 步：末端标定（3 步分步向导） -->
-        <EndEffectorCalibPanel
-          v-if="activeTab === 'end-effector'"
-          ref="eePanelRef"
-          @status-change="onEndEffectorStatusChange"
-          @go-handeye="switchToHandeye"
+        <!-- 第 1 步：姿态校准（J1~J5 关节零位与方向） -->
+        <PostureCalibPanel
+          v-if="activeTab === 'posture'"
+          ref="posturePanelRef"
+          @status-change="onPostureStatusChange"
+          @go-end-effector="switchToEndEffector"
         />
 
-        <!-- 第 2 步：手眼标定（未锁定时展示 4 步引导，结束后锁定完成页） -->
+        <!-- 第 2 步：末端标定（3 步分步向导） -->
+        <div v-else-if="activeTab === 'end-effector'" class="ee-tab-wrap">
+          <div v-if="isEeStale" class="order-alert warn">
+            <span class="order-alert-text">
+              检测到「姿态校准」更新时间（{{ postureStatus.updated_at }}）晚于「末端标定」（{{ eeStatus.updated_at }}），关节零位已变化，建议恢复默认后重新标定末端 TCP。
+            </span>
+          </div>
+          <EndEffectorCalibPanel
+            ref="eePanelRef"
+            @status-change="onEndEffectorStatusChange"
+            @go-handeye="switchToHandeye"
+          />
+        </div>
+
+        <!-- 第 3 步：手眼标定（未锁定时展示 4 步引导，结束后锁定完成页） -->
         <div v-else class="calib-page">
           <div v-if="isHandeyeStale" class="order-alert warn">
             <span class="order-alert-text">
-              检测到「末端标定」更新时间（{{ eeStatus.updated_at }}）晚于「手眼标定」（{{ calib.updated_at }}），当前手眼参数基于旧指尖 TCP，建议清空后重新标定手眼。
+              {{ handeyeStaleMessage }}
             </span>
           </div>
           <div v-else-if="!eeStatus.calibrated" class="order-alert">
             <span class="order-alert-text">
-              建议先完成第 1 步「末端标定」确定夹爪行程与指尖 TCP，再进行手眼标定以保证全桌面抓取精度。
+              建议先按顺序完成「1 姿态校准 → 2 末端标定」确定关节零位与指尖 TCP，再进行手眼标定以保证全桌面抓取精度。
             </span>
             <a-button size="small" type="link" @click="switchTab('end-effector')">前往末端标定</a-button>
           </div>
@@ -170,8 +221,9 @@
                   >
                   <div v-else class="stage-empty">未配置腕部相机</div>
                 </div>
-                <div v-else class="stage-wrap">
+                <div v-else class="stage-wrap interactive" @click="onCanvasClick">
                   <img
+                    ref="snapshotImgEl"
                     :src="snapshotUrl"
                     alt="手眼标定图"
                     class="stage-img"
@@ -212,7 +264,46 @@
                         >{{ pid }}</text>
                       </template>
                     </g>
+                    <g v-if="verifyPin">
+                      <circle :cx="verifyPin.u" :cy="verifyPin.v" r="9" fill="none" stroke="#9333ea" stroke-width="2.2" />
+                      <circle :cx="verifyPin.u" :cy="verifyPin.v" r="2.5" fill="#9333ea" />
+                      <text
+                        :x="verifyPin.u + 12"
+                        :y="verifyPin.v - 8"
+                        fill="#9333ea"
+                        font-size="13"
+                        font-weight="700"
+                        stroke="#ffffff"
+                        stroke-width="3"
+                        paint-order="stroke"
+                      >({{ verifyPin.x_mm }}, {{ verifyPin.y_mm }}) mm</text>
+                    </g>
                   </svg>
+                </div>
+
+                <div v-if="verifyPin && !showLive && hasSnapshot" class="verify-bar">
+                  <span class="verify-coord">
+                    预测坐标 <strong>({{ verifyPin.x_mm }}, {{ verifyPin.y_mm }}) mm</strong>
+                  </span>
+                  <a-space :size="8" wrap>
+                    <a-select v-model:value="hoverMm" size="small" style="width: 118px">
+                      <a-select-option :value="0">贴桌 +0mm</a-select-option>
+                      <a-select-option :value="10">悬停 +10mm</a-select-option>
+                      <a-select-option :value="15">悬停 +15mm</a-select-option>
+                      <a-select-option :value="25">悬停 +25mm</a-select-option>
+                      <a-select-option :value="40">悬停 +40mm</a-select-option>
+                    </a-select>
+                    <a-button
+                      size="small"
+                      type="primary"
+                      :disabled="!robot.connected || robot.teach_mode"
+                      :loading="busy === 'verify'"
+                      @click="verifyGoto(verifyPin.u, verifyPin.v)"
+                    >
+                      <template #icon><SendOutlined /></template>
+                      飞往验收
+                    </a-button>
+                  </a-space>
                 </div>
               </a-card>
             </section>
@@ -229,7 +320,7 @@
                   <span class="live-tcp">{{ calib.updated_at }}</span>
                 </template>
 
-                <div class="result-grid two">
+                <div class="result-grid">
                   <div class="res-box">
                     <span class="res-k">桌面高度 Z</span>
                     <span class="res-v">{{ calib.surface_z_mm ?? '--' }} mm</span>
@@ -238,10 +329,50 @@
                     <span class="res-k">标定精度</span>
                     <span class="res-v good">{{ calib.mean_error_mm != null ? `${calib.mean_error_mm} mm` : '--' }}</span>
                   </div>
+                  <div class="res-box">
+                    <span class="res-k">P0 检验</span>
+                    <span class="res-v" :class="{ good: (calib.check_error_mm ?? 99) < 3.5 }">
+                      {{ calib.check_error_mm != null ? `${calib.check_error_mm} mm` : '未录 P0' }}
+                    </span>
+                  </div>
+                </div>
+
+                <div v-if="calib.diagnostics?.warnings?.length" class="diag-warn-box">
+                  <div v-for="(w, wi) in calib.diagnostics.warnings" :key="wi" class="diag-warn-item">
+                    {{ w }}
+                  </div>
+                </div>
+
+                <div class="btn-row verify-actions">
+                  <a-select v-model:value="hoverMm" size="small" style="width: 112px">
+                    <a-select-option :value="0">贴桌 +0mm</a-select-option>
+                    <a-select-option :value="10">悬停 +10mm</a-select-option>
+                    <a-select-option :value="15">悬停 +15mm</a-select-option>
+                    <a-select-option :value="25">悬停 +25mm</a-select-option>
+                    <a-select-option :value="40">悬停 +40mm</a-select-option>
+                  </a-select>
+                  <a-button
+                    type="primary"
+                    size="small"
+                    :disabled="!calib.calibrated || !robot.connected || robot.teach_mode"
+                    :loading="busy === 'verify'"
+                    @click="verifyP0"
+                  >
+                    <template #icon><SendOutlined /></template>
+                    飞往 P0 验收
+                  </a-button>
+                  <a-button
+                    size="small"
+                    :disabled="!robot.connected || !calib.scan_ticks || robot.teach_mode"
+                    :loading="busy === 'goto_scan'"
+                    @click="gotoScanPose"
+                  >
+                    回到扫描位
+                  </a-button>
                 </div>
 
                 <div class="locked-note">
-                  标定已结束并锁定生效；如需重新标定，请点击左下角「清空标定」。
+                  标定已锁定生效，可随时点击「飞往 P0 验收」或切到「底图」点选任意点验证精度；如需重标请点击左下角「清空标定」。
                 </div>
               </a-card>
             </aside>
@@ -547,6 +678,10 @@
                   </div>
                 </template>
 
+                <div class="step-guide-tip">
+                  开启示教模式并保持夹爪<strong>完全闭合</strong>，保持相近的正面垂直腕姿，依次轻触 P1(近左) → P2(近右) → P3(远左) → P4(远右) → P0(中心) 录入（勿超出 X ≤ 325mm）。
+                </div>
+
                 <div class="point-list">
                   <div
                     v-for="pid in POINT_IDS"
@@ -696,9 +831,10 @@
                   <a-space :size="8" wrap>
                     <a-select v-model:value="hoverMm" size="small" style="width: 118px">
                       <a-select-option :value="0">贴桌 +0mm</a-select-option>
-                      <a-select-option :value="5">悬停 +5mm</a-select-option>
                       <a-select-option :value="10">悬停 +10mm</a-select-option>
                       <a-select-option :value="15">悬停 +15mm</a-select-option>
+                      <a-select-option :value="25">悬停 +25mm</a-select-option>
+                      <a-select-option :value="40">悬停 +40mm</a-select-option>
                     </a-select>
                     <a-button
                       size="small"
@@ -744,6 +880,12 @@
                     <span class="res-v" :class="{ good: (calib.check_error_mm ?? 99) < 3.5 }">
                       {{ calib.check_error_mm != null ? `${calib.check_error_mm} mm` : '未录 P0' }}
                     </span>
+                  </div>
+                </div>
+
+                <div v-if="calib.diagnostics?.warnings?.length" class="diag-warn-box">
+                  <div v-for="(w, wi) in calib.diagnostics.warnings" :key="wi" class="diag-warn-item">
+                    {{ w }}
                   </div>
                 </div>
 
@@ -820,11 +962,12 @@ import {
 } from '@ant-design/icons-vue'
 import AppHeader from '../components/AppHeader.vue'
 import EndEffectorCalibPanel from '../components/EndEffectorCalibPanel.vue'
+import PostureCalibPanel from '../components/PostureCalibPanel.vue'
 import { useTeachMode } from '../composables/useTeachMode'
 import { api, errorMessage } from '../api'
 import type { CalibrationStateResponse, EndEffectorStateResponse, SettingsResponse } from '../types'
 
-type CalibTab = 'handeye' | 'end-effector'
+type CalibTab = 'posture' | 'end-effector' | 'handeye'
 type PointId = 'P1' | 'P2' | 'P3' | 'P4' | 'P0'
 
 const POINT_IDS: PointId[] = ['P1', 'P2', 'P3', 'P4', 'P0']
@@ -841,11 +984,23 @@ const router = useRouter()
 const { message, modal } = AntApp.useApp()
 const { setTeachModeLocal } = useTeachMode()
 
-const activeTab = ref<CalibTab>(route.query.tab === 'handeye' ? 'handeye' : 'end-effector')
+function resolveTab(raw: unknown): CalibTab {
+  if (raw === 'handeye' || raw === 'end-effector' || raw === 'posture') return raw
+  return 'posture'
+}
+
+const activeTab = ref<CalibTab>(resolveTab(route.query.tab))
+const posturePanelRef = ref<InstanceType<typeof PostureCalibPanel> | null>(null)
 const eePanelRef = ref<InstanceType<typeof EndEffectorCalibPanel> | null>(null)
+const postureImportInput = ref<HTMLInputElement | null>(null)
 const handeyeImportInput = ref<HTMLInputElement | null>(null)
 const eeHeaderImportInput = ref<HTMLInputElement | null>(null)
 const eeBusy = ref<string | null>(null)
+const postureStatus = reactive({
+  connected: false,
+  configured: false,
+  updated_at: null as string | null,
+})
 const eeStatus = reactive({
   connected: false,
   calibrated: false,
@@ -858,7 +1013,7 @@ const showLive = ref(true)
 const pickingPoint = ref<PointId | null>('P1')
 const hasSnapshot = ref(false)
 const snapshotTs = ref(0)
-const hoverMm = ref(10)
+const hoverMm = ref(15)
 const busy = ref<string | null>(null)
 const cameraDevice = ref('')
 const cameraResolution = ref('640x480')
@@ -899,17 +1054,29 @@ const robot = reactive<CalibrationStateResponse['robot']>({
   pose: null,
 })
 
-const headerConnected = computed(() =>
-  activeTab.value === 'handeye' ? robot.connected : eeStatus.connected,
-)
+const headerConnected = computed(() => {
+  if (activeTab.value === 'posture') return postureStatus.connected || robot.connected
+  if (activeTab.value === 'end-effector') return eeStatus.connected
+  return robot.connected
+})
 
 const headerStatusText = computed(() => {
+  if (activeTab.value === 'posture') {
+    if (postureStatus.configured) return '已配置姿态校准'
+    return headerConnected.value ? '串口已连接' : '未连接'
+  }
   if (activeTab.value === 'end-effector') {
     if (eeStatus.calibrated) return '已完成末端标定'
     return eeStatus.connected ? '串口已连接' : '未连接'
   }
   if (calib.calibrated) return '已完成手眼标定'
   return robot.connected ? '串口已连接' : '未连接'
+})
+
+const activeIoBusy = computed(() => {
+  if (activeTab.value === 'handeye') return busy.value
+  if (activeTab.value === 'end-effector') return eeBusy.value
+  return null
 })
 
 const liveStreamUrl = computed(() => {
@@ -959,11 +1126,33 @@ function parseCalibStamp(ts: string | null | undefined): number | null {
   return Number.isFinite(ms) ? ms : null
 }
 
-const isHandeyeStale = computed(() => {
-  if (!calib.calibrated || !eeStatus.calibrated) return false
+const isEeStale = computed(() => {
+  if (!eeStatus.calibrated) return false
+  const pMs = parseCalibStamp(postureStatus.updated_at)
   const eeMs = parseCalibStamp(eeStatus.updated_at)
+  return pMs !== null && eeMs !== null && pMs > eeMs + 5000
+})
+
+const isHandeyeStale = computed(() => {
+  if (!calib.calibrated) return false
   const heMs = parseCalibStamp(calib.updated_at)
-  return eeMs !== null && heMs !== null && eeMs > heMs + 5000
+  if (heMs === null) return false
+  const eeMs = eeStatus.calibrated ? parseCalibStamp(eeStatus.updated_at) : null
+  const pMs = parseCalibStamp(postureStatus.updated_at)
+  return (eeMs !== null && eeMs > heMs + 5000) || (pMs !== null && pMs > heMs + 5000)
+})
+
+const handeyeStaleMessage = computed(() => {
+  const heMs = parseCalibStamp(calib.updated_at)
+  const pMs = parseCalibStamp(postureStatus.updated_at)
+  const eeMs = eeStatus.calibrated ? parseCalibStamp(eeStatus.updated_at) : null
+  if (heMs !== null && pMs !== null && pMs > heMs + 5000) {
+    return `检测到「姿态校准」更新时间（${postureStatus.updated_at}）晚于「手眼标定」（${calib.updated_at}），关节零位已变化，建议先复核末端标定再清空重标手眼。`
+  }
+  if (heMs !== null && eeMs !== null && eeMs > heMs + 5000) {
+    return `检测到「末端标定」更新时间（${eeStatus.updated_at}）晚于「手眼标定」（${calib.updated_at}），当前手眼参数基于旧指尖 TCP，建议清空后重新标定手眼。`
+  }
+  return ''
 })
 
 const hasExistingHandeyeData = computed(() =>
@@ -1022,11 +1211,27 @@ function onHandeyeStepChange(step: number): void {
 
 function switchTab(tab: CalibTab): void {
   activeTab.value = tab
-  void router.replace({ path: '/calibration', query: tab === 'end-effector' ? {} : { tab } })
+  void router.replace({ path: '/calibration', query: tab === 'posture' ? {} : { tab } })
+}
+
+function switchToEndEffector(): void {
+  switchTab('end-effector')
 }
 
 function switchToHandeye(): void {
   switchTab('handeye')
+}
+
+function onPostureStatusChange(payload: {
+  connected: boolean
+  configured: boolean
+  updated_at?: string | null
+}): void {
+  postureStatus.connected = payload.connected
+  postureStatus.configured = payload.configured
+  if (payload.updated_at !== undefined) {
+    postureStatus.updated_at = payload.updated_at
+  }
 }
 
 function onEndEffectorStatusChange(payload: {
@@ -1041,6 +1246,34 @@ function onEndEffectorStatusChange(payload: {
   if (payload.updated_at !== undefined) {
     eeStatus.updated_at = payload.updated_at
   }
+}
+
+function triggerCurrentImport(): void {
+  if (activeTab.value === 'posture') {
+    posturePanelRef.value?.triggerImport(postureImportInput.value)
+  } else if (activeTab.value === 'end-effector') {
+    triggerEeImportFromHeader()
+  } else {
+    triggerHandeyeImport()
+  }
+}
+
+async function exportCurrent(): Promise<void> {
+  if (activeTab.value === 'posture') {
+    await posturePanelRef.value?.exportPosture()
+  } else if (activeTab.value === 'end-effector') {
+    await exportEeFromHeader()
+  } else {
+    await exportHandeye()
+  }
+}
+
+async function onPostureImportFileChange(ev: Event): Promise<void> {
+  await posturePanelRef.value?.handleImportFileChange(ev)
+}
+
+function resetPosture(): void {
+  void posturePanelRef.value?.resetAll()
 }
 
 function triggerEeImportFromHeader(): void {
@@ -1174,7 +1407,7 @@ function resetEndEffector(): void {
 watch(
   () => route.query.tab,
   (tab) => {
-    activeTab.value = tab === 'handeye' ? 'handeye' : 'end-effector'
+    activeTab.value = resolveTab(tab)
   },
 )
 
@@ -1210,9 +1443,13 @@ async function loadCameraSettings(): Promise<void> {
 async function saveScanPose(): Promise<void> {
   busy.value = 'save_scan'
   try {
-    await api('/api/calibration/scan-pose/save', 'POST')
+    const res = await api<{ warning?: string }>('/api/calibration/scan-pose/save', 'POST')
     await fetchState()
-    message.success('已保存扫描位')
+    if (res.warning) {
+      message.warning(res.warning, 5)
+    } else {
+      message.success('已保存扫描位')
+    }
   } catch (err) {
     message.error(errorMessage(err))
   } finally {
@@ -1236,13 +1473,17 @@ async function gotoScanPose(): Promise<void> {
 async function captureSnapshot(): Promise<void> {
   busy.value = 'capture'
   try {
-    const res = await api<{ snapshot_ts: number; width: number; height: number }>('/api/calibration/capture', 'POST')
+    const res = await api<{ snapshot_ts: number; width: number; height: number; warning?: string }>('/api/calibration/capture', 'POST')
     snapshotTs.value = res.snapshot_ts
     hasSnapshot.value = true
     showLive.value = false
     await fetchState()
-    message.success(`标定图拍摄成功 (${res.width}×${res.height})`)
-    goHandeyeStep(1)
+    if (res.warning) {
+      message.warning(res.warning, 6)
+    } else {
+      message.success(`标定图拍摄成功 (${res.width}×${res.height})`)
+      goHandeyeStep(1)
+    }
   } catch (err) {
     message.error(errorMessage(err))
   } finally {
@@ -1283,7 +1524,7 @@ async function onCanvasClick(ev: MouseEvent): Promise<void> {
     return
   }
 
-  if (handeyeStep.value === 3 && calib.calibrated) {
+  if ((handeyeStep.value === 3 || isHandeyeLocked.value) && calib.calibrated) {
     try {
       const pred = await api<{ x_mm: number; y_mm: number }>('/api/calibration/predict', 'POST', { u, v })
       verifyPin.value = { u, v, x_mm: pred.x_mm, y_mm: pred.y_mm }
@@ -1296,11 +1537,15 @@ async function onCanvasClick(ev: MouseEvent): Promise<void> {
 async function recordRobotPoint(pid: PointId): Promise<void> {
   busy.value = `robot_${pid}`
   try {
-    const res = await api<{ calibration: CalibrationStateResponse['calibration'] }>('/api/calibration/point/robot', 'POST', {
+    const res = await api<{ calibration: CalibrationStateResponse['calibration']; warning?: string }>('/api/calibration/point/robot', 'POST', {
       point_id: pid,
     })
     Object.assign(calib, res.calibration)
-    message.success(`已记录 ${pid} 爪尖坐标`)
+    if (res.warning) {
+      message.warning(res.warning, 5)
+    } else {
+      message.success(`已记录 ${pid} 爪尖坐标`)
+    }
   } catch (err) {
     message.error(errorMessage(err))
   } finally {
@@ -1313,7 +1558,12 @@ async function solveAndAdvance(): Promise<void> {
   try {
     const res = await api<{ calibration: CalibrationStateResponse['calibration'] }>('/api/calibration/solve', 'POST')
     Object.assign(calib, res.calibration)
-    message.success('手眼标定解算完成，可开始飞往验收')
+    const warns = res.calibration.diagnostics?.warnings
+    if (warns && warns.length > 0) {
+      message.warning(`解算完成，检测到 ${warns.length} 项精度提示，请在验收页查看`, 5)
+    } else {
+      message.success('手眼标定解算完成，可开始飞往验收')
+    }
     goHandeyeStep(3)
   } catch (err) {
     message.error(errorMessage(err))
@@ -1325,13 +1575,22 @@ async function solveAndAdvance(): Promise<void> {
 async function verifyGoto(u: number, v: number): Promise<void> {
   busy.value = 'verify'
   try {
-    const res = await api<{ predicted: { x_mm: number; y_mm: number; z_mm: number } }>('/api/calibration/verify-goto', 'POST', {
+    const res = await api<{
+      predicted: { x_mm: number; y_mm: number; z_mm: number }
+      achieved_err_mm?: number
+      warning?: string
+    }>('/api/calibration/verify-goto', 'POST', {
       u,
       v,
       hover_mm: hoverMm.value,
     })
     verifyPin.value = { u, v, x_mm: res.predicted.x_mm, y_mm: res.predicted.y_mm }
-    message.success(`已飞往 (${res.predicted.x_mm}, ${res.predicted.y_mm}, ${res.predicted.z_mm}) mm`)
+    const trackInfo = res.achieved_err_mm != null ? `（伺服到位差 ${res.achieved_err_mm} mm）` : ''
+    if (res.warning) {
+      message.warning(res.warning, 5)
+    } else {
+      message.success(`已飞往 (${res.predicted.x_mm}, ${res.predicted.y_mm}, ${res.predicted.z_mm}) mm${trackInfo}`)
+    }
   } catch (err) {
     message.error(errorMessage(err))
   } finally {
@@ -1342,6 +1601,10 @@ async function verifyGoto(u: number, v: number): Promise<void> {
 async function verifyP0(): Promise<void> {
   const p0 = calib.points.P0
   if (!p0 || p0.u == null || p0.v == null) {
+    if (isHandeyeLocked.value) {
+      message.warning('本次标定未录入 P0 像素点，可切到「底图」点击任意位置飞往验收')
+      return
+    }
     if (!hasSnapshot.value) {
       message.warning('请先回到第 1 步拍摄标定图并点选 P0')
       return
@@ -1351,11 +1614,11 @@ async function verifyP0(): Promise<void> {
     message.info('P0 尚未点图，请先在图中点击 P0 十字中心')
     return
   }
-  showLive.value = false
+  if (hasSnapshot.value) showLive.value = false
   await verifyGoto(p0.u, p0.v)
 }
 
-async function refineOffset(u: number, v: number): Promise<void> {
+async function runRefineOffset(u: number, v: number): Promise<void> {
   busy.value = 'refine'
   try {
     const res = await api<{
@@ -1373,6 +1636,16 @@ async function refineOffset(u: number, v: number): Promise<void> {
   } finally {
     busy.value = null
   }
+}
+
+function refineOffset(u: number, v: number): void {
+  modal.confirm({
+    title: '确认以当前实测爪尖位置清零残差？',
+    content: '清残差前请先开启「示教模式」，把完全闭合的爪尖轻触所选靶点的桌面十字中心（不要悬停在空中），避免把悬停高度写入桌面 Z。',
+    okText: '确认清零',
+    cancelText: '取消',
+    onOk: () => runRefineOffset(u, v),
+  })
 }
 
 async function finalizeHandeye(): Promise<void> {
@@ -1409,6 +1682,17 @@ async function resetAll(): Promise<void> {
 }
 
 onMounted(async () => {
+  void api<{ configured?: boolean; calibration?: { updated_at?: string | null } | null }>('/api/settings/arm-view')
+    .then((res) => {
+      onPostureStatusChange({
+        connected: robot.connected,
+        configured: Boolean(res?.configured ?? res?.calibration),
+        updated_at: res?.calibration?.updated_at ?? null,
+      })
+    })
+    .catch(() => {
+      // ignore initial posture badge fetch error
+    })
   void api<EndEffectorStateResponse>('/api/calibration/end-effector/state')
     .then((res) => {
       if (res?.calibration) {
@@ -1561,6 +1845,25 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
+.diag-warn-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(217, 119, 6, 0.25);
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 12px;
+  line-height: 1.55;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.diag-warn-item::before {
+  content: '· ';
+  font-weight: 700;
+}
+
 .nav-item-title {
   font-size: 13.5px;
   font-weight: 500;
@@ -1681,7 +1984,8 @@ onBeforeUnmount(() => {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
-.calib-page {
+.calib-page,
+.ee-tab-wrap {
   max-width: 1120px;
   display: flex;
   flex-direction: column;
@@ -1843,6 +2147,16 @@ onBeforeUnmount(() => {
 
 .verify-actions {
   margin-top: 16px;
+}
+
+.step-guide-tip {
+  margin-bottom: 10px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: #f8f9fb;
+  color: #475569;
+  font-size: 12px;
+  line-height: 1.55;
 }
 
 .point-list {

@@ -84,6 +84,7 @@ class GripperViewCalibration(BaseModel):
 class ArmViewCalibrationRequest(BaseModel):
     joints: dict[str, JointViewCalibration]
     gripper: GripperViewCalibration
+    updated_at: str | None = None
 
     @model_validator(mode="after")
     def validate_joint_keys(self) -> "ArmViewCalibrationRequest":

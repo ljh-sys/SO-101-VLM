@@ -315,6 +315,7 @@ export interface CalibrationStateResponse {
     image_height: number
     surface_z_mm: number | null
     table_plane?: number[] | null
+    record_roll_deg?: number | null
     offset_dx_mm?: number
     offset_dy_mm?: number
     offset_dz_mm?: number
@@ -322,6 +323,11 @@ export interface CalibrationStateResponse {
     homography: number[][] | null
     mean_error_mm: number | null
     check_error_mm: number | null
+    diagnostics?: {
+      quad_distortion_mm?: number | null
+      near_v_norm?: number | null
+      warnings?: string[]
+    } | null
     updated_at: string | null
   }
   has_snapshot: boolean
@@ -341,6 +347,7 @@ export interface EndEffectorTcpSample {
   x_mm: number
   y_mm: number
   z_mm: number
+  error_mm?: number | null
 }
 
 export interface EndEffectorCalibrationData {
