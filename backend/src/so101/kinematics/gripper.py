@@ -104,7 +104,7 @@ def _sanitize_calib(raw_dict: dict[str, Any] | None) -> dict[str, Any]:
     data["close_tick"] = close_tick
     data["hold_min_tick"] = hold_min
     data["hold_max_tick"] = hold_max
-    data["relief_ticks"] = _int_clamped("relief_ticks", 40, 0, 120)
+    data["relief_ticks"] = _int_clamped("relief_ticks", 40, 0, 60)
     data["tip_x_mm"] = _float_clamped("tip_x_mm", DEFAULT_TIP_X_MM, -80.0, 80.0)
     data["tip_y_mm"] = _float_clamped("tip_y_mm", DEFAULT_TIP_Y_MM, -80.0, 80.0)
     data["tip_z_mm"] = _float_clamped("tip_z_mm", DEFAULT_TIP_Z_MM, -200.0, -20.0)

@@ -11,7 +11,8 @@ from __future__ import annotations
 import re
 
 _COMPLEX_VERB_RE = re.compile(
-    r"盖|罩|倒扣|扣到|扣在|扣住|叠|堆|摞|码放|推开|拨开|挪开|移开|让开|翻转|翻过来|倒立|立起|竖起|套在|套到|"
+    r"盖住|盖上|盖到|盖在|盖好|盖起来|(?<![瓶笔杯盒锅碗桶箱罐壶茶水胶顶门井膝马])盖(?![子儿头面])|"
+    r"罩|倒扣|扣到|扣在|扣住|叠|堆|摞|码放|推开|拨开|挪开|移开|让开|翻转|翻过来|倒立|立起|竖起|套在|套到|"
     r"分类|分拣|归类|整理|收拾|清空|交换|调换|互换|配对|排序|排列|"
     r"cover|stack|flip|invert|push\s+aside|move\s+aside|sort|organize|swap|exchange",
     re.IGNORECASE,

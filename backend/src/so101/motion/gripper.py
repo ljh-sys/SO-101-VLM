@@ -134,7 +134,7 @@ def execute_gripper(
             limit_warning = f"张爪高负载硬顶限位（load={settled_load}, tick={last_pos}），已微退泄压"
             logger.warning(limit_warning)
 
-    # 夹住物体时保持适度压紧量（上限 26 ticks，兼顾防滑落与控温）；
+    # 夹住物体时按标定 relief_ticks 保持适度压紧量（默认 40 ticks、上限 60 ticks，兼顾防滑落与控温）；
     # 空爪闭到底或张爪到位时将目标锁至当前位置，彻底消除顶死机械限位造成的 6 号舵机持续堵转发热（闭爪绝不反向张开）
     holding = False
     if not open_gripper and not aborted:

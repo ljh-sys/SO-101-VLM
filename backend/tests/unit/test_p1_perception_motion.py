@@ -942,5 +942,326 @@ def test_session_context_place_cache_and_nonblocking_peek():
     assert calls["n"] == 1
 
 
+def test_sphere_grasp_depth_and_empty_grasp_stays_at_hover_height(monkeypatch):
+    """65mm 圆球抓取深度需压低以使单动爪尖低于赤道；抓空后即使传入高越障 lift_clearance 也只退回悬停位。"""
+    from so101.motion.calibrated_pick import (
+        _compute_grasp_z,
+        compute_fixed_jaw_clearance_mm,
+        execute_descend_and_pick,
+    )
+
+    # 65mm 球体定爪高度 <= 15mm 离桌，保证单铰链动爪尖端落在 32.5mm 赤道之下
+    gz = _compute_grasp_z(-8.0, 65.0)
+    assert 3.0 <= gz <= 7.0  # -8 + 14.3 = +6.3mm
+    # 65mm 宽球定爪退让紧凑至 5.5~6.5mm，缩短单动爪侧推滚偏距离
+    assert 5.5 <= compute_fixed_jaw_clearance_mm(65.0, 115.0) <= 6.5
+
+    sol_h, _, _ = kinematics.solve_ik_flexible_pitch(200.0, 80.0, 92.0, 85.0, -90.0)
+    assert sol_h is not None
+    hover_ticks = {**sol_h, 6: kinematics.gripper_open_tick()}
+    lift_targets: list[tuple[float, float, bool]] = []
+
+    def fake_linear(bus, ticks, *, tx, ty, tz, pitch_deg, **kw):
+        lift_targets.append((round(tz, 1), round(pitch_deg, 1), bool(kw.get("enable_gravity_trim", True))))
+        return dict(ticks), 0.2, False, False, 0.1
+
+    monkeypatch.setattr("so101.motion.calibrated_pick._move_cartesian_linear", fake_linear)
+    monkeypatch.setattr("so101.motion.calibrated_pick.motion.read_arm_ticks", lambda bus, fb: dict(fb))
+    monkeypatch.setattr("so101.motion.calibrated_pick.time.sleep", lambda _s: None)
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick.motion.execute_gripper",
+        lambda bus, open_gripper, **kw: {
+            "open": open_gripper,
+            "elapsed_s": 0.1,
+            "aborted": False,
+            "holding": False,
+            "gripper_tick": kinematics.gripper_close_tick() + 6,
+            "gripper_pct": 0.4,
+            "load": 45,
+        },
+    )
+
+    # 传入抓放接力高越障 lift_clearance_mm=180.0，但因为抓空，只应退回原悬停高度 ~92mm 而非飙到 170mm
+    res = execute_descend_and_pick(
+        MagicMock(),
+        hover_ticks,
+        surface_z_mm=-8.0,
+        object_height_mm=65.0,
+        object_width_mm=65.0,
+        lift_clearance_mm=180.0,
+        settle_after_lift_s=0.0,
+    )
+    assert res["holding"] is False
+    assert len(lift_targets) == 2
+    lift_z_used, lift_pitch_used, lift_trim = lift_targets[1]
+    assert lift_z_used <= 105.0
+    assert lift_pitch_used >= 78.0
+    assert lift_trim is True
 
 
+def test_estimate_scan_camera_pos_from_homography_adapts_to_camera_offset():
+    """单应矩阵反解真实光心可消除不同相机（如 RealSense D405）相对 URDF 默认偏置带来的 +X 前偏。"""
+    import numpy as np
+    from so101.domain.vision import estimate_scan_camera_pos_mm
+
+    # 构造垂直俯视相机在真实世界 (205, -5, 220)mm、焦距 f=400px 投影到 Z=-6mm 桌面的单应矩阵
+    fx = fy = 400.0
+    cx, cy = 320.0, 240.0
+    xc_true, yc_true, zc_true = 205.0, -5.0, 220.0
+    z_table = -6.0
+    dz = zc_true - z_table
+    # 相机光轴竖直朝下：u = cx - fx*(Y - yc)/dz, v = cy - fy*(X - xc)/dz
+    h_w2p = np.array(
+        [
+            [0.0, -fx / dz, cx + fx * yc_true / dz],
+            [-fy / dz, 0.0, cy + fy * xc_true / dz],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    h_p2w = np.linalg.inv(h_w2p)
+    calib = {
+        "homography": h_p2w.tolist(),
+        "image_width": 640,
+        "image_height": 480,
+        "surface_z_mm": z_table,
+    }
+    est_x, est_y, est_z = estimate_scan_camera_pos_mm(calib, (232.0, 15.0, 211.0))
+    assert abs(est_x - xc_true) < 1.0
+    assert abs(est_y - yc_true) < 1.0
+    assert abs(est_z - 211.0) < 2.0
+
+    # 退化矩阵或偏离过大时必须安全回退 URDF 先验
+    bad_calib = {**calib, "homography": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]}
+    assert estimate_scan_camera_pos_mm(bad_calib, (232.0, 15.0, 211.0)) == (232.0, 15.0, 211.0)
+
+
+def test_gravity_trim_settled_waits_for_gripper_open():
+    """enable_gravity_trim=True 时若机械臂先稳而夹爪 J6 尚未张开到位，绝不可在半开态提前退出。"""
+    pos = {1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048, 6: 1591}
+    target = {**pos, 2: 2055, 6: 3054}
+
+    class SlowOpenBus:
+        def __init__(self):
+            self.goal = dict(pos)
+
+        def sync_set_torque(self, ids, en):
+            pass
+
+        def sync_set_acceleration(self, ids, accel):
+            pass
+
+        def sync_set_goal_speeds(self, speeds):
+            pass
+
+        def sync_set_goals(self, goals):
+            self.goal.update(goals)
+
+        def read_status(self, sid):
+            if sid == 6:
+                diff = self.goal[6] - pos[6]
+                pos[6] += max(-90, min(90, diff))
+            else:
+                # J1..J5 滞留 12 ticks 触发 settled 路径，验证不会被 settled 截断 J6
+                diff = self.goal[sid] - pos[sid]
+                if abs(diff) > 12:
+                    pos[sid] += max(-20, min(20, diff))
+            return SimpleNamespace(position=pos[sid], load=40)
+
+    mr = execute_safe_trajectory(
+        SlowOpenBus(),
+        dict(pos),
+        target,
+        timeout_s=3.0,
+        keep_vertical=False,
+        settle_after_s=0.0,
+        enable_gravity_trim=True,
+    )
+    assert not mr.aborted and not mr.blocked
+    assert abs(mr.achieved_ticks[6] - 3054) <= 55
+
+
+def test_hover_observation_warns_pan_rotation_and_no_right_undo(monkeypatch):
+    """底座大偏航悬停时必须输出实时旋转方向映射，且明确禁止因单动爪偏右 u≈550..690 而右移破坏补偿。"""
+    from so101.agent.observe import build_observation
+
+    sol_left, _, _ = kinematics.solve_ik_flexible_pitch(180.0, 140.0, 92.0, 85.0, -90.0)
+    assert sol_left is not None
+    ticks = {**sol_left, 6: kinematics.gripper_open_tick()}
+    monkeypatch.setattr("so101.agent.observe.capture_fresh_frame", lambda **kw: b"\xff\xd8\xff\xd9")
+    monkeypatch.setattr("so101.agent.observe.camera_hub.current_seq", lambda _d: 1)
+    monkeypatch.setattr("so101.agent.observe.draw_vlm_coordinate_grid", lambda raw, **kw: raw)
+
+    obs = build_observation(
+        step_idx=1,
+        instruction="把小球放到杯子里",
+        primary_camera="/dev/video0",
+        last_seq_primary=0,
+        dry_run=True,
+        curr_ticks=ticks,
+        at_scan_pose=False,
+        close_commanded=False,
+        held_object_width_mm=65.0,
+        surface_z_mm=-8.0,
+        table_plane=None,
+        is_place_task=True,
+        placed_ok=False,
+        ever_held=False,
+        wants_home=False,
+        at_home_after_task=False,
+        grasp_z=12.0,
+        max_motion_s=90.0,
+        motion_used=2.0,
+        recent_steps=[],
+        last_motion_alert="",
+    )
+    txt = obs.content[0]["text"]
+    assert "u≈550..690" in txt
+    assert "pan=" in txt and "实时映射" in txt
+
+
+def test_trajectory_sets_j6_speed_and_fast_exit_waits_for_gripper():
+    """轨迹同时驱动夹爪时必须显式设置 J6 速度，且 fast-exit 不得因 J6 单拍缓动提前截断。"""
+    pos = {1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048, 6: 2420}
+    target = {**pos, 6: 3042}
+    recorded_speeds: list[dict[int, int]] = []
+    calls = {"j6": 0}
+
+    class SlowStartGripBus:
+        def __init__(self):
+            self.goal = dict(pos)
+
+        def sync_set_torque(self, ids, en):
+            pass
+
+        def sync_set_acceleration(self, ids, accel):
+            pass
+
+        def sync_set_goal_speeds(self, speeds):
+            recorded_speeds.append(dict(speeds))
+
+        def sync_set_goals(self, goals):
+            self.goal.update(goals)
+
+        def read_status(self, sid):
+            if sid == 6:
+                calls["j6"] += 1
+                # 前 6 拍模拟 J6 刚开始加速（每拍仅动 1 tick），检验 fast-exit 不会误判收敛
+                if calls["j6"] <= 6:
+                    pos[6] += 1
+                else:
+                    diff = self.goal[6] - pos[6]
+                    pos[6] += max(-120, min(120, diff))
+            return SimpleNamespace(position=pos[sid], load=30)
+
+    mr = execute_safe_trajectory(
+        SlowStartGripBus(),
+        dict(pos),
+        target,
+        timeout_s=3.0,
+        keep_vertical=False,
+        settle_after_s=0.0,
+        enable_gravity_trim=True,
+    )
+    assert not mr.aborted and not mr.blocked
+    assert any(6 in sp and sp[6] >= 1500 for sp in recorded_speeds)
+    assert abs(mr.achieved_ticks[6] - 3042) <= 30
+
+
+def test_hover_and_place_here_unreachable_return_dict_without_raising(monkeypatch):
+    """execute_hover_xy 与 execute_place_here 逆解不可达时必须返回结构化 dict 而非抛出 RuntimeError。"""
+    from so101.motion.calibrated_pick import execute_hover_xy, execute_place_here
+
+    init_ticks = dict(kinematics.SAFE_HOME_TICKS)
+    monkeypatch.setattr("so101.motion.calibrated_pick.preflight_cartesian_waypoints", lambda *a, **kw: (True, "ok", []))
+    monkeypatch.setattr("so101.motion.calibrated_pick.kinematics.solve_ik_flexible_pitch", lambda *a, **kw: (None, 99.0, "out"))
+
+    res_h = execute_hover_xy(
+        bus=SimpleNamespace(),
+        curr_ticks=init_ticks,
+        target_x_mm=200.0,
+        target_y_mm=0.0,
+        surface_z_mm=0.0,
+    )
+    assert res_h["ok"] is False and res_h.get("unreachable") is True
+
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick._move_cartesian_linear",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("ik fail")),
+    )
+    res_p = execute_place_here(bus=SimpleNamespace(), curr_ticks=init_ticks, surface_z_mm=0.0)
+    assert res_p["ok"] is False and res_p.get("unreachable") is True and res_p.get("placed") is False
+
+
+def test_place_prefetch_invalidation_epoch_and_container_regex():
+    """子任务清空缓存后旧后台精读线程不得污染新缓存；盘/碗/托盘均识别为容器；瓶盖不误触发复杂规划器。"""
+    import threading
+    import time
+    from so101.agent.dispatch import (
+        SessionContext,
+        _CONTAINER_INSTR_RE,
+        _OPEN_CONTAINER_DROP_RE,
+        dispatch_tool_call,
+    )
+    from so101.agent.loop import _extract_refine_uv_fallback
+    from so101.agent.dispatch import AgentRunSpec
+    from so101.agent.planning.router import is_complex_instruction
+
+    # 1. 容器正则统一覆盖碗/盘/托盘/罐
+    for txt in ("把苹果放到盘子里", "把番茄放进碗里", "put into tray", "放进罐子里"):
+        assert _CONTAINER_INSTR_RE.search(txt) is not None
+        assert _OPEN_CONTAINER_DROP_RE.search(txt) is not None
+
+    # 2. 瓶盖/笔盖/盖子不误触发复杂规划，真实罩/盖动作仍触发
+    assert is_complex_instruction("把瓶盖放到杯子里") is False
+    assert is_complex_instruction("把笔盖拿起来") is False
+    assert is_complex_instruction("把盖子放桌上") is False
+    assert is_complex_instruction("用杯子把小球盖住") is True
+    assert is_complex_instruction("把碗盖在番茄上") is True
+
+    # 3. 精读纯文本兜底解析
+    fb = _extract_refine_uv_fallback({"thought": '中心位于 {"u": 215, "v": 560}'})
+    assert fb is not None and fb["u"] == 215.0 and fb["v"] == 560.0
+    assert _extract_refine_uv_fallback({"thought": "无法识别"}) is None
+
+    # 4. 后台预取线程代次隔离：清空缓存后旧线程结果不回写
+    gate = threading.Event()
+    started = threading.Event()
+
+    def slow_refine(_raw, u0, v0, _why, _th):
+        started.set()
+        gate.wait(timeout=2.0)
+        return {"ok": True, "u": u0 + 5.0, "v": v0 - 5.0, "why": "stale"}
+
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="测试", dry_run=False),
+        bus=SimpleNamespace(),
+        dry_arm=None,
+        init_ticks=dict(kinematics.SAFE_HOME_TICKS),
+        handeye_calib={
+            "calibrated": True,
+            "homography": [[0.5, 0.0, 100.0], [0.0, 0.5, -120.0], [0.0, 0.0, 1.0]],
+            "image_width": 640,
+            "image_height": 480,
+            "surface_z_mm": 0.0,
+        },
+        surface_z_mm=0.0,
+        table_plane=None,
+        scan_ticks_map=dict(kinematics.SAFE_HOME_TICKS),
+        cruise_z=95.0,
+        grasp_z=18.0,
+        scan_raw_primary=b"\xff\xd8\xff\xd9",
+        refine_pixel_fn=slow_refine,
+    )
+    ctx.start_place_prefetch(200.0, 300.0, "old", target_height_mm=80.0)
+    assert started.wait(timeout=1.0)
+    ctx.clear_place_cache(clear_prefetch=True)
+    gate.set()
+    time.sleep(0.05)
+    assert ctx._lookup_place_cache(200.0, 300.0, 80.0) is None
+
+    # 5. 非扫描位且无初始扫描图时，实机调用 hover_pixel 应被护栏拦截
+    out_blk, _, _, _, _ = dispatch_tool_call(
+        ctx, "hover_pixel", {"u": 500, "v": 500}, dict(kinematics.SAFE_HOME_TICKS)
+    )
+    assert out_blk["ok"] is False and out_blk.get("guardrail_blocked") is True

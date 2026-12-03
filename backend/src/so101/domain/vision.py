@@ -194,6 +194,84 @@ def estimate_object_footprint_mm(
     return out
 
 
+def estimate_scan_camera_pos_mm(
+    calib: dict[str, Any],
+    fallback_xyz: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    """用已标定单应矩阵 H 结合 URDF 相机高度先验反解当前物理相机真实光心 (xc, yc, zc)。
+
+    适配任意腕部相机与支架（如原装 PCB 相机或 RealSense D405），避免固定 URDF 相机偏置导致
+    立体物体/高容器 3D 视差校正出现系统性前偏 (+X) 或侧偏；若单应矩阵退化或异常则自动回退 URDF 先验。
+    """
+    homography = calib.get("homography")
+    if not homography:
+        return fallback_xyz
+    try:
+        import numpy as np
+
+        h_mat = np.asarray(homography, dtype=np.float64).reshape(3, 3)
+        h_w2p = np.linalg.inv(h_mat)
+        img_w = float(calib.get("image_width") or 640.0)
+        img_h = float(calib.get("image_height") or 480.0)
+        if img_w < 80.0 or img_h < 60.0:
+            return fallback_xyz
+        cx, cy = img_w * 0.5, img_h * 0.5
+        z_table = float(calib.get("surface_z_mm") or 0.0)
+        dz_prior = float(fallback_xyz[2]) - z_table
+        if dz_prior <= 45.0:
+            return fallback_xyz
+
+        f = img_w * 0.65
+        c_est: np.ndarray | None = None
+        for _ in range(3):
+            k_inv = np.array(
+                [[1.0 / f, 0.0, -cx / f], [0.0, 1.0 / f, -cy / f], [0.0, 0.0, 1.0]],
+                dtype=np.float64,
+            )
+            b_mat = k_inv @ h_w2p
+            n1 = float(np.linalg.norm(b_mat[:, 0]))
+            n2 = float(np.linalg.norm(b_mat[:, 1]))
+            if n1 < 1e-12 or n2 < 1e-12:
+                return fallback_xyz
+            ratio = n1 / n2
+            if not (0.80 <= ratio <= 1.25):
+                return fallback_xyz
+            s = 0.5 * (n1 + n2)
+            if float(b_mat[2, 2]) < 0.0:
+                s = -s
+            r1 = b_mat[:, 0] / s
+            r2 = b_mat[:, 1] / s
+            t_vec = b_mat[:, 2] / s
+            cos_orth = abs(float(np.dot(r1, r2)) / max(1e-12, float(np.linalg.norm(r1) * np.linalg.norm(r2))))
+            if cos_orth > 0.18:
+                return fallback_xyz
+            r3 = np.cross(r1, r2)
+            u_m, _, vt_m = np.linalg.svd(np.column_stack([r1, r2, r3]))
+            r_mat = u_m @ vt_m
+            if float(np.linalg.det(r_mat)) < 0.0:
+                r_mat[:, 2] *= -1.0
+            c_est = -r_mat.T @ t_vec
+            dz_cur = abs(float(c_est[2]))
+            if dz_cur < 20.0:
+                return fallback_xyz
+            f_next = max(img_w * 0.35, min(img_w * 1.60, f * (dz_prior / dz_cur)))
+            if abs(f_next - f) < 0.5:
+                f = f_next
+                break
+            f = f_next
+
+        if c_est is None or not np.all(np.isfinite(c_est)):
+            return fallback_xyz
+        xc = float(c_est[0])
+        yc = float(c_est[1])
+        zc = z_table + abs(float(c_est[2]))
+        if abs(xc - float(fallback_xyz[0])) > 80.0 or abs(yc - float(fallback_xyz[1])) > 80.0:
+            return fallback_xyz
+        return (round(xc, 1), round(yc, 1), round(zc, 1))
+    except Exception:
+        return fallback_xyz
+
+
 def correct_ray_height_parallax(
     calib: dict[str, Any] | None,
     x_table_mm: float,
@@ -217,7 +295,8 @@ def correct_ray_height_parallax(
     from so101.kinematics.fk import wrist_camera_pos_mm
 
     scan_ticks = {int(k): int(v) for k, v in raw_st.items()}
-    xc, yc, zc = wrist_camera_pos_mm(scan_ticks)
+    urdf_cam = wrist_camera_pos_mm(scan_ticks)
+    xc, yc, zc = estimate_scan_camera_pos_mm(calib, urdf_cam)
     dz = zc - float(z_table_mm)
     if dz <= 45.0:
         return round(float(x_table_mm), 1), round(float(y_table_mm), 1), (0.0, 0.0)

@@ -134,6 +134,26 @@ def _call_llm_abortable(
     return box["res"]
 
 
+def _extract_refine_uv_fallback(res: dict[str, Any]) -> dict[str, Any] | None:
+    """当个别 VLM 在强制 tool_choice 下仍以纯文本 JSON 或键值输出 (u, v) 时，安全兜底解析避免浪费精读结果。"""
+    text_candidates = [
+        str(res.get("thought") or ""),
+        str(res.get("content") or ""),
+        str(res.get("text") or ""),
+    ]
+    raw_txt = "\n".join(t for t in text_candidates if t).strip()
+    if not raw_txt:
+        return None
+    m_kv = re.search(
+        r'["\']?u["\']?\s*[:=]\s*(\d+(?:\.\d+)?)[^\d]{1,24}["\']?v["\']?\s*[:=]\s*(\d+(?:\.\d+)?)',
+        raw_txt,
+        re.IGNORECASE,
+    )
+    if m_kv:
+        return {"u": float(m_kv.group(1)), "v": float(m_kv.group(2)), "why": "text_kv_fallback"}
+    return None
+
+
 def _refine_place_pixel_crop(
     cfg: dict[str, str],
     raw_jpeg: bytes,
@@ -193,29 +213,32 @@ def _refine_place_pixel_crop(
                 ],
             },
         ]
-        # 384px + thinking_budget=320 + max_tokens=640 + 强制 confirm_place_pixel + timeout=16s：
-        # 既保持 25/50 细网格清晰，又将精读耗时压至 ~4~5.5s，在悬停复核窗口内提前完成、实现零等待接力起飞
+        # 384px + thinking_budget=384 + max_tokens=1024 + 强制 confirm_place_pixel + timeout=16s：
+        # 既保持 25/50 细网格清晰与足够输出余量避免截断工具调用，又将精读耗时压至 ~4.5~5.5s，与抓取飞行并行重叠
         res = _call_llm_abortable(
             cfg,
             messages,
             abort_event,
             tools=_REFINE_PLACE_TOOLS,
-            max_tokens=640,
+            max_tokens=1024,
             timeout_s=16.0,
             max_retries=0,
-            thinking_budget=320,
+            thinking_budget=384,
             tool_choice={"type": "function", "function": {"name": "confirm_place_pixel"}},
         )
         if abort_event.is_set() or res.get("aborted"):
             return {"ok": False, "status": "aborted", "latency_ms": int(res.get("latency_ms", 0))}
         if res.get("tool_name") != "confirm_place_pixel":
-            logger.warning(
-                "place_pixel 局部放大精读未返回 confirm_place_pixel（tool=%r, latency=%sms），回退初估坐标",
-                res.get("tool_name"),
-                res.get("latency_ms"),
-            )
-            return {"ok": False, "status": "no_tool_call", "latency_ms": int(res.get("latency_ms", 0))}
-        targs = res.get("tool_args") or {}
+            targs = _extract_refine_uv_fallback(res) or {}
+            if "u" not in targs or "v" not in targs:
+                logger.warning(
+                    "place_pixel 局部放大精读未返回 confirm_place_pixel（tool=%r, latency=%sms），回退初估坐标",
+                    res.get("tool_name"),
+                    res.get("latency_ms"),
+                )
+                return {"ok": False, "status": "no_tool_call", "latency_ms": int(res.get("latency_ms", 0))}
+        else:
+            targs = res.get("tool_args") or {}
         u_ref = float(targs["u"])
         v_ref = float(targs["v"])
         if not (math.isfinite(u_ref) and math.isfinite(v_ref)):
@@ -292,7 +315,7 @@ def _refine_pick_pixel_crop(
             messages,
             abort_event,
             tools=_REFINE_PLACE_TOOLS,
-            max_tokens=960,
+            max_tokens=1024,
             timeout_s=18.0,
             max_retries=0,
             thinking_budget=512,
@@ -301,8 +324,11 @@ def _refine_pick_pixel_crop(
         if abort_event.is_set() or res.get("aborted"):
             return {"ok": False, "status": "aborted", "latency_ms": int(res.get("latency_ms", 0))}
         if res.get("tool_name") != "confirm_place_pixel":
-            return {"ok": False, "status": "no_tool_call", "latency_ms": int(res.get("latency_ms", 0))}
-        targs = res.get("tool_args") or {}
+            targs = _extract_refine_uv_fallback(res) or {}
+            if "u" not in targs or "v" not in targs:
+                return {"ok": False, "status": "no_tool_call", "latency_ms": int(res.get("latency_ms", 0))}
+        else:
+            targs = res.get("tool_args") or {}
         u_ref = float(targs["u"])
         v_ref = float(targs["v"])
         if not (math.isfinite(u_ref) and math.isfinite(v_ref)):
@@ -433,7 +459,7 @@ def run_closed_loop(
         # 若爪内真有物体则会轻触回退泄压并物理确认 holding=True。
         if init_holding and bus is not None and not spec.dry_run and not abort_event.is_set():
             try:
-                chk = execute_gripper(bus, open_gripper=False, timeout_s=1.2, abort_fn=abort_event.is_set)
+                chk = execute_gripper(bus, open_gripper=False, timeout_s=2.4, abort_fn=abort_event.is_set)
                 init_g_tick = int(chk.get("gripper_tick", init_g_tick))
                 init_ticks = dict(init_ticks)
                 init_ticks[6] = init_g_tick
@@ -923,7 +949,7 @@ def run_closed_loop(
                         ctx.last_grasp_height_mm = None
                         ctx.last_descent_contact = False
                         if prev_goal_type in ("move", "cover"):
-                            ctx._refined_place_cache.clear()
+                            ctx.clear_place_cache(clear_prefetch=True)
                         loop_guard = LoopGuard()
                         first_empty_scan_b64 = None
                     if handover.need_rescan and ctx.scan_ticks_map is not None and not abort_event.is_set():

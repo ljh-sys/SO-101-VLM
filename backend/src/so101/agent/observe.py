@@ -136,24 +136,25 @@ def build_observation(
     )
     pitch_now = float(curr_pose.get("pitch_deg", 90.0))
     roll_now = float(curr_pose.get("roll_deg", -90.0))
+    pan_now = float(curr_joints.get("shoulder_pan", 0.0))
     tilt_note = (
         f"当前悬停倾角 pitch={pitch_now:.0f}° 略前倾，正下方物体在画面中自然偏下（v≈520..660 均属已对准），切勿对照 v=500 盲目 backward；"
         if pitch_now < 85.0
         else ""
     )
     rotated_dir_note = ""
-    if hover_overhead and abs(roll_now - (-90.0)) > 20.0:
+    if hover_overhead and (abs(roll_now - (-90.0)) > 15.0 or abs(pan_now) > 15.0):
         dirs = kinematics.hover_image_directions(curr_ticks)
         rotated_dir_note = (
-            f"当前腕部已自动旋转至 roll={roll_now:.0f}° 对齐长轴短边（画面方向同步旋转），"
-            f"如确需微调请按实时映射：偏上→{dirs['up']}、偏下→{dirs['down']}、偏左→{dirs['left']}、偏右→{dirs['right']}；"
+            f"当前底座偏航 pan={pan_now:.0f}° / 腕翻 roll={roll_now:.0f}°（画面坐标系随腕部同步旋转），"
+            f"如确需微调请严格按实时映射：偏上→{dirs['up']}、偏下→{dirs['down']}、偏左→{dirs['left']}、偏右→{dirs['right']}；"
         )
     view_mode_desc = (
         "标定扫描位（已就位，无需重复调用 scan_tabletop；直接读取物体/目的地网格坐标 u,v 调用 hover_pixel / place_pixel）"
         if at_scan_pose
         else (
-            f"正上方悬停俯拍（hover_pixel 已内置 3D 视差、长轴垂直对角与单动爪补偿，默认直接调用 descend_and_pick！{tilt_note}{rotated_dir_note}"
-            "普通/宽大/长条物体只要两片黑色爪尖跨在短边两侧且定爪未压顶，直接下抓不要微调；仅圆球等易滚/高精度目标明显偏出两爪或定爪将砸顶时，才最多微调 1 次后立刻下抓）"
+            f"正上方悬停俯拍（hover_pixel 已内置 3D 视差、长轴垂直对角与单动爪左侧退让，**物体位于 u≈550..690 属完全居中，严禁右移拉回 u=500**，默认直接调用 descend_and_pick！{tilt_note}{rotated_dir_note}"
+            "普通/宽大/长条物体只要两片黑色爪尖跨在短边两侧且定爪未压顶，直接下抓不要微调；仅圆球等易滚/高精度目标明显偏出两爪前后连线或定爪将砸顶时，才最多微调 1 次后立刻下抓）"
             if hover_overhead
             else "非扫描位视角（如需重新从全局读取像素坐标，先调用 scan_tabletop）"
         )

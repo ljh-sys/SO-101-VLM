@@ -75,44 +75,71 @@ class SessionContext:
     next_subtask_needs_rescan: bool = False
     _place_prefetch: dict[str, Any] | None = field(default=None, repr=False)
     _refined_place_cache: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    _place_cache_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _place_cache_epoch: int = field(default=0, repr=False)
+
+    def abort_fn(self) -> Callable[[], bool]:
+        return (self.abort_event or state.abort_event).is_set
+
+    def clear_place_cache(self, *, clear_prefetch: bool = True) -> None:
+        """线程安全地清空放置点精读缓存，并递增代次阻止旧后台线程结果回写污染。"""
+        with self._place_cache_lock:
+            self._place_cache_epoch += 1
+            self._refined_place_cache.clear()
+            if clear_prefetch:
+                self._place_prefetch = None
 
     def _lookup_place_cache(
         self, u0: float, v0: float, target_height_mm: float = 0.0
     ) -> dict[str, Any] | None:
-        for item in self._refined_place_cache:
-            if (
-                math.hypot(float(item["u0"]) - float(u0), float(item["v0"]) - float(v0)) <= 35.0
-                and abs(float(item["target_h"]) - float(target_height_mm)) <= 15.0
-            ):
-                return {
-                    "ok": True,
-                    "status": "cache_hit",
-                    "u": item["u"],
-                    "v": item["v"],
-                    "latency_ms": 0,
-                    "wait_ms": 0,
-                    "prefetched": True,
-                    "why": item.get("why", ""),
-                }
+        with self._place_cache_lock:
+            for item in self._refined_place_cache:
+                if (
+                    math.hypot(float(item["u0"]) - float(u0), float(item["v0"]) - float(v0)) <= 35.0
+                    and abs(float(item["target_h"]) - float(target_height_mm)) <= 15.0
+                ):
+                    return {
+                        "ok": True,
+                        "status": "cache_hit",
+                        "u": item["u"],
+                        "v": item["v"],
+                        "latency_ms": 0,
+                        "wait_ms": 0,
+                        "prefetched": True,
+                        "why": item.get("why", ""),
+                    }
         return None
 
     def _store_place_cache(
-        self, u0: float, v0: float, target_height_mm: float, res: dict[str, Any] | None
+        self,
+        u0: float,
+        v0: float,
+        target_height_mm: float,
+        res: dict[str, Any] | None,
+        *,
+        expected_epoch: int | None = None,
     ) -> None:
         if not isinstance(res, dict) or not res.get("ok"):
             return
-        if self._lookup_place_cache(u0, v0, target_height_mm) is not None:
-            return
-        self._refined_place_cache.append(
-            {
-                "u0": float(u0),
-                "v0": float(v0),
-                "target_h": float(target_height_mm),
-                "u": float(res["u"]),
-                "v": float(res["v"]),
-                "why": str(res.get("why") or ""),
-            }
-        )
+        with self._place_cache_lock:
+            if expected_epoch is not None and expected_epoch != self._place_cache_epoch:
+                return
+            for item in self._refined_place_cache:
+                if (
+                    math.hypot(float(item["u0"]) - float(u0), float(item["v0"]) - float(v0)) <= 35.0
+                    and abs(float(item["target_h"]) - float(target_height_mm)) <= 15.0
+                ):
+                    return
+            self._refined_place_cache.append(
+                {
+                    "u0": float(u0),
+                    "v0": float(v0),
+                    "target_h": float(target_height_mm),
+                    "u": float(res["u"]),
+                    "v": float(res["v"]),
+                    "why": str(res.get("why") or ""),
+                }
+            )
 
     def start_place_prefetch(
         self, u0: float, v0: float, why_text: str = "", target_height_mm: float = 0.0
@@ -134,6 +161,8 @@ class SessionContext:
             return
         raw_jpg = self.scan_raw_primary
         fn = self.refine_pixel_fn
+        with self._place_cache_lock:
+            epoch = self._place_cache_epoch
         done = threading.Event()
         entry: dict[str, Any] = {
             "u0": float(u0),
@@ -148,7 +177,7 @@ class SessionContext:
             try:
                 res = fn(raw_jpg, float(u0), float(v0), why_text, float(target_height_mm))
                 entry["result"] = res
-                self._store_place_cache(u0, v0, target_height_mm, res)
+                self._store_place_cache(u0, v0, target_height_mm, res, expected_epoch=epoch)
             except Exception:
                 entry["result"] = None
             finally:
@@ -247,8 +276,18 @@ class SessionContext:
             dst_ticks,
             timeout_s=4.5,
             keep_vertical=False,
-            abort_fn=state.abort_event.is_set,
+            abort_fn=self.abort_fn(),
         )
+
+
+_CONTAINER_INSTR_RE = re.compile(
+    r"杯|盒|桶|碗|框|篮|盘|碟|槽|袋|罐|cup|box|bin|mug|bowl|basket|plate|tray|jar|container",
+    re.IGNORECASE,
+)
+_OPEN_CONTAINER_DROP_RE = re.compile(
+    r"杯|盒|桶|碗|框|篮|盘|碟|槽|袋|罐|cup|box|bin|mug|bowl|basket|plate|tray|jar|container|drop",
+    re.IGNORECASE,
+)
 
 
 def _workspace_reach_error(x_mm: float, y_mm: float, *, margin_mm: float = 10.0) -> str | None:
@@ -382,7 +421,7 @@ def _dispatch_inner(
             success=True,
             instruction=ctx.active_instruction or ctx.spec.instruction,
             blocked=ctx.last_blocked,
-            aborted=state.abort_event.is_set(),
+            aborted=ctx.abort_fn()(),
             close_commanded=ctx.close_commanded,
             last_holding=ctx.last_holding,
             ever_held=ctx.ever_held,
@@ -481,12 +520,12 @@ def _dispatch_inner(
                     ctx.bus,
                     curr_ticks,
                     scan_target,
-                    abort_fn=state.abort_event.is_set,
+                    abort_fn=ctx.abort_fn(),
                     enable_gravity_trim=True,
                     settle_after_s=0.14,
                 )
                 move_s = mr_sc.elapsed_s
-                ctx.at_scan_pose = not mr_sc.aborted
+                ctx.at_scan_pose = (not mr_sc.aborted) and (not mr_sc.blocked)
                 ctx.last_blocked = bool(mr_sc.blocked)
         new_ticks = ctx.read_ticks_now()
         return {
@@ -512,6 +551,8 @@ def _dispatch_inner(
             ctx.last_holding = False
             ctx.last_blocked = False
             ctx.held_object_width_mm = None
+            ctx.held_object_height_mm = None
+            ctx.held_object_height_mm = None
             new_ticks = ctx.read_ticks_now()
             return {
                 "ok": True,
@@ -529,7 +570,7 @@ def _dispatch_inner(
             surface_z_mm=float(ctx.surface_z_mm) if ctx.surface_z_mm is not None else 0.0,
             table_plane=ctx.table_plane,
             place_height_mm=place_h,
-            abort_fn=state.abort_event.is_set,
+            abort_fn=ctx.abort_fn(),
         )
         ctx.last_blocked = bool(res_ph.get("blocked", False))
         if res_ph.get("ok"):
@@ -554,7 +595,7 @@ def _dispatch_inner(
         else:
             assert ctx.bus is not None
             _, mr_h = safe_move_to_preset(
-                ctx.bus, curr_ticks, home_target, abort_fn=state.abort_event.is_set
+                ctx.bus, curr_ticks, home_target, abort_fn=ctx.abort_fn()
             )
         ctx.last_blocked = bool(mr_h.blocked)
         if not mr_h.aborted and not mr_h.blocked:
@@ -572,6 +613,14 @@ def _dispatch_inner(
     if tool_name == "hover_pixel":
         if ctx.handeye_calib is None:
             return {"ok": False, "error": "尚未完成手眼标定，无法将像素坐标转为机械臂坐标"}, 0.0, False, False, ctx.last_holding
+        if ctx.dry_arm is None and not ctx.at_scan_pose and not ctx.has_initial_empty_scan:
+            ctx.metrics.guardrail_blocks += 1
+            return {
+                "ok": False,
+                "guardrail_blocked": True,
+                "error": "当前未处于标定扫描位且缺少本阶段空爪扫描图，严禁直接对非扫描位画面做单应投影！请先调用 `scan_tabletop` 回到标定扫描位后再调用 `hover_pixel`。",
+                "achieved": curr_pose,
+            }, 0.0, False, False, ctx.last_holding
         clearance = float(args.get("height_above_table_mm", 95.0))
         obj_w = float(args.get("object_width_mm", 25.0))
         obj_h_opt = float(args["object_height_mm"]) if args.get("object_height_mm") is not None else None
@@ -585,13 +634,13 @@ def _dispatch_inner(
         )
         # 立体物体视觉中心距桌面高度 h ≈ height/2（未传 height 时按宽度保守估计，上限 35mm）
         center_h = (obj_h_opt * 0.5) if obj_h_opt is not None else min(35.0, obj_w * 0.45)
-        # 小物品抓空后重定位时，自动用扫描位原图做局部 4x 放大精读，将第二次定位锁定至 ±2mm 内（常规首抓零额外耗时）
+        # 抓空后重定位时，自动用扫描位原图做局部 4x 放大精读，将第二次定位锁定至 ±2mm 内（常规首抓零额外耗时）
         if (
             ctx.consecutive_empty_grasps >= 1
             and ctx.dry_arm is None
             and ctx.scan_raw_primary
             and ctx.refine_pick_fn is not None
-            and (obj_w <= 48.0 or (obj_h_opt is not None and obj_h_opt <= 48.0))
+            and (obj_w <= 95.0 or (obj_h_opt is not None and obj_h_opt <= 95.0))
         ):
             pref_pick = ctx.refine_pick_fn(
                 ctx.scan_raw_primary, u_init, v_init, str(args.get("why") or ""), object_width_mm=obj_w
@@ -737,7 +786,19 @@ def _dispatch_inner(
         hover_tgt_xy = ctx.last_hover_target_xy
         ctx.last_hover_target_xy = None
         if args.get("place_u") is not None and args.get("place_v") is not None:
-            ctx.saved_place_uv = (round(float(args["place_u"]), 1), round(float(args["place_v"]), 1))
+            new_pu = round(float(args["place_u"]), 1)
+            new_pv = round(float(args["place_v"]), 1)
+            prev_uv = ctx.saved_place_uv
+            ctx.saved_place_uv = (new_pu, new_pv)
+            if args.get("place_target_height_mm") is not None:
+                ctx.saved_place_target_height_mm = round(float(args["place_target_height_mm"]), 1)
+            elif prev_uv is not None and (abs(prev_uv[0] - new_pu) > 45.0 or abs(prev_uv[1] - new_pv) > 45.0):
+                ctx.saved_place_target_height_mm = None
+            pref_cur = ctx._place_prefetch
+            if isinstance(pref_cur, dict) and (
+                abs(float(pref_cur["u0"]) - new_pu) > 45.0 or abs(float(pref_cur["v0"]) - new_pv) > 45.0
+            ):
+                ctx._place_prefetch = None
         can_chain_place = bool(
             place_h_opt is not None
             and ctx.saved_place_uv is not None
@@ -757,6 +818,7 @@ def _dispatch_inner(
                 ctx.close_commanded = False
                 ctx.last_holding = False
                 ctx.held_object_width_mm = None
+                ctx.held_object_height_mm = None
                 new_ticks = ctx.read_ticks_now()
                 return {
                     "ok": True,
@@ -815,7 +877,7 @@ def _dispatch_inner(
             ctx.last_grasp_height_mm = None
             ctx.last_descent_contact = False
         elif not ctx.last_holding:
-            ctx.held_object_width_mm = None
+            # 抓空重试若未重新 hover_pixel，保留已测物宽以维持自适应预张口，仅清高度避免干扰自动降深逻辑
             ctx.held_object_height_mm = None
             if not res_dp.get("aborted") and not res_dp.get("unreachable"):
                 ctx.consecutive_empty_grasps += 1
@@ -835,13 +897,7 @@ def _dispatch_inner(
             u_use, v_use = u_init, v_init
             eff_w_est = float(ctx.held_object_width_mm or 30.0)
             active_instr = ctx.active_instruction or ctx.spec.instruction
-            is_container_instr = bool(
-                re.search(
-                    r"杯|盒|桶|碗|框|篮|盘|碟|槽|袋|罐|cup|box|bin|mug|bowl|basket|plate|tray|jar|container",
-                    active_instr,
-                    re.IGNORECASE,
-                )
-            )
+            is_container_instr = bool(_CONTAINER_INSTR_RE.search(active_instr))
             if args.get("place_target_height_mm") is not None:
                 place_target_h = float(args["place_target_height_mm"])
             elif ctx.saved_place_target_height_mm is not None:
@@ -951,6 +1007,7 @@ def _dispatch_inner(
                         ctx.close_commanded = False
                         ctx.last_holding = False
                         ctx.held_object_width_mm = None
+                        ctx.held_object_height_mm = None
                         if res_pl.get("at_scan_pose"):
                             ctx.at_scan_pose = True
                             ctx.has_initial_empty_scan = True
@@ -964,6 +1021,14 @@ def _dispatch_inner(
     if tool_name == "pick_pixel":
         if ctx.handeye_calib is None:
             return {"ok": False, "error": "尚未完成手眼标定，无法将像素坐标转为机械臂坐标"}, 0.0, False, False, ctx.last_holding
+        if ctx.dry_arm is None and not ctx.at_scan_pose and not ctx.has_initial_empty_scan:
+            ctx.metrics.guardrail_blocks += 1
+            return {
+                "ok": False,
+                "guardrail_blocked": True,
+                "error": "当前未处于标定扫描位且缺少本阶段空爪扫描图，严禁直接对非扫描位画面做单应投影！请先调用 `scan_tabletop` 回到标定扫描位后再调用 `pick_pixel`。",
+                "achieved": curr_pose,
+            }, 0.0, False, False, ctx.last_holding
         obj_h = float(args.get("object_height_mm", 25.0))
         obj_w = float(args.get("object_width_mm", 25.0))
         obj_w, fused_h, _ = _fuse_homography_object_size(
@@ -1029,7 +1094,7 @@ def _dispatch_inner(
             object_height_mm=obj_h,
             object_width_mm=obj_w,
             roll_deg=roll_val,
-            abort_fn=state.abort_event.is_set,
+            abort_fn=ctx.abort_fn(),
         )
         res_ppix["pixel_uv"] = [args["u"], args["v"]]
         res_ppix["roll_deg"] = roll_val
@@ -1057,7 +1122,7 @@ def _dispatch_inner(
         place_h = float(args.get("place_height_mm", 35.0))
         eff_w_est = float(ctx.held_object_width_mm or 30.0)
         active_instr = ctx.active_instruction or ctx.spec.instruction
-        is_container_instr = bool(re.search(r"杯|盒|桶|碗|框|篮|cup|box|bin|mug|bowl|basket", active_instr, re.IGNORECASE))
+        is_container_instr = bool(_CONTAINER_INSTR_RE.search(active_instr))
         if args.get("place_target_height_mm") is not None:
             place_target_h = float(args["place_target_height_mm"])
         elif ctx.saved_place_target_height_mm is not None:
@@ -1131,6 +1196,7 @@ def _dispatch_inner(
             ctx.last_holding = False
             ctx.last_blocked = False
             ctx.held_object_width_mm = None
+            ctx.held_object_height_mm = None
             new_ticks = ctx.read_ticks_now()
             return {
                 "ok": True,
@@ -1194,6 +1260,7 @@ def _dispatch_inner(
             ctx.close_commanded = False
             ctx.last_holding = False
             ctx.held_object_width_mm = None
+            ctx.held_object_height_mm = None
             if res_pl.get("at_scan_pose"):
                 ctx.at_scan_pose = True
                 ctx.has_initial_empty_scan = True
@@ -1232,14 +1299,16 @@ def _dispatch_inner(
             object_height_mm=obj_h,
             object_width_mm=obj_w,
             roll_deg=roll_val,
-            abort_fn=state.abort_event.is_set,
+            abort_fn=ctx.abort_fn(),
         )
         ctx.last_holding = bool(res_p.get("holding", False))
         ctx.close_commanded = ctx.last_holding
         if ctx.last_holding and res_p.get("gripper_tick") is not None:
             ctx.held_object_width_mm = kinematics.estimate_jaw_opening_mm(float(res_p["gripper_tick"]))
+            ctx.held_object_height_mm = obj_h
         elif not ctx.last_holding:
             ctx.held_object_width_mm = None
+            ctx.held_object_height_mm = None
         ctx.ever_held = ctx.ever_held or ctx.last_holding
         ctx.last_blocked = bool(res_p.get("blocked", False))
         return res_p, float(res_p.get("elapsed_s", 0.0)), False, False, ctx.last_holding
@@ -1287,7 +1356,7 @@ def _dispatch_inner(
             place_z_mm=float(args["place_z_mm"]) if args.get("place_z_mm") is not None else None,
             roll_deg=float(args.get("roll_deg", -90.0)),
             scan_ticks=ctx.scan_ticks_map,
-            abort_fn=state.abort_event.is_set,
+            abort_fn=ctx.abort_fn(),
         )
         ctx.last_blocked = bool(res_pp.get("blocked", False))
         if res_pp.get("ok"):
@@ -1295,21 +1364,22 @@ def _dispatch_inner(
             ctx.placed_ok = True
             ctx.close_commanded = False
             ctx.last_holding = False
-            if ctx.scan_ticks_map is not None:
+            ctx.held_object_width_mm = None
+            ctx.held_object_height_mm = None
+            if ctx.scan_ticks_map is not None and not res_pp.get("blocked"):
                 ctx.at_scan_pose = True
         else:
             ctx.close_commanded = False
             ctx.last_holding = False
             ctx.held_object_width_mm = None
+            ctx.held_object_height_mm = None
         return res_pp, float(res_pp.get("elapsed_s", 0.0)), False, False, False
 
     if tool_name == "open_gripper":
         if holding_live and ctx.surface_z_mm is not None:
             local_z_now = eval_table_z(ctx.table_plane, curr_pose["x_mm"], curr_pose["y_mm"], ctx.surface_z_mm)
             height_above = curr_pose["z_mm"] - local_z_now
-            is_container_drop = bool(
-                re.search(r"杯|盒|桶|篮|框|cup|box|bin|basket|drop", ctx.active_instruction or ctx.spec.instruction, re.IGNORECASE)
-            )
+            is_container_drop = bool(_OPEN_CONTAINER_DROP_RE.search(ctx.active_instruction or ctx.spec.instruction))
             if height_above > 80.0 and not is_container_drop:
                 ctx.metrics.guardrail_blocks += 1
                 return {
@@ -1331,7 +1401,7 @@ def _dispatch_inner(
         res = (
             ctx.dry_arm.gripper(True)
             if ctx.dry_arm is not None
-            else execute_gripper(ctx.bus, open_gripper=True, abort_fn=state.abort_event.is_set)  # type: ignore[arg-type]
+            else execute_gripper(ctx.bus, open_gripper=True, abort_fn=ctx.abort_fn())  # type: ignore[arg-type]
         )
         if was_holding_before_open:
             ctx.placed_ok = True
@@ -1349,7 +1419,7 @@ def _dispatch_inner(
         res = (
             ctx.dry_arm.gripper(False)
             if ctx.dry_arm is not None
-            else execute_gripper(ctx.bus, open_gripper=False, abort_fn=state.abort_event.is_set)  # type: ignore[arg-type]
+            else execute_gripper(ctx.bus, open_gripper=False, abort_fn=ctx.abort_fn())  # type: ignore[arg-type]
         )
         ctx.last_holding = bool(res["holding"])
         ctx.ever_held = ctx.ever_held or ctx.last_holding
@@ -1359,6 +1429,7 @@ def _dispatch_inner(
             # 闭合复核确认为空爪时，立即清除遗留的持物/闭合标记，解除护栏锁定
             ctx.close_commanded = False
             ctx.held_object_width_mm = None
+            ctx.held_object_height_mm = None
         new_ticks = ctx.read_ticks_now()
         return {
             "achieved": kinematics.fk_ticks(new_ticks),
@@ -1375,7 +1446,7 @@ def _dispatch_inner(
         else:
             assert ctx.bus is not None
             _, mr = safe_move_to_preset(
-                ctx.bus, curr_ticks, park_target, abort_fn=state.abort_event.is_set
+                ctx.bus, curr_ticks, park_target, abort_fn=ctx.abort_fn()
             )
         ctx.last_blocked = bool(mr.blocked)
         return {

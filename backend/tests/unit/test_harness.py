@@ -230,18 +230,18 @@ class TestVerifierAndPrompt(unittest.TestCase):
         self.assertEqual(dirs_0["up"], "left")
         self.assertEqual(dirs_0["right"], "forward")
 
-        # 5. 细扁长物（如 8mm 笔）抓深贴桌，球体（60mm）落在中下部腰线（34% → 20.4mm）
+        # 5. 细扁长物（如 8mm 笔）抓深贴桌，球体（60mm）压低至 22%（13.2mm）确保单铰链动爪尖端落在赤道之下
         self.assertAlmostEqual(_compute_grasp_z(0.0, 8.0), 2.8, places=1)
-        self.assertAlmostEqual(_compute_grasp_z(0.0, 60.0), 20.4, places=1)
+        self.assertAlmostEqual(_compute_grasp_z(0.0, 60.0), 13.2, places=1)
 
     def test_narrow_object_dynamic_fixed_jaw_clearance_and_thin_hold_threshold(self) -> None:
         from so101.kinematics.gripper import _sanitize_calib
         from so101.motion.calibrated_pick import compute_fixed_jaw_clearance_mm
 
-        # 细窄/紧凑小物体（15~25mm）左侧定爪留 12~14.5mm 安全退让以减少横扫推滚；网球（65mm）维持 7mm 不变
-        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(15.0, 105.0), 14.0, places=1)
-        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(25.0, 105.0), 12.8, places=1)
-        self.assertEqual(compute_fixed_jaw_clearance_mm(65.0, 105.0), 7.0)
+        # 细窄/紧凑小物体（15~25mm）左侧定爪留 12~14mm 安全退让；宽球（65mm）紧凑退让至 5.6mm 缩短侧推滚偏距离
+        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(15.0, 105.0), 13.8, places=1)
+        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(25.0, 105.0), 12.2, places=1)
+        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(65.0, 105.0), 5.7, places=1)
 
         # 2.5% 持物下限（30~40 ticks）既高于旧空闭上限（1614），又能直接识别 1644 tick 的细笔
         san = _sanitize_calib({"open_tick": 3065, "close_tick": 1590})

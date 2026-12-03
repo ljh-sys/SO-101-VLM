@@ -70,6 +70,9 @@ def _apply_smooth_hardware_profile(
     """将显式角速度上限与平滑加速度写入舵机硬件寄存器，并按各轴总路程比例分配同步速度。"""
     speeds = _compute_proportional_speeds(start_ticks, waypoints_ticks, max_speed_rad_s)
     move_gripper = any(int(wp.get(6, start_ticks.get(6, 0))) != int(start_ticks.get(6, 0)) for wp in waypoints_ticks)
+    if move_gripper:
+        # 避免 6 号夹爪沿用上次闭爪遗留的慢速，与悬停/抬升平移同步快速到位
+        speeds[6] = 1650
     accel_ids = [1, 2, 3, 4, 5, 6] if move_gripper else [1, 2, 3, 4, 5]
     try:
         if hasattr(bus, "sync_set_acceleration"):
@@ -350,7 +353,7 @@ def execute_cartesian_path(
                 and step_start - t0 >= 0.22
                 and max(arm_gaps) <= 9
                 and arm_delta <= 4
-                and (arm_only or grip_gap <= 25 or abs(present[6] - prev_present[6]) <= 2)
+                and (arm_only or grip_gap <= 25 or (stopped_streak[6] >= 4 and grip_gap <= 95))
             ):
                 break
 
@@ -370,7 +373,8 @@ def execute_cartesian_path(
                 or loads[sid] >= 620
                 for sid in range(1, 6)
             )
-            if settled and cmd_at_target and (max(arm_gaps) <= 16 or trim_saturated):
+            grip_settled = arm_only or grip_gap <= 55 or (stopped_streak[6] >= 4 and grip_gap <= 95)
+            if settled and cmd_at_target and grip_settled and (max(arm_gaps) <= 16 or trim_saturated):
                 if max(arm_gaps) > 55:
                     blocked = True
                 break
