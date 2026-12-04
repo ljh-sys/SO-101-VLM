@@ -111,8 +111,8 @@ def clear_hardware_joint_limits() -> None:
         _hw_joint_limits.clear()
 
 
-GRIPPER_CLOSE_HW_MARGIN_TICKS = 60
-GRIPPER_OPEN_HW_MARGIN_TICKS = 35
+GRIPPER_CLOSE_HW_MARGIN_TICKS = 20
+GRIPPER_OPEN_HW_MARGIN_TICKS = 25
 
 
 def clamp_joint_tick_to_limits(sid: int, tick: int) -> int:
@@ -129,7 +129,7 @@ def clamp_joint_tick_to_limits(sid: int, tick: int) -> int:
     if hw is not None:
         hw_lo, hw_hi = hw
         if sid == 6 and (hw_hi - hw_lo) >= 200:
-            # J6 严禁贴着 EEPROM 硬限位顶死，闭合侧留 60 tick、张开侧留 35 tick 防止齿轮/夹爪楔死
+            # J6 严禁贴着 EEPROM 硬限位顶死，闭合侧留 20 tick（<1mm，可稳夹细小物体不撞止挡）、张开侧留 25 tick
             hw_lo = hw_lo + GRIPPER_CLOSE_HW_MARGIN_TICKS
             hw_hi = hw_hi - GRIPPER_OPEN_HW_MARGIN_TICKS
         inter_lo = max(lo, hw_lo)
@@ -208,19 +208,21 @@ def execute_cartesian_path(
     wp_idx = 0
     tgt = norm_wps[wp_idx]
 
+    arm_only = all(wp[6] == start_ref[6] for wp in norm_wps)
+    poll_sids = (1, 2, 3, 4, 5) if arm_only else (1, 2, 3, 4, 5, 6)
+    torque_sids = [1, 2, 3, 4, 5] if arm_only else [1, 2, 3, 4, 5, 6]
+
     try:
-        init_lock = {sid: int(start_ref[sid]) for sid in range(1, 7) if sid in start_ref}
+        # arm_only=True（持物搬运）严禁覆写 J6 目标或重写 J6 Torque_Enable=1，完整保留夹爪预紧力防半空松脱！
+        init_lock = {sid: int(start_ref[sid]) for sid in torque_sids if sid in start_ref}
         if init_lock:
             bus.sync_set_goals(init_lock)
-        bus.sync_set_torque([1, 2, 3, 4, 5, 6], True)
+        bus.sync_set_torque(torque_sids, True)
     except ServoError:
         pass
 
     # 用全部路点累计行程配置硬件平滑加速度与各轴同步速度，由舵机 1kHz MCU 丝滑执行
     _apply_smooth_hardware_profile(bus, start_ref, norm_wps, max_speed_rad_s)
-
-    arm_only = all(wp[6] == start_ref[6] for wp in norm_wps)
-    poll_sids = (1, 2, 3, 4, 5) if arm_only else (1, 2, 3, 4, 5, 6)
 
     history: list[tuple[float, dict[int, int]]] = []
     trim = {sid: 0 for sid in range(1, 7)}

@@ -1,4 +1,4 @@
-"""夹爪安全执行、持物检测、防顶死保护与过载泄压（严禁超力矩冲击 J6 齿轮）。"""
+"""夹爪安全执行、细小物体闭环稳力夹紧、防顶死保护与过载泄压（严禁超力矩冲击 J6 齿轮）。"""
 from __future__ import annotations
 
 import logging
@@ -22,22 +22,28 @@ from so101.motion.trajectory import (
 logger = logging.getLogger(__name__)
 GRIPPER_HIGH_LOAD_THRESHOLD = 380
 GRIPPER_OPEN_TOL_TICKS = 55
-GRIPPER_CLOSE_TOL_TICKS = 10
+GRIPPER_CLOSE_TOL_TICKS = 8
 GRIPPER_SAFE_ACCEL = 24
 GRIPPER_OPEN_SPEED = 900
-GRIPPER_CLOSE_SPEED = 600
+GRIPPER_CLOSE_SPEED = 550
 GRIPPER_JAM_MIN_GAP_TICKS = 100
+
+# J6 闭环稳力夹持目标区（STS3215 J6 EEPROM Overload_Torque=25%=250）：
+# 保持在 150~225 之间：既能牢牢夹紧细小/光滑物体不掉落，又严格低于 250 过载阈值，永不触发 2s 过载卸力也不伤齿轮
+GRIPPER_GRIP_LOAD_MIN = 150
+GRIPPER_GRIP_LOAD_MAX = 225
+GRIPPER_GRIP_MAX_PRELOAD_TICKS = 32
+GRIPPER_EMPTY_MAX_LOAD = 135
 
 
 def _clamp_gripper_target_to_hw(target_tick: int, open_tick: int, close_tick: int) -> int:
-    """将夹爪目标刻度约束在 6 号舵机真实 EEPROM 限位内，闭合侧留 60 tick、张开侧留 35 tick 防顶死楔死。"""
+    """将夹爪目标刻度约束在 6 号舵机真实 EEPROM 限位内（闭合端留 20 tick 可夹细小物体不撞止挡，张开端留 25 tick）。"""
     hw = get_hardware_joint_limits().get(6)
     if hw is None:
         return int(target_tick)
     hw_lo, hw_hi = hw
     if (hw_hi - hw_lo) < 200:
         return max(hw_lo, min(hw_hi, int(target_tick)))
-    # 兼容正向（close < open）与反向（close > open）装机：闭合端均留 60 tick，张开端留 35 tick
     if open_tick >= close_tick:
         safe_lo = hw_lo + GRIPPER_CLOSE_HW_MARGIN_TICKS
         safe_hi = hw_hi - GRIPPER_OPEN_HW_MARGIN_TICKS
@@ -66,8 +72,70 @@ def _signed_load_mag(raw_load: int | None) -> int:
     if raw_load is None:
         return 0
     v = int(raw_load)
-    # STS3215 Present_Load bit10(1024) 为方向位，低 10 位为真实负载幅值 0..1000
     return v & 0x03FF if v >= 1024 else abs(v)
+
+
+def _regulate_grip_force(
+    bus: ServoBus,
+    last_pos: int,
+    initial_load: int,
+    open_tick: int,
+    close_tick: int,
+    safe_close_bound: int,
+) -> tuple[int, int, int]:
+    """闭环稳力夹紧：把 J6 持物负载精准调到 150~225 安全黄金区（防细小物体滑落，且永不触发 250 过载卸力）。"""
+    open_dir = 1 if open_tick >= close_tick else -1
+    close_dir = -open_dir
+    cur_pos = int(last_pos)
+    cur_load = int(initial_load)
+
+    # 起始预紧目标：若当前负载偏低先给微预紧，若已过高先锁当前位再微调，严禁越过 safe_close_bound
+    if cur_load < GRIPPER_GRIP_LOAD_MIN:
+        goal = _clamp_gripper_target_to_hw(cur_pos + 10 * close_dir, open_tick, close_tick)
+    elif cur_load > GRIPPER_GRIP_LOAD_MAX:
+        goal = _clamp_gripper_target_to_hw(cur_pos + 4 * open_dir, open_tick, close_tick)
+    else:
+        goal = _clamp_gripper_target_to_hw(cur_pos + 6 * close_dir, open_tick, close_tick)
+
+    def _bound_goal(g: int) -> int:
+        # 严格限制预紧深度 <= GRIPPER_GRIP_MAX_PRELOAD_TICKS 且绝不越过安全空闭边界
+        if close_dir < 0:
+            g = max(safe_close_bound, cur_pos - GRIPPER_GRIP_MAX_PRELOAD_TICKS, g)
+        else:
+            g = min(safe_close_bound, cur_pos + GRIPPER_GRIP_MAX_PRELOAD_TICKS, g)
+        return _clamp_gripper_target_to_hw(g, open_tick, close_tick)
+
+    goal = _bound_goal(goal)
+    for _ in range(4):
+        try:
+            _send_gripper_goal(bus, goal, 400)
+        except ServoError:
+            break
+        time.sleep(0.045)
+        try:
+            r = bus.read_status(6)
+            if r.position is not None:
+                cur_pos = int(r.position)
+            if r.load is not None:
+                cur_load = _signed_load_mag(r.load)
+        except ServoError:
+            break
+
+        if GRIPPER_GRIP_LOAD_MIN <= cur_load <= GRIPPER_GRIP_LOAD_MAX:
+            break
+        if cur_load < GRIPPER_GRIP_LOAD_MIN:
+            next_goal = _bound_goal(goal + 7 * close_dir)
+            if next_goal == goal:
+                break
+            goal = next_goal
+        else:
+            # 负载 > 225：每次仅微退 4 tick（0.35°），把压力降到过载线(250)以下但绝不松爪掉落
+            next_goal = _clamp_gripper_target_to_hw(goal + 4 * open_dir, open_tick, close_tick)
+            if next_goal == goal:
+                break
+            goal = next_goal
+
+    return cur_pos, goal, cur_load
 
 
 def execute_gripper(
@@ -76,14 +144,16 @@ def execute_gripper(
     timeout_s: float = 4.0,
     abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """柔顺开合夹爪、持物检测与过载泄压；严禁超 EEPROM 额定力矩（500）或 Accel=0 冲击 J6 齿轮。"""
+    """柔顺开合夹爪、细小物体闭环稳力夹紧与过载泄压；严禁超额定力矩(500)或 Accel=0 冲击 J6 齿轮。"""
     open_tick = gripper_open_tick()
     close_tick = gripper_close_tick()
+    safe_close_bound = _clamp_gripper_target_to_hw(close_tick, open_tick, close_tick)
     raw_target = open_tick if open_gripper else close_tick
     target_tick = _clamp_gripper_target_to_hw(raw_target, open_tick, close_tick)
     cmd_speed = GRIPPER_OPEN_SPEED if open_gripper else GRIPPER_CLOSE_SPEED
+    open_dir = 1 if open_tick >= close_tick else -1
 
-    start_pos = close_tick if open_gripper else open_tick
+    start_pos = safe_close_bound if open_gripper else open_tick
     initial_error: str | None = None
     try:
         r0 = bus.read_status(6)
@@ -93,7 +163,7 @@ def execute_gripper(
     except ServoError:
         pass
 
-    # 若 J6 已经处于闭合危险区且本次是闭合指令，绝不再往硬限位方向继续压
+    # 若 J6 已经处于闭合安全边界内侧且本次是闭合指令，绝不再往硬限位方向继续压
     if not open_gripper:
         if open_tick >= close_tick and start_pos <= target_tick:
             target_tick = start_pos
@@ -107,7 +177,6 @@ def execute_gripper(
         except ServoError:
             pass
 
-    # 若 6 号舵机已有过载故障位，先短暂断力矩复位清故障（不提力矩上限，且随后直接写 Goal 原子上力矩）
     if initial_error:
         try:
             bus.set_torque(6, False, ignore_status=True)
@@ -161,7 +230,7 @@ def execute_gripper(
 
         moved_far = abs(last_pos - start_pos) > 12
 
-        # 轻度过载复位：若张爪起步纹丝不动，仅做一次额定力矩内的断电清过载重试，绝不超 EEPROM Max_Torque(500)
+        # 轻度过载复位：仅在额定力矩内复位过载重试一次，绝不超 EEPROM Max_Torque(500)
         if (
             open_gripper
             and not moved_far
@@ -185,6 +254,16 @@ def execute_gripper(
                 pass
             time.sleep(0.04)
             continue
+
+        # 闭爪接触物体快速收敛：连续 3 拍负载 >= 180 且位移 <= 4 tick，立即转入闭环稳力夹持，不等撞死
+        if (
+            not open_gripper
+            and last_load >= 180
+            and len(hist) >= 3
+            and max(abs(hist[-1] - x) for x in hist[-3:]) <= 4
+        ):
+            converged = True
+            break
 
         # 高负载连续堵转保护：连续 >= 10 拍（约 0.35s）高负载且几乎不动，立即中止防止扫齿/烧电机
         if last_load >= GRIPPER_HIGH_LOAD_THRESHOLD and len(hist) >= 4 and max(abs(hist[-1] - x) for x in hist[-4:]) <= 4:
@@ -230,10 +309,7 @@ def execute_gripper(
     timed_out = (not aborted) and (not converged)
     limit_warning = ""
 
-    open_dir = 1 if open_tick >= close_tick else -1
-
     if open_jammed:
-        # 卡滞未张开：立即锁在当前刻度撤掉堵转力矩，绝不持续顶着烧电机/扫齿
         try:
             bus.set_goal(6, last_pos, ignore_status=True)
             from so101.hardware.runtime import runtime as _rt
@@ -254,11 +330,9 @@ def execute_gripper(
     ):
         if open_gripper:
             relief = min(25, max(10, gripper_relief_ticks()))
-            step_back = -relief * open_dir
-            safe_goal = _clamp_gripper_target_to_hw(last_pos + step_back, open_tick, close_tick)
+            safe_goal = _clamp_gripper_target_to_hw(last_pos - relief * open_dir, open_tick, close_tick)
         else:
-            # 闭合遇阻/超时时向张开方向微退泄压，防止持续顶死
-            safe_goal = _clamp_gripper_target_to_hw(last_pos + 15 * open_dir, open_tick, close_tick)
+            safe_goal = _clamp_gripper_target_to_hw(last_pos + 10 * open_dir, open_tick, close_tick)
         try:
             bus.set_goal(6, safe_goal, ignore_status=True)
             from so101.hardware.runtime import runtime as _rt
@@ -274,34 +348,50 @@ def execute_gripper(
 
     holding = False
     if not open_gripper and not aborted:
-        holding = is_gripper_holding(last_pos, load=eval_load)
+        holding = is_gripper_holding(last_pos, load=eval_load, effective_close_tick=safe_close_bound)
         if holding and not limit_warning:
-            # 夹持物体后严禁再往闭合方向猛压 40 tick：高负载时向张开方向微退 15 tick 泄压，低负载时稳在当前位即可
-            if settled_load >= 300:
-                safe_hold = _clamp_gripper_target_to_hw(last_pos + 15 * open_dir, open_tick, close_tick)
-            else:
-                safe_hold = _clamp_gripper_target_to_hw(last_pos, open_tick, close_tick)
+            # 有效持物（含细小物体）：闭环调节夹持力到 150~225 黄金区间，稳夹不掉且绝不触发 250 过载卸力
+            last_pos, held_goal, settled_load = _regulate_grip_force(
+                bus,
+                last_pos,
+                settled_load,
+                open_tick,
+                close_tick,
+                safe_close_bound,
+            )
             try:
-                bus.set_goal(6, safe_hold, ignore_status=True)
                 from so101.hardware.runtime import runtime as _rt
-                _rt.note_live_motion({6: last_pos}, gripper_goal_tick=safe_hold)
+                _rt.note_live_motion({6: last_pos}, gripper_goal_tick=held_goal)
             except Exception:
                 pass
         elif not holding and not limit_warning:
-            # 空闭到位：若仍有高负载说明已顶到机械接触，向张开方向退 20 tick 彻底卸载；否则锁当前位
-            if settled_load >= 250:
-                safe_idle = _clamp_gripper_target_to_hw(last_pos + 20 * open_dir, open_tick, close_tick)
+            # 空闭到位：若指尖贴紧产生负载 >= 135，向张开方向微退 8 tick 直到零应力静置，永不顶死楔紧
+            idle_goal = last_pos
+            if settled_load >= GRIPPER_EMPTY_MAX_LOAD:
+                for _ in range(2):
+                    idle_goal = _clamp_gripper_target_to_hw(idle_goal + 8 * open_dir, open_tick, close_tick)
+                    try:
+                        bus.set_goal(6, idle_goal, ignore_status=True)
+                        time.sleep(0.04)
+                        r_idle = bus.read_status(6)
+                        if r_idle.position is not None:
+                            last_pos = int(r_idle.position)
+                        if r_idle.load is not None:
+                            settled_load = _signed_load_mag(r_idle.load)
+                            if settled_load < 120:
+                                break
+                    except ServoError:
+                        break
             elif abs(last_pos - target_tick) > 2:
-                safe_idle = last_pos
-            else:
-                safe_idle = None
-            if safe_idle is not None:
                 try:
-                    bus.set_goal(6, safe_idle, ignore_status=True)
-                    from so101.hardware.runtime import runtime as _rt
-                    _rt.note_live_motion({6: last_pos}, gripper_goal_tick=safe_idle)
-                except Exception:
+                    bus.set_goal(6, last_pos, ignore_status=True)
+                except ServoError:
                     pass
+            try:
+                from so101.hardware.runtime import runtime as _rt
+                _rt.note_live_motion({6: last_pos}, gripper_goal_tick=idle_goal)
+            except Exception:
+                pass
     elif open_gripper and not aborted and not limit_warning and abs(last_pos - target_tick) > 4:
         try:
             bus.set_goal(6, last_pos, ignore_status=True)

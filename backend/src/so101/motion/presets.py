@@ -79,10 +79,12 @@ def safe_move_to_preset(
             aborted=False,
         )
 
-    init_lock = {sid: int(ticks[sid]) for sid in range(1, 7) if sid in ticks}
+    arm_only_pre = preset_ticks.get(6) == ticks.get(6)
+    pre_sids = [1, 2, 3, 4, 5] if arm_only_pre else [1, 2, 3, 4, 5, 6]
+    init_lock = {sid: int(ticks[sid]) for sid in pre_sids if sid in ticks}
     if init_lock:
         bus.sync_set_goals(init_lock)
-    bus.sync_set_torque([1, 2, 3, 4, 5, 6], True)
+    bus.sync_set_torque(pre_sids, True)
     pose = fk_ticks(ticks)
     waypoints: list[dict[int, int]] = []
     cur_ref = dict(ticks)

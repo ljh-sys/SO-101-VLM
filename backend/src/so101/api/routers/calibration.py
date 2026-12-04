@@ -1031,13 +1031,13 @@ def record_end_effector_gripper(req: EndEffectorRecordGripperRequest) -> dict[st
         _require_ee_unlocked(calib)
         if req.kind in ("open", "close"):
             if hw6 is not None and (hw6[1] - hw6[0]) >= 200:
-                # 闭合端留 60 tick、张开端留 35 tick 安全余量，防止 J6 贴着硬限位顶死扫齿
+                # 闭合端留 20 tick（可稳夹细小物体不撞止挡）、张开端留 25 tick 安全余量
                 hw_lo, hw_hi = hw6
                 ref_open = int(calib.get("open_tick", 2850))
                 ref_close = int(calib.get("close_tick", 1450))
                 normal_dir = (ref_open >= ref_close) if req.kind == "close" else (recorded_val >= ref_close)
-                lo_m = 60 if normal_dir else 35
-                hi_m = 35 if normal_dir else 60
+                lo_m = 20 if normal_dir else 25
+                hi_m = 25 if normal_dir else 20
                 clamped = max(hw_lo + lo_m, min(hw_hi - hi_m, recorded_val))
                 if clamped != recorded_val:
                     recorded_val = clamped
@@ -1046,9 +1046,9 @@ def record_end_effector_gripper(req: EndEffectorRecordGripperRequest) -> dict[st
                 # 若新舵机出厂 EEPROM 未设限位 (0..4095)，仍向张开方向留出 45 tick 防手捏顶死
                 ref_open = int(calib.get("open_tick", 2850))
                 if abs(ref_open - recorded_val) >= 150:
-                    step = 45 if ref_open > recorded_val else -45
+                    step = 20 if ref_open > recorded_val else -20
                     recorded_val = max(0, min(4095, recorded_val + step))
-                    margin_note = f"已自动留出 45 tick 防卡死余量（{g_tick} -> {recorded_val}）"
+                    margin_note = f"已自动留出 20 tick 防卡死余量（{g_tick} -> {recorded_val}）"
         if req.kind == "open":
             calib["open_tick"] = recorded_val
         elif req.kind == "close":

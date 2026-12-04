@@ -49,8 +49,8 @@ def test_hardware_eeprom_limits_override_and_intersect() -> None:
         try:
             # 场景 1：J6 硬件 EEPROM 限位 [1528, 3015]，标定值 1450 会被硬件下限兜底裁剪到 1528
             set_hardware_joint_limits({6: (1528, 3015), 5: (200, 1200)})
-            assert clamp_joint_tick_to_limits(6, 1450) == 1588
-            assert clamp_joint_tick_to_limits(6, 3500) == 2980
+            assert clamp_joint_tick_to_limits(6, 1450) == 1548
+            assert clamp_joint_tick_to_limits(6, 3500) == 2990
             assert clamp_joint_tick_to_limits(6, 2000) == 2000
 
             # 场景 2a：硬件 EEPROM [200, 1200] 与软件 URDF [341, 3755] 有交集 -> 取更安全交集 [341, 1200]

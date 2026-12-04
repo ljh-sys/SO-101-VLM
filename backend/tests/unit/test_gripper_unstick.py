@@ -1,10 +1,16 @@
-"""测试 J6 夹爪防硬限位楔死/扫齿：60 tick 闭合安全余量、严禁超 500 力矩与 Accel=0、过载泄压与卡滞告警。"""
+"""测试 J6 夹爪防硬限位卡死、细小物体闭环稳力夹紧（150~225 负载不掉不触发 250 过载）、空闭泄压与搬运保压。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from so101.motion.gripper import _clamp_gripper_target_to_hw, execute_gripper
-from so101.motion.trajectory import clear_hardware_joint_limits, set_hardware_joint_limits
+from so101.kinematics.gripper import is_gripper_holding
+from so101.motion.gripper import (
+    GRIPPER_GRIP_LOAD_MAX,
+    GRIPPER_GRIP_LOAD_MIN,
+    _clamp_gripper_target_to_hw,
+    execute_gripper,
+)
+from so101.motion.trajectory import clear_hardware_joint_limits, execute_cartesian_path, set_hardware_joint_limits
 
 
 @dataclass
@@ -55,13 +61,44 @@ class _MockGripperBus:
         self.torque_limit_history.append(int(limit))
 
 
+class _SmallObjectGripBus:
+    """模拟夹取细小物体（停在 object_pos，越往闭合压负载按 P 增益线性上升）。"""
+
+    def __init__(self, start_pos: int, object_pos: int, stiffness: float = 10.0) -> None:
+        self.pos = start_pos
+        self.object_pos = object_pos
+        self.stiffness = stiffness
+        self.target = start_pos
+        self.goals: list[int] = []
+
+    def sync_set_acceleration(self, ids: list[int], accel: int) -> None:
+        pass
+
+    def set_torque(self, sid: int, enable: bool, ignore_status: bool = False) -> None:
+        pass
+
+    def set_goal_with_speed(self, sid: int, position: int, speed: int, ignore_status: bool = False) -> None:
+        self.set_goal(sid, position, ignore_status=ignore_status)
+
+    def set_goal(self, sid: int, position: int, ignore_status: bool = False) -> None:
+        self.target = int(position)
+        self.goals.append(self.target)
+        # 爪子只能走到 object_pos，越往闭合压产生弹性/接触负载
+        self.pos = max(self.object_pos, self.target)
+
+    def read_status(self, sid: int) -> _Reading:
+        squeeze = max(0, self.pos - self.target)
+        load = min(500, int(round(squeeze * self.stiffness)))
+        return _Reading(position=self.pos, load=load, error=None)
+
+
 def test_gripper_hw_margin_clamp() -> None:
     try:
         set_hardware_joint_limits({6: (1434, 2903)})
-        # 闭合侧留 60 tick (1434+60=1494)，张开侧留 35 tick (2903-35=2868)
-        assert _clamp_gripper_target_to_hw(1434, 2850, 1434) == 1494
-        assert _clamp_gripper_target_to_hw(1450, 2850, 1450) == 1494
-        assert _clamp_gripper_target_to_hw(2903, 2903, 1450) == 2868
+        # 闭合侧留 20 tick (1434+20=1454，可稳夹细小物体不撞止挡)，张开侧留 25 tick (2903-25=2878)
+        assert _clamp_gripper_target_to_hw(1434, 2850, 1434) == 1454
+        assert _clamp_gripper_target_to_hw(1445, 2850, 1445) == 1454
+        assert _clamp_gripper_target_to_hw(2903, 2903, 1450) == 2878
         assert _clamp_gripper_target_to_hw(2000, 2850, 1450) == 2000
     finally:
         clear_hardware_joint_limits()
@@ -69,12 +106,11 @@ def test_gripper_hw_margin_clamp() -> None:
 
 def test_gripper_never_exceeds_rated_torque_or_uses_zero_accel() -> None:
     clear_hardware_joint_limits()
-    bus = _MockGripperBus(1494, reset_breaks_free=True)
+    bus = _MockGripperBus(1454, reset_breaks_free=True)
     res = execute_gripper(bus, open_gripper=True, timeout_s=3.0)  # type: ignore[arg-type]
     assert res["jammed"] is False
     assert res["warning"] == ""
     assert res["gripper_tick"] >= 2700
-    # 严禁超 500 额定力矩、严禁 Accel=0、严禁先写 set_torque(True) 触发 Goal=0
     assert bus.torque_limit_history == []
     assert bus.torque_limit == 500
     assert all(a >= 20 for a in bus.accel_history)
@@ -90,3 +126,59 @@ def test_gripper_true_jam_aborts_fast_and_locks_in_place() -> None:
     assert bus.torque_limit == 500
     assert bus.torque_limit_history == []
     assert bus.target == 1443
+
+
+def test_small_object_closed_loop_firm_grip_without_overload() -> None:
+    try:
+        # 模拟 Arm #3 硬件限位 1415..2888 -> 安全空闭边界 1435；细小物体停在 1465（仅比空闭厚 30 tick ≈ 2.5mm）
+        set_hardware_joint_limits({6: (1415, 2888)})
+        bus = _SmallObjectGripBus(start_pos=2400, object_pos=1465, stiffness=12.0)
+        res = execute_gripper(bus, open_gripper=False, timeout_s=2.0)  # type: ignore[arg-type]
+        assert res["holding"] is True
+        # 最终夹持负载精准收敛在 [150, 225] 安全黄金区（不掉也不触发 250 过载卸力）
+        assert GRIPPER_GRIP_LOAD_MIN <= res["load"] <= GRIPPER_GRIP_LOAD_MAX
+        # 最终目标保留有效预紧（target < pos），且绝不越过安全空闭下限 1435
+        assert bus.target < bus.pos
+        assert bus.target >= 1435
+    finally:
+        clear_hardware_joint_limits()
+
+
+def test_cross_arm_empty_close_not_misclassified_as_holding() -> None:
+    try:
+        # 旧臂标定 close=1440，换到 Min=1528 的新臂 -> 有效安全空闭为 1548，空闭在 1548 不应误判持物
+        set_hardware_joint_limits({6: (1528, 3015)})
+        assert is_gripper_holding(1548, load=80) is False
+        # 而新臂上夹到细小物体（停在 1564，delta=16 tick 且 load=160）应准确判为持物
+        assert is_gripper_holding(1564, load=160) is True
+    finally:
+        clear_hardware_joint_limits()
+
+
+def test_arm_only_transport_never_overwrites_j6_grip_preload() -> None:
+    clear_hardware_joint_limits()
+    j6_touched: list[str] = []
+
+    class _TransportBus:
+        def read_status(self, sid: int) -> _Reading:
+            return _Reading(position=2048, load=0, error=None)
+
+        def sync_set_goals(self, pos_dict: dict[int, int]) -> None:
+            if 6 in pos_dict:
+                j6_touched.append(f"goals:{pos_dict[6]}")
+
+        def sync_set_torque(self, ids: list[int], enable: bool) -> None:
+            if 6 in ids:
+                j6_touched.append(f"torque:{enable}")
+
+        def sync_set_acceleration(self, ids: list[int], accel: int) -> None:
+            pass
+
+        def sync_set_goal_speeds(self, speeds: dict[int, int]) -> None:
+            pass
+
+    start = {1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048, 6: 1650}
+    wp = {1: 2050, 2: 2048, 3: 2048, 4: 2048, 5: 2048, 6: 1650}
+    execute_cartesian_path(_TransportBus(), start, [wp], timeout_s=0.4)  # type: ignore[arg-type]
+    # arm_only 搬运过程严禁触碰 J6 的 Goal_Position 或 Torque_Enable
+    assert j6_touched == []
