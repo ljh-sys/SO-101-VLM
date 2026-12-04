@@ -211,9 +211,15 @@
         </header>
 
         <div class="action-scroll">
-          <div v-if="!actions.length" class="empty-hint">暂无动作，点击右上角「+」保存当前位姿</div>
+          <div v-if="!actions.length" class="empty-hint">
+            暂无动作，点击右上角「+」保存当前位姿（安全归位需先示教一次初始位姿）
+          </div>
 
-          <div v-else class="action-list">
+          <template v-else>
+            <div v-if="!hasHomeAction" class="home-missing-hint">
+              尚未示教初始位姿，安全归位需先点击右上角「+」记录一次初始位姿
+            </div>
+            <div class="action-list">
             <div
               v-for="(action, index) in actions"
               :key="action.id"
@@ -224,7 +230,7 @@
               <div class="action-head">
                 <span class="action-index">{{ String(index + 1).padStart(2, '0') }}</span>
                 <span class="action-name" :title="action.name">{{ action.name }}</span>
-                <span v-if="action.locked" class="lock-pill">初始</span>
+                <span v-if="isHomeAction(action)" class="lock-pill">初始</span>
                 <div class="action-buttons" @click.stop>
                   <a-button
                     type="text"
@@ -262,7 +268,7 @@
                   </a-button>
 
                   <a-button
-                    v-if="!action.locked"
+                    v-if="!action.locked || isHomeAction(action)"
                     type="text"
                     shape="circle"
                     size="small"
@@ -281,7 +287,8 @@
                 </span>
               </div>
             </div>
-          </div>
+            </div>
+          </template>
         </div>
 
         <footer class="teach-playbar">
@@ -350,7 +357,12 @@
     cancel-text="取消"
     @ok="confirmDialog"
   >
-    <a-input v-model:value="dialogName" :maxlength="60" placeholder="例如: 抓取预备位" @press-enter="confirmDialog" />
+    <a-input v-model:value="dialogName" :maxlength="60" placeholder="例如: 初始位姿 / 抓取预备位" @press-enter="confirmDialog" />
+    <div v-if="dialogMode === 'record'" style="margin-top: 10px">
+      <a-checkbox v-model:checked="dialogAsHome" @change="onDialogAsHomeChange">
+        设为初始位姿（供其他页面「安全归位」使用）
+      </a-checkbox>
+    </div>
   </a-modal>
 </template>
 
@@ -495,6 +507,13 @@ const dialogOpen = ref(false)
 const dialogMode = ref<DialogMode>('record')
 const dialogActionId = ref<string | null>(null)
 const dialogName = ref('')
+const dialogAsHome = ref(false)
+
+function isHomeAction(action: ActionRecord): boolean {
+  return Boolean(action.is_home || action.id === 'home')
+}
+
+const hasHomeAction = computed(() => actions.value.some((a) => isHomeAction(a)))
 
 let socket: WebSocket | null = null
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -876,9 +895,12 @@ function capture(action: ActionRecord): void {
 }
 
 function remove(action: ActionRecord): void {
+  const deletingHome = isHomeAction(action)
   modal.confirm({
     title: `删除动作「${action.name}」`,
-    content: '删除后无法恢复，确定删除吗？',
+    content: deletingHome
+      ? '删除初始位姿后，其他页面的「安全归位」将提示需先示教一次初始位姿。确定删除吗？'
+      : '删除后无法恢复，确定删除吗？',
     okText: '删除',
     okType: 'danger',
     cancelText: '取消',
@@ -926,14 +948,23 @@ function recoverFaulted(): void {
 function openRecord(): void {
   dialogMode.value = 'record'
   dialogActionId.value = null
-  dialogName.value = ''
+  const suggestHome = !hasHomeAction.value
+  dialogAsHome.value = suggestHome
+  dialogName.value = suggestHome ? '初始位姿' : ''
   dialogOpen.value = true
+}
+
+function onDialogAsHomeChange(): void {
+  if (dialogAsHome.value && !dialogName.value.trim()) {
+    dialogName.value = '初始位姿'
+  }
 }
 
 function openRename(action: ActionRecord): void {
   dialogMode.value = 'rename'
   dialogActionId.value = action.id
   dialogName.value = action.name
+  dialogAsHome.value = false
   dialogOpen.value = true
 }
 
@@ -945,11 +976,12 @@ async function confirmDialog(): Promise<void> {
   }
   const mode = dialogMode.value
   const actionId = dialogActionId.value
+  const isHome = dialogAsHome.value
   dialogOpen.value = false
   try {
     if (mode === 'record') {
-      await api('/api/teach', 'POST', { name })
-      message.success('位姿已记录')
+      await api('/api/teach', 'POST', { name, is_home: isHome })
+      message.success(isHome ? '初始位姿已记录' : '位姿已记录')
     } else if (actionId) {
       await api(`/api/teach/${actionId}`, 'PUT', { name })
       message.success('名称已更新')
@@ -1393,6 +1425,17 @@ onBeforeUnmount(() => {
   text-align: center;
   color: #94a3b8;
   font-size: 12px;
+}
+
+.home-missing-hint {
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 11px;
+  line-height: 1.45;
 }
 
 /* 中央低眩光哑光石灰色 3D 视口 */

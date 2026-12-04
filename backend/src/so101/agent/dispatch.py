@@ -53,7 +53,7 @@ class SessionContext:
     scan_ticks_map: dict[int, int] | None
     cruise_z: float
     grasp_z: float
-    get_home_ticks: Callable[[], dict[int, int]] | None = None
+    get_home_ticks: Callable[[], dict[int, int] | None] | None = None
     metrics: HarnessMetrics = field(default_factory=HarnessMetrics)
     at_scan_pose: bool = False
     close_commanded: bool = False
@@ -624,11 +624,21 @@ def _dispatch_inner(
         return res_ph, float(res_ph.get("elapsed_s", 0.0)), False, False, False
 
     if tool_name == "go_home":
-        home_target = (
-            dict(ctx.get_home_ticks())
-            if ctx.get_home_ticks is not None
-            else {**kinematics.SAFE_HOME_TICKS, 6: kinematics.gripper_open_tick()}
-        )
+        if ctx.get_home_ticks is not None:
+            raw_home = ctx.get_home_ticks()
+            if not raw_home:
+                return {
+                    "ok": False,
+                    "at_home": False,
+                    "blocked": True,
+                    "aborted": False,
+                    "holding": holding_live,
+                    "error": "尚未示教初始位姿，请先前往「主页 → 示教序列」示教并记录一次初始位姿后再执行安全归位。",
+                    "achieved": curr_pose,
+                }, 0.0, False, False, holding_live
+            home_target = dict(raw_home)
+        else:
+            home_target = {**kinematics.SAFE_HOME_TICKS, 6: kinematics.gripper_open_tick()}
         if holding_live:
             home_target[6] = curr_g_tick
         ctx.at_scan_pose = False
@@ -1880,8 +1890,15 @@ def _dispatch_inner(
 
     if tool_name == "park_out_of_view":
         ctx.at_scan_pose = False
-        park_target = dict(kinematics.PARK_OUT_OF_VIEW_TICKS)
-        park_target[6] = curr_g_tick if holding_live else kinematics.gripper_open_tick()
+        # 按各轴标定角换算侧移避让位，保持 J5 当前腕翻角，兼容不同装机偏置
+        park_target = {
+            1: kinematics.joint_deg_to_tick(1, 60.0),
+            2: kinematics.joint_deg_to_tick(2, -40.0),
+            3: kinematics.joint_deg_to_tick(3, 45.0),
+            4: kinematics.joint_deg_to_tick(4, 65.0),
+            5: int(curr_ticks.get(5, kinematics.joint_deg_to_tick(5, 0.0))),
+            6: curr_g_tick if holding_live else kinematics.gripper_open_tick(),
+        }
         if ctx.dry_arm is not None:
             mr = ctx.dry_arm.move_to_ticks(park_target)
         else:

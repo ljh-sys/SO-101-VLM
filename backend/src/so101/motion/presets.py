@@ -8,35 +8,47 @@ from so101.hardware.servo_bus import ServoBus
 from so101.kinematics.fk import fk_ticks, joint_deg_to_tick, joint_tick_to_deg
 from so101.kinematics.gripper import gripper_open_tick
 from so101.kinematics.ik import solve_ik_flexible_pitch
-from so101.motion.trajectory import execute_cartesian_path, execute_safe_trajectory
+from so101.motion.trajectory import (
+    clamp_joint_tick_to_limits,
+    execute_cartesian_path,
+    execute_safe_trajectory,
+)
 
-# 防自碰过渡位姿：先展平腕部并安全收臂，再折叠到 home/park，避免高腕俯仰（如 70°~98°）直接折撞底座或桌面
+# 防自碰过渡位姿：仅收展 J2/J3/J4 展平腕部，不强行把 J5 拉向 2048（兼容不同装机 J5 偏置）
 PRE_PARK_JOINT_DEG: dict[int, float] = {
     2: -45.0,
     3: 45.0,
     4: 20.0,
-    5: 0.0,
 }
 
 
-def build_pre_park_ticks(curr_ticks: dict[int, int]) -> dict[int, int]:
-    """基于当前底座偏航与夹爪开度构造防自碰 pre-park 中间刻度。"""
+def build_pre_park_ticks(
+    curr_ticks: dict[int, int],
+    preset_ticks: dict[int, int] | None = None,
+) -> dict[int, int]:
+    """基于当前底座偏航、目标腕翻角与夹爪开度构造防自碰 pre-park 中间刻度。"""
     out = dict(curr_ticks)
     for sid, deg in PRE_PARK_JOINT_DEG.items():
-        out[sid] = joint_deg_to_tick(sid, deg)
+        out[sid] = clamp_joint_tick_to_limits(sid, joint_deg_to_tick(sid, deg))
+    # J5 直接朝目标位姿过渡（无目标时保持当前 J5），避免绕路 2048 触发不同装机机械臂 J5 堵转
+    if preset_ticks is not None and 5 in preset_ticks:
+        out[5] = clamp_joint_tick_to_limits(5, int(preset_ticks[5]))
+    elif 5 in curr_ticks:
+        out[5] = clamp_joint_tick_to_limits(5, int(curr_ticks[5]))
     out.setdefault(6, gripper_open_tick())
     return out
 
 
 def _needs_pre_park(curr_ticks: dict[int, int], preset_ticks: dict[int, int]) -> bool:
-    """当目标为折叠停靠/初始位姿且当前手腕大角度下折或大翻转时，先走 pre-park 避免自碰。"""
-    curr_j4 = joint_tick_to_deg(4, curr_ticks.get(4, 2048))
-    curr_j5 = joint_tick_to_deg(5, curr_ticks.get(5, 2048))
-    tgt_j2 = joint_tick_to_deg(2, preset_ticks.get(2, 2048))
-    tgt_j4 = joint_tick_to_deg(4, preset_ticks.get(4, 2048))
-    # 目标肩部后仰折叠（如 home/park），且当前腕俯仰偏大（>=55°）或目标与当前腕角跨度大
+    """当目标为折叠停靠/初始位姿且当前手腕大角度下折或相对目标大翻转时，先走 pre-park 避免自碰。"""
+    curr_j4 = joint_tick_to_deg(4, curr_ticks.get(4, joint_deg_to_tick(4, 0.0)))
+    curr_j5 = joint_tick_to_deg(5, curr_ticks.get(5, joint_deg_to_tick(5, 0.0)))
+    tgt_j2 = joint_tick_to_deg(2, preset_ticks.get(2, joint_deg_to_tick(2, 0.0)))
+    tgt_j4 = joint_tick_to_deg(4, preset_ticks.get(4, joint_deg_to_tick(4, 0.0)))
+    tgt_j5 = joint_tick_to_deg(5, preset_ticks.get(5, curr_ticks.get(5, joint_deg_to_tick(5, 0.0))))
+    # 目标肩部后仰折叠（如 home/park），且当前腕俯仰偏大（>=55°）或 J5 相对目标跨度大（>=60°）
     folding_home = tgt_j2 <= -25.0 and tgt_j4 <= 65.0
-    steep_wrist = curr_j4 >= 55.0 or abs(curr_j5) >= 45.0
+    steep_wrist = curr_j4 >= 55.0 or abs(curr_j5 - tgt_j5) >= 60.0
     return folding_home and steep_wrist
 
 
@@ -67,6 +79,9 @@ def safe_move_to_preset(
             aborted=False,
         )
 
+    init_lock = {sid: int(ticks[sid]) for sid in range(1, 7) if sid in ticks}
+    if init_lock:
+        bus.sync_set_goals(init_lock)
     bus.sync_set_torque([1, 2, 3, 4, 5, 6], True)
     pose = fk_ticks(ticks)
     waypoints: list[dict[int, int]] = []
@@ -83,7 +98,7 @@ def safe_move_to_preset(
 
     should_pre_park = use_pre_park if use_pre_park is not None else _needs_pre_park(cur_ref, preset_ticks)
     if should_pre_park:
-        pre_ticks = build_pre_park_ticks(cur_ref)
+        pre_ticks = build_pre_park_ticks(cur_ref, preset_ticks)
         if any(abs(cur_ref.get(sid, 0) - pre_ticks[sid]) > 45 for sid in (2, 3, 4, 5)):
             waypoints.append(pre_ticks)
 

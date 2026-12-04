@@ -132,7 +132,7 @@
               <span class="cap-title">完全空闭位</span>
               <span class="cap-val">{{ calib.close_tick }} <small>tick</small></span>
             </div>
-            <p class="cap-desc">空爪完全闭合贴紧无物体</p>
+            <p class="cap-desc">轻触闭合即可，勿用力捏死（系统会自动留安全余量防卡滞）</p>
             <a-button
               block
               :disabled="!robot.connected"
@@ -686,7 +686,7 @@ async function fetchState(forceSyncForm = false): Promise<void> {
 async function recordGripper(kind: 'open' | 'close' | 'hold_sample'): Promise<void> {
   busy.value = kind === 'open' ? 'rec_open' : kind === 'close' ? 'rec_close' : 'rec_hold'
   try {
-    const res = await api<{ recorded_tick: number; calibration: EndEffectorCalibrationData }>(
+    const res = await api<{ recorded_tick: number; margin_note?: string; calibration: EndEffectorCalibrationData }>(
       '/api/calibration/end-effector/record-gripper',
       'POST',
       { kind },
@@ -695,7 +695,8 @@ async function recordGripper(kind: 'open' | 'close' | 'hold_sample'): Promise<vo
     syncFormFromCalib(res.calibration)
     formDirty.value = false
     const label = kind === 'open' ? '张开位' : kind === 'close' ? '空闭位' : '夹持样本'
-    message.success(`已录入${label} (${res.recorded_tick} tick)，持物区间 ${res.calibration.hold_min_tick}~${res.calibration.hold_max_tick}`)
+    const note = res.margin_note ? `（${res.margin_note}）` : ''
+    message.success(`已录入${label} (${res.recorded_tick} tick)${note}，持物区间 ${res.calibration.hold_min_tick}~${res.calibration.hold_max_tick}`)
   } catch (err) {
     message.error(errorMessage(err))
   } finally {
@@ -731,12 +732,14 @@ async function testGripper(open: boolean): Promise<void> {
   busy.value = open ? 'test_open' : 'test_close'
   try {
     const res = await api<{
-      result: { gripper_tick: number; gripper_pct: number; holding: boolean }
+      result: { gripper_tick: number; gripper_pct: number; holding: boolean; warning?: string; jammed?: boolean }
       robot: EndEffectorStateResponse['robot']
     }>('/api/calibration/end-effector/test-gripper', 'POST', { open })
     Object.assign(robot, res.robot)
     const r = res.result
-    if (open) {
+    if (r.warning) {
+      message.warning(r.warning)
+    } else if (open) {
       message.success(`张爪完成 (${r.gripper_tick} tick · ${r.gripper_pct}%)`)
     } else {
       message.success(`闭爪完成 (${r.gripper_tick} tick) · ${r.holding ? '检测到夹持物体' : '空爪（未夹持）'}`)

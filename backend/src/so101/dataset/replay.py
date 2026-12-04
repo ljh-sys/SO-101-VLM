@@ -46,6 +46,9 @@ def replay_episode_open_loop(
 
     # 2. 放宽硬件单轴速度上限，确保 30Hz 流式位置跟踪顺滑无滞后
     try:
+        lock_map = {sid: int(start_ticks[sid]) for sid in range(1, 7) if sid in start_ticks}
+        if lock_map:
+            bus.sync_set_goals(lock_map)
         bus.sync_set_torque([1, 2, 3, 4, 5, 6], True)
         if hasattr(bus, "sync_set_acceleration"):
             bus.sync_set_acceleration([1, 2, 3, 4, 5], 50)

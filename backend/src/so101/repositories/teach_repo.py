@@ -23,10 +23,12 @@ class TeachRepository:
             (uid, row["id"]),
         ).fetchall()
         positions = {str(r["servo_id"]): int(r["position"]) for r in pos_rows}
+        is_home = str(row["id"]) == HOME_ID
         return {
             "id": str(row["id"]),
             "name": str(row["name"]),
-            "locked": bool(row["locked"]),
+            "locked": False if is_home else bool(row["locked"]),
+            "is_home": is_home,
             "duration_ms": int(row["duration_ms"]),
             "positions": positions,
         }
@@ -39,6 +41,7 @@ class TeachRepository:
         ).fetchone()
 
     def ensure_home(self, ids: list[int], *, user_id: str | None = None) -> None:
+        """显式初始化默认初始位姿（仅保留给显式调用/兼容测试，常规流程不再自动创建）。"""
         uid = user_id or get_current_user_id()
         with self._db.connection() as conn:
             row = conn.execute(
@@ -48,12 +51,12 @@ class TeachRepository:
             if row is None:
                 conn.execute(
                     "INSERT INTO actions (user_id, id, name, locked, duration_ms, sort_order, updated_at) "
-                    "VALUES (?, ?, ?, TRUE, 1200, 0, NOW()) ON CONFLICT(user_id, id) DO NOTHING",
+                    "VALUES (?, ?, ?, FALSE, 1200, 0, NOW()) ON CONFLICT(user_id, id) DO NOTHING",
                     (uid, HOME_ID, HOME_NAME),
                 )
             else:
                 conn.execute(
-                    "UPDATE actions SET locked = TRUE, updated_at = NOW() WHERE user_id = ? AND id = ?",
+                    "UPDATE actions SET locked = FALSE, updated_at = NOW() WHERE user_id = ? AND id = ?",
                     (uid, HOME_ID),
                 )
             for sid in ids:
@@ -78,20 +81,62 @@ class TeachRepository:
             row = self._fetch_row(conn, uid, action_id)
             return None if row is None else self._row_to_action(conn, uid, row)
 
-    def create_action(self, name: str, positions: dict[str, int], *, user_id: str | None = None) -> dict[str, Any]:
+    def get_home_action(self, *, user_id: str | None = None) -> dict[str, Any] | None:
+        """查询当前账号已示教的初始位姿；未示教时返回 None。"""
         uid = user_id or get_current_user_id()
-        action_id = uuid.uuid4().hex[:8]
         with self._db.connection() as conn:
-            max_row = conn.execute(
-                "SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM actions WHERE user_id = ?",
-                (uid,),
-            ).fetchone()
-            max_order = int(max_row["max_order"]) if max_row is not None else 0
-            conn.execute(
-                "INSERT INTO actions (user_id, id, name, locked, duration_ms, sort_order, updated_at) "
-                "VALUES (?, ?, ?, FALSE, 1200, ?, NOW())",
-                (uid, action_id, name.strip(), max_order + 1),
-            )
+            row = self._fetch_row(conn, uid, HOME_ID)
+            if row is None:
+                row = conn.execute(
+                    "SELECT id, name, locked, duration_ms FROM actions "
+                    "WHERE user_id = ? AND name = ? ORDER BY sort_order ASC, id ASC LIMIT 1",
+                    (uid, HOME_NAME),
+                ).fetchone()
+            return None if row is None else self._row_to_action(conn, uid, row)
+
+    def create_action(
+        self,
+        name: str,
+        positions: dict[str, int],
+        *,
+        is_home: bool = False,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        uid = user_id or get_current_user_id()
+        clean_name = name.strip()
+        with self._db.connection() as conn:
+            existing_home = self._fetch_row(conn, uid, HOME_ID)
+            save_as_home = bool(is_home) or (clean_name == HOME_NAME and existing_home is None)
+            if save_as_home:
+                action_id = HOME_ID
+                if existing_home is None:
+                    conn.execute(
+                        "INSERT INTO actions (user_id, id, name, locked, duration_ms, sort_order, updated_at) "
+                        "VALUES (?, ?, ?, FALSE, 1200, 0, NOW())",
+                        (uid, action_id, clean_name or HOME_NAME),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE actions SET name = ?, locked = FALSE, sort_order = 0, updated_at = NOW() "
+                        "WHERE user_id = ? AND id = ?",
+                        (clean_name or HOME_NAME, uid, action_id),
+                    )
+                conn.execute(
+                    "DELETE FROM action_positions WHERE user_id = ? AND action_id = ?",
+                    (uid, action_id),
+                )
+            else:
+                action_id = uuid.uuid4().hex[:8]
+                max_row = conn.execute(
+                    "SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM actions WHERE user_id = ?",
+                    (uid,),
+                ).fetchone()
+                max_order = int(max_row["max_order"]) if max_row is not None else 0
+                conn.execute(
+                    "INSERT INTO actions (user_id, id, name, locked, duration_ms, sort_order, updated_at) "
+                    "VALUES (?, ?, ?, FALSE, 1200, ?, NOW())",
+                    (uid, action_id, clean_name, max_order + 1),
+                )
             conn.executemany(
                 "INSERT INTO action_positions (user_id, action_id, servo_id, position) VALUES (?, ?, ?, ?)",
                 [(uid, action_id, int(k), max(0, min(4095, int(v)))) for k, v in positions.items()],

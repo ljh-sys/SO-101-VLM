@@ -1020,13 +1020,39 @@ def record_end_effector_gripper(req: EndEffectorRecordGripperRequest) -> dict[st
     if g_tick is None:
         raise HTTPException(status_code=409, detail="未读取到 6 号夹爪舵机位置，请先连接串口")
 
+    from so101.motion.trajectory import get_hardware_joint_limits
+
+    recorded_val = int(g_tick)
+    margin_note = ""
+    hw6 = get_hardware_joint_limits().get(6)
+
     with _lock:
         calib = kinematics.get_end_effector_calib()
         _require_ee_unlocked(calib)
+        if req.kind in ("open", "close"):
+            if hw6 is not None and (hw6[1] - hw6[0]) >= 200:
+                # 闭合端留 60 tick、张开端留 35 tick 安全余量，防止 J6 贴着硬限位顶死扫齿
+                hw_lo, hw_hi = hw6
+                ref_open = int(calib.get("open_tick", 2850))
+                ref_close = int(calib.get("close_tick", 1450))
+                normal_dir = (ref_open >= ref_close) if req.kind == "close" else (recorded_val >= ref_close)
+                lo_m = 60 if normal_dir else 35
+                hi_m = 35 if normal_dir else 60
+                clamped = max(hw_lo + lo_m, min(hw_hi - hi_m, recorded_val))
+                if clamped != recorded_val:
+                    recorded_val = clamped
+                    margin_note = f"已自动从硬限位 {g_tick} 留出防卡死安全余量至 {recorded_val}"
+            elif req.kind == "close":
+                # 若新舵机出厂 EEPROM 未设限位 (0..4095)，仍向张开方向留出 45 tick 防手捏顶死
+                ref_open = int(calib.get("open_tick", 2850))
+                if abs(ref_open - recorded_val) >= 150:
+                    step = 45 if ref_open > recorded_val else -45
+                    recorded_val = max(0, min(4095, recorded_val + step))
+                    margin_note = f"已自动留出 45 tick 防卡死余量（{g_tick} -> {recorded_val}）"
         if req.kind == "open":
-            calib["open_tick"] = int(g_tick)
+            calib["open_tick"] = recorded_val
         elif req.kind == "close":
-            calib["close_tick"] = int(g_tick)
+            calib["close_tick"] = recorded_val
         elif req.kind == "hold_sample":
             # 用当前实际夹住物体的刻度，将持物下限放在「空闭位」与「实测夹持位」中间偏空闭一侧
             close_t = int(calib["close_tick"])
@@ -1067,7 +1093,9 @@ def record_end_effector_gripper(req: EndEffectorRecordGripperRequest) -> dict[st
 
     return {
         "ok": True,
-        "recorded_tick": int(g_tick),
+        "recorded_tick": recorded_val,
+        "raw_tick": int(g_tick),
+        "margin_note": margin_note,
         "stroke_health": stroke_health,
         "calibration": saved,
         "robot": _live_ee_robot_info(),

@@ -1,6 +1,7 @@
 """示教用例与回放。"""
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from typing import Any, Callable
@@ -9,6 +10,8 @@ from fastapi import HTTPException
 
 from so101.hardware.servo_bus import ServoBus, ServoError
 from so101.repositories.teach_repo import HOME_ID, TeachRepository
+
+logger = logging.getLogger(__name__)
 
 
 class _Stopped(Exception):
@@ -63,18 +66,15 @@ class TeachService:
         return positions
 
     def list_actions(self) -> dict[str, Any]:
-        ids = self._get_ids()
-        self._repo.ensure_home(ids)
         return {"actions": self._repo.list_actions()}
 
-    def add_action(self, name: str) -> dict[str, Any]:
+    def add_action(self, name: str, *, is_home: bool = False) -> dict[str, Any]:
         bus = self._get_bus()
         ids = self._get_ids()
         if not ids:
             raise HTTPException(status_code=409, detail="未发现舵机")
         positions = self._reading_positions(bus, ids)
-        self._repo.ensure_home(ids)
-        return self._repo.create_action(name, positions)
+        return self._repo.create_action(name, positions, is_home=is_home)
 
     def update_action(self, action_id: str, name: str | None, positions: dict[str, int] | None) -> dict[str, Any]:
         action = self._repo.update_action(action_id, name, positions)
@@ -83,12 +83,10 @@ class TeachService:
         return action
 
     def delete_action(self, action_id: str) -> dict[str, Any]:
-        if action_id == HOME_ID:
-            raise HTTPException(status_code=403, detail="初始位姿不可删除")
         action = self._repo.get_action(action_id)
         if action is None:
             raise HTTPException(status_code=404, detail="动作不存在")
-        if action["locked"]:
+        if action["locked"] and action_id != HOME_ID:
             raise HTTPException(status_code=403, detail="该动作已锁定,不可删除")
         self._repo.delete_action(action_id)
         return {"ok": True}
@@ -105,32 +103,70 @@ class TeachService:
         return action
 
     def _send_smooth_pose(self, bus: ServoBus, pos_dict: dict[int, int]) -> None:
-        """为示教跳转/回放配置硬件柔顺加减速与按轴比例同步速度，避免各轴抢跑或启停猛冲。"""
+        """为示教跳转/回放配置硬件柔顺加减速与按轴比例同步速度，并以单帧原子 SyncWritePosEx 下发目标。
+
+        关键硬件时序（STS3215 FW 2563）：
+        1. 若需确保上力矩，必须先用当前位置覆盖上电默认 Goal_Pos=0 再开力矩（防 J5 向 0 狂转）；
+        2. 目标位姿必须作为最后一帧下发，严禁在写入目标后再写 Torque_Enable=1（0x28=1 会把刚写进去的目标重置回当前位置导致不动作或半截停住）。
+        """
         if not pos_dict:
             return
         sids = list(pos_dict.keys())
-        try:
-            if hasattr(bus, "sync_set_acceleration"):
-                bus.sync_set_acceleration(sids, 24)
-            if self._get_servos is not None and hasattr(bus, "sync_set_goal_speeds"):
-                cached = self._get_servos()
-                deltas: dict[int, int] = {}
-                for sid, tgt in pos_dict.items():
-                    cur = (cached.get(str(sid)) or {}).get("position")
-                    if isinstance(cur, (int, float)):
-                        deltas[sid] = abs(int(tgt) - int(cur))
-                max_span = max(deltas.values(), default=0)
-                if max_span > 25:
-                    peak = 1200
-                    speeds = {
-                        sid: max(280, int(round(peak * (deltas.get(sid, max_span) / float(max_span)))))
-                        for sid in sids
-                    }
+        cur_map: dict[int, int] = {}
+        speeds: dict[int, int] | None = None
+        if self._get_servos is not None:
+            cached = self._get_servos()
+            deltas: dict[int, int] = {}
+            for sid, tgt in pos_dict.items():
+                cur = (cached.get(str(sid)) or {}).get("position")
+                if isinstance(cur, (int, float)):
+                    cur_int = int(cur)
+                    cur_map[sid] = cur_int
+                    deltas[sid] = abs(int(tgt) - cur_int)
+            max_span = max(deltas.values(), default=0)
+            if max_span > 25:
+                peak = 1200
+                speeds = {
+                    sid: max(280, int(round(peak * (deltas.get(sid, max_span) / float(max_span)))))
+                    for sid in sids
+                }
+        # 保护 J6：避免跨机械臂示教位姿或历史空闭刻度把 6 号夹爪顶进真实 EEPROM 硬限位
+        safe_pos = dict(pos_dict)
+        if 6 in safe_pos:
+            from so101.motion.trajectory import (
+                GRIPPER_CLOSE_HW_MARGIN_TICKS,
+                GRIPPER_OPEN_HW_MARGIN_TICKS,
+                get_hardware_joint_limits,
+            )
+            hw6 = get_hardware_joint_limits().get(6)
+            if hw6 is not None and (hw6[1] - hw6[0]) >= 200:
+                safe_lo = hw6[0] + GRIPPER_CLOSE_HW_MARGIN_TICKS
+                safe_hi = hw6[1] - GRIPPER_OPEN_HW_MARGIN_TICKS
+                cur6 = cur_map.get(6)
+                tgt6 = int(safe_pos[6])
+                if cur6 is not None and cur6 < safe_lo and (tgt6 <= cur6 or abs(tgt6 - cur6) <= 25):
+                    # J6 当前已在闭合限位边缘：保持原地不往限位里压，也不强行硬拉卡滞夹爪
+                    safe_pos[6] = cur6
+                else:
+                    safe_pos[6] = max(safe_lo, min(safe_hi, tgt6))
+        pos_dict = safe_pos
+        logger.info("示教位姿下发: current=%s -> target=%s", cur_map, pos_dict)
+        # 先按当前位置就地预锁并确保力矩开启（不改变目标且覆盖上电 RAM Goal=0）
+        if cur_map:
+            bus.sync_set_goals(cur_map)
+            bus.sync_set_torque(sids, True)
+        # 最后单帧原子写入 Accel+Goal_Pos+Goal_Time(0)+Goal_Speed，绝不在其后再写 Torque_En=1
+        if hasattr(bus, "sync_write_pos_ex"):
+            bus.sync_write_pos_ex(pos_dict, speeds=speeds, accel=24)
+        else:
+            try:
+                if hasattr(bus, "sync_set_acceleration"):
+                    bus.sync_set_acceleration(sids, 24)
+                if speeds is not None and hasattr(bus, "sync_set_goal_speeds"):
                     bus.sync_set_goal_speeds(speeds)
-        except ServoError:
-            pass
-        bus.sync_set_torque(sids, True)
-        bus.sync_set_goals(pos_dict)
+            except ServoError:
+                pass
+            bus.sync_set_goals(pos_dict)
 
     def goto(self, action_id: str) -> dict[str, Any]:
         if self._is_teach_mode():
@@ -155,7 +191,6 @@ class TeachService:
             if self._state["running"]:
                 raise HTTPException(status_code=409, detail="正在播放中")
             ids = self._get_ids()
-            self._repo.ensure_home(ids)
             actions = self._repo.list_actions()
             if not actions:
                 raise HTTPException(status_code=409, detail="没有可播放的动作")

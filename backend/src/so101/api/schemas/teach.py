@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 class AddActionRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=60)
+    is_home: bool = False
 
 
 class UpdateActionRequest(BaseModel):

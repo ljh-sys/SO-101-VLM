@@ -480,7 +480,7 @@ def run_closed_loop(
     get_bus: Callable[[], ServoBus],
     get_ticks: Callable[[], dict[int, int]],
     append_step: Callable[[str, dict[str, Any], dict[str, bytes] | None], None],
-    get_home_ticks: Callable[[], dict[int, int]] | None = None,
+    get_home_ticks: Callable[[], dict[int, int] | None] | None = None,
     recorder_hook: Any | None = None,
 ) -> None:
     cruise_z = kinematics.DEFAULT_CRUISE_Z

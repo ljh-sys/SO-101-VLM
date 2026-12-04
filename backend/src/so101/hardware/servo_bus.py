@@ -20,10 +20,14 @@ INST_SYNC_WRITE = 0x83
 
 REG_ID = 0x05
 REG_BAUD = 0x06
+REG_MIN_ANGLE_LIMIT = 0x09
+REG_MAX_ANGLE_LIMIT = 0x0B
+REG_OPERATING_MODE = 0x21
 REG_TORQUE_ENABLE = 0x28
 REG_ACCELERATION = 0x29
 REG_GOAL_POSITION = 0x2A
 REG_GOAL_SPEED = 0x2E
+REG_TORQUE_LIMIT = 0x30
 REG_PRESENT_POSITION = 0x38
 REG_PRESENT_SPEED = 0x3A
 REG_PRESENT_LOAD = 0x3C
@@ -198,6 +202,23 @@ class ServoBus:
     def scan(self, first: int = 1, last: int = 20) -> list[int]:
         return [sid for sid in range(first, last + 1) if self.ping(sid)]
 
+    def read_angle_limits(self, ids: list[int]) -> dict[int, tuple[int, int]]:
+        """读取各舵机 EEPROM 中的真实硬件限位 (Min_Angle_Limit, Max_Angle_Limit)。
+
+        忽略出厂无限制哨兵值 (0, 4095) 或 (0, 0)，仅返回实际配置了机械限位的关节。
+        """
+        limits: dict[int, tuple[int, int]] = {}
+        for sid in ids:
+            try:
+                _, raw = self.read_raw(sid, REG_MIN_ANGLE_LIMIT, 4)
+                lo = raw[0] | (raw[1] << 8)
+                hi = raw[2] | (raw[3] << 8)
+                if 0 <= lo < hi <= POSITION_MAX and not (lo == POSITION_MIN and hi == POSITION_MAX):
+                    limits[sid] = (lo, hi)
+            except ServoError:
+                continue
+        return limits
+
     def read(self, sid: int, address: int, length: int) -> bytes:
         _, payload = self._transact(sid, INST_READ, bytes([address, length]))
         if len(payload) < length:
@@ -270,6 +291,64 @@ class ServoBus:
         self.write_u16(sid, REG_GOAL_SPEED, speed, ignore_status)
         self.write_u16(sid, REG_GOAL_POSITION, position, ignore_status)
 
+    def set_goal_with_speed(
+        self, sid: int, position: int, speed: int, ignore_status: bool = False
+    ) -> None:
+        """指定独立速度写入目标位置，避免被全局 _goal_speed 覆盖。"""
+        pos = max(POSITION_MIN, min(POSITION_MAX, int(position)))
+        spd = max(0, min(GOAL_SPEED_MAX, int(speed)))
+        self.write_u16(sid, REG_GOAL_SPEED, spd, ignore_status)
+        self.write_u16(sid, REG_GOAL_POSITION, pos, ignore_status)
+
+    def read_torque_limit(self, sid: int) -> int | None:
+        try:
+            _, raw = self.read_raw(sid, REG_TORQUE_LIMIT, 2)
+            return raw[0] | (raw[1] << 8)
+        except ServoError:
+            return None
+
+    def set_torque_limit(self, sid: int, limit: int, ignore_status: bool = True) -> None:
+        val = max(0, min(1000, int(limit)))
+        self.write_u16(sid, REG_TORQUE_LIMIT, val, ignore_status)
+
+    @staticmethod
+    def decode_signed_pos(raw_u16: int) -> int:
+        """解码 STS3215 带符号位（bit15=0x8000）的 16 位位置值。"""
+        v = int(raw_u16) & 0xFFFF
+        return -(v & 0x7FFF) if (v & 0x8000) else v
+
+    def lock_in_place(
+        self,
+        sid: int,
+        *,
+        override_pos: int | None = None,
+        ignore_status: bool = False,
+    ) -> dict[str, int]:
+        """按舵机当前精确原始字节就地锁位上力矩，兼容单圈/多圈/负值(bit15)与非位置模式，杜绝退出示教自转。"""
+        _, pos_bytes = self.read_raw(sid, REG_PRESENT_POSITION, 2)
+        raw_u16 = pos_bytes[0] | (pos_bytes[1] << 8)
+        mode = 0
+        try:
+            _, mode_bytes = self.read_raw(sid, REG_OPERATING_MODE, 1)
+            mode = int(mode_bytes[0])
+        except ServoError:
+            mode = 0
+        if mode != 0:
+            # 恒速轮模式/PWM模式严禁写非零 Goal_Speed，清零速度后上力矩防持续自转
+            self.write_u16(sid, REG_GOAL_SPEED, 0, ignore_status=True)
+            self.set_torque(sid, True, ignore_status=ignore_status)
+            return {"raw": raw_u16, "signed": self.decode_signed_pos(raw_u16), "mode": mode, "goal_raw": raw_u16}
+        if override_pos is not None:
+            pos_val = max(POSITION_MIN, min(POSITION_MAX, int(override_pos)))
+            goal_bytes = bytes([pos_val & 0xFF, (pos_val >> 8) & 0xFF])
+        else:
+            # 直接原样回写 0x38 的 2 字节到 0x2A，不经 0..4095 截断，避免 J5 负值(0x80xx)/多圈值(>4095)被裁成 4095 猛转
+            goal_bytes = bytes(pos_bytes[:2])
+        goal_u16 = goal_bytes[0] | (goal_bytes[1] << 8)
+        self.write(sid, REG_GOAL_POSITION, goal_bytes, ignore_status=ignore_status)
+        self.set_torque(sid, True, ignore_status=ignore_status)
+        return {"raw": raw_u16, "signed": self.decode_signed_pos(raw_u16), "mode": mode, "goal_raw": goal_u16}
+
     def sync_write(self, start_addr: int, data_len: int, servo_data: dict[int, bytes]) -> None:
         """同步写指令（0x83），一帧完成多舵机写入。"""
         if not servo_data:
@@ -282,8 +361,39 @@ class ServoBus:
         with self._lock:
             try:
                 self._serial.write(frame)
+                self._serial.flush()
+                time.sleep(0.002)
             except (serial.SerialException, termios.error, OSError) as exc:
                 raise ServoError(f"sync_write error: {exc}") from exc
+
+    def sync_write_pos_ex(
+        self,
+        positions: dict[int, int],
+        speeds: dict[int, int] | None = None,
+        accel: int = 24,
+    ) -> None:
+        """单帧原子写 0x29..0x2F（Accel+Goal_Position+Goal_Time=0+Goal_Speed），避免多帧连发丢包或后续写 Torque_En 取消运动。"""
+        if not positions:
+            return
+        acc = max(0, min(254, int(accel)))
+        default_spd = max(0, min(GOAL_SPEED_MAX, int(self._goal_speed)))
+        servo_data: dict[int, bytes] = {}
+        for sid, pos in positions.items():
+            clamped = max(POSITION_MIN, min(POSITION_MAX, int(pos)))
+            spd_raw = speeds.get(sid, default_spd) if speeds is not None else default_spd
+            spd = max(0, min(GOAL_SPEED_MAX, int(spd_raw)))
+            servo_data[sid] = bytes(
+                [
+                    acc,
+                    clamped & 0xFF,
+                    (clamped >> 8) & 0xFF,
+                    0,
+                    0,
+                    spd & 0xFF,
+                    (spd >> 8) & 0xFF,
+                ]
+            )
+        self.sync_write(REG_ACCELERATION, 7, servo_data)
 
     def sync_set_goals(self, positions: dict[int, int]) -> None:
         """同步设置多个舵机的目标位置，1 帧广播完成，耗时 <0.5ms。"""

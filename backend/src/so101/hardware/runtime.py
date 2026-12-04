@@ -317,6 +317,11 @@ class ArmRuntime:
             if found:
                 bus.sync_set_acceleration(found, 24)
                 bus.sync_set_goal_speed(found, goal_speed_limit(speed_percent))
+                hw_limits = bus.read_angle_limits(found)
+                from so101.motion.trajectory import set_hardware_joint_limits
+                set_hardware_joint_limits(hw_limits)
+                if hw_limits:
+                    logger.info("已读取舵机硬件 EEPROM 限位: %s", hw_limits)
         except Exception:
             with contextlib.suppress(Exception):
                 bus.close()
@@ -354,6 +359,9 @@ class ArmRuntime:
                     "health": evaluate_bus_health({}),
                 }
             )
+        with contextlib.suppress(Exception):
+            from so101.motion.trajectory import clear_hardware_joint_limits
+            clear_hardware_joint_limits()
         if bus is not None:
             with contextlib.suppress(Exception):
                 bus.close()

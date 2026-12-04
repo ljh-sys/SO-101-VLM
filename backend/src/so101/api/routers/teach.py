@@ -18,7 +18,7 @@ def create_router(service: TeachService) -> APIRouter:
 
     @router.post("")
     def add_action(req: AddActionRequest) -> dict[str, Any]:
-        return service.add_action(req.name)
+        return service.add_action(req.name, is_home=req.is_home)
 
     @router.put("/{action_id}")
     def update_action(action_id: str, req: UpdateActionRequest) -> dict[str, Any]:

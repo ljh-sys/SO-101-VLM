@@ -50,6 +50,7 @@ export interface ActionRecord {
   id: string
   name: string
   locked: boolean
+  is_home?: boolean
   duration_ms: number
   positions: Record<string, number>
 }

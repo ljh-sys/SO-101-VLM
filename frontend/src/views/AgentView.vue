@@ -64,14 +64,56 @@
     <section class="chat-canvas">
       <header class="chat-header">
         <div class="header-left">
-          <RouterLink
-            to="/settings?tab=llm"
-            class="model-link"
-            :class="{ warn: !llmReady }"
+          <a-dropdown
+            :trigger="['click']"
+            :disabled="loopRunning || switchingModel"
+            placement="bottomLeft"
           >
-            <span v-if="!llmReady" class="warn-dot" />
-            <span>{{ llmReady ? (llmModel || '视觉模型') : '未配置模型' }}</span>
-          </RouterLink>
+            <button
+              type="button"
+              class="model-link"
+              :class="{ warn: !llmReady, disabled: loopRunning || switchingModel }"
+              :disabled="loopRunning || switchingModel"
+            >
+              <span v-if="!llmReady" class="warn-dot" />
+              <span class="model-link-label">
+                {{ switchingModel ? '切换中...' : (llmReady ? (llmModel || '视觉模型') : '未配置模型') }}
+              </span>
+              <DownOutlined class="model-caret" />
+            </button>
+            <template #overlay>
+              <a-menu class="model-dropdown-menu" @click="onModelMenuClick">
+                <template v-if="llmProfiles.length">
+                  <a-menu-item
+                    v-for="item in llmProfiles"
+                    :key="item.id"
+                    :disabled="!item.api_key_set"
+                  >
+                    <div class="model-option">
+                      <div class="model-option-main">
+                        <span class="model-option-name">{{ item.model || item.name }}</span>
+                        <span v-if="item.name && item.name !== item.model" class="model-option-sub">
+                          {{ item.name }}
+                        </span>
+                      </div>
+                      <span v-if="!item.api_key_set" class="model-option-warn">缺密钥</span>
+                      <CheckOutlined v-else-if="item.id === activeProfileId || item.is_active" class="model-option-check" />
+                    </div>
+                  </a-menu-item>
+                </template>
+                <a-menu-item v-else key="__empty" disabled>
+                  <span class="model-option-empty">暂无已配置模型</span>
+                </a-menu-item>
+                <a-menu-divider />
+                <a-menu-item key="__manage">
+                  <div class="model-option-manage">
+                    <SettingOutlined />
+                    <span>管理 / 添加模型配置</span>
+                  </div>
+                </a-menu-item>
+              </a-menu>
+            </template>
+          </a-dropdown>
 
           <RouterLink
             v-if="handeyeLoaded && !handeyeCalibrated"
@@ -344,20 +386,28 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   App as AntApp,
+  Dropdown as ADropdown,
+  Menu as AMenu,
+  MenuDivider as AMenuDivider,
+  MenuItem as AMenuItem,
   Modal as AModal,
   Textarea as ATextarea,
 } from 'ant-design-vue'
 import {
   ArrowUpOutlined,
+  CheckOutlined,
   CodeOutlined,
+  DownOutlined,
   HomeOutlined,
   PauseOutlined,
   PlusOutlined,
   ReloadOutlined,
   RobotOutlined,
   RollbackOutlined,
+  SettingOutlined,
 } from '@ant-design/icons-vue'
 import AppHeader from '../components/AppHeader.vue'
 import AgentPlanBar from '../components/AgentPlanBar.vue'
@@ -371,6 +421,8 @@ import type {
   AgentSessionRecord,
   AgentSessionsResponse,
   LlmConfigResponse,
+  LlmProfile,
+  LlmProfilesResponse,
   StatusResponse,
 } from '../types'
 
@@ -395,11 +447,15 @@ const QUICK_PROMPTS = [
   '识别桌面物体并归位',
 ]
 
-const { message } = AntApp.useApp()
+const { message, modal } = AntApp.useApp()
+const router = useRouter()
 
 const connected = ref(false)
 const llmModel = ref('')
 const llmReady = ref(false)
+const llmProfiles = ref<LlmProfile[]>([])
+const activeProfileId = ref('')
+const switchingModel = ref(false)
 const handeyeLoaded = ref(false)
 const handeyeCalibrated = ref(false)
 
@@ -660,13 +716,50 @@ async function loadHandeyeStatus(): Promise<void> {
   }
 }
 
+function applyProfilesState(res: LlmProfilesResponse): void {
+  llmProfiles.value = res.profiles || []
+  activeProfileId.value = res.active_id || ''
+  const active =
+    llmProfiles.value.find((p) => p.id === activeProfileId.value) ||
+    llmProfiles.value.find((p) => p.is_active)
+  if (active) {
+    llmModel.value = active.model || active.name
+    llmReady.value = Boolean(active.api_key_set && active.model)
+  }
+}
+
 async function loadMeta(): Promise<void> {
+  const [cfgRes, profRes] = await Promise.allSettled([
+    api<LlmConfigResponse>('/api/llm/config'),
+    api<LlmProfilesResponse>('/api/llm/profiles'),
+  ])
+  if (cfgRes.status === 'fulfilled') {
+    llmModel.value = cfgRes.value.model
+    llmReady.value = cfgRes.value.api_key_set
+  }
+  if (profRes.status === 'fulfilled') {
+    applyProfilesState(profRes.value)
+  }
+}
+
+async function onModelMenuClick(info: { key: string | number }): Promise<void> {
+  const key = String(info.key)
+  if (key === '__empty') return
+  if (key === '__manage') {
+    void router.push('/settings?tab=llm')
+    return
+  }
+  if (key === activeProfileId.value && llmReady.value) return
+  switchingModel.value = true
   try {
-    const llm = await api<LlmConfigResponse>('/api/llm/config')
-    llmModel.value = llm.model
-    llmReady.value = llm.api_key_set
-  } catch {
-    // 保留默认值
+    const res = await api<LlmProfilesResponse>(`/api/llm/profiles/${encodeURIComponent(key)}/activate`, 'POST', {})
+    applyProfilesState(res)
+    const active = llmProfiles.value.find((p) => p.id === key)
+    message.success(`已切换模型：${active?.model || active?.name || llmModel.value}`)
+  } catch (err) {
+    message.error(`切换模型失败: ${errorMessage(err)}`)
+  } finally {
+    switchingModel.value = false
   }
 }
 
@@ -891,7 +984,20 @@ async function safeResetArm(): Promise<void> {
     const res = await api<{ ok: boolean; message?: string }>('/api/agent/reset', 'POST')
     message.success(res.message || '机械臂已安全归位')
   } catch (err) {
-    message.error(`安全归位失败: ${errorMessage(err)}`)
+    const detail = errorMessage(err)
+    if (detail.includes('初始位姿')) {
+      modal.confirm({
+        title: '尚未示教初始位姿',
+        content: detail,
+        okText: '前往主页示教',
+        cancelText: '稍后再说',
+        onOk() {
+          void router.push('/')
+        },
+      })
+    } else {
+      message.error(`安全归位失败: ${detail}`)
+    }
   } finally {
     resetting.value = false
     await fetchState()
@@ -1127,16 +1233,19 @@ onBeforeUnmount(() => {
   gap: 6px;
   padding: 4px 10px;
   margin-left: -10px;
+  border: none;
+  background: transparent;
   border-radius: 8px;
   font-size: 13.5px;
   font-weight: 600;
   color: #334155;
   text-decoration: none;
   letter-spacing: -0.01em;
+  cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease;
 }
 
-.model-link:hover {
+.model-link:hover:not(:disabled) {
   background: #f1f5f9;
   color: #0f172a;
 }
@@ -1144,6 +1253,80 @@ onBeforeUnmount(() => {
 .model-link.warn {
   color: #b45309;
   background: #fffbeb;
+}
+
+.model-link.warn:hover:not(:disabled) {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.model-link.disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.model-link-label {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-caret {
+  font-size: 10px;
+  opacity: 0.65;
+}
+
+.model-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-width: 190px;
+}
+
+.model-option-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.model-option-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: #0f172a;
+  line-height: 1.3;
+}
+
+.model-option-sub {
+  font-size: 11px;
+  color: #64748b;
+  line-height: 1.25;
+}
+
+.model-option-check {
+  color: #16a34a;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.model-option-warn {
+  font-size: 11px;
+  color: #d97706;
+  flex-shrink: 0;
+}
+
+.model-option-empty {
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.model-option-manage {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: #475569;
 }
 
 .warn-dot {

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
 from typing import Callable
 
@@ -83,16 +84,62 @@ def _apply_smooth_hardware_profile(
         pass
 
 
+_hw_limits_lock = threading.Lock()
+_hw_joint_limits: dict[int, tuple[int, int]] = {}
+
+
+def set_hardware_joint_limits(limits: dict[int, tuple[int, int]]) -> None:
+    """缓存当前已连接机械臂各舵机的真实 EEPROM 物理限位，确保不同装机机械臂均不顶死限位。"""
+    clean: dict[int, tuple[int, int]] = {}
+    for sid, (lo, hi) in limits.items():
+        a = max(POSITION_MIN, min(POSITION_MAX, int(lo)))
+        b = max(POSITION_MIN, min(POSITION_MAX, int(hi)))
+        if a < b and not (a == POSITION_MIN and b == POSITION_MAX):
+            clean[int(sid)] = (a, b)
+    with _hw_limits_lock:
+        _hw_joint_limits.clear()
+        _hw_joint_limits.update(clean)
+
+
+def get_hardware_joint_limits() -> dict[int, tuple[int, int]]:
+    with _hw_limits_lock:
+        return dict(_hw_joint_limits)
+
+
+def clear_hardware_joint_limits() -> None:
+    with _hw_limits_lock:
+        _hw_joint_limits.clear()
+
+
+GRIPPER_CLOSE_HW_MARGIN_TICKS = 60
+GRIPPER_OPEN_HW_MARGIN_TICKS = 35
+
+
 def clamp_joint_tick_to_limits(sid: int, tick: int) -> int:
-    """将 1..5 号关节刻度双重裁剪到物理限位与 URDF 关节限位内（兼容正反标定符号）。"""
+    """将关节刻度裁剪到软件 URDF 限位与真实舵机 EEPROM 物理限位交集内（J6 额外留闭/张安全防楔死缓冲）。"""
     t = max(POSITION_MIN, min(POSITION_MAX, int(tick)))
+    lo, hi = POSITION_MIN, POSITION_MAX
     if 1 <= sid <= 5:
         lo_deg, hi_deg = JOINT_LIMITS_DEG[sid - 1]
         t_a = joint_deg_to_tick(sid, lo_deg)
         t_b = joint_deg_to_tick(sid, hi_deg)
-        j_lo, j_hi = (t_a, t_b) if t_a <= t_b else (t_b, t_a)
-        t = max(j_lo, min(j_hi, t))
-    return t
+        lo, hi = (t_a, t_b) if t_a <= t_b else (t_b, t_a)
+    with _hw_limits_lock:
+        hw = _hw_joint_limits.get(sid)
+    if hw is not None:
+        hw_lo, hw_hi = hw
+        if sid == 6 and (hw_hi - hw_lo) >= 200:
+            # J6 严禁贴着 EEPROM 硬限位顶死，闭合侧留 60 tick、张开侧留 35 tick 防止齿轮/夹爪楔死
+            hw_lo = hw_lo + GRIPPER_CLOSE_HW_MARGIN_TICKS
+            hw_hi = hw_hi - GRIPPER_OPEN_HW_MARGIN_TICKS
+        inter_lo = max(lo, hw_lo)
+        inter_hi = min(hi, hw_hi)
+        if inter_lo <= inter_hi:
+            lo, hi = inter_lo, inter_hi
+        else:
+            # 未做姿态标定时软件限位可能与装机偏置错开，以舵机真实 EEPROM 限位为准防堵转
+            lo, hi = hw_lo, hw_hi
+    return max(lo, min(hi, t))
 
 
 def read_arm_state(
@@ -153,7 +200,7 @@ def execute_cartesian_path(
         }
         if keep_vertical:
             wp[4] = clamp_joint_tick_to_limits(4, compute_vertical_wrist_tick(wp[2], wp[3]))
-            wp[5] = clamp_joint_tick_to_limits(5, 2048)
+            wp[5] = clamp_joint_tick_to_limits(5, joint_deg_to_tick(5, 0.0))
         norm_wps.append(wp)
         prev_wp = wp
 
@@ -162,6 +209,9 @@ def execute_cartesian_path(
     tgt = norm_wps[wp_idx]
 
     try:
+        init_lock = {sid: int(start_ref[sid]) for sid in range(1, 7) if sid in start_ref}
+        if init_lock:
+            bus.sync_set_goals(init_lock)
         bus.sync_set_torque([1, 2, 3, 4, 5, 6], True)
     except ServoError:
         pass
@@ -315,7 +365,7 @@ def execute_cartesian_path(
         if keep_vertical:
             v_t4 = compute_vertical_wrist_tick(cmd_step[2], cmd_step[3])
             cmd_step[4] = clamp_joint_tick_to_limits(4, v_t4 + (trim[4] if at_final_wp else 0))
-            cmd_step[5] = clamp_joint_tick_to_limits(5, 2048)
+            cmd_step[5] = clamp_joint_tick_to_limits(5, joint_deg_to_tick(5, 0.0))
 
         # 目标未变化时不重复刷写 Goal_Position，避免反复打断 STS3215 内部 S 曲线减速规划器
         if cmd_step != last_cmd_sent:

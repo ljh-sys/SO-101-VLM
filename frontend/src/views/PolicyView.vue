@@ -334,6 +334,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   App as AntApp,
   Input as AInput,
@@ -358,7 +359,8 @@ import type { PolicyModelInfo, PolicyRunnerStatus, StatusResponse } from '../typ
 
 const JOINT_LABELS = ['J1 底座', 'J2 大臂', 'J3 小臂', 'J4 腕俯仰', 'J5 腕翻转', 'J6 夹爪']
 
-const { message } = AntApp.useApp()
+const { message, modal } = AntApp.useApp()
+const router = useRouter()
 
 const connected = ref(false)
 const models = ref<PolicyModelInfo[]>([])
@@ -509,7 +511,20 @@ async function safeResetArm() {
     const res = await api<{ ok: boolean; message?: string }>('/api/agent/reset', 'POST')
     message.success(res.message || '已安全归位')
   } catch (err) {
-    message.error(errorMessage(err))
+    const detail = errorMessage(err)
+    if (detail.includes('初始位姿')) {
+      modal.confirm({
+        title: '尚未示教初始位姿',
+        content: detail,
+        okText: '前往主页示教',
+        cancelText: '稍后再说',
+        onOk() {
+          void router.push('/')
+        },
+      })
+    } else {
+      message.error(detail)
+    }
   } finally {
     resetting.value = false
   }

@@ -286,7 +286,10 @@ def fit_vertical_teach_model() -> dict[str, Any]:
     for sid in [2, 3, 4, 5]:
         if sid in ids:
             try:
-                bus.set_torque(sid, True)
+                if hasattr(bus, "lock_in_place"):
+                    bus.lock_in_place(sid)
+                else:
+                    bus.set_torque(sid, True)
             except Exception:
                 pass
     return get_vertical_teach_samples()
@@ -303,20 +306,26 @@ def test_vertical_teach_compensation() -> dict[str, Any]:
 
     for sid in [2, 3, 4, 5]:
         try:
-            bus.set_torque(sid, True)
+            if hasattr(bus, "lock_in_place"):
+                bus.lock_in_place(sid)
+            else:
+                bus.set_torque(sid, True)
         except Exception:
             pass
     with runtime.lock:
         runtime.state["vertical_teach_mode"] = False
 
-    t4_target = kinematics.compute_vertical_wrist_tick(t2, t3)
-    bus.sync_set_goals({4: t4_target, 5: 2048})
+    from so101.motion.trajectory import clamp_joint_tick_to_limits
+
+    t4_target = clamp_joint_tick_to_limits(4, kinematics.compute_vertical_wrist_tick(t2, t3))
+    t5_target = clamp_joint_tick_to_limits(5, kinematics.joint_deg_to_tick(5, 0.0))
+    bus.sync_set_goals({4: t4_target, 5: t5_target})
     return {
         "ok": True,
         "t2": t2,
         "t3": t3,
         "t4_target": t4_target,
-        "t5_target": 2048,
+        "t5_target": t5_target,
     }
 
 

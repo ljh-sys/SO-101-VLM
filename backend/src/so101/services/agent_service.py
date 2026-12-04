@@ -58,12 +58,18 @@ class AgentService:
             "holding": kinematics.is_gripper_holding(g_tick),
         }
 
-    def _home_ticks(self) -> dict[int, int]:
-        preset = dict(kinematics.SAFE_HOME_TICKS)
-        preset[6] = kinematics.gripper_open_tick()
-        home = self._teach_repo.get_action(HOME_ID)
-        if home and home.get("positions"):
-            preset.update({int(k): int(v) for k, v in home["positions"].items()})
+    HOME_POSE_MISSING_MSG = "尚未示教初始位姿，请先前往「主页 → 示教序列」示教并记录一次初始位姿后再执行安全归位"
+
+    def _home_ticks(self) -> dict[int, int] | None:
+        home = self._teach_repo.get_home_action()
+        if not home or not home.get("positions"):
+            return None
+        try:
+            preset = dict(self._current_ticks())
+        except Exception:
+            preset = {sid: kinematics.joint_deg_to_tick(sid, 0.0) for sid in range(1, 6)}
+            preset[6] = kinematics.gripper_open_tick()
+        preset.update({int(k): int(v) for k, v in home["positions"].items()})
         return preset
 
     def start(self, spec: AgentRunSpec, *, recorder_hook: Any | None = None, session_id: str | None = None) -> dict[str, Any]:
@@ -173,11 +179,13 @@ class AgentService:
             state.running = False
 
     def reset_arm(self) -> dict[str, Any]:
-        """安全归位到示教页面的初始位姿。"""
-        preset = dict(kinematics.SAFE_HOME_TICKS)
-        home = self._teach_repo.get_action(HOME_ID)
-        if home and home.get("positions"):
-            preset.update({int(k): int(v) for k, v in home["positions"].items()})
+        """安全归位到示教页面的初始位姿；未示教初始位姿时提示用户先示教一次。"""
+        home = self._teach_repo.get_home_action()
+        if not home or not home.get("positions"):
+            raise HTTPException(status_code=409, detail=self.HOME_POSE_MISSING_MSG)
+        # 未录制到的轴保持当前实时刻度，严禁回退硬编码 SAFE_HOME_TICKS 导致异构装机撞限位
+        preset = dict(self._current_ticks())
+        preset.update({int(k): int(v) for k, v in home["positions"].items()})
         return self._run_preset_motion(
             preset, "机械臂已位于示教初始位姿", "机械臂已到达示教初始位姿", "归位"
         )

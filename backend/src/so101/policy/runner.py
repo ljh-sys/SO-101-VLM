@@ -229,6 +229,10 @@ class ACTPolicyRunner:
             scale = max(0.3, min(1.0, float(spec.speed_scale)))
             goal_spd = int(round(1500 * scale))
             try:
+                cur_lock = runtime.get_servo_ticks()
+                lock_map = {sid: int(cur_lock[sid]) for sid in range(1, 7) if sid in cur_lock}
+                if lock_map:
+                    bus.sync_set_goals(lock_map)
                 bus.sync_set_torque([1, 2, 3, 4, 5, 6], True)
                 if hasattr(bus, "sync_set_acceleration"):
                     bus.sync_set_acceleration([1, 2, 3, 4, 5], DEFAULT_SERVO_ACCEL)

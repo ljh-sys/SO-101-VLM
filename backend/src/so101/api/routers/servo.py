@@ -155,14 +155,24 @@ def set_teach_mode(req: TeachModeRequest) -> dict[str, Any]:
             for sid in ids:
                 bus.set_torque(sid, False, ignore_status=True)
         else:
-            # 退出示教前先把当前位置写为目标，避免回弹
+            # 退出示教前按原始字节严格就地锁位（含 J5 多圈/负值/非位置模式与 J6 防堵转）：
+            # 严禁对 J6 主动偏移目标位，避免夹爪机械卡滞或顶在限位时持续堵转拉低整机总线电压
+            lock_logs: list[str] = []
             for sid in ids:
                 reading = bus.read_status(sid)
                 if reading.error or reading.position is None:
                     bus.set_torque(sid, False, ignore_status=True)
+                    lock_logs.append(f"J{sid}=ERR({reading.error})")
                     continue
-                bus.set_goal(sid, reading.position)
-                bus.set_torque(sid, True)
+                if hasattr(bus, "lock_in_place"):
+                    info = bus.lock_in_place(sid)
+                    lock_logs.append(
+                        f"J{sid}=raw:0x{info['raw']:04X}(signed:{info['signed']},mode:{info['mode']},goal:0x{info['goal_raw']:04X})"
+                    )
+                else:
+                    bus.set_goal(sid, int(reading.position))
+                    bus.set_torque(sid, True)
+            logger.info("退出示教就地锁位: %s", " ".join(lock_logs))
     except ServoError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     with runtime.lock:
@@ -184,6 +194,9 @@ def set_torque(sid: int, req: TorqueRequest) -> dict[str, Any]:
                 )
             if reading.position is None:
                 raise HTTPException(status_code=502, detail=f"舵机 {sid} 位置读取失败")
+            if hasattr(bus, "lock_in_place"):
+                bus.lock_in_place(sid)
+                return {"ok": True, "id": sid, "torque": True}
             bus.set_goal(sid, reading.position)
         bus.set_torque(sid, req.enable, ignore_status=not req.enable)
     except ServoError as exc:
