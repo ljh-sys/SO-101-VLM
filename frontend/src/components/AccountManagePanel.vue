@@ -130,11 +130,58 @@
         </a-form-item>
       </a-form>
     </a-modal>
+
+    <a-modal
+      v-model:open="deleteModalOpen"
+      title="二次确认：永久删除设备账号"
+      :confirm-loading="Boolean(deletingId)"
+      ok-text="确认永久删除"
+      cancel-text="取消"
+      :ok-button-props="{ danger: true, disabled: !canSubmitDelete }"
+      :mask-closable="false"
+      width="500px"
+      @ok="executeDelete"
+      @cancel="closeDeleteModal"
+    >
+      <div v-if="deleteTarget" class="delete-confirm-body">
+        <div class="delete-warn-box">
+          <div class="delete-warn-title">
+            即将彻底删除账号「{{ deleteTarget.username }}」
+            <span v-if="deleteTarget.device_label">（{{ deleteTarget.device_label }}）</span>
+          </div>
+          <p class="delete-warn-desc">以下关联数据将被同步永久清除，操作不可恢复：</p>
+          <ul class="delete-warn-list">
+            <li>
+              数据库记录：示教动作 <b>{{ deleteTarget.stats?.actions ?? 0 }}</b> 条、会话
+              <b>{{ deleteTarget.stats?.sessions ?? 0 }}</b> 条、数据集
+              <b>{{ deleteTarget.stats?.datasets ?? 0 }}</b> 个、策略模型
+              <b>{{ deleteTarget.stats?.models ?? 0 }}</b> 个，以及全部标定、串口、相机与模型配置
+            </li>
+            <li>云端存储（OSS）：该账号名下的全部数据集视频、Parquet 与策略模型文件</li>
+            <li>本地缓存：该账号的本地模型临时缓存目录</li>
+            <li v-if="deleteTarget.is_current" class="delete-warn-self">
+              这是你当前登录的账号，删除完成后将立即退出并返回登录页
+            </li>
+          </ul>
+        </div>
+        <div class="delete-input-block">
+          <label class="delete-input-label">
+            请输入账号名 <code>{{ deleteTarget.username }}</code> 以完成二次确认：
+          </label>
+          <a-input
+            v-model:value="deleteConfirmInput"
+            :placeholder="`请输入 ${deleteTarget.username}`"
+            autocomplete="off"
+            @press-enter="canSubmitDelete && executeDelete()"
+          />
+        </div>
+      </div>
+    </a-modal>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
   App as AntApp,
   Button as AButton,
@@ -189,6 +236,14 @@ const saving = ref(false)
 const deletingId = ref<string | null>(null)
 const kickingId = ref<string | null>(null)
 const editingItem = ref<ManagedAccount | null>(null)
+const deleteModalOpen = ref(false)
+const deleteTarget = ref<ManagedAccount | null>(null)
+const deleteConfirmInput = ref('')
+
+const canSubmitDelete = computed(() => {
+  if (!deleteTarget.value || deletingId.value) return false
+  return deleteConfirmInput.value.trim() === deleteTarget.value.username
+})
 
 const form = reactive({
   username: '',
@@ -314,40 +369,57 @@ function confirmForceLogout(item: ManagedAccount): void {
 }
 
 function confirmDelete(item: ManagedAccount): void {
-  const s = item.stats
-  const baseSummary = s
-    ? `该账号名下的全部数据（示教动作 ${s.actions}、会话 ${s.sessions}、数据集 ${s.datasets}、策略 ${s.models} 及所有标定与配置）将被永久删除且不可恢复。`
-    : '该账号名下的全部配置与业务记录将被永久删除且不可恢复。'
-  const content = item.is_current
-    ? `${baseSummary} 由于这是当前登录账号，删除后将自动退出并返回登录页。`
-    : baseSummary
-  modal.confirm({
-    title: `确认删除设备账号「${item.username}」？`,
-    content,
-    okText: '永久删除',
-    okType: 'danger',
-    cancelText: '取消',
-    async onOk() {
-      deletingId.value = item.id
-      try {
-        const res = await api<{ ok: boolean; deleted_self?: boolean }>(
-          `/api/auth/users/${encodeURIComponent(item.id)}`,
-          'DELETE',
-        )
-        message.success(`已删除账号 ${item.username}`)
-        if (res.deleted_self) {
-          clearAuthState()
-          window.location.href = '/login'
-          return
-        }
-        await loadAccounts()
-      } catch (err) {
-        message.error(errorMessage(err))
-      } finally {
-        deletingId.value = null
-      }
-    },
-  })
+  deleteTarget.value = item
+  deleteConfirmInput.value = ''
+  deleteModalOpen.value = true
+}
+
+function closeDeleteModal(): void {
+  if (deletingId.value) return
+  deleteModalOpen.value = false
+  deleteTarget.value = null
+  deleteConfirmInput.value = ''
+}
+
+interface DeleteAccountResp {
+  ok: boolean
+  deleted_self?: boolean
+  cleanup?: {
+    oss_deleted_objects?: number
+    warnings?: string[]
+  }
+}
+
+async function executeDelete(): Promise<void> {
+  const item = deleteTarget.value
+  if (!item || !canSubmitDelete.value) return
+  deletingId.value = item.id
+  try {
+    const res = await api<DeleteAccountResp>(
+      `/api/auth/users/${encodeURIComponent(item.id)}`,
+      'DELETE',
+    )
+    const ossCount = res.cleanup?.oss_deleted_objects ?? 0
+    const warns = res.cleanup?.warnings ?? []
+    const detail = ossCount > 0 ? `（已同步清理云端 OSS ${ossCount} 个文件）` : ''
+    message.success(`已彻底删除账号 ${item.username} 及全部关联数据${detail}`)
+    if (warns.length) {
+      message.warning(`部分云端文件清理提示：${warns[0]}`)
+    }
+    deleteModalOpen.value = false
+    deleteTarget.value = null
+    deleteConfirmInput.value = ''
+    if (res.deleted_self) {
+      clearAuthState()
+      window.location.href = '/login'
+      return
+    }
+    await loadAccounts()
+  } catch (err) {
+    message.error(errorMessage(err))
+  } finally {
+    deletingId.value = null
+  }
 }
 
 onMounted(() => {
@@ -633,6 +705,67 @@ onMounted(() => {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
+}
+
+.delete-confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-top: 4px;
+}
+
+.delete-warn-box {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 10px;
+  padding: 12px 14px;
+  color: #7f1d1d;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.delete-warn-title {
+  font-weight: 600;
+  font-size: 14px;
+  color: #991b1b;
+  margin-bottom: 4px;
+}
+
+.delete-warn-desc {
+  margin: 0 0 6px;
+}
+
+.delete-warn-list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.delete-warn-list li {
+  margin-bottom: 4px;
+}
+
+.delete-warn-self {
+  font-weight: 600;
+  color: #b91c1c;
+}
+
+.delete-input-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.delete-input-label {
+  font-size: 13px;
+  color: #334155;
+}
+
+.delete-input-label code {
+  background: #f1f5f9;
+  color: #dc2626;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-weight: 600;
 }
 
 @media (max-width: 768px) {

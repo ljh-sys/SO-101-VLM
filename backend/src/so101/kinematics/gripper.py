@@ -230,6 +230,13 @@ def reset_end_effector_calib() -> dict[str, Any]:
     return json.loads(json.dumps(clean))
 
 
+def evict_user_cache(user_id: str) -> None:
+    """清理指定账号在内存中的末端标定与指尖变换缓存。"""
+    with _lock:
+        _cache.pop(user_id, None)
+        _tip_tf_cache.pop(user_id, None)
+
+
 def get_tcp_tip_tf() -> list[list[float]]:
     """返回当前账号生效的末端指尖 4x4 静态变换（带按账号隔离的线程安全缓存）。"""
     uid = get_current_user_id()

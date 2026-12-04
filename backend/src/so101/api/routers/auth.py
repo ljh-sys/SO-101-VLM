@@ -361,10 +361,12 @@ def force_logout_account(user_id: str, response: Response) -> dict[str, Any]:
 
 @router.delete("/users/{user_id}")
 def delete_account(user_id: str, response: Response) -> dict[str, Any]:
-    """删除任意设备账号及其名下全部数据库记录。"""
+    """彻底删除任意设备账号及其名下全部数据库记录、云端 OSS 对象、本地与内存缓存。"""
     current = _require_current_user()
+    from so101.services.account_service import purge_user_account
+
     try:
-        deleted = user_repo.delete_user(user_id)
+        deleted, cleanup = purge_user_account(user_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -372,4 +374,4 @@ def delete_account(user_id: str, response: Response) -> dict[str, Any]:
     deleted_self = user_id == current["id"]
     if deleted_self:
         response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
-    return {"ok": True, "deleted": deleted, "deleted_self": deleted_self}
+    return {"ok": True, "deleted": deleted, "deleted_self": deleted_self, "cleanup": cleanup}

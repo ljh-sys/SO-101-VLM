@@ -56,6 +56,12 @@ def _load_joint_calib() -> dict[int, tuple[int, float]]:
     return calib
 
 
+def evict_user_cache(user_id: str) -> None:
+    """清理指定账号在内存中的关节姿态标定缓存。"""
+    with _calib_lock:
+        _joint_calib_cache.pop(user_id, None)
+
+
 def get_arm_joint_calib() -> dict[int, tuple[int, float]]:
     """获取当前账号缓存的 1..5 轴姿态校准 (sign, offset_deg)。"""
     uid = get_current_user_id()
