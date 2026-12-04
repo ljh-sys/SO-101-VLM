@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import logging
 import mmap
@@ -30,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 # Linux x86_64/arm64 V4L2 ioctl 编号与结构体偏移（64-bit struct alignment）
 _VIDIOC_ENUM_FMT = 0xC0405602
+_VIDIOC_G_FMT = 0xC0D05604
 _VIDIOC_S_FMT = 0xC0D05605
 _VIDIOC_REQBUFS = 0xC0145608
 _VIDIOC_QUERYBUF = 0xC0585609
@@ -37,6 +39,7 @@ _VIDIOC_QBUF = 0xC058560F
 _VIDIOC_DQBUF = 0xC0585611
 _VIDIOC_STREAMON = 0x40045612
 _VIDIOC_STREAMOFF = 0x40045613
+_VIDIOC_G_PARM = 0xC0CC5615
 _VIDIOC_S_PARM = 0xC0CC5616
 
 _V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
@@ -219,9 +222,10 @@ def _select_depth_mode(
     want_w: int,
     want_h: int,
     usb_speed_mbps: int,
+    preferred_fps: int | None = None,
 ) -> tuple[int, int, int]:
-    """根据设备支持的 Z16 模式与 USB 带宽选择稳定分辨率与帧率。"""
-    target_fps = 30 if usb_speed_mbps >= 5000 else 15
+    """根据设备支持的 Z16 模式、配对 RGB 帧率与 USB 带宽选择稳定分辨率与帧率。"""
+    target_fps = int(preferred_fps) if (preferred_fps and preferred_fps > 0) else (30 if usb_speed_mbps >= 5000 else 15)
     modes = _probe_v4l2_modes(device)
     z16_sizes = modes.get("Z16") or modes.get("Z16 ") or {}
     if not z16_sizes:
@@ -243,6 +247,79 @@ def _select_depth_mode(
     return best_size[0], best_size[1], chosen_fps
 
 
+def _read_current_v4l2_mode(fd: int) -> tuple[int, int, int, int]:
+    """读取内核 uvcvideo 当前缓存的 (width, height, pixfmt, fps)。"""
+    gfmt = bytearray(208)
+    struct.pack_into("<I", gfmt, 0, _V4L2_BUF_TYPE_VIDEO_CAPTURE)
+    fcntl.ioctl(fd, _VIDIOC_G_FMT, gfmt)
+    w, h, pix = struct.unpack_from("<III", gfmt, 8)
+    fps = 0
+    try:
+        gparm = bytearray(204)
+        struct.pack_into("<I", gparm, 0, _V4L2_BUF_TYPE_VIDEO_CAPTURE)
+        fcntl.ioctl(fd, _VIDIOC_G_PARM, gparm)
+        num, den = struct.unpack_from("<II", gparm, 12)
+        if num > 0 and den > 0:
+            fps = int(round(den / float(num)))
+    except OSError:
+        fps = 0
+    return int(w), int(h), int(pix), int(fps)
+
+
+def _set_v4l2_z16_mode(fd: int, cap_w: int, cap_h: int, cap_fps: int) -> tuple[int, int]:
+    """对深度节点执行 VIDIOC_S_FMT(Z16) 与 VIDIOC_S_PARM(fps)。"""
+    fmt = bytearray(208)
+    struct.pack_into("<I", fmt, 0, _V4L2_BUF_TYPE_VIDEO_CAPTURE)
+    struct.pack_into("<IIII", fmt, 8, cap_w, cap_h, _V4L2_PIX_FMT_Z16, _V4L2_FIELD_ANY)
+    fcntl.ioctl(fd, _VIDIOC_S_FMT, fmt)
+    act_w, act_h = struct.unpack_from("<II", fmt, 8)
+    try:
+        parm = bytearray(204)
+        struct.pack_into("<IIIII", parm, 0, _V4L2_BUF_TYPE_VIDEO_CAPTURE, 0, 0, 1, cap_fps)
+        fcntl.ioctl(fd, _VIDIOC_S_PARM, parm)
+    except OSError:
+        pass
+    return int(act_w), int(act_h)
+
+
+def preconfigure_paired_depth(rgb_device: str | None, width: int, height: int, fps: int) -> bool:
+    """在 RGB 通道尚未 STREAMON 前预先协商配对 Z16 节点格式与帧率。
+
+    Intel RealSense D405 在 USB 3.0 下 640x480 的 UVC 默认帧率为 90fps；若 RGB 已先以 30fps 出流，
+    后续对深度节点调用 S_FMT 会触发内核发 90fps VS_PROBE_CONTROL 导致固件返回 -EPIPE(EIO)。
+    提前写入匹配分辨率与帧率后，深度流启动时直接复用内核缓存格式即可跳过 S_FMT 无缝并流。
+    """
+    info = discover_paired_depth_device(rgb_device)
+    if info is None:
+        return False
+    depth_dev = str(info["depth_device"])
+    cap_w, cap_h, cap_fps = _select_depth_mode(
+        depth_dev,
+        int(width),
+        int(height),
+        int(info.get("usb_speed_mbps", 480)),
+        preferred_fps=int(fps) if fps > 0 else None,
+    )
+    fd: int | None = None
+    try:
+        fd = os.open(depth_dev, os.O_RDWR)
+        cur_w, cur_h, cur_pix, cur_fps = _read_current_v4l2_mode(fd)
+        if cur_w == cap_w and cur_h == cap_h and cur_pix == _V4L2_PIX_FMT_Z16 and cur_fps == cap_fps:
+            return True
+        act_w, act_h = _set_v4l2_z16_mode(fd, cap_w, cap_h, cap_fps)
+        logger.info("已预协商配对深度节点 %s: %dx%d@%dfps", depth_dev, act_w, act_h, cap_fps)
+        return True
+    except OSError as exc:
+        logger.debug("预协商深度节点 %s 失败（稍后将自动重试）: %s", depth_dev, exc)
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 class _DepthWorker:
     """单设备纯 V4L2 mmap Z16 采集线程：空闲自动释放句柄，绝不与 RGB 通道冲突。"""
 
@@ -255,9 +332,11 @@ class _DepthWorker:
         rotate: int,
         depth_scale_mm: float,
         usb_speed_mbps: int,
+        rgb_device: str | None = None,
         idle_timeout_s: float = 12.0,
     ) -> None:
         self.depth_device = depth_device
+        self.rgb_device = rgb_device
         self.want_width = int(width)
         self.want_height = int(height)
         self.rotate = int(rotate) % 360
@@ -310,26 +389,55 @@ class _DepthWorker:
         bufs: list[tuple[mmap.mmap, int]] = []
         streaming = False
         try:
+            pref_fps: int | None = None
+            if self.rgb_device:
+                try:
+                    from so101.hardware.camera_hub import camera_hub
+                    rgb_w = camera_hub.get_active_worker(self.rgb_device)
+                    if rgb_w is not None and rgb_w.fps > 0:
+                        pref_fps = int(rgb_w.fps)
+                except Exception:
+                    pass
             cap_w, cap_h, cap_fps = _select_depth_mode(
-                self.depth_device, self.want_width, self.want_height, self.usb_speed_mbps
+                self.depth_device,
+                self.want_width,
+                self.want_height,
+                self.usb_speed_mbps,
+                preferred_fps=pref_fps,
             )
             fd = os.open(self.depth_device, os.O_RDWR)
 
-            # 1. 设置 Z16 分辨率与像素格式（x86_64/arm64 v4l2_format 偏移 8）
-            fmt = bytearray(208)
-            struct.pack_into("<I", fmt, 0, _V4L2_BUF_TYPE_VIDEO_CAPTURE)
-            struct.pack_into("<IIII", fmt, 8, cap_w, cap_h, _V4L2_PIX_FMT_Z16, _V4L2_FIELD_ANY)
-            fcntl.ioctl(fd, _VIDIOC_S_FMT, fmt)
-            act_w, act_h, _, _, _, act_sz = struct.unpack_from("<IIIIII", fmt, 8)
+            # 1. 先检查内核 uvcvideo 缓存格式；若已与目标匹配则直接跳过 S_FMT/S_PARM，
+            # 彻底避免 D405 USB3.0 在 RGB 出流期间触发 90fps VS_PROBE_CONTROL 返回 EIO(-32)
+            cur_w, cur_h, cur_pix, cur_fps = _read_current_v4l2_mode(fd)
+            if cur_w == cap_w and cur_h == cap_h and cur_pix == _V4L2_PIX_FMT_Z16 and (cur_fps == cap_fps or cur_fps == 0):
+                act_w, act_h = cur_w, cur_h
+            else:
+                try:
+                    act_w, act_h = _set_v4l2_z16_mode(fd, cap_w, cap_h, cap_fps)
+                except OSError as fmt_exc:
+                    if fmt_exc.errno != errno.EIO or not self.rgb_device:
+                        raise
+                    # D405 共用传感器自愈：短暂暂停配对 RGB 约 0.2s -> 写入匹配格式 -> 先恢复 RGB 出流 -> 再启动深度流
+                    logger.info(
+                        "深度节点 %s S_FMT 遭遇共用传感器 UVC 协商冲突(EIO)，正在短暂协调 RGB(%s) 重协商 %dx%d@%dfps",
+                        self.depth_device,
+                        self.rgb_device,
+                        cap_w,
+                        cap_h,
+                        cap_fps,
+                    )
+                    from so101.hardware.camera_hub import camera_hub
+                    paused = camera_hub.pause_for_depth_probe(self.rgb_device)
+                    try:
+                        act_w, act_h = _set_v4l2_z16_mode(fd, cap_w, cap_h, cap_fps)
+                    finally:
+                        if paused:
+                            camera_hub.resume_after_depth_probe(self.rgb_device)
+                    if paused:
+                        # 等 RGB 先完成 S_FMT+STREAMON，随后深度直接复用已缓存的 640x480@30fps 调用 STREAMON
+                        time.sleep(0.45)
             self.cap_width, self.cap_height, self.cap_fps = int(act_w), int(act_h), int(cap_fps)
-
-            # 2. 尝试设置帧率（部分 UVC Z16 固件不允许运行时改帧率，忽略 EIO 继续）
-            try:
-                parm = bytearray(204)
-                struct.pack_into("<IIIII", parm, 0, _V4L2_BUF_TYPE_VIDEO_CAPTURE, 0, 0, 1, cap_fps)
-                fcntl.ioctl(fd, _VIDIOC_S_PARM, parm)
-            except OSError:
-                pass
 
             # 3. 申请并映射 4 块内核环形缓冲区
             req = bytearray(struct.pack("<IIII", 4, _V4L2_BUF_TYPE_VIDEO_CAPTURE, _V4L2_MEMORY_MMAP, 0))
@@ -563,6 +671,7 @@ class DepthHub:
                     rotate=rotate,
                     depth_scale_mm=float(info["depth_scale_mm"]),
                     usb_speed_mbps=int(info["usb_speed_mbps"]),
+                    rgb_device=rgb_device,
                 )
                 self._workers[depth_dev] = worker
         try:
@@ -602,6 +711,7 @@ class DepthHub:
                     rotate=rotate,
                     depth_scale_mm=float(info["depth_scale_mm"]),
                     usb_speed_mbps=int(info["usb_speed_mbps"]),
+                    rgb_device=rgb_device,
                 )
                 self._workers[depth_dev] = worker
         try:
@@ -641,6 +751,7 @@ class DepthHub:
                     rotate=rotate,
                     depth_scale_mm=float(info["depth_scale_mm"]),
                     usb_speed_mbps=int(info["usb_speed_mbps"]),
+                    rgb_device=rgb_device,
                 )
                 self._workers[depth_dev] = worker
         if worker is None:

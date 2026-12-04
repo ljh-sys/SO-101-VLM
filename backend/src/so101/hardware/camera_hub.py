@@ -601,6 +601,11 @@ class _StreamWorker:
             except Exception as lock_exc:
                 logger.warning("应用相机 %s V4L2 锁定参数失败（已忽略）: %s", self.device, lock_exc)
             try:
+                from so101.hardware.depth_cam import preconfigure_paired_depth
+                preconfigure_paired_depth(self.device, self.width, self.height, self.fps)
+            except Exception as depth_pre_exc:
+                logger.debug("预协商配对深度节点失败（已忽略）: %s", depth_pre_exc)
+            try:
                 cmd = self._build_cmd()
                 self._proc = subprocess.Popen(
                     cmd,
@@ -982,6 +987,32 @@ class CameraHub:
                 await asyncio.sleep(0.015)
         finally:
             worker.remove_client()
+
+    def pause_for_depth_probe(self, device: str | None) -> bool:
+        """短暂暂停与深度共用传感器（如 RealSense D405）的 RGB 采集进程，供深度节点完成 V4L2 格式协商。"""
+        if not device:
+            return False
+        worker = self.get_active_worker(device)
+        if worker is None:
+            return False
+        with worker._cond:
+            if worker._closed or worker._proc is None:
+                return False
+            worker._stop_locked()
+        time.sleep(0.18)
+        return True
+
+    def resume_after_depth_probe(self, device: str | None) -> None:
+        """恢复被深度格式协商短暂暂停的 RGB 采集进程。"""
+        if not device:
+            return
+        worker = self.get_active_worker(device)
+        if worker is None or worker.is_closed():
+            return
+        try:
+            worker.ensure_started()
+        except Exception as exc:
+            logger.warning("恢复相机 %s 采集进程失败: %s", device, exc)
 
     def shutdown(self) -> None:
         with self._lock:
