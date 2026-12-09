@@ -95,10 +95,10 @@ def test_endpoint_preflight_blocks_unreachable_before_moving():
     )
     assert bad_ok is False and "越界" in bad_msg
 
-    # 验证 execute_hover_xy 预检失败时不向总线发任何指令
+    # 验证 execute_hover_xy 预检失败时不向总线发任何指令（(460, 235, 150) 明确超出 3D 球形臂展）
     bus = MagicMock()
     curr = dict(kinematics.SAFE_HOME_TICKS)
-    res = execute_hover_xy(bus, curr, target_x_mm=320.0, target_y_mm=235.0, surface_z_mm=0.0, hover_clearance_mm=150.0)
+    res = execute_hover_xy(bus, curr, target_x_mm=460.0, target_y_mm=235.0, surface_z_mm=0.0, hover_clearance_mm=150.0)
     assert res["ok"] is False and res.get("unreachable") is True
     bus.sync_set_goals.assert_not_called()
 

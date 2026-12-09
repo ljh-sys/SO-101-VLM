@@ -89,6 +89,17 @@ def get_settings() -> dict[str, Any]:
 def update_camera_settings(req: CameraSettingsRequest) -> dict[str, Any]:
     if req.device and not config.CAMERA_DEVICE_RE.fullmatch(req.device):
         raise HTTPException(status_code=400, detail="相机设备格式错误")
+    if req.device:
+        try:
+            from so101.api.routers.camera import _camera_fourccs
+
+            fourccs = _camera_fourccs(req.device)
+            if fourccs and all(f in ("Z16", "Y16", "GREY", "BA81") for f in fourccs):
+                raise HTTPException(status_code=400, detail="检测到所选设备为纯深度图通道，请选择 RGB 彩色相机节点")
+        except HTTPException:
+            raise
+        except Exception:
+            pass
     if not re.fullmatch(r"\d{3,4}x\d{3,4}", req.resolution):
         raise HTTPException(status_code=400, detail="分辨率格式错误")
     if req.rotation not in (0, 90, 180, 270):

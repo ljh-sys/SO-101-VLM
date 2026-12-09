@@ -125,18 +125,16 @@ def validate_tool_call(
             return ValidationResult(ok=False, error=err)
         assert x is not None and y is not None and z is not None
 
-        r = math.hypot(x, y)
-        if not (75.0 <= r <= 365.0):
-            return ValidationResult(
-                ok=False,
-                error=f"move_to 目标水平半径 R={r:.1f}mm 超出机械臂可达区间 [75, 365]mm",
-            )
         if z < min_safe_z:
             warnings.append(f"z_mm={z:.1f} 低于桌面安全下限，已钳制为 {min_safe_z:.1f}mm")
             z = min_safe_z
         elif z > float(getattr(kinematics, 'Z_MAX_MM', 260.0)):
             warnings.append(f"z_mm={z:.1f} 高于上限，已钳制为 {float(getattr(kinematics, 'Z_MAX_MM', 260.0)):.1f}mm")
             z = float(getattr(kinematics, 'Z_MAX_MM', 260.0))
+
+        ok_reach, reach_err = kinematics.check_spherical_reach(x, y, z, min_radius_mm=75.0)
+        if not ok_reach:
+            return ValidationResult(ok=False, error=f"move_to {reach_err}")
 
         args["x_mm"] = round(x, 2)
         args["y_mm"] = round(y, 2)
@@ -225,25 +223,30 @@ def validate_tool_call(
                 return ValidationResult(ok=False, error=err)
             assert roll is not None
             args["roll_deg"] = round(max(-135.0, min(135.0, roll)), 1)
-        axis_keys = ("axis_u1", "axis_v1", "axis_u2", "axis_v2")
-        if any(args.get(k) is not None for k in axis_keys):
-            if all(args.get(k) is not None for k in axis_keys):
-                parsed_axis: dict[str, float] = {}
-                valid_axis = True
-                for ak in axis_keys:
-                    av, err = _to_float(args[ak], ak)
-                    if err or av is None or not (0.0 <= av <= 1000.0):
-                        valid_axis = False
-                        break
-                    parsed_axis[ak] = round(av, 1)
-                if valid_axis:
-                    args.update(parsed_axis)
+        for group_keys in (
+            ("axis_u1", "axis_v1", "axis_u2", "axis_v2"),
+            ("place_axis_u1", "place_axis_v1", "place_axis_u2", "place_axis_v2"),
+        ):
+            if any(args.get(k) is not None for k in group_keys):
+                if all(args.get(k) is not None for k in group_keys):
+                    parsed_axis: dict[str, float] = {}
+                    valid_axis = True
+                    for ak in group_keys:
+                        av, err = _to_float(args[ak], ak)
+                        if err or av is None or not (0.0 <= av <= 1000.0):
+                            valid_axis = False
+                            break
+                        parsed_axis[ak] = round(av, 1)
+                    if valid_axis:
+                        args.update(parsed_axis)
+                    else:
+                        for ak in group_keys:
+                            args.pop(ak, None)
                 else:
-                    for ak in axis_keys:
+                    for ak in group_keys:
                         args.pop(ak, None)
-            else:
-                for ak in axis_keys:
-                    args.pop(ak, None)
+        if args.get("off_center_grasp") is not None:
+            args["off_center_grasp"] = bool(args["off_center_grasp"])
         if args.get("place_height_mm") is not None:
             ph, err = _to_float(args["place_height_mm"], "place_height_mm")
             if err:
@@ -306,25 +309,30 @@ def validate_tool_call(
                 return ValidationResult(ok=False, error=err)
             assert roll is not None
             args["roll_deg"] = round(max(-135.0, min(135.0, roll)), 1)
-        axis_keys = ("axis_u1", "axis_v1", "axis_u2", "axis_v2")
-        if any(args.get(k) is not None for k in axis_keys):
-            if all(args.get(k) is not None for k in axis_keys):
-                parsed_axis: dict[str, float] = {}
-                valid_axis = True
-                for ak in axis_keys:
-                    av, err = _to_float(args[ak], ak)
-                    if err or av is None or not (0.0 <= av <= 1000.0):
-                        valid_axis = False
-                        break
-                    parsed_axis[ak] = round(av, 1)
-                if valid_axis:
-                    args.update(parsed_axis)
+        for group_keys in (
+            ("axis_u1", "axis_v1", "axis_u2", "axis_v2"),
+            ("place_axis_u1", "place_axis_v1", "place_axis_u2", "place_axis_v2"),
+        ):
+            if any(args.get(k) is not None for k in group_keys):
+                if all(args.get(k) is not None for k in group_keys):
+                    parsed_axis: dict[str, float] = {}
+                    valid_axis = True
+                    for ak in group_keys:
+                        av, err = _to_float(args[ak], ak)
+                        if err or av is None or not (0.0 <= av <= 1000.0):
+                            valid_axis = False
+                            break
+                        parsed_axis[ak] = round(av, 1)
+                    if valid_axis:
+                        args.update(parsed_axis)
+                    else:
+                        for ak in group_keys:
+                            args.pop(ak, None)
                 else:
-                    for ak in axis_keys:
+                    for ak in group_keys:
                         args.pop(ak, None)
-            else:
-                for ak in axis_keys:
-                    args.pop(ak, None)
+        if args.get("off_center_grasp") is not None:
+            args["off_center_grasp"] = bool(args["off_center_grasp"])
         if args.get("place_height_mm") is not None:
             ph, err = _to_float(args["place_height_mm"], "place_height_mm")
             if err:
@@ -374,12 +382,9 @@ def validate_tool_call(
         if err:
             return ValidationResult(ok=False, error=err)
         assert px is not None and py is not None
-        r_pick = math.hypot(px, py)
-        if not (85.0 <= r_pick <= 365.0):
-            return ValidationResult(
-                ok=False,
-                error=f"pick_xy 抓取点 ({px:.1f}, {py:.1f}) 半径 R={r_pick:.1f}mm 超出可达区间 [85, 365]mm",
-            )
+        ok_pick, pick_err = kinematics.check_spherical_reach(px, py, surface_z_mm, min_radius_mm=85.0)
+        if not ok_pick:
+            return ValidationResult(ok=False, error=f"pick_xy 抓取点 {pick_err}")
         args["pick_x_mm"] = round(px, 2)
         args["pick_y_mm"] = round(py, 2)
         if args.get("object_height_mm") is not None:
@@ -415,18 +420,16 @@ def validate_tool_call(
                 return ValidationResult(ok=False, error=err)
             assert v is not None
             vals[req] = v
-        r_pick = math.hypot(vals["pick_x_mm"], vals["pick_y_mm"])
-        r_place = math.hypot(vals["place_x_mm"], vals["place_y_mm"])
-        if not (85.0 <= r_pick <= 365.0):
-            return ValidationResult(
-                ok=False,
-                error=f"抓取点 ({vals['pick_x_mm']:.1f}, {vals['pick_y_mm']:.1f}) 半径 R={r_pick:.1f}mm 超出可达区间 [85, 365]mm",
-            )
-        if not (85.0 <= r_place <= 365.0):
-            return ValidationResult(
-                ok=False,
-                error=f"放置点 ({vals['place_x_mm']:.1f}, {vals['place_y_mm']:.1f}) 半径 R={r_place:.1f}mm 超出可达区间 [85, 365]mm",
-            )
+        ok_pick, pick_err = kinematics.check_spherical_reach(
+            vals["pick_x_mm"], vals["pick_y_mm"], surface_z_mm, min_radius_mm=85.0
+        )
+        if not ok_pick:
+            return ValidationResult(ok=False, error=f"抓取点 {pick_err}")
+        ok_place, place_err = kinematics.check_spherical_reach(
+            vals["place_x_mm"], vals["place_y_mm"], surface_z_mm, min_radius_mm=85.0
+        )
+        if not ok_place:
+            return ValidationResult(ok=False, error=f"放置点 {place_err}")
         for k, v in vals.items():
             args[k] = round(v, 2)
         if args.get("object_height_mm") is not None:

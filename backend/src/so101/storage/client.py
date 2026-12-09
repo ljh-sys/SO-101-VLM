@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import mimetypes
+import re
 import threading
 import time
 from pathlib import Path
@@ -19,6 +20,23 @@ logger = logging.getLogger(__name__)
 
 class ObjectStorageError(RuntimeError):
     """云端对象存储访问异常。"""
+
+
+_DEPTH_VIDEO_KEY_RE = re.compile(
+    r"(?:^|/)(?:observation\.images\.wrist_depth|wrist_depth|depth_videos?)(?:/|$)|_depth\.(?:mp4|mkv|avi|mov|webm)$",
+    re.IGNORECASE,
+)
+
+
+def is_depth_video_object_key(rel_path: str) -> bool:
+    """判断对象路径是否属于禁止上传到云端存储的深度图视频。"""
+    clean = "/".join(p for p in str(rel_path or "").replace("\\", "/").split("/") if p)
+    return bool(clean and _DEPTH_VIDEO_KEY_RE.search(clean))
+
+
+def _assert_upload_allowed(rel_path: str) -> None:
+    if is_depth_video_object_key(rel_path):
+        raise ObjectStorageError(f"已拦截深度图视频上传，禁止向云端对象存储写入深度视频 ({rel_path})")
 
 
 def _guess_content_type(path: str, explicit: str | None = None) -> str:
@@ -87,6 +105,7 @@ class S3ObjectStorage:
         return key
 
     def put_bytes(self, rel_path: str, data: bytes, *, content_type: str | None = None) -> str:
+        _assert_upload_allowed(rel_path)
         key = self.full_key(rel_path)
         ct = _guess_content_type(rel_path, content_type)
         try:
@@ -99,6 +118,7 @@ class S3ObjectStorage:
         return self.put_bytes(rel_path, text.encode("utf-8"), content_type=content_type)
 
     def put_file(self, rel_path: str, local_path: Path, *, content_type: str | None = None) -> str:
+        _assert_upload_allowed(rel_path)
         key = self.full_key(rel_path)
         ct = _guess_content_type(rel_path, content_type)
         try:

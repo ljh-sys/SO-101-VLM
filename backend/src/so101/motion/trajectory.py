@@ -19,7 +19,7 @@ from so101.domain.servo import (
     TICKS_PER_DEG,
 )
 from so101.hardware.servo_bus import ServoBus, ServoError
-from so101.kinematics.fk import fk_ticks, joint_deg_to_tick
+from so101.kinematics.fk import fk_ticks, joint_deg_to_tick, joint_deg_to_unclamped_tick, joint_tick_to_deg
 from so101.kinematics.gripper import gripper_open_tick
 from so101.kinematics.vertical import compute_vertical_wrist_tick
 
@@ -111,15 +111,76 @@ def clear_hardware_joint_limits() -> None:
         _hw_joint_limits.clear()
 
 
-GRIPPER_CLOSE_HW_MARGIN_TICKS = 20
-GRIPPER_OPEN_HW_MARGIN_TICKS = 25
+def wrist_tick_ranges() -> list[tuple[int, int]]:
+    """将 J5 的模型限位展开到单圈编码器，再逐段与真实 EEPROM 行程取交集。"""
+    lo, hi = sorted(joint_deg_to_unclamped_tick(5, deg) for deg in JOINT_LIMITS_DEG[4])
+    with _hw_limits_lock:
+        hw = _hw_joint_limits.get(5, (POSITION_MIN, POSITION_MAX))
+    turn = POSITION_MAX - POSITION_MIN + 1
+    ranges: list[tuple[int, int]] = []
+    for shift in (-turn, 0, turn):
+        start, end = max(hw[0], lo + shift), min(hw[1], hi + shift)
+        if start <= end:
+            ranges.append((start, end))
+    return ranges or [hw]
+
+
+def wrist_path_crosses_gap(start: int, end: int, ranges: list[tuple[int, int]]) -> bool:
+    """判断单圈位置模式直线插值从 start 到 end 是否跨越 J5 两个合法区段之间的物理禁区。"""
+    if len(ranges) != 2:
+        return False
+    lo, hi = sorted((int(start), int(end)))
+    return lo <= ranges[0][1] and hi >= ranges[1][0]
+
+
+def reachable_grasp_roll(start_tick: int, ideal_deg: float, *, tolerance_deg: float = 12.0) -> float | None:
+    """在当前 J5 单圈合法区段内择优接近 ideal_deg（或其 180° 对称角）的腕翻角，避免跨禁区猛甩。"""
+    segment = next(((lo, hi) for lo, hi in wrist_tick_ranges() if lo <= start_tick <= hi), None)
+    if segment is None:
+        return None
+    lo, hi = segment
+    ideal_signed = round((float(ideal_deg) + 180.0) % 360.0 - 180.0, 2)
+    if abs(ideal_signed) <= 135.0 and lo <= joint_deg_to_tick(5, ideal_signed) <= hi:
+        return ideal_signed
+    edges = (lo + 8 if lo == POSITION_MIN else lo, hi - 8 if hi == POSITION_MAX else hi)
+    candidates = [ideal_signed, ideal_signed - 180.0, ideal_signed + 180.0, -135.0, 135.0]
+    candidates.extend(joint_tick_to_deg(5, tick) for tick in edges)
+    options: list[tuple[float, float, float]] = []
+    for cand in candidates:
+        angle = round((cand + 180.0) % 360.0 - 180.0, 2)
+        if abs(angle) > 135.0:
+            continue
+        tick = joint_deg_to_tick(5, angle)
+        if not (lo <= tick <= hi):
+            continue
+        err = abs((angle - ideal_signed + 90.0) % 180.0 - 90.0)
+        if err <= float(tolerance_deg):
+            options.append((err, abs(tick - start_tick), angle))
+    if not options:
+        return None
+    options.sort()
+    return options[0][2]
 
 
 def clamp_joint_tick_to_limits(sid: int, tick: int) -> int:
-    """将关节刻度裁剪到软件 URDF 限位与真实舵机 EEPROM 物理限位交集内（J6 额外留闭/张安全防楔死缓冲）。"""
+    """将关节刻度裁剪到软件 URDF 限位与真实舵机 EEPROM 物理限位交集内（支持 J5 单圈跨缝双区段，J6 尊重完整 EEPROM 行程）。"""
     t = max(POSITION_MIN, min(POSITION_MAX, int(tick)))
+    if sid == 5:
+        ranges = wrist_tick_ranges()
+        for r_lo, r_hi in ranges:
+            if r_lo <= t <= r_hi:
+                return t
+        # 若落在禁区/超限区，裁剪到最近的合法区段端点
+        best_val = ranges[0][0]
+        best_dist = abs(t - best_val)
+        for r_lo, r_hi in ranges:
+            cand = max(r_lo, min(r_hi, t))
+            if abs(t - cand) < best_dist:
+                best_val = cand
+                best_dist = abs(t - cand)
+        return best_val
     lo, hi = POSITION_MIN, POSITION_MAX
-    if 1 <= sid <= 5:
+    if 1 <= sid <= 4:
         lo_deg, hi_deg = JOINT_LIMITS_DEG[sid - 1]
         t_a = joint_deg_to_tick(sid, lo_deg)
         t_b = joint_deg_to_tick(sid, hi_deg)
@@ -128,10 +189,6 @@ def clamp_joint_tick_to_limits(sid: int, tick: int) -> int:
         hw = _hw_joint_limits.get(sid)
     if hw is not None:
         hw_lo, hw_hi = hw
-        if sid == 6 and (hw_hi - hw_lo) >= 200:
-            # J6 严禁贴着 EEPROM 硬限位顶死，闭合侧留 20 tick（<1mm，可稳夹细小物体不撞止挡）、张开侧留 25 tick
-            hw_lo = hw_lo + GRIPPER_CLOSE_HW_MARGIN_TICKS
-            hw_hi = hw_hi - GRIPPER_OPEN_HW_MARGIN_TICKS
         inter_lo = max(lo, hw_lo)
         inter_hi = min(hi, hw_hi)
         if inter_lo <= inter_hi:
@@ -205,6 +262,15 @@ def execute_cartesian_path(
         prev_wp = wp
 
     final_tgt = norm_wps[-1]
+    # 单圈位置模式的指令按原始刻度直线插值，严禁从一个合法区段穿过禁区到另一个区段
+    wrist_ranges = wrist_tick_ranges()
+    if len(wrist_ranges) == 2:
+        wrist_cur = start_ref[5]
+        for waypoint in norm_wps:
+            if wrist_path_crosses_gap(wrist_cur, waypoint[5], wrist_ranges):
+                logger.warning("拦截 J5 跨禁区轨迹: %d -> %d (ranges=%s)", wrist_cur, waypoint[5], wrist_ranges)
+                return MotionResult(start_ref, fk_ticks(start_ref), 0.0, blocked=True, aborted=False)
+            wrist_cur = waypoint[5]
     wp_idx = 0
     tgt = norm_wps[wp_idx]
 

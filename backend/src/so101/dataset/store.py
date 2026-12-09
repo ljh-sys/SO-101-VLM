@@ -284,7 +284,7 @@ def _render_lerobot_meta_files(slug: str, reg: dict[str, Any]) -> dict[str, str]
         fps=fps,
         width=IMAGE_WIDTH,
         height=IMAGE_HEIGHT,
-        include_depth=bool(reg.get("has_depth") or any(e.get("depth_video_key") for e in eps)),
+        include_depth=False,
     )
     ep_lines = [
         json.dumps(
@@ -688,9 +688,6 @@ class DatasetStore:
 
             pq_rel = self.episode_parquet_rel(slug, ep_idx)
             vid_rel = self.episode_video_rel(slug, ep_idx)
-            has_depth_frames = all(bool(f.depth_jpeg_bytes) for f in frames)
-            depth_vid_rel = self.episode_depth_video_rel(slug, ep_idx) if has_depth_frames else None
-            depth_stats: dict[str, Any] | None = None
 
             if self._use_db():
                 cli = self._require_cloud()
@@ -704,16 +701,6 @@ class DatasetStore:
                         height=IMAGE_HEIGHT,
                     )
                     cli.put_file(vid_rel, tmp_mp4, content_type="video/mp4")
-                    if has_depth_frames and depth_vid_rel is not None:
-                        tmp_d_mp4 = Path(tmp_dir) / f"episode_{ep_idx:06d}_depth.mp4"
-                        depth_stats = _encode_mp4_from_jpegs(
-                            [f.depth_jpeg_bytes for f in frames if f.depth_jpeg_bytes is not None],
-                            tmp_d_mp4,
-                            fps=fps,
-                            width=IMAGE_WIDTH,
-                            height=IMAGE_HEIGHT,
-                        )
-                        cli.put_file(depth_vid_rel, tmp_d_mp4, content_type="video/mp4")
                 cli.put_bytes(pq_rel, _table_to_parquet_bytes(table), content_type="application/octet-stream")
             else:
                 video_path = self.episode_video_path(slug, ep_idx)
@@ -724,16 +711,6 @@ class DatasetStore:
                     width=IMAGE_WIDTH,
                     height=IMAGE_HEIGHT,
                 )
-                if has_depth_frames:
-                    depth_video_path = self.episode_depth_video_path(slug, ep_idx)
-                    depth_video_path.parent.mkdir(parents=True, exist_ok=True)
-                    depth_stats = _encode_mp4_from_jpegs(
-                        [f.depth_jpeg_bytes for f in frames if f.depth_jpeg_bytes is not None],
-                        depth_video_path,
-                        fps=fps,
-                        width=IMAGE_WIDTH,
-                        height=IMAGE_HEIGHT,
-                    )
                 parquet_path = self.episode_parquet_path(slug, ep_idx)
                 parquet_path.parent.mkdir(parents=True, exist_ok=True)
                 tmp_pq = parquet_path.with_suffix(".tmp.parquet")
@@ -752,9 +729,6 @@ class DatasetStore:
                 "index": _vector_stats(np.asarray(global_indices, dtype=np.int64)),
                 "task_index": _vector_stats(np.asarray(task_indices, dtype=np.int64)),
             }
-            if depth_stats is not None:
-                ep_stats[DEPTH_CAMERA_KEY] = depth_stats
-                reg["has_depth"] = True
 
             ep_entry: dict[str, Any] = {
                 "episode_index": ep_idx,
@@ -764,7 +738,6 @@ class DatasetStore:
                 "summary": summary,
                 "parquet_key": pq_rel,
                 "video_key": vid_rel,
-                **({"depth_video_key": depth_vid_rel} if depth_vid_rel is not None else {}),
                 "created_at": _utc_now_iso(),
                 "stats": ep_stats,
             }
@@ -779,8 +752,7 @@ class DatasetStore:
                 "length": n,
                 "duration_s": round(n / max(fps, 1), 2),
                 "video_url": f"/api/datasets/{slug}/episodes/{ep_idx}/video",
-                "has_depth": bool(has_depth_frames),
-                **({"depth_video_key": depth_vid_rel} if depth_vid_rel is not None else {}),
+                "has_depth": False,
             }
 
     def delete_episode(self, slug: str, episode_index: int) -> dict[str, Any]:

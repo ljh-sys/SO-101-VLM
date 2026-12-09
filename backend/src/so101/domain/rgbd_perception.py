@@ -672,16 +672,22 @@ def compute_cam_in_wrist_tf(calib: dict[str, Any] | None) -> np.ndarray | None:
 def camera_pose_at_ticks(
     calib: dict[str, Any] | None,
     curr_ticks: dict[int, int] | None,
+    *,
+    require_wrist: bool = False,
 ) -> ScanDepthGeometry | None:
-    """将扫描位内参与 6-DoF 外参 T_wrist_cam 推广到机械臂任意关节刻度 curr_ticks。"""
+    """将扫描位内参与 6-DoF 外参 T_wrist_cam 推广到机械臂任意关节刻度 curr_ticks。
+
+    当 require_wrist=True 时（如非扫描位悬停 3D 精对准），若无法计算当前真实腕部外参则直接返回 None，
+    严禁静默回退到扫描位外参导致三维坐标错位。
+    """
     base_geom = build_scan_depth_geometry(calib)
     if base_geom is None:
         return None
     if not curr_ticks:
-        return base_geom
+        return None if require_wrist else base_geom
     t_w_c = compute_cam_in_wrist_tf(calib)
     if t_w_c is None:
-        return base_geom
+        return None if require_wrist else base_geom
     try:
         t_b_w = _wrist_tf_mm(curr_ticks)
         t_b_c = t_b_w @ t_w_c
@@ -698,7 +704,7 @@ def camera_pose_at_ticks(
             table_plane=base_geom.table_plane,
         )
     except Exception:
-        return base_geom
+        return None if require_wrist else base_geom
 
 
 def analyze_hover_target_3d(
@@ -709,6 +715,7 @@ def analyze_hover_target_3d(
     *,
     preferred_roll_deg: float = -90.0,
     expected_obj_height_mm: float | None = None,
+    off_center_grasp: bool = False,
 ) -> dict[str, Any]:
     """在正上方 7-15cm 悬停黄金区对目标做亚毫米级 3D 质心纠偏、真实尺寸复核与自动主轴 roll_deg 求解。
 
@@ -718,7 +725,10 @@ def analyze_hover_target_3d(
     """
     if depth_frame is None or calib is None:
         return {"reliable": False, "reason": "no_depth_or_calib"}
-    geom = camera_pose_at_ticks(calib, curr_ticks)
+    # 真机手眼标定均包含 scan_ticks，强制要求解析当前真实腕部外参，严禁静默回退扫描位；
+    # 仅无 scan_ticks 的纯仿真/单测构造保持兼容回退。
+    has_scan_ticks = isinstance(calib.get("scan_ticks"), dict) and len(calib["scan_ticks"]) >= 5
+    geom = camera_pose_at_ticks(calib, curr_ticks, require_wrist=has_scan_ticks)
     if geom is None:
         return {"reliable": False, "reason": "invalid_pose_geometry"}
 
@@ -764,17 +774,26 @@ def analyze_hover_target_3d(
 
     exp_x, exp_y = float(expected_obj_xy_mm[0]), float(expected_obj_xy_mm[1])
     xy_dist_exp = np.hypot(xyz[:, 0] - exp_x, xyz[:, 1] - exp_y)
-    near_fg = (h_rel >= 5.0) & (h_rel <= 185.0) & (xy_dist_exp <= 78.0)
+    near_r = 42.0 if off_center_grasp else 78.0
+    near_fg = (h_rel >= 5.0) & (h_rel <= 185.0) & (xy_dist_exp <= near_r)
+    if off_center_grasp and int(np.count_nonzero(near_fg)) < 25:
+        near_fg = (h_rel >= 5.0) & (h_rel <= 185.0) & (xy_dist_exp <= 78.0)
     if int(np.count_nonzero(near_fg)) < 35:
         return {"reliable": False, "reason": "no_hover_foreground", "valid_ratio": round(valid_ratio, 3)}
 
-    # 按近邻前景顶高动态设定切片门限，彻底切净桌面立体噪点，并用上半部主体锁死真实质心
+    # 按近邻前景顶高动态设定切片门限，彻底切净桌面立体噪点；
+    # 偏心重心抓点模式（off_center_grasp）严格围绕指定抓点 (exp_x, exp_y) 局部切片测宽高，避免被拉回整物几何质心
     rough_top_h = float(np.percentile(h_rel[near_fg], 92))
     fg_h_floor = 4.5 if rough_top_h < 14.0 else max(8.0, min(18.0, rough_top_h * 0.30))
-    crown_mask = near_fg & (h_rel >= max(fg_h_floor, rough_top_h * 0.48))
-    rough_xy = np.median(xyz[crown_mask if int(np.count_nonzero(crown_mask)) >= 20 else near_fg, :2], axis=0)
-    cluster_r = max(26.0, min(56.0, rough_top_h * 0.95 + 14.0))
-    fg_mask = (h_rel >= fg_h_floor) & (h_rel <= 185.0) & (np.hypot(xyz[:, 0] - rough_xy[0], xyz[:, 1] - rough_xy[1]) <= cluster_r)
+    if off_center_grasp:
+        anchor_x, anchor_y = exp_x, exp_y
+        cluster_r = 36.0
+    else:
+        crown_mask = near_fg & (h_rel >= max(fg_h_floor, rough_top_h * 0.48))
+        rough_xy = np.median(xyz[crown_mask if int(np.count_nonzero(crown_mask)) >= 20 else near_fg, :2], axis=0)
+        anchor_x, anchor_y = float(rough_xy[0]), float(rough_xy[1])
+        cluster_r = max(26.0, min(56.0, rough_top_h * 0.95 + 14.0))
+    fg_mask = (h_rel >= fg_h_floor) & (h_rel <= 185.0) & (np.hypot(xyz[:, 0] - anchor_x, xyz[:, 1] - anchor_y) <= cluster_r)
     fg_cnt = int(np.count_nonzero(fg_mask))
     if fg_cnt < 30:
         return {"reliable": False, "reason": "too_few_cluster_points", "fg_points": fg_cnt}
@@ -863,7 +882,9 @@ def analyze_hover_target_3d(
         "width_mm": round(width_mm, 1),
         "length_mm": round(length_mm, 1),
         "elongation": elongation,
+        "major_axis_xy": [round(float(major_vec[0]), 4), round(float(major_vec[1]), 4)],
         "recommended_roll_deg": rec_roll,
+        "off_center_grasp": bool(off_center_grasp),
         "is_hollow_container": is_hollow,
         "valid_ratio": round(valid_ratio, 3),
         "fg_points": fg_cnt,
@@ -969,8 +990,8 @@ def build_elevation_map(
     calib: dict[str, Any] | None,
     *,
     cell_mm: float = 5.0,
-    x_bounds_mm: tuple[float, float] = (90.0, 345.0),
-    y_bounds_mm: tuple[float, float] = (-195.0, 195.0),
+    x_bounds_mm: tuple[float, float] = (90.0, 415.0),
+    y_bounds_mm: tuple[float, float] = (-245.0, 245.0),
 ) -> WorkspaceElevationMap | None:
     """将扫描位深度帧快速投影为工作区 2.5D 高度栅格图（约 3~5ms）。"""
     if depth_frame is None or calib is None:

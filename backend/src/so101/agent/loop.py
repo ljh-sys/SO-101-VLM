@@ -20,6 +20,7 @@ from so101.agent.prompts import build_system_prompt, prune_message_images
 from so101.agent.sim import DryRunArm
 from so101.agent.state import state
 from so101.agent.tools import AGENT_TOOLS
+from so101.agent.verifier import is_place_instruction
 from so101.agent.verifier import _PICK_PATTERN, verify_done
 from so101.domain.agent import AgentRunSpec
 from so101.domain.vision import (
@@ -585,13 +586,7 @@ def run_closed_loop(
                         dry_arm.move_to_ticks(scan_target)
                         at_scan_pose = True
 
-        is_place_task = bool(
-            re.search(
-                r"放|入杯|进杯|丢|置|盘|盒|碗|盖|罩|扣|叠|堆|摞|移开|挪开|place|drop|put|into|cover|stack",
-                spec.instruction,
-                re.IGNORECASE,
-            )
-        )
+        is_place_task = is_place_instruction(spec.instruction)
         is_pick_only = bool(re.search(r"抓|拿|夹|拾取|pick|grab|grasp", spec.instruction, re.IGNORECASE)) and not is_place_task
         wants_home = bool(re.search(r"初始|归位|回位|复位|原位|home|reset", spec.instruction, re.IGNORECASE))
 
@@ -906,6 +901,25 @@ def run_closed_loop(
                     final_status = "failed"
                     final_summary = f"无法执行：{plan.infeasible_reason}"
                     break
+                if plan.used_planner and plan.already_complete:
+                    step_idx += 1
+                    complete_rec = {
+                        "step": step_idx,
+                        "tool": "task_planner",
+                        "args": {"feasible": True, "already_complete": True},
+                        "thought": "清点桌面全景发现所有目标实物均已位于指定容器内，无需额外搬运。",
+                        "result": {"ok": True, "already_complete": True},
+                        "xyz": {"x": obs.curr_pose["x_mm"], "y": obs.curr_pose["y_mm"], "z": obs.curr_pose["z_mm"]},
+                        "holding": obs.holding_est,
+                        "blocked": False,
+                        "latency_ms": plan.latency_ms,
+                        "move_s": 0.0,
+                        "image_url": f"/api/agent/step_image/{session_id}/{step_idx}?camera=primary",
+                    }
+                    append_step(session_id, complete_rec, {"primary": obs.img_primary})
+                    final_status = "success"
+                    final_summary = "当前桌面所有待分类实物均已位于指定容器内，任务已完成。"
+                    break
                 if subtask_runner.activate(plan):
                     effective_max_motion_s = max(
                         effective_max_motion_s,
@@ -1127,10 +1141,10 @@ def run_closed_loop(
                         ctx.ever_held = False
                         ctx.saved_place_uv = None
                         ctx.saved_place_target_height_mm = None
+                        ctx.saved_place_axis_uv = None
                         ctx._place_prefetch = None
                         ctx.clear_hover_state()
-                        ctx.held_object_width_mm = None
-                        ctx.held_object_height_mm = None
+                        ctx.clear_held_object_state()
                         ctx.size_measured_by_homography = False
                         ctx.consecutive_empty_grasps = 0
                         ctx.last_grasp_height_mm = None

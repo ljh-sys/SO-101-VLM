@@ -370,8 +370,8 @@ def test_self_filter_removes_gripper_points_and_gates_close_hover():
     assert emap is not None
 
 
-def test_dataset_store_commits_rgbd_depth_video_track(tmp_path):
-    """当录制帧携带 depth_jpeg_bytes 时，DatasetStore 应同步写出 wrist_depth MP4 并在 info.json 声明深度轨。"""
+def test_dataset_store_skips_depth_video_track_on_commit(tmp_path):
+    """录制提交 Episode 时仅保留 RGB 视频轨，即使帧携带 depth_jpeg_bytes 也不写出/上传深度图视频。"""
     import json
     from so101.dataset.schema import DEPTH_CAMERA_KEY, RecordedFrame
     from so101.dataset.store import DatasetStore
@@ -393,11 +393,55 @@ def test_dataset_store_commits_rgbd_depth_video_track(tmp_path):
         for i in range(6)
     ]
     ep = store.commit_episode(slug, frames, session_id="s_rgbd", steps=2, summary="ok")
-    assert ep.get("depth_video_key") is not None
-    assert store.episode_depth_video_path(slug, 0).is_file()
+    assert ep.get("has_depth") is False
+    assert ep.get("depth_video_key") is None
+    assert not store.episode_depth_video_path(slug, 0).exists()
+    assert store.episode_video_path(slug, 0).is_file()
     info = json.loads((store.dataset_dir(slug) / "meta" / "info.json").read_text(encoding="utf-8"))
-    assert DEPTH_CAMERA_KEY in info["features"]
-    assert info["features"][DEPTH_CAMERA_KEY]["info"]["video.is_depth_map"] is True
+    assert DEPTH_CAMERA_KEY not in info["features"]
+
+
+def test_storage_client_and_camera_settings_block_depth_video_uploads(monkeypatch, tmp_path):
+    """对象存储上传层必须拦截深度图视频路径，相机设置接口必须拒绝纯深度图设备节点。"""
+    from fastapi import HTTPException
+    from so101.api.routers import camera as camera_router
+    from so101.api.routers.settings import CameraSettingsRequest, update_camera_settings
+    from so101.storage.client import ObjectStorageError, S3ObjectStorage, is_depth_video_object_key
+
+    assert is_depth_video_object_key("users/u1/datasets/ds1/videos/chunk-000/observation.images.wrist_depth/episode_000000.mp4") is True
+    assert is_depth_video_object_key("datasets/ds1/episode_000001_depth.mp4") is True
+    assert is_depth_video_object_key("users/u1/datasets/ds1/videos/chunk-000/observation.images.wrist/episode_000000.mp4") is False
+    assert is_depth_video_object_key("users/u1/datasets/ds1/meta/info.json") is False
+
+    # 构造伪造 S3ObjectStorage 实例校验 put_bytes / put_file 硬拦截（不发真实网络请求）
+    fake_store = object.__new__(S3ObjectStorage)
+    fake_store.prefix = ""
+    fake_store.bucket = "test-bucket"
+    dummy_mp4 = tmp_path / "dummy.mp4"
+    dummy_mp4.write_bytes(b"fake")
+
+    blocked_bytes = False
+    try:
+        fake_store.put_bytes("videos/chunk-000/observation.images.wrist_depth/episode_000000.mp4", b"data")
+    except ObjectStorageError:
+        blocked_bytes = True
+    assert blocked_bytes is True
+
+    blocked_file = False
+    try:
+        fake_store.put_file("videos/chunk-000/observation.images.wrist_depth/episode_000000.mp4", dummy_mp4)
+    except ObjectStorageError:
+        blocked_file = True
+    assert blocked_file is True
+
+    # 相机设置接口拒绝纯 Z16 深度节点
+    monkeypatch.setattr(camera_router, "_camera_fourccs", lambda dev: ["Z16"])
+    rejected_cam = False
+    try:
+        update_camera_settings(CameraSettingsRequest(slot=1, device="/dev/video0", resolution="640x480", rotation=0))
+    except HTTPException as exc:
+        rejected_cam = exc.status_code == 400
+    assert rejected_cam is True
 
 
 def test_agent_rgbd_cache_clearance_pick_pixel_and_bidirectional_guard(monkeypatch):

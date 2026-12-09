@@ -4,7 +4,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PIDFILE="/tmp/so101-vlm.pid"
 LEGACY_PIDFILE="/tmp/robot_ljh.pid"
 OLD_ROOT_PIDFILE="$ROOT/run.pid"
-LOGFILE="/tmp/so101-vlm.log"
+APP_LOGFILE="${SO101_LOG_FILE-/tmp/so101-vlm.log}"
+UVICORN_LOGFILE="${APP_LOGFILE:-/tmp/so101-vlm.log}.uvicorn"
 
 # 启动前预检：给出明确可操作提示，避免静默失败
 if [[ ! -x "$ROOT/.venv/bin/python" ]]; then
@@ -36,6 +37,7 @@ read -r APP_HOST APP_PORT APP_LOG_LEVEL < <(
     "from so101.core.app_config import get_app_config; c = get_app_config().app; print(c.host, c.port, c.log_level)" \
     2>/dev/null || echo "0.0.0.0 8000 info"
 )
-setsid "$ROOT/.venv/bin/python" -m uvicorn so101.main:app --app-dir "$ROOT/backend/src" --host "$APP_HOST" --port "$APP_PORT" --log-level "$APP_LOG_LEVEL" > "$LOGFILE" 2>&1 &
+# 应用日志由 RotatingFileHandler 追加与轮转，Uvicorn 启动及访问日志独立写入 .uvicorn 文件
+setsid "$ROOT/.venv/bin/python" -m uvicorn so101.main:app --app-dir "$ROOT/backend/src" --host "$APP_HOST" --port "$APP_PORT" --log-level "$APP_LOG_LEVEL" > "$UVICORN_LOGFILE" 2>&1 &
 echo $! > "$PIDFILE"
-echo "started pid=$(cat "$PIDFILE") on ${APP_HOST}:${APP_PORT} (log: ${LOGFILE})"
+echo "started pid=$(cat "$PIDFILE") on ${APP_HOST}:${APP_PORT} (app log: ${APP_LOGFILE:-disabled}, uvicorn: ${UVICORN_LOGFILE})"

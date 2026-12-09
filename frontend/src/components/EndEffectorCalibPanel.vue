@@ -132,7 +132,7 @@
               <span class="cap-title">完全空闭位</span>
               <span class="cap-val">{{ calib.close_tick }} <small>tick</small></span>
             </div>
-            <p class="cap-desc">轻触闭合即可，勿用力捏死（系统会自动留安全余量防卡滞）</p>
+            <p class="cap-desc">将空爪闭合至指尖轻触即可，记录当前位置</p>
             <a-button
               block
               :disabled="!robot.connected"

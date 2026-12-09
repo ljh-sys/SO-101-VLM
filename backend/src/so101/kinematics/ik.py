@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from typing import Callable
 
 from so101.domain.servo import (
     JOINT_LIMITS_DEG,
@@ -21,7 +22,110 @@ from so101.kinematics.fk import (
     joint_tick_to_deg,
 )
 from so101.kinematics.gripper import get_tcp_tip_tf, gripper_pct_to_tick
-from so101.kinematics.transforms import matmul
+from so101.kinematics.transforms import STATIC_TFS, matmul
+
+# 由 URDF 静态运动学链自动推导三维球形工作空间几何（随当前标定 TCP 长度动态更新）：
+# J1 底座偏航轴心位于 (_YAW_X_MM, _YAW_Y_MM)，肩关节 J2 相对 J1 存在径向偏移 _J2_RADIAL_OFFSET_MM 与高度 _SHOULDER_Z_MM，
+# J2->J3->J4->J5 连杆总展长为 _ARM_CHAIN_LEN_MM，叠加标定指尖长度即构成真实 3D 球壳物理外包络。
+_YAW_X_MM = float(STATIC_TFS[0][0][3]) * 1000.0
+_YAW_Y_MM = float(STATIC_TFS[0][1][3]) * 1000.0
+_SHOULDER_Z_MM = (float(STATIC_TFS[0][2][3]) - float(STATIC_TFS[1][2][3])) * 1000.0
+_J2_RADIAL_OFFSET_MM = math.hypot(float(STATIC_TFS[1][0][3]), float(STATIC_TFS[1][1][3])) * 1000.0
+_ARM_CHAIN_LEN_MM = sum(
+    math.hypot(float(tf[0][3]), float(tf[1][3]), float(tf[2][3])) * 1000.0
+    for tf in STATIC_TFS[2:]
+)
+
+
+# 实用三维灵巧球形包络比例（避开肘部完全拉直奇异点与 J2 极限重力力矩区，兼顾远端可达性与精度）
+_DEXTROUS_SPHERICAL_REACH_RATIO = 0.85
+
+
+def max_spherical_reach_mm() -> float:
+    """返回以肩关节 J2 为球心的实用三维球形工作空间半径（mm，自动融合当前末端 TCP 标定长度）。"""
+    tip_tf = get_tcp_tip_tf()
+    tip_len_mm = math.hypot(float(tip_tf[0][3]), float(tip_tf[1][3]), float(tip_tf[2][3])) * 1000.0
+    return round((_ARM_CHAIN_LEN_MM + tip_len_mm) * _DEXTROUS_SPHERICAL_REACH_RATIO, 1)
+
+
+def max_horizontal_reach_mm(z_mm: float | None = None) -> float:
+    """返回三维球形外包络在指定高度 z_mm（为空时取赤道最大面）处相对底座原点的最大水平可达半径（mm）。"""
+    r_sphere = max_spherical_reach_mm()
+    if z_mm is None:
+        return round(_YAW_X_MM + _J2_RADIAL_OFFSET_MM + r_sphere, 1)
+    dz = abs(float(z_mm) - _SHOULDER_Z_MM)
+    if dz >= r_sphere:
+        return 0.0
+    return round(_YAW_X_MM + _J2_RADIAL_OFFSET_MM + math.sqrt(r_sphere * r_sphere - dz * dz), 1)
+
+
+def clamp_xy_to_spherical_envelope(
+    x_mm: float,
+    y_mm: float,
+    z_mm: float | None = None,
+) -> tuple[float, float]:
+    """将水平坐标 (x, y) 钳制在底座前向安全区与三维球形外包络水平截面内，不人为截断可触及的远端桌面。"""
+    x = max(X_MIN_MM, float(x_mm))
+    y = float(y_mm)
+    r_sphere = max_spherical_reach_mm()
+    if z_mm is not None:
+        dz = abs(float(z_mm) - _SHOULDER_Z_MM)
+        r_horiz = math.sqrt(max(0.0, r_sphere * r_sphere - dz * dz))
+    else:
+        r_horiz = r_sphere
+    max_r_yaw = max(50.0, _J2_RADIAL_OFFSET_MM + r_horiz)
+    dx = x - _YAW_X_MM
+    dy = y - _YAW_Y_MM
+    r_yaw = math.hypot(dx, dy)
+    if r_yaw > max_r_yaw and r_yaw > 1e-6:
+        scale = max_r_yaw / r_yaw
+        x = max(X_MIN_MM, _YAW_X_MM + dx * scale)
+        y = _YAW_Y_MM + dy * scale
+    return x, y
+
+
+def check_spherical_reach(
+    x_mm: float,
+    y_mm: float,
+    z_mm: float | None = None,
+    *,
+    min_radius_mm: float = 75.0,
+    margin_mm: float = 0.0,
+) -> tuple[bool, str]:
+    """校验目标是否位于 SO-101 动态三维球形工作空间外包络内（精确可达性由后续 3D 逆解最终裁决）。"""
+    x = float(x_mm)
+    y = float(y_mm)
+    if x < X_MIN_MM - margin_mm:
+        return False, f"目标 X={x:.1f}mm 过近机身底座安全下限 ({X_MIN_MM:.0f}mm)"
+    r_base = math.hypot(x, y)
+    if r_base < min_radius_mm - margin_mm:
+        return False, f"目标距底座水平半径 {r_base:.1f}mm 小于最小安全半径 ({min_radius_mm:.0f}mm)"
+    if z_mm is not None and not (Z_FLOOR_MM - margin_mm <= float(z_mm) <= Z_MAX_MM + margin_mm):
+        return (
+            False,
+            f"目标高度 Z={float(z_mm):.1f}mm 超出安全高度限制 ([{Z_FLOOR_MM:.0f},{Z_MAX_MM:.0f}]mm)",
+        )
+
+    r_sphere = max_spherical_reach_mm()
+    r_yaw = math.hypot(x - _YAW_X_MM, y - _YAW_Y_MM)
+    dr_j2 = max(0.0, r_yaw - _J2_RADIAL_OFFSET_MM)
+    if z_mm is not None:
+        dz_j2 = float(z_mm) - _SHOULDER_Z_MM
+        dist_3d = math.hypot(dr_j2, dz_j2)
+        if dist_3d > r_sphere + margin_mm:
+            return (
+                False,
+                f"目标 ({x:.1f}, {y:.1f}, {float(z_mm):.1f})mm 距肩关节三维球距 {dist_3d:.1f}mm "
+                f"超出机械臂物理球形臂展上限 ({r_sphere:.1f}mm)",
+            )
+    else:
+        if dr_j2 > r_sphere + margin_mm:
+            return (
+                False,
+                f"目标 ({x:.1f}, {y:.1f})mm 距肩关节水平展距 {dr_j2:.1f}mm "
+                f"超出机械臂物理球形最大展长 ({r_sphere:.1f}mm)",
+            )
+    return True, "ok"
 
 
 def clamp_joint_targets(
@@ -49,22 +153,15 @@ def solve_ik(
     roll_deg: float = 0.0,
     seed_ticks: dict[int, int] | None = None,
 ) -> tuple[dict[int, int] | None, float, str]:
-    """解指尖 (x, y, z, pitch) 逆解。"""
-    if not (X_MIN_MM <= target_x_mm <= X_MAX_MM and Y_MIN_MM <= target_y_mm <= Y_MAX_MM):
-        return None, 999.0, (
-            f"目标水平位置超出安全工作区 (X:[{X_MIN_MM:.0f},{X_MAX_MM:.0f}], Y:[{Y_MIN_MM:.0f},{Y_MAX_MM:.0f}])"
-        )
-    if not (Z_FLOOR_MM <= target_z_mm <= Z_MAX_MM):
-        return None, 999.0, (
-            f"目标高度 Z={target_z_mm:.1f}mm 超出安全高度限制 ([{Z_FLOOR_MM:.0f},{Z_MAX_MM:.0f}]mm)"
-        )
+    """解指尖 (x, y, z, pitch) 逆解（采用动态三维球形外包络粗筛，由真实 URDF 限位与逆解精度最终裁决可达性）。"""
+    ok_env, env_msg = check_spherical_reach(target_x_mm, target_y_mm, target_z_mm)
+    if not ok_env:
+        return None, 999.0, env_msg
 
     r_target = math.hypot(target_x_mm, target_y_mm)
-    if r_target < 75.0 or r_target > 335.0:
-        return None, 999.0, f"目标距底座水平半径 {r_target:.0f}mm 超出机械臂物理臂展 (75~335mm)"
-
     t_pitch = max(25.0, min(105.0, float(pitch_deg)))
-    q5_clamped = max(JOINT_LIMITS_DEG[4][0], min(JOINT_LIMITS_DEG[4][1], float(roll_deg)))
+    signed_roll = math.remainder(float(roll_deg), 360.0)
+    q5_clamped = max(JOINT_LIMITS_DEG[4][0], min(JOINT_LIMITS_DEG[4][1], signed_roll))
 
     q1_init = -math.degrees(math.atan2(target_y_mm, target_x_mm)) if r_target > 10.0 else 0.0
     seeds: list[list[float]] = []
@@ -272,8 +369,11 @@ def compensate_single_jaw_xy(
                 tilt_x = (ux / unorm) * up_offset
                 tilt_y = (uy / unorm) * up_offset
 
-        next_x = max(X_MIN_MM, min(X_MAX_MM, float(target_x_mm) - ex * shift_dist - tilt_x))
-        next_y = max(Y_MIN_MM, min(Y_MAX_MM, float(target_y_mm) - ey * shift_dist - tilt_y))
+        next_x, next_y = clamp_xy_to_spherical_envelope(
+            float(target_x_mm) - ex * shift_dist - tilt_x,
+            float(target_y_mm) - ey * shift_dist - tilt_y,
+            target_z_mm,
+        )
         converged = math.hypot(next_x - cmd_x, next_y - cmd_y) < 0.15
         cmd_x, cmd_y = next_x, next_y
         shift_x = cmd_x - float(target_x_mm)
@@ -368,6 +468,184 @@ def solve_perpendicular_roll_deg(
     return round(refined_roll, 1), True, round(axis_len, 1)
 
 
+def compute_held_axis_skew_deg(
+    grasp_ticks: dict[int, int],
+    axis_dx_mm: float,
+    axis_dy_mm: float,
+) -> float:
+    """计算抓取时刻长条物体水平长轴在腕部局部系中相对 +Y_w（垂直于两爪张合轴）的偏角（deg，[-90, 90]）。
+
+    正交抓取时偏角约为 0°；即使抓取时因死区或限位略偏，也会精确记录在腕部系内的真实夹角供放置对齐使用。
+    """
+    norm = math.hypot(float(axis_dx_mm), float(axis_dy_mm))
+    if norm < 1e-6:
+        return 0.0
+    ox = float(axis_dx_mm) / norm
+    oy = float(axis_dy_mm) / norm
+    T = fk_wrist_tf_ticks(grasp_ticks)
+    # 局部 +X_w 为动爪张开方向，局部 +Y_w 为垂直两爪张合方向（理想杆轴方向）
+    lx = T[0][0] * ox + T[1][0] * oy
+    ly = T[0][1] * ox + T[1][1] * oy
+    if math.hypot(lx, ly) < 1e-6:
+        return 0.0
+    skew = math.degrees(math.atan2(lx, ly))
+    # 杆件 180° 对称，折叠至 [-90, 90]
+    while skew > 90.0:
+        skew -= 180.0
+    while skew < -90.0:
+        skew += 180.0
+    return round(skew, 2)
+
+
+def solve_aligned_place_roll_deg(
+    place_x_mm: float,
+    place_y_mm: float,
+    place_z_mm: float,
+    target_axis_dx_mm: float,
+    target_axis_dy_mm: float,
+    *,
+    held_axis_skew_deg: float = 0.0,
+    held_length_mm: float = 0.0,
+    pitch_deg: float = 90.0,
+    current_roll_deg: float = -90.0,
+    seed_ticks: dict[int, int] | None = None,
+    roll_validator: Callable[[float], float | None] | None = None,
+    min_axis_len_mm: float = 20.0,
+    deadband_deg: float = 10.0,
+    roll_limit_deg: float = 135.0,
+) -> tuple[float, bool, float, float]:
+    """求解将手持长条物体长轴对齐到目标容器/槽位长轴所需的放置腕角 roll_deg。
+
+    - 利用 `fk_wrist_tf_ticks` 直接将腕部系杆轴 `(sin(skew), cos(skew), 0)` 投影至世界系，自动补偿
+      从抓取位到放置位因底座 J1 偏航转动带来的物体朝向变化。
+    - 利用杆件 180° 对称性在安全范围及可选 J5 盲区校验器 (`roll_validator`) 内选取转角最小解。
+    - 同时计算目标俯仰下杆端相对抓点的垂直下垂量 `shaft_tip_drop_mm = |vz| * held_length_mm / 2`，
+      用于抬高容器口沿安全净空，防止远端前倾时杆尾挂沿。
+    返回 `(roll_deg, rotated, target_axis_len_mm, shaft_tip_drop_mm)`。
+    """
+    axis_len = math.hypot(float(target_axis_dx_mm), float(target_axis_dy_mm))
+    pref = max(-roll_limit_deg, min(roll_limit_deg, float(current_roll_deg)))
+    if axis_len < float(min_axis_len_mm):
+        return round(pref, 1), False, round(axis_len, 1), 0.0
+
+    ref_sol, _, _ = solve_ik_flexible_pitch(
+        place_x_mm,
+        place_y_mm,
+        place_z_mm,
+        preferred_pitch_deg=pitch_deg,
+        roll_deg=pref,
+        seed_ticks=seed_ticks,
+    )
+    if ref_sol is None:
+        return round(pref, 1), False, round(axis_len, 1), 0.0
+
+    skew_rad = math.radians(float(held_axis_skew_deg))
+    sx = math.sin(skew_rad)
+    sy = math.cos(skew_rad)
+
+    def _shaft_world_at_roll(r_deg: float) -> tuple[float, float, float]:
+        test_ticks = dict(ref_sol)
+        test_ticks[5] = joint_deg_to_tick(5, r_deg)
+        T = fk_wrist_tf_ticks(test_ticks)
+        vx = T[0][0] * sx + T[0][1] * sy
+        vy = T[1][0] * sx + T[1][1] * sy
+        vz = T[2][0] * sx + T[2][1] * sy
+        return vx, vy, vz
+
+    def _shaft_xy_angle_at_roll(r_deg: float) -> float:
+        vx, vy, _ = _shaft_world_at_roll(r_deg)
+        return math.atan2(vy, vx)
+
+    def _tip_drop(r_deg: float) -> float:
+        if float(held_length_mm) <= 0.0:
+            return 0.0
+        _, _, vz = _shaft_world_at_roll(r_deg)
+        return round(abs(vz) * float(held_length_mm) * 0.5, 1)
+
+    probe_delta = 10.0 if pref + 10.0 <= roll_limit_deg else -10.0
+    ang_ref = _shaft_xy_angle_at_roll(pref)
+    ang_probe = _shaft_xy_angle_at_roll(pref + probe_delta)
+    d_ang_deg = math.degrees(_wrap_pi(ang_probe - ang_ref))
+    rate = d_ang_deg / probe_delta
+    if abs(rate) < 0.25:
+        return round(pref, 1), False, round(axis_len, 1), _tip_drop(pref)
+
+    target_ang = math.atan2(float(target_axis_dy_mm), float(target_axis_dx_mm))
+    target_angles = (target_ang, _wrap_pi(target_ang + math.pi))
+
+    raw_candidates: list[float] = []
+    for t_ang in target_angles:
+        delta_world_deg = math.degrees(_wrap_pi(t_ang - ang_ref))
+        base_roll = pref + delta_world_deg / rate
+        for shift in (-360.0, 0.0, 360.0):
+            cand = base_roll + shift
+            if -roll_limit_deg <= cand <= roll_limit_deg:
+                # 1 步闭环微调，消除非 90° 俯仰投影畸变
+                ang_now = _shaft_xy_angle_at_roll(cand)
+                best_t = min(target_angles, key=lambda ta: abs(_wrap_pi(ta - ang_now)))
+                err_deg = math.degrees(_wrap_pi(best_t - ang_now))
+                refined = max(-roll_limit_deg, min(roll_limit_deg, cand + err_deg / rate))
+                if roll_validator is not None:
+                    checked = roll_validator(refined)
+                    if checked is None:
+                        continue
+                    refined = max(-roll_limit_deg, min(roll_limit_deg, float(checked)))
+                raw_candidates.append(refined)
+
+    if not raw_candidates:
+        return round(pref, 1), False, round(axis_len, 1), _tip_drop(pref)
+
+    # 优先选择对齐误差小且 J5 转动行程最小的解
+    def _rank_key(r_deg: float) -> tuple[float, float]:
+        ang_now = _shaft_xy_angle_at_roll(r_deg)
+        align_err = min(abs(math.degrees(_wrap_pi(ta - ang_now))) for ta in target_angles)
+        return (round(align_err, 1), abs(r_deg - pref))
+
+    best_roll = min(raw_candidates, key=_rank_key)
+    # 1 步全逆解闭环微调：消除大角度旋腕后因 TCP 偏心导致 J1 微调带来的 ~2~3° 世界系偏角
+    sol_best, _, _ = solve_ik_flexible_pitch(
+        place_x_mm,
+        place_y_mm,
+        place_z_mm,
+        preferred_pitch_deg=pitch_deg,
+        roll_deg=best_roll,
+        seed_ticks=ref_sol,
+    )
+    if sol_best is not None:
+        T_b = fk_wrist_tf_ticks(sol_best)
+        b_vx = T_b[0][0] * sx + T_b[0][1] * sy
+        b_vy = T_b[1][0] * sx + T_b[1][1] * sy
+        b_ang = math.atan2(b_vy, b_vx)
+        b_target = min(target_angles, key=lambda ta: abs(_wrap_pi(ta - b_ang)))
+        b_err = math.degrees(_wrap_pi(b_target - b_ang))
+        if abs(b_err) > 0.3:
+            cand2 = max(-roll_limit_deg, min(roll_limit_deg, best_roll + b_err / rate))
+            if roll_validator is not None:
+                checked2 = roll_validator(cand2)
+                if checked2 is not None:
+                    best_roll = max(-roll_limit_deg, min(roll_limit_deg, float(checked2)))
+            else:
+                best_roll = cand2
+
+    if abs(best_roll - pref) <= float(deadband_deg):
+        return round(pref, 1), False, round(axis_len, 1), _tip_drop(pref)
+    sol_final, _, _ = solve_ik_flexible_pitch(
+        place_x_mm,
+        place_y_mm,
+        place_z_mm,
+        preferred_pitch_deg=pitch_deg,
+        roll_deg=best_roll,
+        seed_ticks=ref_sol,
+    )
+    if sol_final is not None and float(held_length_mm) > 0.0:
+        T_f = fk_wrist_tf_ticks(sol_final)
+        f_vz = T_f[2][0] * sx + T_f[2][1] * sy
+        final_drop = round(abs(f_vz) * float(held_length_mm) * 0.5, 1)
+    else:
+        final_drop = _tip_drop(best_roll)
+    return round(best_roll, 1), True, round(axis_len, 1), final_drop
+
+
 def solve_vertical_descent_ik(
     tx: float,
     ty: float,
@@ -385,10 +663,11 @@ def solve_vertical_descent_ik(
     if r_now <= 1.0:
         return None, err, msg
     ux, uy = tx / r_now, ty / r_now
-    # 径向微调，避开边界奇异
+    # 径向微调，避开边界奇异（上限随当前高度的三维球面水平截面自适应）
+    max_r_try = max(285.0, max_horizontal_reach_mm(new_z) - 20.0)
     step_order = (15.0, -15.0, 30.0, -30.0, 45.0, -45.0) if r_now < 185.0 else (-15.0, 15.0, -30.0, 30.0, -45.0, 45.0)
     for dr in step_order:
-        r_try = max(105.0, min(285.0, r_now + dr))
+        r_try = max(105.0, min(max_r_try, r_now + dr))
         sol, err, msg = solve_ik_flexible_pitch(
             ux * r_try, uy * r_try, new_z, preferred_pitch_deg, roll_deg, seed_ticks
         )

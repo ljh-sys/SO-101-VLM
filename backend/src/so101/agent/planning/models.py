@@ -34,6 +34,7 @@ class TaskPlan:
     subtasks: list[SubtaskItem] = field(default_factory=list)
     latency_ms: int = 0
     used_planner: bool = False
+    already_complete: bool = False
 
     def to_ui_list(self) -> list[dict[str, Any]]:
         return [s.to_dict() for s in self.subtasks]

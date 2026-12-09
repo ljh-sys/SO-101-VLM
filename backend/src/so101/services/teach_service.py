@@ -130,26 +130,6 @@ class TeachService:
                     sid: max(280, int(round(peak * (deltas.get(sid, max_span) / float(max_span)))))
                     for sid in sids
                 }
-        # 保护 J6：避免跨机械臂示教位姿或历史空闭刻度把 6 号夹爪顶进真实 EEPROM 硬限位
-        safe_pos = dict(pos_dict)
-        if 6 in safe_pos:
-            from so101.motion.trajectory import (
-                GRIPPER_CLOSE_HW_MARGIN_TICKS,
-                GRIPPER_OPEN_HW_MARGIN_TICKS,
-                get_hardware_joint_limits,
-            )
-            hw6 = get_hardware_joint_limits().get(6)
-            if hw6 is not None and (hw6[1] - hw6[0]) >= 200:
-                safe_lo = hw6[0] + GRIPPER_CLOSE_HW_MARGIN_TICKS
-                safe_hi = hw6[1] - GRIPPER_OPEN_HW_MARGIN_TICKS
-                cur6 = cur_map.get(6)
-                tgt6 = int(safe_pos[6])
-                if cur6 is not None and cur6 < safe_lo and (tgt6 <= cur6 or abs(tgt6 - cur6) <= 25):
-                    # J6 当前已在闭合限位边缘：保持原地不往限位里压，也不强行硬拉卡滞夹爪
-                    safe_pos[6] = cur6
-                else:
-                    safe_pos[6] = max(safe_lo, min(safe_hi, tgt6))
-        pos_dict = safe_pos
         logger.info("示教位姿下发: current=%s -> target=%s", cur_map, pos_dict)
         # 先按当前位置就地预锁并确保力矩开启（不改变目标且覆盖上电 RAM Goal=0）
         if cur_map:

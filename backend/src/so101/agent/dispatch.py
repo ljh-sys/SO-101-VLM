@@ -28,6 +28,7 @@ from so101.domain.vision import (
 )
 from so101.hardware.servo_bus import ServoBus
 from so101.motion import execute_gripper, execute_safe_trajectory, read_arm_ticks, safe_move_to_preset
+from so101.motion.trajectory import reachable_grasp_roll
 from so101.motion.calibrated_pick import (
     compute_fixed_jaw_clearance_mm,
     execute_descend_and_pick,
@@ -64,10 +65,17 @@ class SessionContext:
     at_home_after_task: bool = False
     held_object_width_mm: float | None = None
     held_object_height_mm: float | None = None
+    held_object_length_mm: float | None = None
+    held_axis_skew_deg: float = 0.0
+    held_axis_known: bool = False
+    pending_pick_axis_world_xy: tuple[float, float] | None = None
+    pending_pick_length_mm: float | None = None
+    pending_off_center_grasp: bool = False
     size_measured_by_homography: bool = False
     has_initial_empty_scan: bool = False
     saved_place_uv: tuple[float, float] | None = None
     saved_place_target_height_mm: float | None = None
+    saved_place_axis_uv: tuple[float, float, float, float] | None = None
     last_hover_target_xy: tuple[float, float] | None = None
     scan_raw_primary: bytes | None = None
     scan_depth_frame: Any = None
@@ -99,6 +107,17 @@ class SessionContext:
         self.hover_depth_frame = None
         self.hover_3d_refinement = None
         self.depth_measured_height_mm = None
+        self.pending_pick_axis_world_xy = None
+        self.pending_pick_length_mm = None
+        self.pending_off_center_grasp = False
+
+    def clear_held_object_state(self) -> None:
+        """清空当前持物尺寸与长轴朝向状态（在释放、清空或子任务切换时调用）。"""
+        self.held_object_width_mm = None
+        self.held_object_height_mm = None
+        self.held_object_length_mm = None
+        self.held_axis_skew_deg = 0.0
+        self.held_axis_known = False
 
     def clear_place_cache(self, *, clear_prefetch: bool = True) -> None:
         """线程安全地清空放置点精读缓存，并递增代次阻止旧后台线程结果回写污染。"""
@@ -310,17 +329,18 @@ _OPEN_CONTAINER_DROP_RE = re.compile(
 )
 
 
-def _workspace_reach_error(x_mm: float, y_mm: float, *, margin_mm: float = 10.0) -> str | None:
-    """检查手眼换算出的桌面 (x, y) 是否超出物理工作区，避免静默截断造成假到位。"""
-    if (
-        x_mm < kinematics.X_MIN_MM - margin_mm
-        or x_mm > kinematics.X_MAX_MM + margin_mm
-        or y_mm < kinematics.Y_MIN_MM - margin_mm
-        or y_mm > kinematics.Y_MAX_MM + margin_mm
-    ):
+def _workspace_reach_error(
+    x_mm: float,
+    y_mm: float,
+    z_mm: float | None = None,
+    *,
+    margin_mm: float = 10.0,
+) -> str | None:
+    """检查手眼换算出的桌面坐标是否超出机械臂三维球形可达包络，避免静默截断造成假到位。"""
+    ok_env, env_msg = kinematics.check_spherical_reach(x_mm, y_mm, z_mm, margin_mm=margin_mm)
+    if not ok_env:
         return (
-            f"换算后的桌面坐标 ({x_mm:.1f}, {y_mm:.1f}) mm 超出机械臂可达工作区 "
-            f"(X:[{kinematics.X_MIN_MM:.0f},{kinematics.X_MAX_MM:.0f}], Y:[{kinematics.Y_MIN_MM:.0f},{kinematics.Y_MAX_MM:.0f}])；"
+            f"换算后的桌面坐标超出机械臂物理三维球形工作区（{env_msg}）；"
             "若读取了高容器/物体顶部口沿，请改读底部与桌面接触处中心，否则说明物体过远无法触及。"
         )
     return None
@@ -355,8 +375,14 @@ def _fuse_homography_object_size(
     args: dict[str, Any],
     obj_w: float,
     obj_h_opt: float | None,
+    *,
+    preserve_local_width: bool = False,
 ) -> tuple[float, float | None, dict[str, float] | None]:
-    """用标定单应矩阵实测的物体像素跨度 (span_u, span_v) 校准 VLM 估算的物理宽高，避免任意未知物体被估大擦顶。"""
+    """用标定单应矩阵实测的物体像素跨度 (span_u, span_v) 校准 VLM 估算的物理宽高，避免任意未知物体被估大擦顶。
+
+    当 `preserve_local_width=True`（如斜放细长物或头重脚轻物体的偏心局部抓点）时，仅保留「防估大压顶」截断，
+    禁止用轴对齐外接框短边反向把细长物/局部抓点宽度拉胖。
+    """
     fp = estimate_object_footprint_mm(
         calib, u_norm, v_norm, args.get("span_u"), args.get("span_v")
     )
@@ -365,12 +391,48 @@ def _fuse_homography_object_size(
     meas_short = float(fp["short_mm"])
     meas_long = float(fp["long_mm"])
     fused_w = float(obj_w)
-    if fused_w > meas_short * 1.40 + 6.0 or fused_w < meas_short * 0.45:
+    if fused_w > meas_short * 1.40 + 6.0 or (not preserve_local_width and fused_w < meas_short * 0.45):
         fused_w = round(max(6.0, min(90.0, meas_short)), 1)
     fused_h = obj_h_opt
     if fused_h is not None and fused_h > meas_long * 1.55 + 8.0:
         fused_h = round(max(6.0, min(140.0, meas_long * 1.30 + 4.0)), 1)
     return fused_w, fused_h, fp
+
+
+def _extract_place_axis_uv(args: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    keys = ("place_axis_u1", "place_axis_v1", "place_axis_u2", "place_axis_v2")
+    if all(args.get(k) is not None for k in keys):
+        return (
+            round(float(args["place_axis_u1"]), 1),
+            round(float(args["place_axis_v1"]), 1),
+            round(float(args["place_axis_u2"]), 1),
+            round(float(args["place_axis_v2"]), 1),
+        )
+    return None
+
+
+def _is_off_center_grasp(
+    args: dict[str, Any],
+    calib: dict[str, Any] | None,
+    tx: float,
+    ty: float,
+    center_height_mm: float,
+) -> bool:
+    """判断本次抓取是否为有意偏离几何中心的平衡/重心抓点（显式标记或抓点偏离长轴中点 >=12mm）。"""
+    if bool(args.get("off_center_grasp")):
+        return True
+    axis_keys = ("axis_u1", "axis_v1", "axis_u2", "axis_v2")
+    if calib is None or not all(args.get(k) is not None for k in axis_keys):
+        return False
+    raw_x1, raw_y1, z1 = norm_pixel_to_robot_xyz(calib, float(args["axis_u1"]), float(args["axis_v1"]))
+    raw_x2, raw_y2, z2 = norm_pixel_to_robot_xyz(calib, float(args["axis_u2"]), float(args["axis_v2"]))
+    x1, y1, _ = correct_ray_height_parallax(calib, raw_x1, raw_y1, z1, object_center_height_mm=center_height_mm)
+    x2, y2, _ = correct_ray_height_parallax(calib, raw_x2, raw_y2, z2, object_center_height_mm=center_height_mm)
+    axis_len = math.hypot(x2 - x1, y2 - y1)
+    if axis_len < 30.0:
+        return False
+    mid_x, mid_y = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+    return math.hypot(tx - mid_x, ty - mid_y) >= 12.0
 
 
 def _resolve_auto_grasp_roll(
@@ -397,12 +459,13 @@ def _resolve_auto_grasp_roll(
     x2, y2, _ = correct_ray_height_parallax(
         ctx.handeye_calib, raw_x2, raw_y2, z2, object_center_height_mm=center_height_mm
     )
+    dx_mm, dy_mm = x2 - x1, y2 - y1
     solved_roll, rotated, axis_len = kinematics.solve_perpendicular_roll_deg(
         target_x_mm,
         target_y_mm,
         target_z_mm,
-        x2 - x1,
-        y2 - y1,
+        dx_mm,
+        dy_mm,
         pitch_deg=90.0,
         preferred_roll_deg=base_roll,
         seed_ticks=curr_ticks,
@@ -411,6 +474,88 @@ def _resolve_auto_grasp_roll(
         "roll_deg": solved_roll,
         "rotated": rotated,
         "axis_len_mm": axis_len,
+        "axis_dx_mm": round(dx_mm, 1),
+        "axis_dy_mm": round(dy_mm, 1),
+    }
+
+
+def _record_held_axis_from_grasp(
+    ctx: SessionContext,
+    grasp_ticks: dict[int, int],
+    *,
+    hover_ref_meta: dict[str, Any] | None = None,
+) -> None:
+    """在抓取成功确认后记录手持长条物体的长度与腕部系内真实偏角，供放置时对齐容器长边。"""
+    axis_xy = ctx.pending_pick_axis_world_xy
+    axis_len = ctx.pending_pick_length_mm
+    if (axis_xy is None or not axis_len or axis_len < 25.0) and isinstance(hover_ref_meta, dict):
+        el = float(hover_ref_meta.get("elongation", 0.0) or 0.0)
+        hl = float(hover_ref_meta.get("length_mm", 0.0) or 0.0)
+        maj = hover_ref_meta.get("major_axis_xy")
+        if el >= 1.55 and hl >= 35.0 and isinstance(maj, (list, tuple)) and len(maj) == 2:
+            axis_xy = (float(maj[0]) * hl, float(maj[1]) * hl)
+            axis_len = hl
+    if axis_xy is not None and axis_len is not None and float(axis_len) >= 25.0:
+        ctx.held_axis_skew_deg = kinematics.compute_held_axis_skew_deg(grasp_ticks, axis_xy[0], axis_xy[1])
+        ctx.held_object_length_mm = round(float(axis_len), 1)
+        ctx.held_axis_known = True
+    else:
+        ctx.held_axis_skew_deg = 0.0
+        ctx.held_object_length_mm = None
+        ctx.held_axis_known = False
+
+
+def _resolve_auto_place_roll(
+    ctx: SessionContext,
+    args: dict[str, Any],
+    *,
+    place_x_mm: float,
+    place_y_mm: float,
+    place_z_mm: float,
+    place_target_height_mm: float,
+    curr_ticks: dict[int, int],
+) -> tuple[float | None, float, dict[str, Any] | None]:
+    """当手持长条物体且提供了目标容器长轴 `place_axis_u1..v2` 时，自动解算对齐放置腕角与杆端倾斜下垂量。"""
+    if args.get("roll_deg") is not None:
+        return round(float(args["roll_deg"]), 1), 0.0, None
+    place_axis = _extract_place_axis_uv(args) or ctx.saved_place_axis_uv
+    if place_axis is None or ctx.handeye_calib is None:
+        return None, 0.0, None
+    eff_w = float(ctx.held_object_width_mm or 25.0)
+    held_len = float(ctx.held_object_length_mm or 0.0)
+    if not ctx.held_axis_known and held_len < max(1.7 * eff_w, 35.0):
+        return None, 0.0, None
+
+    u1, v1, u2, v2 = place_axis
+    raw_x1, raw_y1, z1 = norm_pixel_to_robot_xyz(ctx.handeye_calib, u1, v1)
+    raw_x2, raw_y2, z2 = norm_pixel_to_robot_xyz(ctx.handeye_calib, u2, v2)
+    x1, y1, _ = correct_ray_height_parallax(
+        ctx.handeye_calib, raw_x1, raw_y1, z1, object_center_height_mm=place_target_height_mm
+    )
+    x2, y2, _ = correct_ray_height_parallax(
+        ctx.handeye_calib, raw_x2, raw_y2, z2, object_center_height_mm=place_target_height_mm
+    )
+    curr_pose = kinematics.fk_ticks(curr_ticks)
+    start_j5 = int(curr_ticks.get(5, kinematics.POSITION_CENTER))
+    solved_roll, rotated, target_axis_len, tip_drop = kinematics.solve_aligned_place_roll_deg(
+        place_x_mm,
+        place_y_mm,
+        place_z_mm,
+        x2 - x1,
+        y2 - y1,
+        held_axis_skew_deg=ctx.held_axis_skew_deg,
+        held_length_mm=held_len,
+        pitch_deg=90.0,
+        current_roll_deg=float(curr_pose["roll_deg"]),
+        seed_ticks=curr_ticks,
+        roll_validator=lambda cand: reachable_grasp_roll(start_j5, cand),
+    )
+    return solved_roll, tip_drop, {
+        "roll_deg": solved_roll,
+        "rotated": rotated,
+        "place_axis_len_mm": target_axis_len,
+        "shaft_tip_drop_mm": tip_drop,
+        "held_axis_skew_deg": ctx.held_axis_skew_deg,
     }
 
 
@@ -688,16 +833,28 @@ def _dispatch_inner(
                 if args.get("place_target_height_mm") is not None
                 else None
             )
+            ctx.saved_place_axis_uv = _extract_place_axis_uv(args)
             ctx.start_place_prefetch(
                 ctx.saved_place_uv[0],
                 ctx.saved_place_uv[1],
                 str(args.get("why") or ""),
                 target_height_mm=float(ctx.saved_place_target_height_mm or 0.0),
             )
+        elif _extract_place_axis_uv(args) is not None:
+            ctx.saved_place_axis_uv = _extract_place_axis_uv(args)
         pick_refine_meta: dict[str, Any] | None = None
-        # 若 VLM 报出物体网格跨度 (span_u, span_v)，先用标定单应矩阵实测物理尺寸校准，杜绝未知小物体被估大
+        has_axis_arg = all(args.get(k) is not None for k in ("axis_u1", "axis_v1", "axis_u2", "axis_v2"))
+        explicit_off_center = bool(args.get("off_center_grasp"))
+        # 若 VLM 报出物体网格跨度 (span_u, span_v)，先用标定单应矩阵实测物理尺寸校准，杜绝未知小物体被估大；
+        # 若为斜放细长物或偏心重心抓点，仅截断估大，不让轴对齐外接框短边反向拉胖局部抓宽
         obj_w, obj_h_opt, footprint_meta = _fuse_homography_object_size(
-            ctx.handeye_calib, u_init, v_init, args, obj_w, obj_h_opt
+            ctx.handeye_calib,
+            u_init,
+            v_init,
+            args,
+            obj_w,
+            obj_h_opt,
+            preserve_local_width=(has_axis_arg or explicit_off_center),
         )
         # 若当前机身配对深度双目相机可用且扫描位深度图有效，用真实 3D 点云实测高度与短边宽度覆盖 VLM 估值
         depth_target_meta: dict[str, Any] | None = None
@@ -720,20 +877,32 @@ def _dispatch_inner(
                     depth_target_meta = depth_res
                 else:
                     # 若单应跨度与深度宽度同时存在且深度被边缘遮挡显著压窄，避免把大物体预张口误收窄
-                    if footprint_meta is not None:
+                    if footprint_meta is not None and not (has_axis_arg or explicit_off_center):
                         fp_short = float(footprint_meta["short_mm"])
                         if d_w < fp_short * 0.72 and d_h > fp_short * 1.8:
                             d_w = max(d_w, fp_short * 0.90)
                     obj_h_opt = round(max(5.0, min(150.0, d_h)), 1)
-                    obj_w = round(max(6.0, min(100.0, d_w)), 1)
+                    if explicit_off_center:
+                        # 偏心重心抓点：仅防局部宽度估大，不用整物聚类宽度拉胖局部抓宽
+                        if d_w < obj_w:
+                            obj_w = round(max(6.0, min(100.0, d_w)), 1)
+                    else:
+                        obj_w = round(max(6.0, min(100.0, d_w)), 1)
                     depth_measured_h = obj_h_opt
                     # 自动抬高悬停净空下限：兼顾防高物擦顶与 D405 72mm+ 黄金立体测距区
                     clearance = round(max(clearance, min(152.0, obj_h_opt + 46.0)), 1)
         # 立体物体视觉中心距桌面高度 h ≈ height/2（未传 height 时按宽度保守估计，上限 35mm）
         center_h = (obj_h_opt * 0.5) if obj_h_opt is not None else min(35.0, obj_w * 0.45)
-        # 抓空后重定位时，自动用扫描位原图做局部 4x 放大精读，将第二次定位锁定至 ±2mm 内（常规首抓零额外耗时）
+        raw_tx0, raw_ty0, local_z0 = norm_pixel_to_robot_xyz(ctx.handeye_calib, u_init, v_init)
+        tx0, ty0, _ = correct_ray_height_parallax(
+            ctx.handeye_calib, raw_tx0, raw_ty0, local_z0, object_center_height_mm=center_h
+        )
+        off_center_grasp = _is_off_center_grasp(args, ctx.handeye_calib, tx0, ty0, center_h)
+        # 抓空后重定位时，自动用扫描位原图做局部 4x 放大精读，将第二次定位锁定至 ±2mm 内（常规首抓零额外耗时）；
+        # 若为有意偏心重心抓点，禁止几何中心精读把抓点拉回整物几何中点
         if (
-            ctx.consecutive_empty_grasps >= 1
+            not off_center_grasp
+            and ctx.consecutive_empty_grasps >= 1
             and ctx.dry_arm is None
             and ctx.scan_raw_primary
             and ctx.refine_pick_fn is not None
@@ -751,7 +920,7 @@ def _dispatch_inner(
         tx, ty, parallax_shift = correct_ray_height_parallax(
             ctx.handeye_calib, raw_tx, raw_ty, local_z, object_center_height_mm=center_h
         )
-        reach_err = _workspace_reach_error(tx, ty)
+        reach_err = _workspace_reach_error(tx, ty, local_z)
         if reach_err is not None:
             return {
                 "ok": False,
@@ -778,6 +947,16 @@ def _dispatch_inner(
         ctx.held_object_width_mm = obj_w
         ctx.held_object_height_mm = float(obj_h_opt) if obj_h_opt is not None else float(args.get("object_height_mm", 35.0))
         ctx.depth_measured_height_mm = depth_measured_h
+        ctx.pending_off_center_grasp = off_center_grasp
+        if auto_roll_meta is not None and float(auto_roll_meta.get("axis_len_mm", 0.0)) >= 25.0:
+            ctx.pending_pick_axis_world_xy = (
+                float(auto_roll_meta["axis_dx_mm"]),
+                float(auto_roll_meta["axis_dy_mm"]),
+            )
+            ctx.pending_pick_length_mm = float(auto_roll_meta["axis_len_mm"])
+        else:
+            ctx.pending_pick_axis_world_xy = None
+            ctx.pending_pick_length_mm = None
         ctx.size_measured_by_homography = (footprint_meta is not None) or bool(
             depth_target_meta and depth_target_meta.get("reliable")
         )
@@ -788,11 +967,21 @@ def _dispatch_inner(
                 tx, ty, local_z + clearance, object_width_mm=obj_w, pitch_deg=90.0, roll_deg=roll_val, seed_ticks=curr_ticks, clearance_mm=dry_clear
             )
             ctx.last_hover_target_xy = (cmd_x, cmd_y)
-            sol_h, _, _ = kinematics.solve_ik_flexible_pitch(
+            sol_h, err_h, msg_h = kinematics.solve_ik_flexible_pitch(
                 cmd_x, cmd_y, local_z + clearance, preferred_pitch_deg=90.0, roll_deg=roll_val, seed_ticks=curr_ticks
             )
-            if sol_h is not None:
-                ctx.dry_arm.move_to_ticks({**curr_ticks, **sol_h, 6: kinematics.gripper_open_tick()})
+            if sol_h is None or err_h > 6.0:
+                return {
+                    "ok": False,
+                    "dry_run": True,
+                    "unreachable": True,
+                    "pixel_uv": [args["u"], args["v"]],
+                    "object_center_xy_mm": [tx, ty],
+                    "target_xy_mm": [cmd_x, cmd_y],
+                    "error": msg_h if sol_h is None else f"悬停逆解误差过大 ({err_h:.1f}mm)",
+                    "achieved": curr_pose,
+                }, 0.0, False, False, False
+            ctx.dry_arm.move_to_ticks({**curr_ticks, **sol_h, 6: kinematics.gripper_open_tick()})
             new_ticks = ctx.read_ticks_now()
             out_dry: dict[str, Any] = {
                 "ok": True,
@@ -884,6 +1073,7 @@ def _dispatch_inner(
                         (tx, ty),
                         preferred_roll_deg=roll_val,
                         expected_obj_height_mm=obj_h_opt,
+                        off_center_grasp=off_center_grasp,
                     )
                     if h3d.get("reliable") and not _is_depth_height_plausible(
                         float(h3d.get("height_mm", 0.0)), footprint_meta, vlm_h_orig
@@ -907,8 +1097,12 @@ def _dispatch_inner(
                         h3d["xy_shift_applied"] = False
                         ref_w = float(h3d["width_mm"])
                         ref_h = float(h3d["height_mm"])
+                        # 偏心重心抓点：若局部 3D 宽度明显大于 VLM 局部抓宽，保留更紧致的局部抓宽，避免拉宽偏位
+                        if off_center_grasp and ref_w > obj_w * 1.30 + 6.0:
+                            ref_w = obj_w
+                            h3d["width_mm"] = ref_w
                         # 悬停 3D 宽度与单应脚印交叉保护：若悬停宽度明显虚胖，优先回落至单应短边
-                        if footprint_meta is not None:
+                        if footprint_meta is not None and not off_center_grasp:
                             fp_long = float(footprint_meta["long_mm"])
                             fp_short = float(footprint_meta["short_mm"])
                             if ref_w > fp_long * 1.25 + 8.0:
@@ -942,6 +1136,7 @@ def _dispatch_inner(
                             # D405 高置信 3D 锁定：直接无缝垂降抓取（若携带 place_height_mm 则一并接力投放），省去整轮 3~5s VLM 悬停复核！
                             auto_descend_ok = (
                                 args.get("auto_descend", True) is not False
+                                and not off_center_grasp
                                 and ctx.consecutive_empty_grasps == 0
                                 and not res_h.get("blocked")
                                 and not ctx.abort_fn()()
@@ -1005,6 +1200,7 @@ def _dispatch_inner(
             # 兜底极速闭环：若悬停镜头过近触发盲区/无前景，但扫描位 D405 已高置信实测目标 3D 尺寸且 5 点单应已居中，直接自动垂降抓取（不白等 S2）
             if (
                 args.get("auto_descend", True) is not False
+                and not off_center_grasp
                 and ctx.consecutive_empty_grasps == 0
                 and not res_h.get("blocked")
                 and not ctx.abort_fn()()
@@ -1124,11 +1320,17 @@ def _dispatch_inner(
                 ctx.saved_place_target_height_mm = round(float(args["place_target_height_mm"]), 1)
             elif prev_uv is not None and (abs(prev_uv[0] - new_pu) > 45.0 or abs(prev_uv[1] - new_pv) > 45.0):
                 ctx.saved_place_target_height_mm = None
+            if _extract_place_axis_uv(args) is not None:
+                ctx.saved_place_axis_uv = _extract_place_axis_uv(args)
+            elif prev_uv is not None and (abs(prev_uv[0] - new_pu) > 45.0 or abs(prev_uv[1] - new_pv) > 45.0):
+                ctx.saved_place_axis_uv = None
             pref_cur = ctx._place_prefetch
             if isinstance(pref_cur, dict) and (
                 abs(float(pref_cur["u0"]) - new_pu) > 45.0 or abs(float(pref_cur["v0"]) - new_pv) > 45.0
             ):
                 ctx._place_prefetch = None
+        elif _extract_place_axis_uv(args) is not None:
+            ctx.saved_place_axis_uv = _extract_place_axis_uv(args)
         can_chain_place = bool(
             place_h_opt is not None
             and ctx.saved_place_uv is not None
@@ -1140,17 +1342,32 @@ def _dispatch_inner(
         if ctx.dry_arm is not None:
             ctx.ever_held = True
             ctx.last_blocked = False
+            _record_held_axis_from_grasp(ctx, ctx.read_ticks_now(), hover_ref_meta=hover_ref_meta)
             if can_chain_place:
                 assert ctx.saved_place_uv is not None and ctx.handeye_calib is not None and place_h_opt is not None
                 u_pl, v_pl = ctx.saved_place_uv
                 dx, dy, local_z = norm_pixel_to_robot_xyz(ctx.handeye_calib, u_pl, v_pl)
+                dry_place_target_h = float(
+                    args.get("place_target_height_mm")
+                    if args.get("place_target_height_mm") is not None
+                    else (ctx.saved_place_target_height_mm or 0.0)
+                )
+                dry_place_roll, dry_tip_drop, dry_place_align = _resolve_auto_place_roll(
+                    ctx,
+                    args,
+                    place_x_mm=dx,
+                    place_y_mm=dy,
+                    place_z_mm=local_z + float(place_h_opt),
+                    place_target_height_mm=dry_place_target_h,
+                    curr_ticks=ctx.read_ticks_now(),
+                )
                 ctx.placed_ok = True
                 ctx.close_commanded = False
                 ctx.last_holding = False
-                ctx.held_object_width_mm = None
-                ctx.held_object_height_mm = None
+                ctx.clear_held_object_state()
+                ctx.saved_place_axis_uv = None
                 new_ticks = ctx.read_ticks_now()
-                return {
+                out_dp_dry: dict[str, Any] = {
                     "ok": True,
                     "dry_run": True,
                     "holding": False,
@@ -1162,7 +1379,14 @@ def _dispatch_inner(
                     "local_table_z_mm": local_z,
                     "achieved": kinematics.fk_ticks(new_ticks),
                     "elapsed_s": 1.6,
-                }, 1.6, False, False, False
+                }
+                if dry_place_align is not None:
+                    out_dp_dry["place_align"] = dry_place_align
+                    if dry_place_roll is not None:
+                        out_dp_dry["roll_deg"] = dry_place_roll
+                    if dry_tip_drop > 0.0:
+                        out_dp_dry["shaft_tip_drop_mm"] = dry_tip_drop
+                return out_dp_dry, 1.6, False, False, False
             ctx.close_commanded = True
             ctx.last_holding = True
             new_ticks = ctx.read_ticks_now()
@@ -1207,6 +1431,7 @@ def _dispatch_inner(
             # 夹稳后用 6 号舵机实时编码器实测宽度覆盖 VLM 预估宽度，消除放置补偿的估算偏差
             ctx.held_object_width_mm = kinematics.estimate_jaw_opening_mm(float(res_dp["gripper_tick"]))
             ctx.held_object_height_mm = eff_obj_h
+            _record_held_axis_from_grasp(ctx, ctx.read_ticks_now(), hover_ref_meta=hover_ref_meta)
             ctx.consecutive_empty_grasps = 0
             ctx.last_grasp_height_mm = None
             ctx.last_descent_contact = False
@@ -1323,6 +1548,15 @@ def _dispatch_inner(
                             )
                         except Exception:
                             chain_corridor_obs = 0.0
+                    chain_place_roll, chain_tip_drop, chain_place_align = _resolve_auto_place_roll(
+                        ctx,
+                        args,
+                        place_x_mm=dx,
+                        place_y_mm=dy,
+                        place_z_mm=local_z_pl + eff_place_h_chain,
+                        place_target_height_mm=place_target_h,
+                        curr_ticks=post_pick_ticks,
+                    )
                     res_pl = execute_place_xy(
                         ctx.bus,
                         post_pick_ticks,
@@ -1333,12 +1567,16 @@ def _dispatch_inner(
                         place_height_mm=eff_place_h_chain,
                         held_width_mm=ctx.held_object_width_mm,
                         held_height_mm=ctx.held_object_height_mm,
+                        shaft_tip_drop_mm=chain_tip_drop,
                         target_height_mm=place_target_h,
+                        roll_deg=chain_place_roll,
                         abort_fn=abort_ev.is_set,
                         refine_xy_callback=refine_cb,
                         post_release_scan_ticks=fuse_scan,
                         corridor_obstacle_z_mm=chain_corridor_obs if chain_corridor_obs > 15.0 else None,
                     )
+                    if chain_place_align is not None:
+                        res_pl["place_align"] = chain_place_align
                     if chain_corridor_obs > 15.0:
                         res_pl["corridor_obstacle_z_mm"] = chain_corridor_obs
                     late_meta = res_pl.pop("_late_refine_meta", None)
@@ -1379,8 +1617,8 @@ def _dispatch_inner(
                         ctx.placed_ok = True
                         ctx.close_commanded = False
                         ctx.last_holding = False
-                        ctx.held_object_width_mm = None
-                        ctx.held_object_height_mm = None
+                        ctx.clear_held_object_state()
+                        ctx.saved_place_axis_uv = None
                         if res_pl.get("at_scan_pose"):
                             ctx.at_scan_pose = True
                             ctx.has_initial_empty_scan = True
@@ -1404,8 +1642,16 @@ def _dispatch_inner(
             }, 0.0, False, False, ctx.last_holding
         obj_h = float(args.get("object_height_mm", 25.0))
         obj_w = float(args.get("object_width_mm", 25.0))
+        has_axis_pp = all(args.get(k) is not None for k in ("axis_u1", "axis_v1", "axis_u2", "axis_v2"))
+        explicit_off_center_pp = bool(args.get("off_center_grasp"))
         obj_w, fused_h, footprint_pp = _fuse_homography_object_size(
-            ctx.handeye_calib, float(args["u"]), float(args["v"]), args, obj_w, obj_h
+            ctx.handeye_calib,
+            float(args["u"]),
+            float(args["v"]),
+            args,
+            obj_w,
+            obj_h,
+            preserve_local_width=(has_axis_pp or explicit_off_center_pp),
         )
         if fused_h is not None:
             obj_h = fused_h
@@ -1427,12 +1673,16 @@ def _dispatch_inner(
                 if not _is_depth_height_plausible(d_h, footprint_pp, vlm_pp_h):
                     depth_pp_meta = {**depth_pp_res, "reliable": False, "reason": "height_conflicts_with_footprint"}
                 else:
-                    if footprint_pp is not None:
+                    if footprint_pp is not None and not (has_axis_pp or explicit_off_center_pp):
                         fp_short = float(footprint_pp["short_mm"])
                         if d_w < fp_short * 0.72 and d_h > fp_short * 1.8:
                             d_w = max(d_w, fp_short * 0.90)
                     obj_h = round(max(5.0, min(150.0, d_h)), 1)
-                    obj_w = round(max(6.0, min(100.0, d_w)), 1)
+                    if explicit_off_center_pp:
+                        if d_w < obj_w:
+                            obj_w = round(max(6.0, min(100.0, d_w)), 1)
+                    else:
+                        obj_w = round(max(6.0, min(100.0, d_w)), 1)
         raw_px, raw_py, local_z = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["u"]), float(args["v"]))
         px, py, parallax_shift = correct_ray_height_parallax(
             ctx.handeye_calib, raw_px, raw_py, local_z, object_center_height_mm=obj_h * 0.5
@@ -1461,12 +1711,19 @@ def _dispatch_inner(
         ctx.clear_hover_state()
         ctx.last_pick_obj_xy_mm = (px, py)
         ctx.held_object_width_mm = obj_w
+        if auto_roll_meta is not None and float(auto_roll_meta.get("axis_len_mm", 0.0)) >= 25.0:
+            ctx.pending_pick_axis_world_xy = (
+                float(auto_roll_meta["axis_dx_mm"]),
+                float(auto_roll_meta["axis_dy_mm"]),
+            )
+            ctx.pending_pick_length_mm = float(auto_roll_meta["axis_len_mm"])
         if ctx.dry_arm is not None:
             ctx.ever_held = True
             ctx.close_commanded = True
             ctx.last_holding = True
             ctx.last_blocked = False
             new_ticks = ctx.read_ticks_now()
+            _record_held_axis_from_grasp(ctx, new_ticks)
             out_pp_dry: dict[str, Any] = {
                 "ok": True,
                 "dry_run": True,
@@ -1520,9 +1777,9 @@ def _dispatch_inner(
         if ctx.last_holding and res_ppix.get("gripper_tick") is not None:
             ctx.held_object_width_mm = kinematics.estimate_jaw_opening_mm(float(res_ppix["gripper_tick"]))
             ctx.held_object_height_mm = obj_h
+            _record_held_axis_from_grasp(ctx, ctx.read_ticks_now())
         elif not ctx.last_holding:
-            ctx.held_object_width_mm = None
-            ctx.held_object_height_mm = None
+            ctx.clear_held_object_state()
         ctx.ever_held = ctx.ever_held or ctx.last_holding
         ctx.last_blocked = bool(res_ppix.get("blocked", False))
         return res_ppix, float(res_ppix.get("elapsed_s", 0.0)), False, False, ctx.last_holding
@@ -1624,15 +1881,24 @@ def _dispatch_inner(
                 "achieved": curr_pose,
             }, 0.0, False, False, True
         ctx.at_scan_pose = False
+        pl_roll_val, pl_tip_drop, pl_align_meta = _resolve_auto_place_roll(
+            ctx,
+            args,
+            place_x_mm=dx,
+            place_y_mm=dy,
+            place_z_mm=local_z + place_h,
+            place_target_height_mm=place_target_h,
+            curr_ticks=curr_ticks,
+        )
         if ctx.dry_arm is not None:
             ctx.placed_ok = True
             ctx.close_commanded = False
             ctx.last_holding = False
             ctx.last_blocked = False
-            ctx.held_object_width_mm = None
-            ctx.held_object_height_mm = None
+            ctx.clear_held_object_state()
+            ctx.saved_place_axis_uv = None
             new_ticks = ctx.read_ticks_now()
-            return {
+            out_pl_dry: dict[str, Any] = {
                 "ok": True,
                 "dry_run": True,
                 "placed": True,
@@ -1644,7 +1910,14 @@ def _dispatch_inner(
                 "local_table_z_mm": local_z,
                 "achieved": kinematics.fk_ticks(new_ticks),
                 "elapsed_s": 1.0,
-            }, 1.0, False, False, False
+            }
+            if pl_align_meta is not None:
+                out_pl_dry["place_align"] = pl_align_meta
+                if pl_roll_val is not None:
+                    out_pl_dry["roll_deg"] = pl_roll_val
+                if pl_tip_drop > 0.0:
+                    out_pl_dry["shaft_tip_drop_mm"] = pl_tip_drop
+            return out_pl_dry, 1.0, False, False, False
         if ctx.bus is None:
             return {"ok": False, "error": "place_pixel 需要已连接机械臂"}, 0.0, False, False, ctx.last_holding
         fuse_scan_pl = ctx.scan_ticks_map if ctx.next_subtask_needs_rescan else None
@@ -1670,12 +1943,16 @@ def _dispatch_inner(
             place_height_mm=place_h,
             held_width_mm=ctx.held_object_width_mm,
             held_height_mm=ctx.held_object_height_mm,
+            shaft_tip_drop_mm=pl_tip_drop,
             target_height_mm=place_target_h,
+            roll_deg=pl_roll_val,
             abort_fn=abort_ev.is_set,
             refine_xy_callback=refine_cb_pl,
             post_release_scan_ticks=fuse_scan_pl,
             corridor_obstacle_z_mm=pl_corridor_obs if pl_corridor_obs > 15.0 else None,
         )
+        if pl_align_meta is not None:
+            res_pl["place_align"] = pl_align_meta
         if pl_corridor_obs > 15.0:
             res_pl["corridor_obstacle_z_mm"] = pl_corridor_obs
         late_meta_pl = res_pl.pop("_late_refine_meta", None)
@@ -1710,8 +1987,8 @@ def _dispatch_inner(
             ctx.placed_ok = True
             ctx.close_commanded = False
             ctx.last_holding = False
-            ctx.held_object_width_mm = None
-            ctx.held_object_height_mm = None
+            ctx.clear_held_object_state()
+            ctx.saved_place_axis_uv = None
             if res_pl.get("at_scan_pose"):
                 ctx.at_scan_pose = True
                 ctx.has_initial_empty_scan = True

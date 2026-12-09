@@ -28,7 +28,7 @@ class SubtaskRunner:
 
     @property
     def active(self) -> bool:
-        return len(self._subtasks) >= 2
+        return len(self._subtasks) >= 1
 
     @property
     def current(self) -> SubtaskItem | None:
@@ -48,7 +48,7 @@ class SubtaskRunner:
         return nxt.goal_type in ("pick", "pick_place", "move")
 
     def activate(self, plan: TaskPlan) -> bool:
-        if not plan.used_planner or not plan.feasible or len(plan.subtasks) < 2:
+        if not plan.used_planner or not plan.feasible or not plan.subtasks:
             return False
         self._subtasks = list(plan.subtasks)
         self._idx = 0

@@ -1,0 +1,715 @@
+"""回归测试：动态 3D 球形臂展、J5 单圈禁区拦截、单动爪圆弧间隙模型与非扫描位严格外参。"""
+from __future__ import annotations
+
+import math
+from contextlib import contextmanager
+from types import SimpleNamespace
+from typing import Iterator
+from unittest.mock import MagicMock
+
+import numpy as np
+
+from so101 import kinematics
+from so101.agent.harness import validate_tool_call
+from so101.domain.rgbd_perception import camera_pose_at_ticks
+from so101.kinematics import fk
+from so101.motion.calibrated_pick import _moving_pad_span, _projected_grasp_gaps
+from so101.motion.presets import safe_move_to_preset
+from so101.motion.trajectory import (
+    clear_hardware_joint_limits,
+    execute_cartesian_path,
+    reachable_grasp_roll,
+    set_hardware_joint_limits,
+    wrist_path_crosses_gap,
+    wrist_tick_ranges,
+)
+
+
+@contextmanager
+def _with_joint_calib(calib: dict[int, tuple[int, float]]) -> Iterator[None]:
+    orig = fk.get_arm_joint_calib
+    fk.get_arm_joint_calib = lambda: dict(calib)  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        fk.get_arm_joint_calib = orig  # type: ignore[assignment]
+
+
+def test_spherical_reach_unlocks_far_tabletop_and_shrinks_at_high_z() -> None:
+    # 1. 此前被 X_MAX=325 / R=335 误拦的远端桌面点 (365, 0, 0) 如今可精确求逆解
+    sol_far, err_far, msg_far = kinematics.solve_ik_flexible_pitch(365.0, 0.0, 0.0, preferred_pitch_deg=90.0, roll_deg=-90.0)
+    assert sol_far is not None, msg_far
+    assert err_far <= 3.0
+
+    # 2. 工具校验同样放行合理远端桌面点，并拒绝明显超出三维球形包络的目标
+    v_ok = validate_tool_call("move_to", {"x_mm": 365.0, "y_mm": 0.0, "z_mm": 10.0})
+    assert v_ok.ok is True
+    v_far = validate_tool_call("move_to", {"x_mm": 460.0, "y_mm": 0.0, "z_mm": 50.0})
+    assert v_far.ok is False
+
+    # 3. 球形包络随高度 Z 变化：赤道面 (z≈117mm) 最大，高空 (z=250mm) 水平最大半径明显收窄
+    r_mid = kinematics.max_horizontal_reach_mm(116.6)
+    r_high = kinematics.max_horizontal_reach_mm(250.0)
+    assert r_mid > r_high + 15.0
+    ok_high_far, _ = kinematics.check_spherical_reach(r_mid - 5.0, 0.0, 250.0)
+    assert ok_high_far is False
+
+
+def test_j5_single_turn_gap_guard_blocks_wrap_crossing() -> None:
+    # 模拟 J5 装机零偏 +180°：[-150°, +150°] 映射到单圈编码器时被 0/4095 拆分为两段，中间形成禁区
+    calib = {1: (1, 0.0), 2: (1, 0.0), 3: (1, 0.0), 4: (1, 0.0), 5: (1, 180.0)}
+    with _with_joint_calib(calib):
+        clear_hardware_joint_limits()
+        ranges = wrist_tick_ranges()
+        assert len(ranges) == 2
+        # 从左段跨越禁区到右段必须被判定为越界
+        assert wrist_path_crosses_gap(ranges[0][1] - 50, ranges[1][0] + 50, ranges) is True
+        # 同一区段内移动安全放行
+        assert wrist_path_crosses_gap(ranges[0][0] + 20, ranges[0][1] - 20, ranges) is False
+
+        # execute_cartesian_path 动臂前直接拦截，不向总线写入任何目标
+        bus = MagicMock()
+        start = {1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: ranges[0][1] - 50, 6: 2500}
+        wp = {**start, 5: ranges[1][0] + 50}
+        mr = execute_cartesian_path(bus, start, [wp], timeout_s=1.0)
+        assert mr.blocked is True
+        bus.sync_set_goals.assert_not_called()
+
+        # reachable_grasp_roll 在当前合法区段内返回可达腕角
+        r_deg = reachable_grasp_roll(ranges[0][0] + 120, 0.0, tolerance_deg=45.0)
+        assert r_deg is None or ranges[0][0] <= fk.joint_deg_to_tick(5, r_deg) <= ranges[0][1]
+
+
+def test_safe_move_to_preset_require_exact_j5_preserves_wrist_on_lift(monkeypatch) -> None:
+    captured_wps: list[dict[int, int]] = []
+
+    def fake_path(bus, start, wps, **kw):
+        captured_wps.extend(wps)
+        return kinematics.MotionResult(dict(wps[-1]), fk.fk_ticks(wps[-1]), 0.1, False, False)
+
+    monkeypatch.setattr("so101.motion.presets.execute_cartesian_path", fake_path)
+    sol_low, _, _ = kinematics.solve_ik_flexible_pitch(210.0, 0.0, 10.0, preferred_pitch_deg=90.0, roll_deg=-90.0)
+    assert sol_low is not None
+    start = {**sol_low, 5: 1020, 6: 2600}
+    preset = {**start, 2: start[2] - 80, 5: 1050}
+
+    _, mr = safe_move_to_preset(MagicMock(), start, preset, require_exact_j5=True)
+    assert not mr.blocked
+    assert len(captured_wps) >= 2
+    # 第一段低位原地抬升必须严格保留当前 J5=1020，不翻到另一侧
+    assert captured_wps[0][5] == 1020
+
+
+def test_moving_pad_span_and_projected_grasp_gaps() -> None:
+    sol, _, _ = kinematics.solve_ik_flexible_pitch(210.0, 40.0, 20.0, preferred_pitch_deg=90.0, roll_deg=-90.0)
+    assert sol is not None
+    ticks = {**sol, 6: kinematics.gripper_open_tick()}
+    wrist = fk.fk_wrist_tf_ticks(ticks)
+    span_narrow = _moving_pad_span(math.radians(25.0), 30.0, wrist)
+    span_wide = _moving_pad_span(math.radians(65.0), 30.0, wrist)
+    assert span_wide > span_narrow > 15.0
+
+    # 将物体放在定爪 +e_x 方向 35mm 处（宽 40mm），两侧均应获得正净隙
+    tip = fk.fk_ticks(ticks)
+    ex, ey, _ = fk.jaw_opening_dir_world(ticks)
+    obj_xy = (tip["x_mm"] + ex * 35.0, tip["y_mm"] + ey * 35.0)
+    gaps = _projected_grasp_gaps(ticks, obj_xy, 40.0, tip["z_mm"] + 35.0)
+    assert gaps is not None
+    assert gaps[0] > 10.0 and gaps[1] > 10.0
+
+
+def test_camera_pose_at_ticks_require_wrist_blocks_silent_scan_fallback() -> None:
+    fx = fy = 400.0
+    cx, cy = 320.0, 240.0
+    dz = 226.0
+    h_w2p = np.array(
+        [
+            [0.0, -fx / dz, cx],
+            [-fy / dz, 0.0, cy + fy * 205.0 / dz],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    calib_no_scan = {
+        "calibrated": True,
+        "homography": np.linalg.inv(h_w2p).tolist(),
+        "image_width": 640,
+        "image_height": 480,
+        "surface_z_mm": -6.0,
+    }
+    # require_wrist=False 保持兼容回退；require_wrist=True 必须拒绝静默回退扫描位
+    assert camera_pose_at_ticks(calib_no_scan, {}, require_wrist=False) is not None
+    assert camera_pose_at_ticks(calib_no_scan, {}, require_wrist=True) is None
+    assert camera_pose_at_ticks(calib_no_scan, dict(kinematics.SAFE_HOME_TICKS), require_wrist=True) is None
+
+
+def _make_synthetic_handeye_calib() -> dict:
+    # 桌面线性单应：u=500 -> y=0, u 增大向 -Y（右侧）；v=500 -> x=220, v 减小向 +X（前方）
+    # pixel = (u_norm/1000 * 640, v_norm/1000 * 480)
+    # x_mm = 220 + (240 - py) * 0.65, y_mm = (320 - px) * 0.65
+    h_p2w = np.array(
+        [
+            [0.0, -0.65, 220.0 + 240.0 * 0.65],
+            [-0.65, 0.0, 320.0 * 0.65],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    return {
+        "calibrated": True,
+        "homography": h_p2w.tolist(),
+        "image_width": 640,
+        "image_height": 480,
+        "surface_z_mm": 0.0,
+        "scan_camera_pos_mm": [180.0, 0.0, 260.0],
+    }
+
+
+def test_aligned_place_roll_aligns_pen_to_pencil_case_across_j1_rotation() -> None:
+    # 1. 在左侧 (200, +110, 25) 抓取沿 +X 方向（dx=140, dy=0）的笔
+    grasp_roll, _, _ = kinematics.solve_perpendicular_roll_deg(
+        200.0, 110.0, 25.0, 140.0, 0.0, pitch_deg=90.0, preferred_roll_deg=-90.0
+    )
+    grasp_sol, _, _ = kinematics.solve_ik_flexible_pitch(
+        200.0, 110.0, 25.0, preferred_pitch_deg=90.0, roll_deg=grasp_roll
+    )
+    assert grasp_sol is not None
+    skew = kinematics.compute_held_axis_skew_deg(grasp_sol, 140.0, 0.0)
+    assert abs(skew) < 3.0
+
+    # 2. 跨区放到右侧 (220, -110, 45) 沿 +Y 方向（dx=0, dy=180）的铅笔盒（J1 大幅偏航旋转）
+    place_roll, rotated, axis_len, _ = kinematics.solve_aligned_place_roll_deg(
+        220.0,
+        -110.0,
+        45.0,
+        0.0,
+        180.0,
+        held_axis_skew_deg=skew,
+        held_length_mm=140.0,
+        pitch_deg=90.0,
+        current_roll_deg=grasp_roll,
+        seed_ticks=grasp_sol,
+    )
+    assert axis_len == 180.0
+    assert rotated is True
+
+    # 用正解核验放置姿态下手持笔轴在世界系 XY 确实平行于 (0, 1)
+    place_sol, _, _ = kinematics.solve_ik_flexible_pitch(
+        220.0, -110.0, 45.0, preferred_pitch_deg=90.0, roll_deg=place_roll, seed_ticks=grasp_sol
+    )
+    assert place_sol is not None
+    T_p = fk.fk_wrist_tf_ticks(place_sol)
+    sr, cr = math.sin(math.radians(skew)), math.cos(math.radians(skew))
+    vx = T_p[0][0] * sr + T_p[0][1] * cr
+    vy = T_p[1][0] * sr + T_p[1][1] * cr
+    # 与目标轴 (0, 1) 的夹角（忽略 180° 首尾对称）应 < 3°
+    ang_err = abs(math.degrees(math.atan2(abs(vx), abs(vy))))
+    assert ang_err < 3.0
+
+    # 3. 即使抓取时存在 22° 斜夹偏差，放置解算仍应精确补偿回目标长轴
+    place_roll_skew, _, _, _ = kinematics.solve_aligned_place_roll_deg(
+        220.0,
+        -110.0,
+        45.0,
+        120.0,
+        120.0,
+        held_axis_skew_deg=22.0,
+        held_length_mm=140.0,
+        pitch_deg=90.0,
+        current_roll_deg=-90.0,
+    )
+    sol_sk, _, _ = kinematics.solve_ik_flexible_pitch(
+        220.0, -110.0, 45.0, preferred_pitch_deg=90.0, roll_deg=place_roll_skew
+    )
+    assert sol_sk is not None
+    T_sk = fk.fk_wrist_tf_ticks(sol_sk)
+    sr2, cr2 = math.sin(math.radians(22.0)), math.cos(math.radians(22.0))
+    vx2 = T_sk[0][0] * sr2 + T_sk[0][1] * cr2
+    vy2 = T_sk[1][0] * sr2 + T_sk[1][1] * cr2
+    dot = abs((vx2 * 1.0 + vy2 * 1.0) / (math.hypot(vx2, vy2) * math.sqrt(2.0)))
+    assert math.degrees(math.acos(min(1.0, dot))) < 3.0
+
+    # 4. 远端前倾放置长杆时应计算出正的杆端倾斜下垂量 shaft_tip_drop_mm
+    _, _, _, tip_drop_far = kinematics.solve_aligned_place_roll_deg(
+        365.0,
+        0.0,
+        30.0,
+        160.0,
+        0.0,
+        held_axis_skew_deg=0.0,
+        held_length_mm=160.0,
+        pitch_deg=90.0,
+        current_roll_deg=-90.0,
+    )
+    assert tip_drop_far > 5.0
+
+
+def test_dispatch_place_axis_active_for_pen_and_skipped_for_round_object() -> None:
+    from so101.agent.dispatch import SessionContext, dispatch_tool_call
+    from so101.agent.sim import DryRunArm
+    from so101.domain.agent import AgentRunSpec
+
+    calib = _make_synthetic_handeye_calib()
+
+    def _new_ctx() -> SessionContext:
+        arm = DryRunArm(dict(kinematics.SAFE_HOME_TICKS))
+        return SessionContext(
+            spec=AgentRunSpec(instruction="把物体放到长盒子里", dry_run=True),
+            bus=None,
+            dry_arm=arm,
+            init_ticks=dict(kinematics.SAFE_HOME_TICKS),
+            handeye_calib=calib,
+            surface_z_mm=0.0,
+            table_plane=None,
+            scan_ticks_map=dict(kinematics.SAFE_HOME_TICKS),
+            cruise_z=120.0,
+            grasp_z=15.0,
+            at_scan_pose=True,
+            has_initial_empty_scan=True,
+        )
+
+    # Case A: 细长笔（有 axis_u1..v2）放入与之垂直的长笔盒（有 place_axis_u1..v2）
+    ctx_pen = _new_ctx()
+    out_h, _, _, _, _ = dispatch_tool_call(
+        ctx_pen,
+        "hover_pixel",
+        {
+            "u": 350,
+            "v": 500,
+            "object_width_mm": 10,
+            "object_height_mm": 10,
+            "axis_u1": 350,
+            "axis_v1": 300,
+            "axis_u2": 350,
+            "axis_v2": 700,
+            "place_u": 700,
+            "place_v": 500,
+            "place_target_height_mm": 35,
+            "place_axis_u1": 560,
+            "place_axis_v1": 500,
+            "place_axis_u2": 840,
+            "place_axis_v2": 500,
+            "why": "笔放笔盒",
+        },
+        ctx_pen.read_ticks_now(),
+    )
+    assert out_h["ok"] is True
+    assert ctx_pen.saved_place_axis_uv == (560.0, 500.0, 840.0, 500.0)
+    out_dp, _, _, _, holding = dispatch_tool_call(
+        ctx_pen,
+        "descend_and_pick",
+        {"object_height_mm": 10, "place_height_mm": 50, "why": "下抓并接力对齐放进笔盒"},
+        ctx_pen.read_ticks_now(),
+    )
+    assert out_dp["ok"] is True and out_dp["placed"] is True and holding is False
+    assert "place_align" in out_dp and out_dp["place_align"]["rotated"] is True
+    assert ctx_pen.held_axis_known is False and ctx_pen.saved_place_axis_uv is None
+
+    # Case B: 圆球（无 axis_u1..v2）放入长盒子（即使误传 place_axis_u1..v2 也应静默忽略不瞎转腕）
+    ctx_ball = _new_ctx()
+    out_hb, _, _, _, _ = dispatch_tool_call(
+        ctx_ball,
+        "hover_pixel",
+        {
+            "u": 350,
+            "v": 500,
+            "object_width_mm": 32,
+            "object_height_mm": 32,
+            "place_u": 700,
+            "place_v": 500,
+            "place_target_height_mm": 35,
+            "place_axis_u1": 560,
+            "place_axis_v1": 500,
+            "place_axis_u2": 840,
+            "place_axis_v2": 500,
+            "why": "圆球放盒子",
+        },
+        ctx_ball.read_ticks_now(),
+    )
+    assert out_hb["ok"] is True
+    out_dpb, _, _, _, _ = dispatch_tool_call(
+        ctx_ball,
+        "descend_and_pick",
+        {"object_height_mm": 32, "place_height_mm": 60, "why": "下抓圆球放盒子"},
+        ctx_ball.read_ticks_now(),
+    )
+    assert out_dpb["ok"] is True and out_dpb["placed"] is True
+    assert "place_align" not in out_dpb
+
+
+def test_off_center_grasp_preserves_local_width_and_detects_handle_offset() -> None:
+    from so101.agent.dispatch import _fuse_homography_object_size, _is_off_center_grasp
+
+    calib = _make_synthetic_handeye_calib()
+    # 斜放 45° 的螺丝刀：轴对齐外接框 span_u=200, span_v=200（约 83x62mm），但手柄处局部宽度仅 18mm
+    args_diag = {"span_u": 200.0, "span_v": 200.0, "off_center_grasp": True}
+    w_local, _, fp = _fuse_homography_object_size(
+        calib, 500.0, 500.0, args_diag, 18.0, 20.0, preserve_local_width=True
+    )
+    assert fp is not None and fp["short_mm"] > 50.0
+    assert w_local == 18.0
+
+    # 即使 preserve_local_width=True，估大（如小物体实测 20mm 却估 75mm）仍必须防压顶截断
+    args_small = {"span_u": 50.0, "span_v": 50.0, "off_center_grasp": True}
+    w_capped, _, _ = _fuse_homography_object_size(
+        calib, 500.0, 500.0, args_small, 75.0, 22.0, preserve_local_width=True
+    )
+    assert w_capped < 30.0
+
+    # 即使未显式传 off_center_grasp，抓点偏向长轴一端 >=12mm 时也应自动判定为偏心抓点
+    axis_args = {"axis_u1": 500.0, "axis_v1": 300.0, "axis_u2": 500.0, "axis_v2": 700.0}
+    assert _is_off_center_grasp(axis_args, calib, 220.0, 0.0, 10.0) is False
+    assert _is_off_center_grasp(axis_args, calib, 260.0, 0.0, 10.0) is True
+
+
+def test_hover_3d_off_center_grasp_measures_local_handle_section() -> None:
+    from so101.domain.rgbd_perception import DepthFrame, analyze_hover_target_3d, camera_pose_at_ticks
+
+    fx = fy = 400.0
+    cx, cy = 320.0, 240.0
+    h, w = 480, 640
+    # 构造悬停直下相机（无 scan_ticks 走纯单应几何）
+    h_w2p = np.array(
+        [
+            [0.0, -fx / 215.0, cx],
+            [-fy / 215.0, 0.0, cy + fy * 220.0 / 215.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    calib = {
+        "calibrated": True,
+        "homography": np.linalg.inv(h_w2p).tolist(),
+        "image_width": w,
+        "image_height": h,
+        "surface_z_mm": 0.0,
+    }
+    geom = camera_pose_at_ticks(calib, dict(kinematics.SAFE_HOME_TICKS), require_wrist=False)
+    assert geom is not None
+    cam_z = float(geom.c_base[2])
+    depth_mm = np.full((h, w), cam_z, dtype=np.float64)
+    yy, xx = np.mgrid[0:h, 0:w]
+    wx = float(geom.c_base[0]) + (geom.cy - yy) * (cam_z / geom.fy)
+    wy = float(geom.c_base[1]) + (geom.cx - xx) * (cam_z / geom.fx)
+    # 头重脚轻工具：厚手柄在 X in [195, 225], Y in [-13, 13], 高度 30mm；细杆在 X in [225, 295], Y in [-4, 4], 高度 8mm
+    handle = (wx >= 195.0) & (wx <= 225.0) & (np.abs(wy) <= 13.0)
+    shaft = (wx > 225.0) & (wx <= 295.0) & (np.abs(wy) <= 4.0)
+    depth_mm[shaft] = cam_z - 8.0
+    depth_mm[handle] = cam_z - 30.0
+    frame = DepthFrame(
+        depth_u16=np.round(depth_mm * 10.0).astype(np.uint16),
+        depth_scale_mm=0.1,
+        width=w,
+        height=h,
+        timestamp=0.0,
+        seq=1,
+        device="/dev/video0",
+        rotate=0,
+        usb_speed_mbps=5000,
+    )
+
+    res = analyze_hover_target_3d(
+        frame,
+        dict(kinematics.SAFE_HOME_TICKS),
+        calib,
+        (210.0, 0.0),
+        expected_obj_height_mm=30.0,
+        off_center_grasp=True,
+    )
+    assert res["reliable"] is True
+    assert res["off_center_grasp"] is True
+    assert 26.0 <= res["height_mm"] <= 34.0
+    assert 20.0 <= res["width_mm"] <= 34.0
+    assert abs(res["center_xy_mm"][0] - 210.0) <= 6.0
+
+
+def test_execute_place_xy_keeps_current_roll_during_low_vertical_lift(monkeypatch) -> None:
+    from so101.motion import calibrated_pick as cp
+
+    # 起点在低空 (200, 80, 35)，当前 roll=-90°，目标放置到 (200, -80, 45) 并旋转到 roll=0°
+    start_sol, _, _ = kinematics.solve_ik_flexible_pitch(200.0, 80.0, 35.0, preferred_pitch_deg=90.0, roll_deg=-90.0)
+    assert start_sol is not None
+    start_ticks = {**start_sol, 6: kinematics.gripper_close_tick() + 260}
+    recorded_linear_rolls: list[float] = []
+
+    def fake_linear(bus, cur_t, *, tx, ty, tz, pitch_deg, roll_deg, keep_grip, abort, **kwargs):
+        recorded_linear_rolls.append(float(roll_deg))
+        sol, _, _ = kinematics.solve_ik_flexible_pitch(tx, ty, tz, preferred_pitch_deg=pitch_deg, roll_deg=roll_deg, seed_ticks=cur_t)
+        assert sol is not None
+        nxt = {**cur_t, **sol}
+        return nxt, 0.2, False, False, 0.0
+
+    def fake_cart_path(bus, cur_t, wps, **kwargs):
+        final_t = dict(wps[-1])
+        return kinematics.MotionResult(
+            aborted=False, blocked=False, elapsed_s=0.3, achieved_ticks=final_t, achieved_pose=fk.fk_ticks(final_t)
+        )
+
+    def fake_gripper(bus, *, open_gripper=True, **kwargs):
+        return {"ok": True, "elapsed_s": 0.1, "holding": False, "gripper_tick": kinematics.gripper_open_tick()}
+
+    monkeypatch.setattr(cp, "_move_cartesian_linear", fake_linear)
+    monkeypatch.setattr(cp.motion, "execute_cartesian_path", fake_cart_path)
+    monkeypatch.setattr(cp.motion, "execute_gripper", fake_gripper)
+    monkeypatch.setattr(cp.motion, "read_arm_ticks", lambda bus, fb: dict(fb))
+
+    res = cp.execute_place_xy(
+        object(),  # type: ignore[arg-type]
+        start_ticks,
+        place_x_mm=200.0,
+        place_y_mm=-80.0,
+        surface_z_mm=0.0,
+        place_height_mm=45.0,
+        held_width_mm=12.0,
+        held_height_mm=12.0,
+        shaft_tip_drop_mm=10.0,
+        target_height_mm=30.0,
+        roll_deg=0.0,
+    )
+    assert res["ok"] is True and res["placed"] is True
+    # 第 1 次线性运动为低空垂直抬升，必须保持起始 roll=-90° 不在低空旋腕；后续下探与退回使用目标放置 roll=0°
+    assert len(recorded_linear_rolls) >= 2
+    assert abs(recorded_linear_rolls[0] - (-90.0)) < 2.0
+    assert abs(recorded_linear_rolls[1] - 0.0) < 2.0
+    # 确认 shaft_tip_drop_mm 已抬高最小口沿释放高度：target_h(30) + max(8, 12*0.45)=8 + tip_drop(10) + 8 = 56mm
+    assert res["drop_z_mm"] >= 55.5
+
+
+def test_verifier_does_not_misclassify_container_nouns_as_place_tasks() -> None:
+    from so101.agent.verifier import is_place_instruction, verify_done
+
+    # 纯抓取指令即使物体名称包含“盖/盒/碗/盘”，也绝不可误判为放置任务
+    for pick_only in ("把瓶盖拿起来", "把铅笔盒抓起来", "拿起桌上的碗", "抓起小盘子", "pick up the bottle cap"):
+        assert is_place_instruction(pick_only) is False, f"误判为放置任务: {pick_only}"
+        chk = verify_done(
+            success=True,
+            instruction=pick_only,
+            blocked=False,
+            aborted=False,
+            close_commanded=True,
+            last_holding=True,
+            ever_held=True,
+            z_mm=120.0,
+            grasp_z=15.0,
+            placed_ok=False,
+        )
+        assert chk.ok is True, f"纯抓取被误拦截: {pick_only} -> {chk.reason}"
+
+    # 真正的放置/装入/分类/罩盖指令仍须准确识别
+    for place_cmd in (
+        "把笔装入铅笔盒",
+        "把番茄分类放到左右木框",
+        "把纸杯盖到小球上",
+        "把螺丝刀塞进工具盒",
+        "把红球分拣归类",
+        "insert the pen into the case",
+    ):
+        assert is_place_instruction(place_cmd) is True, f"漏判放置任务: {place_cmd}"
+
+
+def test_prompt_uses_dynamic_spherical_reach_instead_of_stale_325() -> None:
+    from so101.agent.prompts import build_system_prompt
+
+    prompt = build_system_prompt(
+        "抓起远端物体",
+        handeye_calibrated=True,
+        surface_z_mm=0.0,
+    )
+    expected_reach = f"{kinematics.max_horizontal_reach_mm(0.0):.0f}"
+    assert "[90, 325]" not in prompt
+    assert expected_reach in prompt
+
+
+def test_gripper_light_contact_holding_and_post_lift_dual_frame_check(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from so101.motion import calibrated_pick as cp
+
+    monkeypatch.setattr(kinematics.gripper, "gripper_close_tick", lambda: 1568)
+    monkeypatch.setattr(kinematics.gripper, "gripper_open_tick", lambda: 2850)
+    monkeypatch.setattr(kinematics.gripper, "gripper_hold_range", lambda: (1670, 2760))
+
+    # 1. 贴近空闭（gap=16）仍要求 >=140，防止空闭漂移误报
+    assert kinematics.gripper_contact_load_threshold(1568 + 16, effective_close_tick=1568) == 140
+    assert kinematics.is_gripper_holding(1568 + 16, load=128, effective_close_tick=1568) is False
+    assert kinematics.is_gripper_holding(1568 + 16, load=145, effective_close_tick=1568) is True
+
+    # 2. 远离空闭（gap=29，如实测细笔）允许轻接触负载 >=120
+    assert kinematics.gripper_contact_load_threshold(1568 + 29, effective_close_tick=1568) == 120
+    assert kinematics.is_gripper_holding(1568 + 29, load=128, effective_close_tick=1568) is True
+    assert kinematics.is_gripper_holding(1568 + 29, load=110, effective_close_tick=1568) is False
+
+    # 3. 抬升后双帧复核：滑落到无负载预紧位（位置仍在标定持物区但负载已归零）必须判为滑落
+    start_sol, _, _ = kinematics.solve_ik_flexible_pitch(200.0, 0.0, 95.0, preferred_pitch_deg=90.0, roll_deg=-90.0)
+    assert start_sol is not None
+    start_ticks = {**start_sol, 6: 2850}
+
+    def fake_linear(bus, cur_t, *, tx, ty, tz, pitch_deg, roll_deg, keep_grip, abort, **kwargs):
+        sol, _, _ = kinematics.solve_ik_flexible_pitch(tx, ty, tz, preferred_pitch_deg=pitch_deg, roll_deg=roll_deg, seed_ticks=cur_t)
+        assert sol is not None
+        return {**cur_t, **sol}, 0.1, False, False, 0.0
+
+    class _FakeBusSlip:
+        def __init__(self, responses):
+            self._responses = list(responses)
+        def read_status(self, sid):
+            item = self._responses.pop(0) if len(self._responses) > 1 else self._responses[0]
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    monkeypatch.setattr(cp, "_move_cartesian_linear", fake_linear)
+    monkeypatch.setattr(cp.motion, "read_arm_ticks", lambda bus, fb: dict(fb))
+    monkeypatch.setattr(cp.time, "sleep", lambda _: None)
+
+    # Case A: 单帧总线抖动后连读 2 帧有效持物 -> 通过复核
+    monkeypatch.setattr(
+        cp.motion,
+        "execute_gripper",
+        lambda bus, open_gripper=False, **kw: {
+            "ok": True,
+            "elapsed_s": 0.1,
+            "holding": not open_gripper,
+            "gripper_tick": 1760,
+            "contact_tick": 1760,
+            "gripper_goal_tick": 1740,
+            "load": 180,
+        },
+    )
+    bus_glitch = _FakeBusSlip(
+        [
+            RuntimeError("transient"),
+            SimpleNamespace(position=1758, load=175, error=None),
+            SimpleNamespace(position=1757, load=172, error=None),
+        ]
+    )
+    res_ok = cp.execute_descend_and_pick(
+        bus_glitch, start_ticks, surface_z_mm=0.0, object_height_mm=20.0, object_width_mm=18.0
+    )
+    assert res_ok["holding"] is True and res_ok["slipped_after_lift"] is False
+
+    # Case B: 闭爪接触位 1760、预紧目标 1735（preload=25），抬升后 J6 走到了 1735 且无负载（load=35）-> 拦截假持物
+    monkeypatch.setattr(
+        cp.motion,
+        "execute_gripper",
+        lambda bus, open_gripper=False, **kw: {
+            "ok": True,
+            "elapsed_s": 0.1,
+            "holding": not open_gripper,
+            "gripper_tick": 1756,
+            "contact_tick": 1760,
+            "gripper_goal_tick": 1735,
+            "load": 180,
+        },
+    )
+    bus_slip = _FakeBusSlip(
+        [
+            SimpleNamespace(position=1736, load=35, error=None),
+            SimpleNamespace(position=1735, load=30, error=None),
+        ]
+    )
+    res_slip = cp.execute_descend_and_pick(
+        bus_slip, start_ticks, surface_z_mm=0.0, object_height_mm=20.0, object_width_mm=18.0
+    )
+    assert res_slip["holding"] is False and res_slip["slipped_after_lift"] is True
+
+
+def test_planner_inventory_sort_expands_unplaced_and_handles_already_complete() -> None:
+    from so101.agent.planning.decomposer import plan_complex_task
+    from so101.agent.planning.runner import SubtaskRunner
+
+    # 1. 分类清点：3 件中 1 件已在目标盒内，展开为 2 条精确子任务并跳过已归位实物
+    def fake_caller_partial(cfg, messages, tools, **kw):
+        return {
+            "latency_ms": 120,
+            "tool_args": {
+                "feasible": True,
+                "subtasks": [
+                    {
+                        "title": "红番茄放左盒",
+                        "instruction": "把红番茄放到左侧木盒里",
+                        "goal_type": "pick_place",
+                        "source_instances": [
+                            {"source": "左下红番茄", "at_destination": False},
+                            {"source": "左盒内红番茄", "at_destination": True},
+                        ],
+                    },
+                    {
+                        "title": "青番茄放右盒",
+                        "instruction": "把青番茄放到右侧木盒里",
+                        "goal_type": "pick_place",
+                        "source_instances": [
+                            {"source": "中下青番茄", "at_destination": False},
+                        ],
+                    },
+                ],
+            },
+        }
+
+    plan = plan_complex_task(
+        instruction="把桌上的番茄按颜色分类放到左右盒子里",
+        scan_image_b64="AA==",
+        cfg={},
+        llm_caller=fake_caller_partial,
+    )
+    assert plan.used_planner is True and plan.feasible is True and plan.already_complete is False
+    assert len(plan.subtasks) == 2
+    assert "左下红番茄" in plan.subtasks[0].instruction
+    assert "中下青番茄" in plan.subtasks[1].instruction
+
+    # 2. 仅剩 1 件未归位时，SubtaskRunner 仍能正常激活并聚焦该单件
+    def fake_caller_one_left(cfg, messages, tools, **kw):
+        return {
+            "latency_ms": 90,
+            "tool_args": {
+                "feasible": True,
+                "subtasks": [
+                    {
+                        "title": "红番茄放左盒",
+                        "instruction": "把红番茄放到左侧木盒里",
+                        "goal_type": "pick_place",
+                        "source_instances": [
+                            {"source": "左盒内红番茄", "at_destination": True},
+                            {"source": "右下红番茄", "at_destination": False},
+                        ],
+                    }
+                ],
+            },
+        }
+
+    plan_one = plan_complex_task(
+        instruction="把桌上的红番茄分类放进左盒",
+        scan_image_b64="AA==",
+        cfg={},
+        llm_caller=fake_caller_one_left,
+    )
+    assert plan_one.used_planner is True and len(plan_one.subtasks) == 1 and plan_one.already_complete is False
+    runner = SubtaskRunner("把桌上的红番茄分类放进左盒")
+    assert runner.activate(plan_one) is True
+    assert "右下红番茄" in runner.current_instruction()
+
+    # 3. 所有实物均已在目标容器内 -> already_complete=True，直接完结无需搬运
+    def fake_caller_done(cfg, messages, tools, **kw):
+        return {
+            "latency_ms": 80,
+            "tool_args": {
+                "feasible": True,
+                "subtasks": [
+                    {
+                        "title": "红番茄放左盒",
+                        "instruction": "把红番茄放到左侧木盒里",
+                        "goal_type": "pick_place",
+                        "source_instances": [
+                            {"source": "左盒内红番茄", "at_destination": True},
+                        ],
+                    }
+                ],
+            },
+        }
+
+    plan_done = plan_complex_task(
+        instruction="把桌上的红番茄分类放进左盒",
+        scan_image_b64="AA==",
+        cfg={},
+        llm_caller=fake_caller_done,
+    )
+    assert plan_done.used_planner is True and plan_done.already_complete is True and plan_done.subtasks == []

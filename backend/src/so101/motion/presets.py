@@ -61,6 +61,7 @@ def safe_move_to_preset(
     use_pre_park: bool | None = None,
     enable_gravity_trim: bool = False,
     settle_after_s: float = 0.06,
+    require_exact_j5: bool = False,
 ) -> tuple[bool, MotionResult]:
     """低位先抬升、大腕角折叠前先过 pre-park 过渡位姿，再移动到预设位姿。
 
@@ -70,7 +71,8 @@ def safe_move_to_preset(
     """
     ticks = dict(start_ticks)
     already_tol = 10 if enable_gravity_trim else 22
-    if all(abs(ticks.get(sid, 0) - preset_ticks[sid]) <= already_tol for sid in range(1, 7)):
+    wrist_at_target = not require_exact_j5 or ticks.get(5) == preset_ticks[5]
+    if wrist_at_target and all(abs(ticks.get(sid, 0) - preset_ticks[sid]) <= already_tol for sid in range(1, 7)):
         return True, MotionResult(
             achieved_ticks=ticks,
             achieved_pose=fk_ticks(ticks),
@@ -90,11 +92,17 @@ def safe_move_to_preset(
     cur_ref = dict(ticks)
     if pose["z_mm"] < 35.0:
         lift_z = min(95.0, max(55.0, pose["z_mm"] + 65.0))
+        roll = pose["roll_deg"]
+        if require_exact_j5:
+            roll = (roll + 180.0) % 360.0 - 180.0
         sol_up, _, _ = solve_ik_flexible_pitch(
-            pose["x_mm"], pose["y_mm"], lift_z, preferred_pitch_deg=85.0, roll_deg=pose["roll_deg"], seed_ticks=cur_ref
+            pose["x_mm"], pose["y_mm"], lift_z, preferred_pitch_deg=85.0, roll_deg=roll, seed_ticks=cur_ref
         )
         if sol_up is not None:
             up_wp = {**sol_up, 6: cur_ref.get(6, gripper_open_tick())}
+            if require_exact_j5:
+                # 原地抬升保留实际腕翻刻度，避免把跨圈等价角换算到另一侧
+                up_wp[5] = cur_ref[5]
             waypoints.append(up_wp)
             cur_ref = up_wp
 

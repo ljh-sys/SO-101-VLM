@@ -13,11 +13,9 @@ from so101.hardware.servo_bus import ServoBus
 logger = logging.getLogger(__name__)
 
 
-def _clamp_xy(x_mm: float, y_mm: float) -> tuple[float, float]:
-    return (
-        max(kinematics.X_MIN_MM, min(kinematics.X_MAX_MM, float(x_mm))),
-        max(kinematics.Y_MIN_MM, min(kinematics.Y_MAX_MM, float(y_mm))),
-    )
+def _clamp_xy(x_mm: float, y_mm: float, z_mm: float | None = None) -> tuple[float, float]:
+    """按底座前向安全下限与动态三维球形外包络水平截面钳制 (x, y)，不截断可触及的远端桌面。"""
+    return kinematics.clamp_xy_to_spherical_envelope(x_mm, y_mm, z_mm)
 
 
 def _compute_grasp_z(local_surface_z: float, object_height_mm: float) -> float:
@@ -214,6 +212,74 @@ def compute_fixed_jaw_clearance_mm(object_width_mm: float, open_span_mm: float) 
     return round(min(desired, max_safe), 1)
 
 
+def _moving_pad_span(angle_rad: float, height_mm: float, wrist_tf: list[list[float]]) -> float:
+    """计算 SO-101 单铰链动爪内侧指腹在当前开角与实际腕部俯仰姿态下的水平净跨度（mm）。
+
+    依据 SO-101 URDF：动爪铰链相对闭爪基准点外偏 28.1mm、上偏 74.7mm；
+    随张口角增大，动爪尖端沿圆弧抬升，内侧指腹（有效长 52mm）在真实腕部俯仰下的最小水平投影即为可用净跨度。
+    """
+    sn, cs = math.sin(angle_rad), math.cos(angle_rad)
+    ex, ey, ez = wrist_tf[0][0], wrist_tf[1][0], wrist_tf[2][0]
+    ux, uy, uz = wrist_tf[0][2], wrist_tf[1][2], wrist_tf[2][2]
+    horizontal = math.hypot(ex, ey)
+    up_along = (ux * ex + uy * ey) / max(1e-6, horizontal)
+    x = 28.1 * (1.0 - cs) + 74.7 * sn
+    z = 74.7 * (1.0 - cs) - 28.1 * sn
+    tip_span = horizontal * x + up_along * z
+    tip_z = ez * x + uz * z
+    slope_z = -ez * sn + uz * cs
+    extent = 52.0
+    if slope_z > 1e-6:
+        extent = min(extent, max(0.0, (height_mm - tip_z) / slope_z))
+    elif tip_z + extent * slope_z > height_mm:
+        extent = 0.0
+    return min(tip_span, tip_span + extent * (-horizontal * sn + up_along * cs))
+
+
+def _target_on_closing_line(
+    center_xy: tuple[float, float],
+    tip_pose: dict[str, float],
+    wrist_tf: list[list[float]],
+) -> tuple[float, float]:
+    """将目标中心分解为沿当前两爪张合轴距离 along 与垂直张合轴偏距 across（mm）。"""
+    dx = float(center_xy[0]) - float(tip_pose["x_mm"])
+    dy = float(center_xy[1]) - float(tip_pose["y_mm"])
+    ex, ey = wrist_tf[0][0], wrist_tf[1][0]
+    horizontal = max(1e-6, math.hypot(ex, ey))
+    return (dx * ex + dy * ey) / horizontal, abs(dx * ey - dy * ex) / horizontal
+
+
+def _projected_grasp_gaps(
+    ticks: dict[int, int],
+    center_xy: tuple[float, float],
+    object_width_mm: float,
+    object_top_z_mm: float,
+) -> tuple[float, float] | None:
+    """基于 URDF 单动爪圆弧与定爪倾角投影，实算当前姿态下 (定爪侧净隙, 动爪侧净隙)（mm）。"""
+    from so101.domain.servo import DEG_PER_TICK
+
+    tip = kinematics.fk_ticks(ticks)
+    wrist = kinematics.fk_wrist_tf_ticks(ticks)
+    ex, ey = wrist[0][0], wrist[1][0]
+    horizontal = math.hypot(ex, ey)
+    if horizontal < 0.9:
+        return None
+    close_t = kinematics.gripper_close_tick()
+    open_t = kinematics.gripper_open_tick()
+    g_tick = int(ticks.get(6, open_t))
+    angle = math.radians(max(0.0, (g_tick - close_t) * (1.0 if open_t >= close_t else -1.0)) * DEG_PER_TICK)
+    along, across = _target_on_closing_line(center_xy, tip, wrist)
+    depth = max(0.0, float(object_top_z_mm) - float(tip["z_mm"]))
+    span = _moving_pad_span(angle, depth, wrist)
+    w = max(0.0, float(object_width_mm))
+    if not (0.0 < along < span and across < w * 0.5 + 4.0):
+        return None
+    # 非 90° 俯仰时，定爪上方指腹会向物体侧略微倾斜侵占间隙
+    extent = min(52.0, depth / max(0.1, wrist[2][2]))
+    inward = extent * max(0.0, (wrist[0][2] * ex + wrist[1][2] * ey) / horizontal)
+    return round(along - w * 0.5 - inward, 2), round(span - along - w * 0.5, 2)
+
+
 def compute_pre_grasp_tick(object_width_mm: float, fixed_jaw_clearance_mm: float) -> int:
     """按物体宽度动态计算预抓取张口刻度（小物体紧凑张口防撞邻物与减少动爪扫距，中大物体全张开）。"""
     open_tick = kinematics.gripper_open_tick()
@@ -339,6 +405,18 @@ def execute_hover_xy(
         }
     wp_hover = dict(seed_h)
     wp_hover.update(sol_hover)
+    if open_gripper and grip_val != kinematics.gripper_open_tick():
+        # 按 URDF 单动爪圆弧与当前悬停腕姿校核动爪侧净隙，不足时自动加宽至全张防止动爪刮顶
+        gaps = _projected_grasp_gaps(
+            {**wp_hover, 6: grip_val},
+            (obj_x, obj_y),
+            object_width_mm,
+            local_z + max(12.0, float(object_width_mm) * 0.65),
+        )
+        if gaps is None or gaps[1] < max(4.0, fixed_jaw_clear):
+            grip_val = kinematics.gripper_open_tick()
+            for prev_wp in hover_wps:
+                prev_wp[6] = grip_val
     wp_hover[6] = grip_val
     hover_wps.append(wp_hover)
 
@@ -580,31 +658,86 @@ def execute_descend_and_pick(
         }
     total_s += dt
 
-    # 5. 抬起后二次持物复核：复用抬升尾段静置（零静置接力时仅微停 60ms），复读 6 号舵机位置+负载拦截抬升滑落
+    # 5. 抬起后二次持物复核：连续采样两帧有效 6 号舵机位置+负载（容错单帧通信抖动），并拦截滑落到无负载预紧位的假持物
     slipped_after_lift = False
     holding = holding_pre_lift
     post_lift_tick = ticks.get(6, g_close.get("gripper_tick"))
     post_lift_load: int | None = None
+    post_lift_samples: list[tuple[int, int | None]] = []
     if holding_pre_lift and not aborted:
         if settle_after_lift_s <= 0.0:
             time.sleep(0.03)
         ticks = motion.read_arm_ticks(bus, ticks)
         post_lift_tick = ticks.get(6, post_lift_tick)
-        try:
-            r6 = bus.read_status(6)
+        for idx_s in range(3):
+            if abort():
+                break
+            if idx_s > 0:
+                time.sleep(0.035)
+            try:
+                r6 = bus.read_status(6)
+            except Exception:
+                continue
+            if getattr(r6, "error", None):
+                continue
+            raw_pos = getattr(r6, "position", None)
+            pos_val = (
+                int(raw_pos)
+                if isinstance(raw_pos, (int, float)) and not isinstance(raw_pos, bool) and 0 <= int(raw_pos) <= kinematics.POSITION_MAX
+                else (int(post_lift_tick) if isinstance(post_lift_tick, (int, float)) else None)
+            )
+            if pos_val is None:
+                continue
             raw_load = getattr(r6, "load", None)
+            load_val: int | None = None
             if isinstance(raw_load, (int, float)) and not isinstance(raw_load, bool):
-                post_lift_load = int(raw_load)
-        except Exception:
-            pass
-        holding_post_lift = kinematics.is_gripper_holding(post_lift_tick, load=post_lift_load)
+                lv = int(raw_load)
+                load_val = (lv & 0x03FF) if lv >= 1024 else abs(lv)
+            post_lift_samples.append((pos_val, load_val))
+            if len(post_lift_samples) >= 2:
+                break
+
+        if post_lift_samples:
+            post_lift_tick, post_lift_load = post_lift_samples[-1]
+            ticks[6] = post_lift_tick
+            latest_pairs = post_lift_samples[-2:]
+        else:
+            latest_pairs = [(int(post_lift_tick), post_lift_load)] if post_lift_tick is not None else []
+
+        # 滑落到无负载预紧位检测：若夹爪越过闭爪接触位 > 8 ticks 走到预紧目标位且负载低于轻接触阈值，说明物体已滑脱
+        reached_unloaded_goal = False
+        contact_t = g_close.get("contact_tick")
+        goal_t = g_close.get("gripper_goal_tick")
+        if (
+            latest_pairs
+            and isinstance(contact_t, int)
+            and isinstance(goal_t, int)
+        ):
+            close_t = kinematics.gripper_close_tick()
+            open_t = kinematics.gripper_open_tick()
+            close_dir = 1 if close_t > open_t else -1
+            preload_ticks = (goal_t - contact_t) * close_dir
+            if preload_ticks > 8:
+                reached_unloaded_goal = all(
+                    (p - contact_t) * close_dir > 8
+                    and abs(p - goal_t) <= 8
+                    and ld is not None
+                    and ld < kinematics.GRIPPER_LIGHT_CONTACT_LOAD
+                    for p, ld in latest_pairs
+                )
+
+        holding_post_lift = bool(
+            latest_pairs
+            and not reached_unloaded_goal
+            and all(kinematics.is_gripper_holding(p, load=ld) for p, ld in latest_pairs)
+        )
         if not holding_post_lift:
             holding = False
             slipped_after_lift = True
             logger.warning(
-                "抬起后二次持物复核失败：tick=%s, load=%s，判定抬升滑落",
-                post_lift_tick,
-                post_lift_load,
+                "抬起后二次持物复核失败：samples=%s, unloaded_goal=%s，判定抬升滑落",
+                latest_pairs,
+                reached_unloaded_goal,
             )
 
     achieved = kinematics.fk_ticks(ticks)
@@ -813,6 +946,7 @@ def execute_place_xy(
     place_height_mm: float = 35.0,
     held_width_mm: float | None = None,
     held_height_mm: float | None = None,
+    shaft_tip_drop_mm: float = 0.0,
     target_height_mm: float = 0.0,
     roll_deg: float | None = None,
     abort_fn: Callable[[], bool] | None = None,
@@ -836,13 +970,16 @@ def execute_place_xy(
     local_z = eval_table_z(table_plane, dst_x, dst_y, surface_z_mm)
     rel_h = max(8.0, min(175.0, float(place_height_mm)))
     eff_held_h = float(held_height_mm) if (held_height_mm is not None and float(held_height_mm) > 0.0) else 0.0
-    held_bottom_drop = max(8.0, eff_held_w * 0.45, eff_held_h * 0.45)
+    extra_tip_drop = max(0.0, min(55.0, float(shaft_tip_drop_mm or 0.0)))
+    held_bottom_drop = max(8.0, eff_held_w * 0.45, eff_held_h * 0.45) + extra_tip_drop
     # 全容器防撞沿 + 防高抛弹跳护栏：当目标开口高度 >= 20mm 时，既确保无论宽物还是高/长物底端至少高于口沿 8mm 不压倒容器，
     # 又限制过高自由落体导致圆滑小物体从杯口/框口弹飞
     if float(target_height_mm) >= 20.0:
         min_rim_clear_h = float(target_height_mm) + held_bottom_drop + 8.0
         max_rim_drop_h = float(target_height_mm) + held_bottom_drop + 42.0
         rel_h = max(min(175.0, min_rim_clear_h), min(rel_h, min(175.0, max_rim_drop_h)))
+    elif extra_tip_drop > 0.5:
+        rel_h = max(rel_h, min(175.0, 8.0 + extra_tip_drop))
     drop_z = min(kinematics.Z_MAX_MM, local_z + rel_h)
     # 实测被夹物体中心约位于指尖上方 min(18, W*0.25) mm（高空投放 pitch<90° 时消除指轴倾斜带来的向内偏移）
     grip_center_up_mm = min(18.0, eff_held_w * 0.25)
@@ -860,7 +997,7 @@ def execute_place_xy(
 
     # 通用连续越障净空模型：由被夹物体宽度与高度共同推导指尖下方的真实悬垂长度，
     # 连续适配任意尺寸物体（薄件/圆球/高容器/堆叠块），不依赖特定物体硬编码；远端不可达时自动阶梯回退。
-    held_protrusion_mm = max(15.0, eff_held_w * 0.50, eff_held_h * 0.58)
+    held_protrusion_mm = max(15.0, eff_held_w * 0.50, eff_held_h * 0.58) + extra_tip_drop
     corridor_obs = float(corridor_obstacle_z_mm) if (corridor_obstacle_z_mm is not None and float(corridor_obstacle_z_mm) > 15.0) else 0.0
     corridor_clear_z = (local_z + corridor_obs + held_protrusion_mm + 22.0) if corridor_obs > 0.0 else 0.0
     min_clear_z = min(kinematics.Z_MAX_MM, max(curr_pose["z_mm"], local_z + 115.0, drop_z + 30.0))
@@ -884,10 +1021,12 @@ def execute_place_xy(
         z_candidates.append(round(min_clear_z, 1))
 
     cur_x_c, cur_y_c = _clamp_xy(float(curr_pose["x_mm"]), float(curr_pose["y_mm"]))
+    # 低空原地抬升阶段保持当前腕角（避免低空旋腕扫倒桌面长条物或邻近物体），抬至安全越障高度后再在空中转至放置腕角
+    lift_roll = float(curr_pose["roll_deg"])
     for z_try in z_candidates:
         check_wps: list[tuple[str, float, float, float, float, float]] = []
         if curr_pose["z_mm"] < z_try - 10.0:
-            check_wps.append(("抬升越障净空", cur_x_c, cur_y_c, z_try, 82.0, use_roll))
+            check_wps.append(("抬升越障净空", cur_x_c, cur_y_c, z_try, 82.0, lift_roll))
         check_wps.append(("放置上方净空", dx, dy, z_try, 82.0, use_roll))
         check_wps.append(("放置释放高度", dx, dy, drop_z, 90.0, use_roll))
         ok_try, err_try, _ = preflight_cartesian_waypoints(check_wps, seed_ticks=ticks)
@@ -924,7 +1063,7 @@ def execute_place_xy(
                 ty=cur_y_c,
                 tz=clear_z,
                 pitch_deg=82.0,
-                roll_deg=use_roll,
+                roll_deg=lift_roll,
                 keep_grip=True,
                 abort=abort,
                 timeout_s=4.5,

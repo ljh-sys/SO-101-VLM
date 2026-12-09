@@ -11,12 +11,19 @@ from so101.integrations.llm import call_llm_step
 
 logger = logging.getLogger(__name__)
 
+_SORTING_RE = re.compile(r"分类|分拣|归类|\bsort(?:ing)?\b", re.IGNORECASE)
+_QUANTITY_RE = re.compile(
+    r"(?:\d+|[一二两三四五六七八九十]+)\s*[颗件个枚只支根块瓶盒本袋粒张双对]"
+    r"|各一|每类一|\b(?:\d+|one|two|three|four|five|six|single)\b",
+    re.IGNORECASE,
+)
+
 PLANNER_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
             "name": "submit_task_plan",
-            "description": "提交复杂任务的可行性评估与原子子任务拆解计划（2~6 步）。",
+            "description": "提交复杂任务的可行性评估与子任务计划。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -30,7 +37,7 @@ PLANNER_TOOLS: list[dict[str, Any]] = [
                     },
                     "subtasks": {
                         "type": "array",
-                        "description": "当 feasible=true 时，拆解为 2~6 个极简、无歧义的原子子任务。",
+                        "description": "普通多阶段任务拆解为 2~6 个极简、无歧义的原子子任务；逐件清点分类任务按类别提交并列出 source_instances。",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -55,6 +62,18 @@ PLANNER_TOOLS: list[dict[str, Any]] = [
                                         "home=安全归位。"
                                     ),
                                 },
+                                "source_instances": {
+                                    "type": "array",
+                                    "description": "仅在要求逐件清点分类时填写，列出本类每个实物在初始全景中的方位外观与是否已归位。",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "source": {"type": "string", "description": "方位加外观短语，如左下红果、右下红果。"},
+                                            "at_destination": {"type": "boolean", "description": "该实物是否已位于本类指定目的地内。"},
+                                        },
+                                        "required": ["source", "at_destination"],
+                                    },
+                                },
                                 "place_height_hint_mm": {
                                     "type": "number",
                                     "description": "仅 place/pick_place/cover 时可选：按现场物体真实尺寸估算的释放时指尖距桌面高度（mm），遵循通用几何：目标口沿/顶高 + 手持物体在指尖下方的悬垂半高（罩扣时略减 10~15mm 以便顺沿落罩）。",
@@ -71,10 +90,20 @@ PLANNER_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def _planner_system_prompt() -> str:
+def _planner_system_prompt(*, inventory_sort: bool = False) -> str:
+    plan_format = "按当前画面分类清点每件实物" if inventory_sort else "把复杂指令拆解为 2~6 条极简、无歧义的原子子任务"
+    multi_object = (
+        "在用户指定范围内逐件清点首帧，同类同目的地共用一条 `[pick_place]`，通过 `source_instances` 逐件填写每件实物的初始方位、外观与是否已在指定容器内（`at_destination`）。"
+        "系统会自动跳过 `at_destination=true` 的已归位实物，并为每件未归位实物展开独立抓放动作（仅当明确看清该实物已在正确容器内时才填 `at_destination=true`）。"
+        if inventory_sort
+        else (
+            "每个独立物体拆为 **1 条 `[pick_place]` 子任务**（例如 ① `[pick_place]` 把红色熟番茄抓起放到木框里 → ② `[pick_place]` 把青色生番茄抓起放到杯子里），"
+            "底层会自动利用空爪扫描预定位 + 无缝接力投放，完成第 1 个后自动回扫描位执行第 2 个，避免无谓拆碎！"
+        )
+    )
     return (
         "你是 SO-101 单臂 6-DOF 平行夹爪机械臂的高层任务规划器（Planner）。\n"
-        "你的职责 ONLY 是：结合当前桌面全景图，基于通用物理与运动学规律判断可行性，再把复杂指令拆解为 2~6 条极简、无歧义的原子子任务，"
+        f"你的职责 ONLY 是：结合当前桌面全景图，基于通用物理与运动学规律判断可行性，再{plan_format}，"
         "然后立即调用 `submit_task_plan` 工具。严禁输出像素坐标或长篇推导。\n\n"
         "【通用物理可行性原则（按画面实测判断，不假设固定物体）】\n"
         "1. 硬件能力：单臂 6-DOF + 平行二指夹爪（最大张口 105mm），支持抓取、平移、垂直轻放、堆叠、直接罩扣、移开障碍、多目标分类/依次搬运。\n"
@@ -83,8 +112,7 @@ def _planner_system_prompt() -> str:
         "   - 需要双臂协同、拧旋螺纹、倾倒液体，或物体所有可抓方向宽度均明显超过 105mm，或画面中根本不存在指令提到的关键目标物体。\n"
         "3. 通用拆解策略（优先高效、防错、顺序合理）：\n"
         "   - **多物体分类 / 依次搬运任务**（如“把熟番茄放到框里，把生的放到杯子里”、“把笔和胶带放进框里”）：\n"
-        "     每个独立物体拆为 **1 条 `[pick_place]` 子任务**（例如 ① `[pick_place]` 把红色熟番茄抓起放到木框里 → ② `[pick_place]` 把青色生番茄抓起放到杯子里），"
-        "底层会自动利用空爪扫描预定位 + 无缝接力投放，完成第 1 个后自动回扫描位执行第 2 个，避免无谓拆碎！\n"
+        f"     {multi_object}\n"
         "     **顺序规划原则**：先抓无遮挡/靠前/易抓的目标；若有遮挡物或障碍物，先拆一条 `[move]` 把障碍移到空桌面再抓目标。\n"
         "   - **罩/盖类任务**：若用于罩盖的容器当前开口已朝下且可抓取，拆为 ① `[pick]` 抓起并抬离该容器；② `[cover]` 移到被罩目标正上方垂直释放；"
         "`place_height_hint_mm` 按通用几何估算为 `被罩目标高度 + 容器半高 - 10mm`（让容器下沿刚好套住目标顶部后垂直自然落罩）。\n"
@@ -110,8 +138,9 @@ def plan_complex_task(
     if abort_event is not None and abort_event.is_set():
         return TaskPlan(feasible=True, used_planner=False)
 
+    inventory_sort = bool(_SORTING_RE.search(instruction) and not _QUANTITY_RE.search(instruction))
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": _planner_system_prompt()},
+        {"role": "system", "content": _planner_system_prompt(inventory_sort=inventory_sort)},
         {
             "role": "user",
             "content": [
@@ -177,11 +206,15 @@ def plan_complex_task(
         )
 
     raw_subtasks = args.get("subtasks")
-    if not isinstance(raw_subtasks, list) or len(raw_subtasks) < 2:
+    if not isinstance(raw_subtasks, list) or not raw_subtasks:
         return TaskPlan(feasible=True, latency_ms=latency_ms, used_planner=False)
 
+    has_inventory = inventory_sort and any(
+        isinstance(raw, dict) and "source_instances" in raw for raw in raw_subtasks
+    )
     subtasks: list[SubtaskItem] = []
-    for raw in raw_subtasks[:6]:
+    counted_groups = 0
+    for raw in (raw_subtasks if has_inventory else raw_subtasks[:6]):
         if not isinstance(raw, dict):
             continue
         title = str(raw.get("title") or "").strip()
@@ -199,29 +232,55 @@ def plan_complex_task(
         hint_mm: float | None = None
         if isinstance(hint_raw, (int, float)) and 0.0 <= float(hint_raw) <= 220.0:
             hint_mm = round(float(hint_raw), 1)
-        subtasks.append(
-            SubtaskItem(
-                index=len(subtasks) + 1,
-                title=title[:18],
-                instruction=sub_inst,
-                goal_type=gtype,
-                place_height_hint_mm=hint_mm,
-                status="running" if len(subtasks) == 0 else "pending",
+        actions = [(title, sub_inst)]
+        instances = raw.get("source_instances")
+        if (
+            inventory_sort
+            and gtype == "pick_place"
+            and isinstance(instances, list)
+            and instances
+            and all(
+                isinstance(item, dict)
+                and isinstance(item.get("source"), str)
+                and item["source"].strip()
+                and isinstance(item.get("at_destination"), bool)
+                for item in instances
             )
-        )
+        ):
+            counted_groups += 1
+            sources = dict.fromkeys(
+                item["source"].strip() for item in instances if not item["at_destination"]
+            )
+            actions = [
+                (f"{source}·{title}", f"仅处理初始全景中的{source}。{sub_inst}")
+                for source in sources
+            ]
+        for action_title, action_instruction in actions:
+            subtasks.append(
+                SubtaskItem(
+                    index=len(subtasks) + 1,
+                    title=action_title[:18],
+                    instruction=action_instruction,
+                    goal_type=gtype,
+                    place_height_hint_mm=hint_mm,
+                    status="running" if len(subtasks) == 0 else "pending",
+                )
+            )
 
-    if len(subtasks) < 2:
+    complete_inventory = counted_groups > 0 and counted_groups == len(raw_subtasks)
+    if len(subtasks) < 2 and not complete_inventory:
         return TaskPlan(feasible=True, latency_ms=latency_ms, used_planner=False)
 
     logger.info(
         "复杂任务已拆解为 %d 个子任务 (%dms): %s",
         len(subtasks),
         latency_ms,
-        " -> ".join(f"[{s.goal_type}]{s.title}" for s in subtasks),
+        " -> ".join(f"[{s.goal_type}]{s.title}" for s in subtasks) if subtasks else "全部已归位",
     )
     return TaskPlan(
         feasible=True,
         subtasks=subtasks,
         latency_ms=latency_ms,
         used_planner=True,
+        already_complete=complete_inventory and not subtasks,
     )

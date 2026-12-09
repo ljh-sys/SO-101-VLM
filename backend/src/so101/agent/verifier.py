@@ -6,8 +6,18 @@ from dataclasses import dataclass
 from typing import Any
 
 _PICK_PATTERN = re.compile(r"抓|拿|夹|拾取|pick|grab|grasp", re.IGNORECASE)
-_PLACE_PATTERN = re.compile(r"放|入杯|进杯|丢|置|盘|盒|碗|盖|罩|扣|叠|堆|摞|移开|挪开|place|drop|put|into|cover|stack", re.IGNORECASE)
+_PLACE_PATTERN = re.compile(
+    r"放|丢|置|[装投移送搬摆搁塞收存插][进入到至]|[抓拿夹].{0,14}?[进入]|"
+    r"归类|分类|分拣|盖上|盖住|盖到|盖在|盖好|罩|倒扣|叠|堆|摞|移开|挪开|"
+    r"\b(?:place|drop|put|into|insert|sort|deposit|cover|stack)\b",
+    re.IGNORECASE,
+)
 _LIFT_CLEARANCE_MM = 20.0
+
+
+def is_place_instruction(instruction: str) -> bool:
+    """判断用户指令是否包含明确放置/投放/罩盖/移位意图（避免因“瓶盖/笔盒/碗”等物体名词误判纯抓取指令）。"""
+    return bool(_PLACE_PATTERN.search(instruction or ""))
 
 
 @dataclass(frozen=True)
@@ -30,7 +40,7 @@ def verify_done(
     grasp_z: float,
     placed_ok: bool = False,
 ) -> DoneCheck:
-    is_place_task = bool(_PLACE_PATTERN.search(instruction))
+    is_place_task = is_place_instruction(instruction)
     evidence = {
         "blocked": blocked,
         "aborted": aborted,

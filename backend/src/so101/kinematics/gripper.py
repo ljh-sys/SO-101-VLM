@@ -29,9 +29,12 @@ DEFAULT_TIP_Y_MM = round(_FIXED_TIP_XYZ[1] * 1000.0, 2)
 DEFAULT_TIP_Z_MM = round(_FIXED_TIP_XYZ[2] * 1000.0, 2)
 
 # 细物体灰区双因子判定参数：
-# 当闭爪刻度位于空闭位外侧 >= 16 ticks（避开机械空闭漂移）且 6 号舵机持续堵转负载 >= 180 时，判定为有效持物
+# 1. 靠近空闭端（gap in [12, 24) ticks）须达到标准堵转负载 >= 140 才判持物，严防空闭漂移误报；
+# 2. 远离空闭端（gap >= 24 ticks，约 2.1°）允许轻接触负载 >= 120 判持物，兼容细笔/吸管等极细轻物。
 GRIPPER_HOLD_LOAD_THRESHOLD = 140
 GRIPPER_THIN_OBJECT_MIN_DELTA_TICKS = 12
+GRIPPER_LIGHT_CONTACT_LOAD = 120
+GRIPPER_LIGHT_CONTACT_MIN_DELTA_TICKS = 24
 
 
 def default_hold_min_margin(span_ticks: int) -> int:
@@ -321,17 +324,17 @@ def check_gripper_stroke_health(open_tick: int, close_tick: int) -> dict[str, An
     }
 
 
-def is_gripper_holding(
+def gripper_contact_load_threshold(
     tick: int | float,
     *,
-    load: int | float | None = None,
     effective_close_tick: int | float | None = None,
-) -> bool:
-    """判断给定夹爪刻度（及可选舵机负载）是否处于有效持物状态，兼容细小物体与跨臂真实 EEPROM 限位。
+) -> int | None:
+    """返回指定夹爪刻度确认有效持物所需的最小负载阈值。
 
-    1. 结合当前臂真实有效空闭刻度 eff_close，避免换臂后旧标定 close_tick 偏低导致把空闭误判为持物；
-    2. 位置主判定：刻度落在 [eff_hmin, eff_hmax] 内直接判持物；
-    3. 细小物体双因子补判：刻度位于有效空闭外侧 >= 12 tick（约 1mm）且负载 >= 140 即判为有效持物。
+    - 返回 0：刻度已落入标定位置持物区，单凭位置即可确认持物；
+    - 返回 120：刻度远离空闭端点（>= 24 ticks）但未到位置持物区，适用于细笔/细杆等轻接触物体；
+    - 返回 140：刻度接近空闭端点（12..23 ticks），要求较高负载防止空闭误报；
+    - 返回 None：处于空闭或过张区间，不能确认持物。
     """
     hmin, hmax = gripper_hold_range()
     close_t = float(gripper_close_tick())
@@ -341,33 +344,51 @@ def is_gripper_holding(
     else:
         eff_close = close_t
         try:
-            from so101.motion.trajectory import GRIPPER_CLOSE_HW_MARGIN_TICKS, get_hardware_joint_limits
+            from so101.motion.trajectory import get_hardware_joint_limits
             hw6 = get_hardware_joint_limits().get(6)
             if hw6 is not None and (hw6[1] - hw6[0]) >= 200:
                 if open_t >= close_t:
-                    eff_close = max(close_t, float(hw6[0] + GRIPPER_CLOSE_HW_MARGIN_TICKS))
+                    eff_close = max(close_t, float(hw6[0]))
                 else:
-                    eff_close = min(close_t, float(hw6[1] - GRIPPER_CLOSE_HW_MARGIN_TICKS))
+                    eff_close = min(close_t, float(hw6[1]))
         except Exception:
             pass
 
     t = float(tick)
-    if open_t >= close_t:
+    opens_up = open_t >= close_t
+    gap = (t - eff_close) if opens_up else (eff_close - t)
+    if (opens_up and t > float(hmax)) or (not opens_up and t < float(hmin)):
+        return None
+    if gap < float(GRIPPER_THIN_OBJECT_MIN_DELTA_TICKS):
+        return None
+    if opens_up:
         eff_hmin = max(float(hmin), eff_close + float(GRIPPER_THIN_OBJECT_MIN_DELTA_TICKS + 12))
-        eff_hmax = float(hmax)
-        if eff_hmin <= t <= eff_hmax:
-            return True
-        if load is None or float(load) < float(GRIPPER_HOLD_LOAD_THRESHOLD):
-            return False
-        return t <= eff_hmax and (t - eff_close) >= float(GRIPPER_THIN_OBJECT_MIN_DELTA_TICKS)
+        if t >= eff_hmin:
+            return 0
     else:
         eff_hmax = min(float(hmax), eff_close - float(GRIPPER_THIN_OBJECT_MIN_DELTA_TICKS + 12))
-        eff_hmin = float(hmin)
-        if eff_hmin <= t <= eff_hmax:
-            return True
-        if load is None or float(load) < float(GRIPPER_HOLD_LOAD_THRESHOLD):
-            return False
-        return t >= eff_hmin and (eff_close - t) >= float(GRIPPER_THIN_OBJECT_MIN_DELTA_TICKS)
+        if t <= eff_hmax:
+            return 0
+    if gap >= float(GRIPPER_LIGHT_CONTACT_MIN_DELTA_TICKS):
+        return GRIPPER_LIGHT_CONTACT_LOAD
+    return GRIPPER_HOLD_LOAD_THRESHOLD
+
+
+def is_gripper_holding(
+    tick: int | float,
+    *,
+    load: int | float | None = None,
+    effective_close_tick: int | float | None = None,
+) -> bool:
+    """判断给定夹爪刻度（及可选舵机负载）是否处于有效持物状态，兼容细轻物体与跨臂真实 EEPROM 限位。"""
+    req_load = gripper_contact_load_threshold(tick, effective_close_tick=effective_close_tick)
+    if req_load is None:
+        return False
+    if req_load == 0:
+        return True
+    if load is None:
+        return False
+    return float(load) >= float(req_load)
 
 
 def gripper_tick_to_pct(tick: int | float) -> float:

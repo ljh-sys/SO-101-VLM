@@ -95,10 +95,11 @@ class _SmallObjectGripBus:
 def test_gripper_hw_margin_clamp() -> None:
     try:
         set_hardware_joint_limits({6: (1434, 2903)})
-        # 闭合侧留 20 tick (1434+20=1454，可稳夹细小物体不撞止挡)，张开侧留 25 tick (2903-25=2878)
-        assert _clamp_gripper_target_to_hw(1434, 2850, 1434) == 1454
-        assert _clamp_gripper_target_to_hw(1445, 2850, 1445) == 1454
-        assert _clamp_gripper_target_to_hw(2903, 2903, 1450) == 2878
+        # 尊重完整 EEPROM 行程，不再强行内缩 20/25 tick 余量（保障细小物体贴合夹紧）
+        assert _clamp_gripper_target_to_hw(1434, 2850, 1434) == 1434
+        assert _clamp_gripper_target_to_hw(1400, 2850, 1434) == 1434
+        assert _clamp_gripper_target_to_hw(2903, 2903, 1450) == 2903
+        assert _clamp_gripper_target_to_hw(3000, 2903, 1450) == 2903
         assert _clamp_gripper_target_to_hw(2000, 2850, 1450) == 2000
     finally:
         clear_hardware_joint_limits()
@@ -108,7 +109,7 @@ def test_gripper_never_exceeds_rated_torque_or_uses_zero_accel() -> None:
     clear_hardware_joint_limits()
     bus = _MockGripperBus(1454, reset_breaks_free=True)
     res = execute_gripper(bus, open_gripper=True, timeout_s=3.0)  # type: ignore[arg-type]
-    assert res["jammed"] is False
+    assert res["timed_out"] is False
     assert res["warning"] == ""
     assert res["gripper_tick"] >= 2700
     assert bus.torque_limit_history == []
@@ -117,40 +118,40 @@ def test_gripper_never_exceeds_rated_torque_or_uses_zero_accel() -> None:
     assert True not in bus.torque_history
 
 
-def test_gripper_true_jam_aborts_fast_and_locks_in_place() -> None:
+def test_gripper_open_timeout_relieves_safely_within_rated_torque() -> None:
     clear_hardware_joint_limits()
     bus = _MockGripperBus(1443, reset_breaks_free=False)
-    res = execute_gripper(bus, open_gripper=True, timeout_s=2.5)  # type: ignore[arg-type]
-    assert res["jammed"] is True
-    assert "卡滞" in res["warning"]
+    res = execute_gripper(bus, open_gripper=True, timeout_s=1.0)  # type: ignore[arg-type]
+    assert res["timed_out"] is True
+    assert "超时或受阻" in res["warning"]
     assert bus.torque_limit == 500
     assert bus.torque_limit_history == []
-    assert bus.target == 1443
+    assert res["gripper_goal_tick"] <= 1443
 
 
 def test_small_object_closed_loop_firm_grip_without_overload() -> None:
     try:
-        # 模拟 Arm #3 硬件限位 1415..2888 -> 安全空闭边界 1435；细小物体停在 1465（仅比空闭厚 30 tick ≈ 2.5mm）
+        # 模拟 Arm #3 硬件限位 1415..2888；细小物体停在 1465（高于默认空闭 1450 仅 15 tick）能直接夹紧不掉
         set_hardware_joint_limits({6: (1415, 2888)})
         bus = _SmallObjectGripBus(start_pos=2400, object_pos=1465, stiffness=12.0)
         res = execute_gripper(bus, open_gripper=False, timeout_s=2.0)  # type: ignore[arg-type]
         assert res["holding"] is True
         # 最终夹持负载精准收敛在 [150, 225] 安全黄金区（不掉也不触发 250 过载卸力）
         assert GRIPPER_GRIP_LOAD_MIN <= res["load"] <= GRIPPER_GRIP_LOAD_MAX
-        # 最终目标保留有效预紧（target < pos），且绝不越过安全空闭下限 1435
+        # 最终目标保留有效预紧（target < pos），且不越过物理 EEPROM 下限 1415
         assert bus.target < bus.pos
-        assert bus.target >= 1435
+        assert bus.target >= 1415
     finally:
         clear_hardware_joint_limits()
 
 
 def test_cross_arm_empty_close_not_misclassified_as_holding() -> None:
     try:
-        # 旧臂标定 close=1440，换到 Min=1528 的新臂 -> 有效安全空闭为 1548，空闭在 1548 不应误判持物
+        # 旧臂标定 close=1440，换到 Min=1528 的新臂 -> 有效空闭以新臂真实 EEPROM 下限 1528 为准
         set_hardware_joint_limits({6: (1528, 3015)})
-        assert is_gripper_holding(1548, load=80) is False
-        # 而新臂上夹到细小物体（停在 1564，delta=16 tick 且 load=160）应准确判为持物
-        assert is_gripper_holding(1564, load=160) is True
+        assert is_gripper_holding(1528, load=80) is False
+        # 新臂上夹到细小物体（停在 1544，delta=16 tick 且 load=160）应准确判为持物
+        assert is_gripper_holding(1544, load=160) is True
     finally:
         clear_hardware_joint_limits()
 

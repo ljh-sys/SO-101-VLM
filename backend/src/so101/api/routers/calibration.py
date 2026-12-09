@@ -368,19 +368,9 @@ def record_point_robot(req: PointRobotRequest) -> dict[str, Any]:
     pitch_deg = round(float(pose["pitch_deg"]), 1)
 
     warnings: list[str] = []
-    r_xy = math.hypot(x_mm, y_mm)
-    if (
-        x_mm < kinematics.X_MIN_MM
-        or x_mm > kinematics.X_MAX_MM
-        or y_mm < kinematics.Y_MIN_MM
-        or y_mm > kinematics.Y_MAX_MM
-        or r_xy < 75.0
-        or r_xy > 335.0
-    ):
-        warnings.append(
-            f"{req.point_id} 坐标 ({x_mm}, {y_mm})mm 超出逆解安全工作区 "
-            f"(X:[{kinematics.X_MIN_MM:.0f},{kinematics.X_MAX_MM:.0f}], R:[75,335])，建议把标定板略往机械臂近处移"
-        )
+    ok_reach, reach_msg = kinematics.check_spherical_reach(x_mm, y_mm, z_mm)
+    if not ok_reach:
+        warnings.append(f"{req.point_id} {reach_msg}，建议把标定板略往机械臂近处移")
     if pitch_deg < 72.0:
         warnings.append(
             f"{req.point_id} 录点时手腕倾斜偏大（Pitch {pitch_deg}° < 72°），建议尽量保持竖直（75°~90°）轻触桌面，避免桌面高度 Z 拟合偏低"
@@ -1020,35 +1010,12 @@ def record_end_effector_gripper(req: EndEffectorRecordGripperRequest) -> dict[st
     if g_tick is None:
         raise HTTPException(status_code=409, detail="未读取到 6 号夹爪舵机位置，请先连接串口")
 
-    from so101.motion.trajectory import get_hardware_joint_limits
-
     recorded_val = int(g_tick)
     margin_note = ""
-    hw6 = get_hardware_joint_limits().get(6)
 
     with _lock:
         calib = kinematics.get_end_effector_calib()
         _require_ee_unlocked(calib)
-        if req.kind in ("open", "close"):
-            if hw6 is not None and (hw6[1] - hw6[0]) >= 200:
-                # 闭合端留 20 tick（可稳夹细小物体不撞止挡）、张开端留 25 tick 安全余量
-                hw_lo, hw_hi = hw6
-                ref_open = int(calib.get("open_tick", 2850))
-                ref_close = int(calib.get("close_tick", 1450))
-                normal_dir = (ref_open >= ref_close) if req.kind == "close" else (recorded_val >= ref_close)
-                lo_m = 20 if normal_dir else 25
-                hi_m = 25 if normal_dir else 20
-                clamped = max(hw_lo + lo_m, min(hw_hi - hi_m, recorded_val))
-                if clamped != recorded_val:
-                    recorded_val = clamped
-                    margin_note = f"已自动从硬限位 {g_tick} 留出防卡死安全余量至 {recorded_val}"
-            elif req.kind == "close":
-                # 若新舵机出厂 EEPROM 未设限位 (0..4095)，仍向张开方向留出 45 tick 防手捏顶死
-                ref_open = int(calib.get("open_tick", 2850))
-                if abs(ref_open - recorded_val) >= 150:
-                    step = 20 if ref_open > recorded_val else -20
-                    recorded_val = max(0, min(4095, recorded_val + step))
-                    margin_note = f"已自动留出 20 tick 防卡死余量（{g_tick} -> {recorded_val}）"
         if req.kind == "open":
             calib["open_tick"] = recorded_val
         elif req.kind == "close":

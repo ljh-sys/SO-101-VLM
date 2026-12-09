@@ -47,10 +47,10 @@ def test_hardware_eeprom_limits_override_and_intersect() -> None:
     neutral = {sid: (1, 0.0) for sid in range(1, 6)}
     with _with_joint_calib(neutral):
         try:
-            # 场景 1：J6 硬件 EEPROM 限位 [1528, 3015]，标定值 1450 会被硬件下限兜底裁剪到 1528
+            # 场景 1：J6 硬件 EEPROM 限位 [1528, 3015]，尊重完整物理行程不人为内缩（1450 裁剪至 1528，3500 裁剪至 3015）
             set_hardware_joint_limits({6: (1528, 3015), 5: (200, 1200)})
-            assert clamp_joint_tick_to_limits(6, 1450) == 1548
-            assert clamp_joint_tick_to_limits(6, 3500) == 2990
+            assert clamp_joint_tick_to_limits(6, 1450) == 1528
+            assert clamp_joint_tick_to_limits(6, 3500) == 3015
             assert clamp_joint_tick_to_limits(6, 2000) == 2000
 
             # 场景 2a：硬件 EEPROM [200, 1200] 与软件 URDF [341, 3755] 有交集 -> 取更安全交集 [341, 1200]

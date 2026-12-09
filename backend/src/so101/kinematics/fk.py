@@ -96,11 +96,16 @@ def joint_tick_to_deg(sid: int, tick: int | float) -> float:
     return sign * (float(tick) - POSITION_CENTER) * DEG_PER_TICK + offset_deg
 
 
-def joint_deg_to_tick(sid: int, deg: float) -> int:
-    """将指定关节的 URDF 关节角（度）按姿态校准参数反算为舵机刻度。"""
+def joint_deg_to_unclamped_tick(sid: int, deg: float) -> int:
+    """将指定关节的 URDF 关节角（度）按姿态校准参数反算为未裁剪的原始刻度（用于跨圈/禁区判断）。"""
     sign, offset_deg = get_arm_joint_calib().get(sid, (1, 0.0))
     raw_deg = (float(deg) - offset_deg) * sign
-    return max(POSITION_MIN, min(POSITION_MAX, int(round(POSITION_CENTER + raw_deg * TICKS_PER_DEG))))
+    return int(round(POSITION_CENTER + raw_deg * TICKS_PER_DEG))
+
+
+def joint_deg_to_tick(sid: int, deg: float) -> int:
+    """将指定关节的 URDF 关节角（度）按姿态校准参数反算为舵机刻度。"""
+    return max(POSITION_MIN, min(POSITION_MAX, joint_deg_to_unclamped_tick(sid, deg)))
 
 
 def fk_wrist_tf_deg(q_deg: list[float]) -> list[list[float]]:

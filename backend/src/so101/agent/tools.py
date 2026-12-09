@@ -27,19 +27,19 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "name": "hover_pixel",
             "description": (
                 "RECOMMENDED FIRST STEP FOR ACCURATE GRASPING OF ANY OBJECT: "
-                "Convert the object's center normalized coordinates (u, v) in [0..1000] from the calibrated scan-pose image into exact robot base (x, y). "
-                "The backend AUTOMATICALLY compensates for SO-101's single-moving-jaw asymmetric gripper using object_width_mm (shifting the fixed jaw back by W/2+4mm so the open jaws bracket the object dead-center!). "
-                "Just report the object's true geometric center (u, v) and its grasp width object_width_mm. "
+                "Convert the object's grasp point normalized coordinates (u, v) in [0..1000] from the calibrated scan-pose image into exact robot base (x, y). "
+                "The backend AUTOMATICALLY compensates for SO-101's single-moving-jaw asymmetric gripper using object_width_mm (shifting the fixed jaw back by W/2+4mm so the open jaws bracket the grasp point dead-center!). "
+                "For symmetric objects report the true geometric center (u, v); for top-heavy, tapered, or handled objects (e.g., screwdriver, spoon, fruit with stem/tip), report the balanced grasp point near the heavier/wider body with local cross-section object_width_mm and set off_center_grasp=true. "
                 "When a paired depth camera is online, backend automatically refines 3D height/width, hover clearance, corridor obstacle avoidance, and close-range 3D centroid/PCA roll."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "u": {"type": "number", "description": "Horizontal coordinate in [0..1000] of the object's TRUE center from the scan-pose grid image."},
-                    "v": {"type": "number", "description": "Vertical coordinate in [0..1000] of the object's TRUE center from the scan-pose grid image."},
+                    "u": {"type": "number", "description": "Horizontal coordinate in [0..1000] of the grasp point from the scan-pose grid image (geometric center for symmetric objects; balanced heavier/wider body point for top-heavy/tapered objects)."},
+                    "v": {"type": "number", "description": "Vertical coordinate in [0..1000] of the grasp point from the scan-pose grid image."},
                     "object_width_mm": {
                         "type": "number",
-                        "description": "Estimated grasp width of the object between the two jaws in mm (DO NOT overestimate small objects: cherry tomato/grape/cap/small block ~18-30mm, pen ~10mm, tennis ball/orange ~65-75mm; for rectangular objects estimate the narrower graspable side). Used for automatic SO-101 single-moving-jaw centering.",
+                        "description": "Estimated local grasp width between the two jaws at (u, v) in mm (DO NOT overestimate small objects: cherry tomato/grape/cap/small block ~18-30mm, pen ~10mm, tennis ball/orange ~65-75mm; for elongated or tapered objects report the local cross-section width at the grasp point). Used for automatic SO-101 single-moving-jaw centering.",
                     },
                     "object_height_mm": {
                         "type": "number",
@@ -59,8 +59,16 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     "axis_v1": {"type": "number", "description": "ONLY for clearly elongated objects: [0..1000] v of the first end of the long axis. Omit for round/square objects."},
                     "axis_u2": {"type": "number", "description": "ONLY for clearly elongated objects: [0..1000] u of the opposite end of the long axis. Backend automatically solves the exact perpendicular wrist roll_deg!"},
                     "axis_v2": {"type": "number", "description": "ONLY for clearly elongated objects: [0..1000] v of the opposite end of the long axis."},
+                    "off_center_grasp": {
+                        "type": "boolean",
+                        "description": "Set true ONLY when (u, v) intentionally targets a non-geometric balanced/heavier grasp point (e.g., screwdriver handle/CoM, wider body of a tapered fruit away from stem/tip) so backend preserves that local grasp point and local width instead of pulling toward the whole-object geometric centroid. Omit/false for symmetric objects.",
+                    },
                     "place_u": {"type": "number", "description": "Optional [0..1000] horizontal coordinate of the placement target's clear visible TOP OPENING / surface center (for cups/boxes/bowls read the sharp unoccluded top rim center; backend applies exact 3D camera-ray parallax correction using place_target_height_mm)."},
                     "place_v": {"type": "number", "description": "Optional [0..1000] vertical coordinate of the placement target's clear visible TOP OPENING / surface center observed in the scan image."},
+                    "place_axis_u1": {"type": "number", "description": "ONLY when placing an elongated object into an elongated container/slot (e.g., pen into pencil case/long tray): [0..1000] u of one end of the container's long opening axis in the scan image. Backend automatically aligns the held object's long axis with the container's long axis! Omit for round/square containers or non-elongated objects."},
+                    "place_axis_v1": {"type": "number", "description": "ONLY for elongated-object -> elongated-container placement: [0..1000] v of the first end of the container's long axis."},
+                    "place_axis_u2": {"type": "number", "description": "ONLY for elongated-object -> elongated-container placement: [0..1000] u of the opposite end of the container's long axis."},
+                    "place_axis_v2": {"type": "number", "description": "ONLY for elongated-object -> elongated-container placement: [0..1000] v of the opposite end of the container's long axis."},
                     "place_target_height_mm": {
                         "type": "number",
                         "description": "Height above tabletop (mm) of the feature measured at (place_u, place_v): 0 for a flat tabletop/mat/plate, or estimated container rim height above tabletop (e.g. ~80-95 for a paper cup/mug, ~45-60 for a bowl). Used for exact 3D camera-ray parallax projection.",
@@ -128,6 +136,10 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                     "axis_v1": {"type": "number", "description": "ONLY for clearly elongated objects: [0..1000] v of the first end of the long axis."},
                     "axis_u2": {"type": "number", "description": "ONLY for clearly elongated objects: [0..1000] u of the opposite end of the long axis."},
                     "axis_v2": {"type": "number", "description": "ONLY for clearly elongated objects: [0..1000] v of the opposite end of the long axis."},
+                    "off_center_grasp": {
+                        "type": "boolean",
+                        "description": "Set true ONLY when (u, v) intentionally targets a non-geometric balanced/heavier grasp point so backend preserves the local grasp point and local width.",
+                    },
                     "why": {"type": "string", "description": "Brief reasoning."},
                 },
                 "required": ["u", "v", "why"],
@@ -155,6 +167,11 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                         "type": "number",
                         "description": "Fingertip release height above tabletop in mm (remember held object hangs ~half its height below fingertips: use object half-height for tabletop, or container rim height + held-object half-height clearance for dropping into a container without tipping it).",
                     },
+                    "place_axis_u1": {"type": "number", "description": "ONLY when placing an elongated held object into an elongated container/slot: [0..1000] u of one end of the container's long axis in the scan image. Backend automatically rotates wrist roll to align the held object's long edge with the container's long edge!"},
+                    "place_axis_v1": {"type": "number", "description": "ONLY for elongated-object -> elongated-container placement: [0..1000] v of the first end of the container's long axis."},
+                    "place_axis_u2": {"type": "number", "description": "ONLY for elongated-object -> elongated-container placement: [0..1000] u of the opposite end of the container's long axis."},
+                    "place_axis_v2": {"type": "number", "description": "ONLY for elongated-object -> elongated-container placement: [0..1000] v of the opposite end of the container's long axis."},
+                    "roll_deg": {"type": "number", "description": "Optional explicit 5th axis wrist_roll angle in degrees for placement (omit when using place_axis_u1..v2 or keeping current orientation)."},
                     "why": {"type": "string", "description": "Brief reasoning."},
                 },
                 "required": ["u", "v", "why"],
@@ -235,7 +252,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "x_mm": {"type": "number", "description": "Forward distance from base in mm (90..325)."},
+                    "x_mm": {"type": "number", "description": "Forward distance from base in mm (typically 90..405 depending on Z height within the 3D spherical workspace)."},
                     "y_mm": {"type": "number", "description": "Lateral offset in mm (-240..240)."},
                     "z_mm": {"type": "number", "description": "Height Z in robot base frame in mm (-160..260)."},
                     "pitch_deg": {"type": "number", "description": "Finger pitch below horizontal (90 = straight down)."},
