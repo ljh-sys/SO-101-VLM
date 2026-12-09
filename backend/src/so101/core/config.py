@@ -7,12 +7,12 @@ import re
 from pathlib import Path
 from typing import Any
 
-from so101.core.app_config import DEFAULT_CONFIG_YAML
+from so101.core.app_config import DEFAULT_CONFIG_YAML, PROJECT_ROOT
 from so101.repositories import settings_repo
 
 logger = logging.getLogger(__name__)
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = PROJECT_ROOT
 BACKEND_DIR = ROOT / "backend"
 FRONTEND_DIST = ROOT / "frontend" / "dist"
 CONFIG_YAML_PATH = DEFAULT_CONFIG_YAML

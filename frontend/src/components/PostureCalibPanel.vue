@@ -261,8 +261,8 @@ import {
   calibratedDegFromTick,
   defaultArmViewCalibration,
   normalizeArmViewCalibration,
-} from '../armCalibration'
-import type { ArmViewCalibration } from '../armCalibration'
+} from '../utils/armCalibration'
+import type { ArmViewCalibration } from '../utils/armCalibration'
 import { useTeachMode } from '../composables/useTeachMode'
 import { api, errorMessage } from '../api'
 import type { CalibrationStateResponse, SocketMessage, TcpPose } from '../types'

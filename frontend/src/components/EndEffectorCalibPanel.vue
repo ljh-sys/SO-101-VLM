@@ -464,8 +464,8 @@ import {
 } from '@ant-design/icons-vue'
 const RobotViewer = defineAsyncComponent(() => import('./RobotViewer.vue'))
 import { api, errorMessage } from '../api'
-import { defaultArmViewCalibration, normalizeArmViewCalibration } from '../armCalibration'
-import type { ArmViewCalibration } from '../armCalibration'
+import { defaultArmViewCalibration, normalizeArmViewCalibration } from '../utils/armCalibration'
+import type { ArmViewCalibration } from '../utils/armCalibration'
 import { useTeachMode } from '../composables/useTeachMode'
 import type { EndEffectorCalibrationData, EndEffectorStateResponse } from '../types'
 

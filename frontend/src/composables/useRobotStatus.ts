@@ -1,6 +1,6 @@
 import { computed, ref } from 'vue'
 import { api } from '../api'
-import { isServoCommError } from '../servoError'
+import { isServoCommError } from '../utils/servoError'
 import type { ServoState } from '../types'
 
 export interface StatusHealth {

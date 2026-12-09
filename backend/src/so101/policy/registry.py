@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from so101 import config
+from so101.core import config
 from so101.core.app_config import get_app_config
 from so101.core.auth import DEFAULT_PRIMARY_USER_ID, get_current_user_id
 from so101.repositories import PolicyRepository, policy_repo

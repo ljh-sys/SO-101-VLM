@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSock
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
-from so101 import config
+from so101.core import config
 from so101.hardware.camera_hub import (
     CAMERA_GST,
     apply_v4l2_locks,

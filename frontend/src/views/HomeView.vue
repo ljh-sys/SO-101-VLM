@@ -408,10 +408,10 @@ import {
   calibratedDegFromTick,
   defaultArmViewCalibration,
   normalizeArmViewCalibration,
-} from '../armCalibration'
-import type { ArmViewCalibration } from '../armCalibration'
-import { describeServoError, isServoCommError, translateHardwareError } from '../servoError'
-import { CENTER, JOINT_LABELS, JOINT_SHORT_LABELS, POSITION_RANGE } from '../joints'
+} from '../utils/armCalibration'
+import type { ArmViewCalibration } from '../utils/armCalibration'
+import { describeServoError, isServoCommError, translateHardwareError } from '../utils/servoError'
+import { CENTER, JOINT_LABELS, JOINT_SHORT_LABELS, POSITION_RANGE } from '../utils/joints'
 import type {
   ActionRecord,
   ActionsResponse,

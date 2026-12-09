@@ -4,7 +4,7 @@
 
 <h1>SO-101 VLM · Vision-guided control and teaching for a tabletop robot arm</h1>
 <p><strong><a href="#capabilities">Highlights</a> &nbsp;|&nbsp; <a href="#framework-overview">Architecture</a> &nbsp;|&nbsp; <a href="#task-demos">Demos</a> &nbsp;|&nbsp; <a href="#quick-start">Quick start</a> &nbsp;|&nbsp; <a href="#documentation">Docs</a></strong></p>
-<p><strong>English</strong> · <a href="./README.zh-CN.md">Simplified Chinese</a></p>
+<p><strong>English</strong> · <a href="./docs/i18n/README.zh-CN.md">Simplified Chinese</a></p>
 
 </div>
 
@@ -234,6 +234,6 @@ In **Settings → Model Connections**, enter the service URL, model ID and API k
 
 The Vue 3 and TypeScript frontend talks to FastAPI over REST and WebSocket. Three.js displays joint poses, while cloud PostgreSQL and S3/OSS store multi-account settings, taught motions, agent sessions, LeRobot datasets, and ACT policy models.
 
-- [System architecture (Chinese)](./docs/%E7%B3%BB%E7%BB%9F%E6%9E%B6%E6%9E%84%E4%B8%8E%E6%A0%B8%E5%BF%83%E6%8A%80%E6%9C%AF%E6%96%87%E6%A1%A3.md) covers kinematics, servo control, camera streaming and the VLM tool loop.
-- [Product and API reference (Chinese)](./docs/%E4%BA%A7%E5%93%81%E8%AE%BE%E8%AE%A1%E4%B8%8E%E6%8E%A5%E5%8F%A3%E6%96%87%E6%A1%A3.md) describes the console workflows, data model and API endpoints.
+- [System architecture (Chinese)](./docs/specs/%E7%B3%BB%E7%BB%9F%E6%9E%B6%E6%9E%84%E4%B8%8E%E6%A0%B8%E5%BF%83%E6%8A%80%E6%9C%AF%E6%96%87%E6%A1%A3.md) covers kinematics, servo control, camera streaming and the VLM tool loop.
+- [Product and API reference (Chinese)](./docs/specs/%E4%BA%A7%E5%93%81%E8%AE%BE%E8%AE%A1%E4%B8%8E%E6%8E%A5%E5%8F%A3%E6%96%87%E6%A1%A3.md) describes the console workflows, data model and API endpoints.
 - [Project license](./LICENSE) is MulanPSL-2.0.

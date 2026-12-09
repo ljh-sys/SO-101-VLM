@@ -10,7 +10,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from so101 import config, kinematics
+from so101 import kinematics
+from so101.core import config
 from so101.hardware.camera_hub import _StreamWorker
 from so101.hardware.runtime import evaluate_bus_health
 from so101.hardware.servo_bus import ServoBus, ServoError

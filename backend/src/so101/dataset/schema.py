@@ -4,7 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from so101 import config, kinematics
+from so101 import kinematics
+from so101.core import config
 from so101.domain.servo import POSITION_CENTER, POSITION_MAX, POSITION_MIN
 
 LEROBOT_CODEBASE_VERSION = "v2.1"

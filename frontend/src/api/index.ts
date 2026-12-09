@@ -1,4 +1,4 @@
-import { translateHardwareError } from './servoError'
+import { translateHardwareError } from '../utils/servoError'
 
 type UnauthorizedHandler = () => void
 let unauthorizedHandler: UnauthorizedHandler | null = null

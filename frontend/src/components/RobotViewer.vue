@@ -29,8 +29,8 @@ import {
   GRIPPER_OPEN_TICK,
   calibratedJointValues,
   defaultArmViewCalibration,
-} from '../armCalibration'
-import type { ArmViewCalibration } from '../armCalibration'
+} from '../utils/armCalibration'
+import type { ArmViewCalibration } from '../utils/armCalibration'
 import {
   getCachedStlGeometry,
   hasAllCachedGeometries,

@@ -9,7 +9,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from so101 import config
+from so101.core import config
 from so101.api.routers import agent, auth, calibration, camera, dataset, policy, servo, settings, teach
 from so101.container import build_container
 from so101.core.app_config import get_app_config

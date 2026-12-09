@@ -7,7 +7,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from so101 import config, kinematics
+from so101 import kinematics
+from so101.core import config
 from so101.agent.state import state as agent_state
 from so101.core.app_config import get_app_config
 from so101.core.auth import (

@@ -5,7 +5,7 @@ import json
 import uuid
 from typing import Any
 
-from so101 import config
+from so101.core import config
 from so101.core.crypto import decrypt_secret, encrypt_secret
 from so101.repositories import settings_repo
 

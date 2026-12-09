@@ -10,7 +10,8 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 
-from so101 import config, kinematics
+from so101 import kinematics
+from so101.core import config
 from so101.agent.state import state as agent_state
 from so101.api.schemas import (
     ConnectRequest,

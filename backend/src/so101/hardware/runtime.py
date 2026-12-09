@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from so101 import config
+from so101.core import config
 from so101.hardware.servo_bus import ServoBus, goal_speed_limit
 
 logger = logging.getLogger(__name__)
