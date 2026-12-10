@@ -12,6 +12,7 @@ import threading
 import time
 from collections import deque
 from typing import Any, Callable, TypeVar
+from urllib.parse import urlparse
 
 from so101.core.app_config import DEFAULT_ENV_FILE, _parse_dotenv, get_app_config
 
@@ -215,8 +216,49 @@ def verify_token_for_user(
     return claims, user
 
 
+def _normalize_host_port(host_port: str, scheme: str = "") -> str:
+    """标准化 host[:port]，剔除默认端口（http:80 / https:443），兼容手机浏览器与 frp 转发差异。"""
+    raw = (host_port or "").strip().lower()
+    if not raw:
+        return ""
+    if scheme in ("http", "ws") and raw.endswith(":80"):
+        return raw[:-3]
+    if scheme in ("https", "wss") and raw.endswith(":443"):
+        return raw[:-4]
+    return raw
+
+
+def is_allowed_ws_origin(headers: Any) -> bool:
+    """校验 WebSocket Origin 与当前 Host / X-Forwarded-Host 同源（防 CSWSH 跨站劫持，完全兼容 frp、微信浏览器与本地 Vite 调试）。"""
+    origin = (headers.get("origin") or "").strip()
+    if not origin:
+        return True
+    parsed = urlparse(origin)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    origin_host = _normalize_host_port(parsed.netloc, parsed.scheme)
+    origin_hostname = (parsed.hostname or "").strip().lower()
+    allowed: set[str] = set()
+    allowed_hostnames: set[str] = set()
+    for hdr_name in ("host", "x-forwarded-host"):
+        val = (headers.get(hdr_name) or "").split(",")[0].strip()
+        if val:
+            allowed.add(_normalize_host_port(val, parsed.scheme))
+            allowed.add(val.lower())
+            hp = urlparse(f"http://{val}")
+            if hp.hostname:
+                allowed_hostnames.add(hp.hostname.strip().lower())
+    if origin_host and origin_host in allowed:
+        return True
+    # 本地前后端分离调试（如 Vite http://localhost:5173 代理到 ws://127.0.0.1:8000）：本机回环互访放行
+    loopbacks = {"127.0.0.1", "::1", "localhost"}
+    if origin_hostname in loopbacks and bool(allowed_hostnames & loopbacks):
+        return True
+    return False
+
+
 class LoginRateLimiter:
-    """线程安全的滑动窗口登录防爆破限流器（按 IP+账号 与单 IP 双重计数）。"""
+    """线程安全的滑动窗口登录防爆破限流器（按 IP+账号、单 IP、纯账号三维度防护，兼容 frp 转发）。"""
 
     def __init__(
         self,
@@ -231,6 +273,25 @@ class LoginRateLimiter:
         self._lock = threading.Lock()
         self._failures: dict[str, deque[float]] = {}
         self._locked_until: dict[str, float] = {}
+        self._lockout_strikes: dict[str, int] = {}
+
+    _LOOPBACK_IPS = frozenset({"127.0.0.1", "::1", "localhost"})
+    _MAX_TRACKED_KEYS = 2048
+
+    def _prune_locked(self, now: float, win_s: int) -> None:
+        if len(self._failures) <= self._MAX_TRACKED_KEYS and len(self._locked_until) <= self._MAX_TRACKED_KEYS:
+            return
+        for key in list(self._locked_until.keys()):
+            if self._locked_until[key] <= now:
+                self._locked_until.pop(key, None)
+        for key in list(self._failures.keys()):
+            q = self._failures[key]
+            while q and (now - q[0]) > win_s:
+                q.popleft()
+            if not q:
+                self._failures.pop(key, None)
+                if key not in self._locked_until:
+                    self._lockout_strikes.pop(key, None)
 
     def _limits(self) -> tuple[int, int, int]:
         cfg = get_app_config().auth
@@ -240,17 +301,23 @@ class LoginRateLimiter:
         return max_att, win_s, lock_s
 
     @staticmethod
-    def _keys(ip: str, username: str) -> tuple[str, str]:
+    def _keys(ip: str, username: str) -> tuple[str, str, str]:
         clean_ip = (ip or "unknown").strip() or "unknown"
         clean_user = (username or "").strip().lower()
-        return f"acct:{clean_ip}:{clean_user}", f"ip:{clean_ip}"
+        return f"acct:{clean_ip}:{clean_user}", f"ip:{clean_ip}", f"user:{clean_user}"
 
     def check(self, ip: str, username: str) -> tuple[bool, int]:
-        """返回 (是否放行, 剩余锁定秒数)。"""
+        """返回 (是否放行, 剩余锁定秒数)。本机/frp 回环地址不触发全局 IP 锁定，避免扫描器误锁真实账号。"""
         now = time.monotonic()
-        acct_key, ip_key = self._keys(ip, username)
+        clean_ip = (ip or "unknown").strip().lower() or "unknown"
+        acct_key, ip_key, user_key = self._keys(ip, username)
+        check_keys: list[str] = [acct_key]
+        if clean_ip not in self._LOOPBACK_IPS:
+            check_keys.append(ip_key)
+        if username.strip():
+            check_keys.append(user_key)
         with self._lock:
-            for key in (acct_key, ip_key):
+            for key in check_keys:
                 until = self._locked_until.get(key, 0.0)
                 if until > now:
                     return False, max(1, int(round(until - now)))
@@ -259,37 +326,71 @@ class LoginRateLimiter:
         return True, 0
 
     def record_failure(self, ip: str, username: str) -> tuple[bool, int]:
-        """记录一次失败；若触发锁定返回 (True, 锁定秒数)，否则返回 (False, 剩余尝试次数)。"""
+        """记录一次失败（含指数退避锁定升级）；锁定返回 (True, 锁定秒数)，否则返回 (False, 剩余尝试次数)。"""
         now = time.monotonic()
         max_att, win_s, lock_s = self._limits()
         ip_max_att = max(max_att * 3, 15)
-        acct_key, ip_key = self._keys(ip, username)
+        user_max_att = max(max_att * 3, 15)
+        clean_ip = (ip or "unknown").strip().lower() or "unknown"
+        acct_key, ip_key, user_key = self._keys(ip, username)
+        tracked: list[tuple[str, int]] = [(acct_key, max_att)]
+        if clean_ip not in self._LOOPBACK_IPS:
+            tracked.append((ip_key, ip_max_att))
+        if username.strip():
+            tracked.append((user_key, user_max_att))
         with self._lock:
+            self._prune_locked(now, win_s)
             locked = False
-            for key, limit in ((acct_key, max_att), (ip_key, ip_max_att)):
+            applied_lock_s = lock_s
+            for key, limit in tracked:
                 q = self._failures.setdefault(key, deque())
                 while q and (now - q[0]) > win_s:
                     q.popleft()
                 q.append(now)
                 if len(q) >= limit:
-                    self._locked_until[key] = now + lock_s
+                    strikes = self._lockout_strikes.get(key, 0) + 1
+                    self._lockout_strikes[key] = strikes
+                    # 连续锁定指数退避：1x -> 2x -> 6x（上限 30 分钟），成功登录后清零
+                    mult = 1 if strikes == 1 else (2 if strikes == 2 else 6)
+                    dur = min(1800, lock_s * mult)
+                    self._locked_until[key] = max(self._locked_until.get(key, 0.0), now + dur)
+                    applied_lock_s = max(applied_lock_s, dur)
                     q.clear()
                     locked = True
             if locked:
-                return True, lock_s
+                return True, applied_lock_s
             remaining = max(0, max_att - len(self._failures.get(acct_key, ())))
             return False, remaining
 
+    def failure_delay_s(self, ip: str, username: str) -> float:
+        """按当前失败次数返回渐进减速延迟（0.35s~1.6s），拖慢脚本爆破但不影响正常输入体验。"""
+        acct_key, _, _ = self._keys(ip, username)
+        with self._lock:
+            fails = len(self._failures.get(acct_key, ()))
+        if fails <= 1:
+            return 0.35
+        if fails == 2:
+            return 0.70
+        if fails == 3:
+            return 1.10
+        return 1.60
+
     def record_success(self, ip: str, username: str) -> None:
-        acct_key, _ = self._keys(ip, username)
+        acct_key, _, user_key = self._keys(ip, username)
         with self._lock:
             self._failures.pop(acct_key, None)
             self._locked_until.pop(acct_key, None)
+            self._lockout_strikes.pop(acct_key, None)
+            if username.strip():
+                self._failures.pop(user_key, None)
+                self._locked_until.pop(user_key, None)
+                self._lockout_strikes.pop(user_key, None)
 
     def reset(self) -> None:
         with self._lock:
             self._failures.clear()
             self._locked_until.clear()
+            self._lockout_strikes.clear()
 
 
 login_rate_limiter = LoginRateLimiter()

@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import base64
 import io
+import ipaddress
 import json
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from typing import Any
@@ -98,9 +100,40 @@ def _make_probe_jpeg_b64() -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "100.100.100.200",
+        "fd00:ec2::254",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.aliyuncs.com",
+    }
+)
+
+
+def validate_llm_endpoint_url(url: str) -> str:
+    """校验大模型请求地址仅使用 http/https 且禁止访问云主机元数据地址（保留公网与局域网本地模型可用）。"""
+    clean = (url or "").strip()
+    parsed = urllib.parse.urlparse(clean)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"非法大模型接口地址（仅允许 http/https 协议）: {clean!r}")
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(f"已拦截受限云元数据地址: {host}")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if ip_obj.is_link_local or str(ip_obj) == "100.100.100.200":
+            raise ValueError(f"已拦截链路本地/云元数据地址: {host}")
+    except ValueError as exc:
+        if "已拦截" in str(exc):
+            raise
+    return clean
+
+
 def fetch_available_models(base_url: str, api_key: str, *, timeout_s: float = 12.0) -> dict[str, Any]:
     """向大模型网关拉取可用模型列表（OpenAI 兼容 `/models` 接口）。"""
-    endpoint = build_models_endpoint(base_url)
+    endpoint = validate_llm_endpoint_url(build_models_endpoint(base_url))
     headers = {"User-Agent": "so101-agent/1.0"}
     if api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"
@@ -198,6 +231,7 @@ def test_vlm_connectivity(
     headers = {"Content-Type": "application/json", "User-Agent": "so101-agent/1.0"}
     if api_key.strip():
         headers["Authorization"] = f"Bearer {api_key.strip()}"
+    endpoint = validate_llm_endpoint_url(endpoint)
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -430,6 +464,7 @@ def _post_json_with_retry(
     backoff_delays = (0.8, 1.8, 3.2)[: max(0, int(max_retries))]
     req_timeout = max(5.0, float(timeout_s))
 
+    endpoint = validate_llm_endpoint_url(endpoint)
     for attempt in range(len(backoff_delays) + 1):
         req = urllib.request.Request(
             endpoint,

@@ -20,6 +20,9 @@ _USERNAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}$")
 _USER_CACHE_TTL_S = 30.0
 
 
+_DUMMY_SCRYPT_HASH = hash_password("so101-timing-equalization-dummy")
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -202,6 +205,8 @@ class UserRepository:
         with self._db.connection() as conn:
             row = conn.execute("SELECT * FROM users WHERE username = ?", (clean,)).fetchone()
         if row is None:
+            # 对不存在的账号执行一次等价 scrypt 校验，消除用户名枚举计时侧信道
+            verify_password(password, _DUMMY_SCRYPT_HASH)
             return None
         if not verify_password(password, str(row["password_hash"])):
             return None

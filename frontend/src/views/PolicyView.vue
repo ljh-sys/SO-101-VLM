@@ -333,7 +333,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   App as AntApp,
@@ -355,14 +355,16 @@ import {
 import { api, errorMessage } from '../api'
 import AppHeader from '../components/AppHeader.vue'
 import CameraPanel from '../components/CameraPanel.vue'
-import type { PolicyModelInfo, PolicyRunnerStatus, StatusResponse } from '../types'
+import { useRobotStatus } from '../composables/useRobotStatus'
+import { useSmartPoll } from '../composables/useSmartPoll'
+import type { PolicyModelInfo, PolicyRunnerStatus } from '../types'
 
 const JOINT_LABELS = ['J1 底座', 'J2 大臂', 'J3 小臂', 'J4 腕俯仰', 'J5 腕翻转', 'J6 夹爪']
 
 const { message, modal } = AntApp.useApp()
 const router = useRouter()
+const { liveConnected: connected, refreshSharedRobotStatus } = useRobotStatus()
 
-const connected = ref(false)
 const models = ref<PolicyModelInfo[]>([])
 const activeModelId = ref<string | null>(null)
 const starting = ref(false)
@@ -400,7 +402,6 @@ const runner = ref<PolicyRunnerStatus>({
   error: '',
 })
 
-let pollTimer: number | null = null
 let prevRunning = false
 
 const activeModel = computed(() => models.value.find((m) => m.id === activeModelId.value) || null)
@@ -435,15 +436,6 @@ const phaseLabel = computed(() => {
   }
   return map[runner.value.phase] || runner.value.phase
 })
-
-async function syncHardwareStatus() {
-  try {
-    const st = await api<StatusResponse>('/api/status')
-    connected.value = Boolean(st.connected)
-  } catch {
-    connected.value = false
-  }
-}
 
 async function loadPolicies() {
   try {
@@ -489,6 +481,7 @@ async function startPolicy() {
     })
     prevRunning = true
     await pollStatus()
+    statusPoller.kick(false)
   } catch (err) {
     message.error(errorMessage(err))
   } finally {
@@ -500,6 +493,7 @@ async function stopPolicy() {
   try {
     await api('/api/policies/stop', 'POST')
     message.warning('已发送停止信号')
+    statusPoller.kick(true)
   } catch (err) {
     message.error(errorMessage(err))
   }
@@ -587,20 +581,14 @@ async function removeActiveModel() {
   }
 }
 
-onMounted(async () => {
-  await Promise.all([syncHardwareStatus(), loadPolicies()])
-  prevRunning = Boolean(runner.value.running)
-  pollTimer = window.setInterval(() => {
-    void pollStatus()
-    void syncHardwareStatus()
-  }, 450)
+const statusPoller = useSmartPoll(pollStatus, {
+  getIntervalMs: () => (runner.value.running || starting.value ? 450 : 2500),
 })
 
-onUnmounted(() => {
-  if (pollTimer !== null) {
-    window.clearInterval(pollTimer)
-    pollTimer = null
-  }
+onMounted(async () => {
+  await Promise.all([refreshSharedRobotStatus(false), loadPolicies()])
+  prevRunning = Boolean(runner.value.running)
+  statusPoller.start(false)
 })
 </script>
 

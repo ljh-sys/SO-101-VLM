@@ -175,7 +175,7 @@
         <span class="dock-sep" />
 
         <a-checkbox v-model:checked="showGrid" class="dock-check">网格</a-checkbox>
-        <a-checkbox v-model:checked="showAxes" class="dock-check">轴</a-checkbox>
+        <a-checkbox v-model:checked="showAxes" class="dock-check dock-check-axes">轴</a-checkbox>
 
         <span class="dock-sep" />
 
@@ -453,7 +453,7 @@ const { teachMode, setTeachModeLocal } = useTeachMode()
 const viewerRef = ref<InstanceType<typeof RobotViewerType> | null>(null)
 const viewMode = ref<ViewMode>('iso')
 const showGrid = ref(true)
-const showAxes = ref(true)
+const showAxes = ref(false)
 const freeze = ref(false)
 
 const connected = ref(false)
@@ -1902,6 +1902,7 @@ onBeforeUnmount(() => {
     scrollbar-width: none;
   }
   .hud-dock::-webkit-scrollbar { display: none; }
+  .dock-check-axes { display: none; }
   .inspector-col {
     display: flex;
     border-right: none;

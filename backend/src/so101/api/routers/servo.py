@@ -236,10 +236,13 @@ def recover_servo(sid: int) -> dict[str, Any]:
 
 @router.websocket("/ws")
 async def ws_endpoint(ws: WebSocket) -> None:
-    from so101.core.auth import AUTH_COOKIE_NAME, verify_token_for_user
+    from so101.core.auth import AUTH_COOKIE_NAME, is_allowed_ws_origin, verify_token_for_user
     from so101.repositories import user_repo
 
-    token = (ws.cookies.get(AUTH_COOKIE_NAME) or ws.query_params.get("token") or "").strip()
+    if not is_allowed_ws_origin(ws.headers):
+        await ws.close(code=4403)
+        return
+    token = (ws.cookies.get(AUTH_COOKIE_NAME) or "").strip()
     _, user = verify_token_for_user(token, user_repo, use_cache=True)
     if user is None:
         await ws.close(code=4401)

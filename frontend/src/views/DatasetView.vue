@@ -554,7 +554,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import {
   App as AntApp,
   Dropdown as ADropdown,
@@ -586,6 +586,8 @@ import {
 import { api, errorMessage } from '../api'
 import AppHeader from '../components/AppHeader.vue'
 import CameraPanel from '../components/CameraPanel.vue'
+import { useRobotStatus } from '../composables/useRobotStatus'
+import { useSmartPoll } from '../composables/useSmartPoll'
 import type {
   AgentRunStatusResponse,
   CameraLockInfo,
@@ -593,12 +595,11 @@ import type {
   DatasetDetail,
   DatasetSummary,
   DatasetValidateReport,
-  StatusResponse,
 } from '../types'
 
 const { message } = AntApp.useApp()
+const { liveConnected: connected, refreshSharedRobotStatus } = useRobotStatus()
 
-const connected = ref(false)
 const datasets = ref<DatasetSummary[]>([])
 const activeSlug = ref<string | null>(null)
 const activeDataset = ref<DatasetDetail | null>(null)
@@ -640,7 +641,6 @@ const videoModalOpen = ref(false)
 const videoPreviewIndex = ref(0)
 const videoPreviewUrl = ref('')
 
-let pollTimer: number | null = null
 let prevCollectorActive = false
 let prevReplaying = false
 
@@ -717,15 +717,6 @@ async function copyDatasetPath() {
     message.success('已复制数据集目录路径')
   } catch {
     message.info(activeDataset.value.path)
-  }
-}
-
-async function syncHardwareStatus() {
-  try {
-    const st = await api<StatusResponse>('/api/status')
-    connected.value = Boolean(st.connected)
-  } catch {
-    connected.value = false
   }
 }
 
@@ -879,6 +870,7 @@ async function startCollectOne() {
     })
     prevCollectorActive = true
     await pollCollectStatus()
+    collectPoller.kick(false)
   } catch (err) {
     message.error(errorMessage(err))
   } finally {
@@ -890,6 +882,7 @@ async function stopCollect() {
   try {
     await api('/api/datasets/collect/stop', 'POST')
     message.warning('已下发急停中断信号')
+    collectPoller.kick(true)
   } catch (err) {
     message.error(errorMessage(err))
   }
@@ -972,6 +965,7 @@ async function runOpenLoopReplay(episodeIndex: number) {
     prevReplaying = true
     message.info(res.message)
     await pollCollectStatus()
+    collectPoller.kick(false)
   } catch (err) {
     message.error(errorMessage(err))
   }
@@ -1013,21 +1007,15 @@ function downloadExport(version: 'v2.1' | 'v3.0' = 'v3.0') {
   message.success(`正在打包下载 LeRobot ${version} 数据包`)
 }
 
-onMounted(async () => {
-  await Promise.all([syncHardwareStatus(), loadDatasets()])
-  prevCollectorActive = Boolean(collector.value.active)
-  prevReplaying = Boolean(collector.value.replaying)
-  pollTimer = window.setInterval(() => {
-    void pollCollectStatus()
-    void syncHardwareStatus()
-  }, 800)
+const collectPoller = useSmartPoll(pollCollectStatus, {
+  getIntervalMs: () => (collector.value.active || collector.value.replaying || starting.value ? 700 : 2500),
 })
 
-onUnmounted(() => {
-  if (pollTimer !== null) {
-    window.clearInterval(pollTimer)
-    pollTimer = null
-  }
+onMounted(async () => {
+  await Promise.all([refreshSharedRobotStatus(false), loadDatasets()])
+  prevCollectorActive = Boolean(collector.value.active)
+  prevReplaying = Boolean(collector.value.replaying)
+  collectPoller.start(false)
 })
 </script>
 

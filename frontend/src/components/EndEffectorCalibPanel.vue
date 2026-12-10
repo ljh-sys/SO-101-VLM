@@ -443,7 +443,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import {
   App as AntApp,
   Button as AButton,
@@ -467,6 +467,7 @@ import { api, errorMessage } from '../api'
 import { defaultArmViewCalibration, normalizeArmViewCalibration } from '../utils/armCalibration'
 import type { ArmViewCalibration } from '../utils/armCalibration'
 import { useTeachMode } from '../composables/useTeachMode'
+import { useSmartPoll } from '../composables/useSmartPoll'
 import type { EndEffectorCalibrationData, EndEffectorStateResponse } from '../types'
 
 type TcpSlot = 'T1' | 'T2' | 'T3' | 'T4'
@@ -515,7 +516,6 @@ const liveArmCalib = ref<ArmViewCalibration>(defaultArmViewCalibration())
 const demoArmCalib = defaultArmViewCalibration()
 const busy = ref<string | null>(null)
 const formDirty = ref(false)
-let pollTimer: number | null = null
 let animRaf = 0
 
 const calib = reactive<EndEffectorCalibrationData>({
@@ -1038,6 +1038,10 @@ async function resetAll(): Promise<void> {
 
 defineExpose({ resetAll, exportEndEffector, triggerImport, handleImportFileChange })
 
+const eePoller = useSmartPoll(() => fetchState(false), {
+  getIntervalMs: () => (isEeLocked.value ? 3000 : 700),
+})
+
 onMounted(async () => {
   void api<{ calibration?: unknown }>('/api/settings/arm-view')
     .then((res) => {
@@ -1062,14 +1066,18 @@ onMounted(async () => {
     demoAnimTicks.value = { ...DEMO_POSE_TICKS[firstMissing] }
   }
   formDirty.value = true
-  pollTimer = window.setInterval(() => {
-    void fetchState(false)
-  }, 500)
+  eePoller.start(false)
+})
+
+onDeactivated(() => {
+  if (animRaf) {
+    cancelAnimationFrame(animRaf)
+    animRaf = 0
+  }
 })
 
 onBeforeUnmount(() => {
   if (animRaf) cancelAnimationFrame(animRaf)
-  if (pollTimer !== null) window.clearInterval(pollTimer)
 })
 </script>
 

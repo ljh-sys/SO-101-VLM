@@ -933,7 +933,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onActivated, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   App as AntApp,
@@ -964,6 +964,7 @@ import AppHeader from '../components/AppHeader.vue'
 import type EndEffectorCalibPanelType from '../components/EndEffectorCalibPanel.vue'
 import type PostureCalibPanelType from '../components/PostureCalibPanel.vue'
 import { useTeachMode } from '../composables/useTeachMode'
+import { useSmartPoll } from '../composables/useSmartPoll'
 import { api, errorMessage } from '../api'
 import type { CalibrationStateResponse, EndEffectorStateResponse, SettingsResponse } from '../types'
 
@@ -1023,8 +1024,7 @@ const cameraResolution = ref('640x480')
 const cameraRotation = ref(0)
 const snapshotImgEl = ref<HTMLImageElement | null>(null)
 const verifyPin = ref<{ u: number; v: number; x_mm: number; y_mm: number } | null>(null)
-
-let pollTimer: number | null = null
+const pageActive = ref(true)
 
 const calib = reactive<CalibrationStateResponse['calibration']>({
   calibrated: false,
@@ -1083,7 +1083,7 @@ const activeIoBusy = computed(() => {
 })
 
 const liveStreamUrl = computed(() => {
-  if (!cameraDevice.value) return ''
+  if (!pageActive.value || activeTab.value !== 'handeye' || !cameraDevice.value) return ''
   const [w, h] = cameraResolution.value.split('x').map(Number)
   const isRemote = !['localhost', '127.0.0.1', '::1'].includes(location.hostname)
     && !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(location.hostname)
@@ -1687,6 +1687,27 @@ async function resetAll(): Promise<void> {
   }
 }
 
+const handeyePoller = useSmartPoll(fetchState, {
+  enabled: () => activeTab.value === 'handeye',
+  getIntervalMs: () => (isHandeyeLocked.value ? 3000 : 800),
+})
+
+watch(activeTab, (tab) => {
+  if (tab === 'handeye') {
+    handeyePoller.kick(true)
+  } else {
+    handeyePoller.pause()
+  }
+})
+
+onActivated(() => {
+  pageActive.value = true
+})
+
+onDeactivated(() => {
+  pageActive.value = false
+})
+
 onMounted(async () => {
   void api<{ configured?: boolean; calibration?: { updated_at?: string | null } | null }>('/api/settings/arm-view')
     .then((res) => {
@@ -1729,15 +1750,7 @@ onMounted(async () => {
     handeyeStep.value = 0
     showLive.value = true
   }
-  pollTimer = window.setInterval(() => {
-    if (activeTab.value === 'handeye') {
-      void fetchState()
-    }
-  }, 600)
-})
-
-onBeforeUnmount(() => {
-  if (pollTimer !== null) window.clearInterval(pollTimer)
+  handeyePoller.start(false)
 })
 </script>
 

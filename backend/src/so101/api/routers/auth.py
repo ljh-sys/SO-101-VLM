@@ -1,7 +1,9 @@
 """账号注册、登录、退出、踢出全部设备、资料与密码修改路由（一账号代表一套设备）。"""
 from __future__ import annotations
 
+import hmac
 import logging
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -69,17 +71,27 @@ class ManageUpdateUserRequest(BaseModel):
     password: str | None = Field(default=None, max_length=128)
 
 
+_TRUSTED_PROXY_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _is_trusted_proxy_peer(request: Request) -> bool:
+    peer = (request.client.host if request.client else "").strip().lower()
+    return peer in _TRUSTED_PROXY_HOSTS
+
+
 def _client_ip(request: Request) -> str:
-    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    if fwd:
-        return fwd
+    if _is_trusted_proxy_peer(request):
+        fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        if fwd:
+            return fwd
     return request.client.host if request.client else "unknown"
 
 
 def _is_https_request(request: Request) -> bool:
-    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    if proto == "https":
-        return True
+    if _is_trusted_proxy_peer(request):
+        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        if proto == "https":
+            return True
     return request.url.scheme == "https"
 
 
@@ -156,6 +168,7 @@ def login(req: LoginRequest, request: Request, response: Response) -> dict[str, 
     user = user_repo.authenticate(req.username, req.password)
     if user is None:
         locked, info = login_rate_limiter.record_failure(ip, req.username)
+        time.sleep(login_rate_limiter.failure_delay_s(ip, req.username))
         if locked:
             raise HTTPException(
                 status_code=429,
@@ -188,7 +201,7 @@ def register(req: RegisterRequest, request: Request, response: Response) -> dict
         )
 
     required_code = get_app_config().auth.register_invite_code.strip()
-    if required_code and req.invite_code.strip() != required_code:
+    if required_code and not hmac.compare_digest(req.invite_code.strip(), required_code):
         login_rate_limiter.record_failure(ip, req.username)
         raise HTTPException(status_code=403, detail="注册邀请码不正确")
 
@@ -256,18 +269,35 @@ def update_profile(req: UpdateProfileRequest) -> dict[str, Any]:
 @router.post("/password")
 def change_password(req: ChangePasswordRequest, request: Request, response: Response) -> dict[str, Any]:
     uid = get_current_user_id()
+    ip = _client_ip(request)
+    pwd_key = f"pwd:{uid}"
+    allowed, retry_after = login_rate_limiter.check(ip, pwd_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"原密码校验失败次数过多，请 {retry_after} 秒后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
     try:
         new_ver = user_repo.change_password(
             uid,
             old_password=req.old_password,
             new_password=req.new_password,
         )
+        login_rate_limiter.record_success(ip, pwd_key)
         user = user_repo.get_by_id(uid)
         if user is not None:
             fresh_token = create_access_token(user["id"], user["username"], token_version=new_ver)
             _set_auth_cookie(request, response, fresh_token)
         return {"ok": True, "message": "密码修改成功，其他设备的旧登录态已自动失效"}
     except ValueError as exc:
+        locked, info = login_rate_limiter.record_failure(ip, pwd_key)
+        if locked:
+            raise HTTPException(
+                status_code=429,
+                detail=f"原密码连续错误，已临时锁定 {info} 秒",
+                headers={"Retry-After": str(info)},
+            ) from exc
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

@@ -13,7 +13,24 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from so101 import kinematics, motion
-from so101.api.routers.end_effector_calibration import ee_router
+from so101.api.routers.end_effector_calibration import (
+    EndEffectorRecordGripperRequest,
+    EndEffectorSaveRequest,
+    EndEffectorTcpRecordRequest,
+    EndEffectorTestGripperRequest,
+    clear_end_effector_tcp_samples,
+    ee_router,
+    export_end_effector_calibration,
+    finalize_end_effector_calibration,
+    get_end_effector_state,
+    import_end_effector_calibration,
+    record_end_effector_gripper,
+    record_end_effector_tcp_sample,
+    reset_end_effector,
+    save_end_effector_params,
+    solve_end_effector_tcp,
+    test_end_effector_gripper,
+)
 from so101.core.auth import get_current_user_id
 from so101.domain.handeye import (
     compute_homography,

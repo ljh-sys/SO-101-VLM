@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import shutil
+import stat
 import tempfile
 import time
 import zipfile
@@ -251,12 +252,17 @@ def upload_model_zip(
         total_extracted = 0
         file_count = 0
         with zipfile.ZipFile(zip_path, "r") as zf:
+            root_resolved = extract_root.resolve()
             for info in zf.infolist():
                 if info.is_dir():
                     continue
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    raise ValueError("压缩包包含非法符号链接条目，已拒绝解压")
                 target = (extract_root / info.filename).resolve()
-                if not str(target).startswith(str(extract_root.resolve())):
-                    raise ValueError("压缩包包含非法路径穿越条目")
+                try:
+                    target.relative_to(root_resolved)
+                except ValueError as exc:
+                    raise ValueError("压缩包包含非法路径穿越条目") from exc
                 if any(p == "__MACOSX" for p in Path(info.filename).parts):
                     continue
                 file_count += 1

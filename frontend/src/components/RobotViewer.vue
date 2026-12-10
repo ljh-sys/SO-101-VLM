@@ -51,7 +51,7 @@ const props = withDefaults(defineProps<{
   ticks: () => ({}),
   calibration: undefined,
   showGrid: true,
-  showAxes: true,
+  showAxes: false,
   targetMarker: null,
 })
 
@@ -677,18 +677,20 @@ function onMouseUp() {
   isDragging = false
 }
 function onWheel(e: WheelEvent) {
+  if (e.cancelable) e.preventDefault()
   tgt.r = Math.max(0.35, Math.min(1.8, tgt.r + e.deltaY * 0.0005))
   scheduleRender()
 }
 
 let lastTouchDist = 0
 function onTouchStart(e: TouchEvent) {
+  if (e.cancelable) e.preventDefault()
   if (e.touches.length === 1) {
     isDragging = true
     prevMouse = { x: e.touches[0].clientX, y: e.touches[0].clientY }
     scheduleRender()
-  }
-  if (e.touches.length === 2) {
+  } else if (e.touches.length === 2) {
+    isDragging = false
     lastTouchDist = Math.hypot(
       e.touches[0].clientX - e.touches[1].clientX,
       e.touches[0].clientY - e.touches[1].clientY,
@@ -697,6 +699,7 @@ function onTouchStart(e: TouchEvent) {
   }
 }
 function onTouchMove(e: TouchEvent) {
+  if (e.cancelable) e.preventDefault()
   if (e.touches.length === 1 && isDragging) {
     const dx = e.touches[0].clientX - prevMouse.x
     const dy = e.touches[0].clientY - prevMouse.y
@@ -704,8 +707,7 @@ function onTouchMove(e: TouchEvent) {
     tgt.phi = Math.max(0.12, Math.min(1.5, tgt.phi - dy * 0.007))
     prevMouse = { x: e.touches[0].clientX, y: e.touches[0].clientY }
     scheduleRender()
-  }
-  if (e.touches.length === 2) {
+  } else if (e.touches.length === 2) {
     const d = Math.hypot(
       e.touches[0].clientX - e.touches[1].clientX,
       e.touches[0].clientY - e.touches[1].clientY,
@@ -715,8 +717,13 @@ function onTouchMove(e: TouchEvent) {
     scheduleRender()
   }
 }
-function onTouchEnd() {
-  isDragging = false
+function onTouchEnd(e: TouchEvent) {
+  if (e.touches.length === 1) {
+    isDragging = true
+    prevMouse = { x: e.touches[0].clientX, y: e.touches[0].clientY }
+  } else {
+    isDragging = false
+  }
 }
 
 onMounted(() => {
@@ -730,10 +737,11 @@ onMounted(() => {
   c.addEventListener('mousedown', onMouseDown)
   window.addEventListener('mousemove', onMouseMove)
   window.addEventListener('mouseup', onMouseUp)
-  c.addEventListener('wheel', onWheel, { passive: true })
-  c.addEventListener('touchstart', onTouchStart, { passive: true })
-  c.addEventListener('touchmove', onTouchMove, { passive: true })
+  c.addEventListener('wheel', onWheel, { passive: false })
+  c.addEventListener('touchstart', onTouchStart, { passive: false })
+  c.addEventListener('touchmove', onTouchMove, { passive: false })
   c.addEventListener('touchend', onTouchEnd)
+  c.addEventListener('touchcancel', onTouchEnd)
   cleanupFns.push(() => {
     c.removeEventListener('mousedown', onMouseDown)
     window.removeEventListener('mousemove', onMouseMove)
@@ -742,6 +750,7 @@ onMounted(() => {
     c.removeEventListener('touchstart', onTouchStart)
     c.removeEventListener('touchmove', onTouchMove)
     c.removeEventListener('touchend', onTouchEnd)
+    c.removeEventListener('touchcancel', onTouchEnd)
   })
 })
 
@@ -843,6 +852,9 @@ watch(() => props.targetMarker, () => {
   background: #d8dde4;
   cursor: grab;
   user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  overscroll-behavior: contain;
   contain: layout style size;
 }
 
@@ -852,6 +864,7 @@ watch(() => props.targetMarker, () => {
   display: block;
   width: 100% !important;
   height: 100% !important;
+  touch-action: none;
 }
 
 .viewer-loading,
@@ -893,11 +906,18 @@ watch(() => props.targetMarker, () => {
   pointer-events: none;
 }
 
+@media (max-width: 820px), (hover: none) and (pointer: coarse) {
+  .viewer-hint {
+    display: none;
+  }
+}
+
 .viewer-pc-btn {
   position: absolute;
   top: 10px;
   right: 10px;
   z-index: 6;
+  touch-action: manipulation;
   height: 28px;
   padding: 0 11px;
   border-radius: 999px;

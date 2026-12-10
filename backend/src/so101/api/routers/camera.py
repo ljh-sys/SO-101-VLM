@@ -169,10 +169,13 @@ async def camera_ws_stream(
     max_width: int = Query(0, ge=0, le=1920),
 ) -> None:
     """拉取确认（Pull-ACK）零积压实时相机流：在途永远最多 1 帧，彻底根治远程代理/弱网下的 TCP 缓冲延迟漂移。"""
-    from so101.core.auth import AUTH_COOKIE_NAME, verify_token_for_user
+    from so101.core.auth import AUTH_COOKIE_NAME, is_allowed_ws_origin, verify_token_for_user
     from so101.repositories import user_repo
 
-    token = (ws.cookies.get(AUTH_COOKIE_NAME) or ws.query_params.get("token") or "").strip()
+    if not is_allowed_ws_origin(ws.headers):
+        await ws.close(code=4403)
+        return
+    token = (ws.cookies.get(AUTH_COOKIE_NAME) or "").strip()
     _, user = verify_token_for_user(token, user_repo, use_cache=True)
     if user is None:
         await ws.close(code=4401)

@@ -6,10 +6,11 @@ from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from so101.core import config
+from so101.core.anti_abuse import is_blocked_bot_ua, is_scanner_probe_path, scanner_guard
 from so101.api.routers import agent, auth, calibration, camera, dataset, policy, servo, settings, teach
 from so101.container import build_container
 from so101.core.app_config import get_app_config
@@ -82,8 +83,44 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         database.close()
 
 
+def _accepted_encodings(header_val: str) -> set[str]:
+    """解析 HTTP Accept-Encoding，忽略权重 q=0 的编码。"""
+    accepted: set[str] = set()
+    for part in header_val.split(","):
+        segs = [s.strip() for s in part.split(";") if s.strip()]
+        if not segs:
+            continue
+        enc = segs[0].lower()
+        q = 1.0
+        for param in segs[1:]:
+            if param.lower().startswith("q="):
+                try:
+                    q = float(param[2:].strip())
+                except ValueError:
+                    q = 0.0
+        if q > 0:
+            accepted.add(enc)
+    return accepted
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    """检查 If-None-Match 是否命中当前 ETag（支持弱比较与多标签列表）。"""
+    raw = if_none_match.strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    target_norm = etag[2:] if etag.startswith("W/") else etag
+    for token in raw.split(","):
+        t = token.strip()
+        t_norm = t[2:] if t.startswith("W/") else t
+        if t_norm == target_norm:
+            return True
+    return False
+
+
 class _SelectiveGZipMiddleware:
-    """对静态资源与常规 JSON 响应启用 GZip 压缩（静态资源自动内存缓存 level-9 压缩体），跳过实时视频流/SSE 避免缓冲延迟。"""
+    """对静态资源与常规 JSON 响应启用 Brotli/GZip 压缩与 ETag/304 协商缓存，跳过实时视频流/SSE 避免缓冲延迟。"""
 
     _SKIP_PREFIXES = ("/api/camera/stream", "/api/agent/stream", "/api/dataset/stream")
     _CACHE_PREFIXES = ("/assets/", "/robot/")
@@ -92,10 +129,12 @@ class _SelectiveGZipMiddleware:
     def __init__(self, app: Any, minimum_size: int = 1024, compresslevel: int = 6) -> None:
         self._raw_app = app
         self._gzip_app = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
-        # path -> (mtime_ns, content_type, gz_bytes)
-        self._static_gz_cache: dict[str, tuple[int, str, bytes]] = {}
+        # (path, encoding) -> (mtime_ns, etag, content_type, compressed_bytes)
+        self._static_cache: dict[tuple[str, str], tuple[int, str, str, bytes]] = {}
 
-    def _try_get_cached_static_gz(self, path: str) -> tuple[str, bytes] | None:
+    def _try_get_cached_static(
+        self, path: str, accepted: set[str]
+    ) -> tuple[str, str, str, bytes] | None:
         import gzip
         import mimetypes
 
@@ -107,7 +146,7 @@ class _SelectiveGZipMiddleware:
             base = config.FRONTEND_DIST / "robot"
         else:
             return None
-        if not rel or ".." in rel or rel.startswith("/"):
+        if not rel or ".." in rel or rel.startswith("/") or rel.endswith((".br", ".gz")):
             return None
         target = (base / rel).resolve()
         try:
@@ -122,21 +161,57 @@ class _SelectiveGZipMiddleware:
             return None
         if st.st_size < 1024 or st.st_size > self._CACHE_MAX_BYTES:
             return None
-        hit = self._static_gz_cache.get(path)
-        if hit is not None and hit[0] == st.st_mtime_ns:
-            return hit[1], hit[2]
-        try:
-            raw = target.read_bytes()
-        except OSError:
+
+        # 优先提供构建期预压缩的 Brotli (.br)，次选预压缩/内存 GZip
+        candidates: list[str] = []
+        if "br" in accepted:
+            candidates.append("br")
+        if "gzip" in accepted:
+            candidates.append("gzip")
+        if not candidates:
             return None
-        gz = gzip.compress(raw, compresslevel=9)
-        ctype, _ = mimetypes.guess_type(str(target))
-        if not ctype:
-            ctype = "application/octet-stream"
-        if len(self._static_gz_cache) >= 96:
-            self._static_gz_cache.clear()
-        self._static_gz_cache[path] = (st.st_mtime_ns, ctype, gz)
-        return ctype, gz
+
+        for enc in candidates:
+            cache_key = (path, enc)
+            hit = self._static_cache.get(cache_key)
+            if hit is not None and hit[0] == st.st_mtime_ns:
+                return enc, hit[1], hit[2], hit[3]
+
+            compressed: bytes | None = None
+            if enc == "br":
+                br_file = target.with_name(f"{target.name}.br")
+                if br_file.is_file():
+                    try:
+                        if br_file.stat().st_mtime_ns >= st.st_mtime_ns:
+                            compressed = br_file.read_bytes()
+                    except OSError:
+                        compressed = None
+                if compressed is None:
+                    continue
+            else:
+                gz_file = target.with_name(f"{target.name}.gz")
+                if gz_file.is_file():
+                    try:
+                        if gz_file.stat().st_mtime_ns >= st.st_mtime_ns:
+                            compressed = gz_file.read_bytes()
+                    except OSError:
+                        compressed = None
+                if compressed is None:
+                    try:
+                        raw = target.read_bytes()
+                    except OSError:
+                        return None
+                    compressed = gzip.compress(raw, compresslevel=9)
+
+            ctype, _ = mimetypes.guess_type(str(target))
+            if not ctype:
+                ctype = "application/octet-stream"
+            etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}-{enc}"'
+            if len(self._static_cache) >= 160:
+                self._static_cache.clear()
+            self._static_cache[cache_key] = (st.st_mtime_ns, etag, ctype, compressed)
+            return enc, etag, ctype, compressed
+        return None
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") == "http":
@@ -144,35 +219,56 @@ class _SelectiveGZipMiddleware:
             if any(path.startswith(prefix) for prefix in self._SKIP_PREFIXES):
                 await self._raw_app(scope, receive, send)
                 return
-            if scope.get("method") == "GET" and any(path.startswith(prefix) for prefix in self._CACHE_PREFIXES):
+            method = str(scope.get("method") or "").upper()
+            if method in ("GET", "HEAD") and any(path.startswith(prefix) for prefix in self._CACHE_PREFIXES):
                 accept_enc = ""
+                if_none_match = ""
                 for k, v in scope.get("headers") or ():
-                    if k.lower() == b"accept-encoding":
-                        accept_enc = v.decode("latin1").lower()
-                        break
-                if "gzip" in accept_enc:
-                    cached = self._try_get_cached_static_gz(path)
+                    kl = k.lower()
+                    if kl == b"accept-encoding":
+                        accept_enc = v.decode("latin1")
+                    elif kl == b"if-none-match":
+                        if_none_match = v.decode("latin1")
+                accepted = _accepted_encodings(accept_enc)
+                if "br" in accepted or "gzip" in accepted:
+                    cached = self._try_get_cached_static(path, accepted)
                     if cached is not None:
-                        ctype, gz = cached
+                        enc, etag, ctype, payload = cached
                         cache_ctl = (
                             "public, max-age=31536000, immutable"
                             if path.startswith("/assets/")
                             else "public, max-age=604800"
                         )
+                        if _etag_matches(if_none_match, etag):
+                            await send(
+                                {
+                                    "type": "http.response.start",
+                                    "status": 304,
+                                    "headers": [
+                                        (b"etag", etag.encode("ascii")),
+                                        (b"cache-control", cache_ctl.encode("ascii")),
+                                        (b"vary", b"Accept-Encoding"),
+                                    ],
+                                }
+                            )
+                            await send({"type": "http.response.body", "body": b"", "more_body": False})
+                            return
                         await send(
                             {
                                 "type": "http.response.start",
                                 "status": 200,
                                 "headers": [
                                     (b"content-type", ctype.encode("latin1")),
-                                    (b"content-encoding", b"gzip"),
-                                    (b"content-length", str(len(gz)).encode("ascii")),
+                                    (b"content-encoding", enc.encode("ascii")),
+                                    (b"content-length", str(len(payload)).encode("ascii")),
+                                    (b"etag", etag.encode("ascii")),
                                     (b"cache-control", cache_ctl.encode("ascii")),
                                     (b"vary", b"Accept-Encoding"),
                                 ],
                             }
                         )
-                        await send({"type": "http.response.body", "body": gz, "more_body": False})
+                        body = b"" if method == "HEAD" else payload
+                        await send({"type": "http.response.body", "body": body, "more_body": False})
                         return
             await self._gzip_app(scope, receive, send)
             return
@@ -208,20 +304,37 @@ def _configure_logging(level_name: str) -> None:
                 logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
             )
             pkg_logger.addHandler(handler)
+            try:
+                os.chmod(log_file, 0o600)
+            except OSError:
+                pass
         except OSError:
             pass
 
 
 def create_app() -> FastAPI:
+    import os
+
     app_cfg = get_app_config().app
     _configure_logging(app_cfg.log_level)
-    app = FastAPI(title=app_cfg.name, lifespan=_lifespan)
+    enable_docs = os.environ.get("SO101_ENABLE_DOCS", "").strip().lower() in ("1", "true", "yes")
+    app = FastAPI(
+        title=app_cfg.name,
+        lifespan=_lifespan,
+        docs_url="/docs" if enable_docs else None,
+        redoc_url="/redoc" if enable_docs else None,
+        openapi_url="/openapi.json" if enable_docs else None,
+    )
     app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1024, compresslevel=5)
     container = build_container()
 
     @app.middleware("http")
     async def _static_cache_middleware(request: Request, call_next: Any) -> Any:
         response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Robots-Tag", "noindex, nofollow, noarchive")
         if request.method == "GET" and response.status_code == 200 and "cache-control" not in response.headers:
             path = request.url.path
             if path.startswith("/assets/"):
@@ -230,16 +343,41 @@ def create_app() -> FastAPI:
                 response.headers["Cache-Control"] = "public, max-age=604800"
         return response
 
+    @app.get("/robots.txt", include_in_schema=False)
+    def robots_txt() -> PlainTextResponse:
+        return PlainTextResponse(
+            "User-agent: *\nDisallow: /\n",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     @app.get("/healthz", include_in_schema=False)
     def healthz() -> JSONResponse:
-        db_ok, db_ms = database.ping()
+        db_ok, _ = database.ping()
         payload = {
             "ok": db_ok,
             "app": app_cfg.name,
-            "db": {"driver": database.driver_name, "ok": db_ok, "latency_ms": db_ms, "pool": database.pool_stats()},
-            "arm_connected": bool(runtime.status_snapshot().get("connected")),
         }
         return JSONResponse(status_code=200 if db_ok else 503, content=payload)
+
+    @app.middleware("http")
+    async def _anti_crawler_middleware(request: Request, call_next: Any) -> Any:
+        path = request.url.path
+        if path in ("/robots.txt", "/healthz"):
+            return await call_next(request)
+        peer = (request.client.host if request.client else "").strip().lower()
+        client_ip = peer
+        if peer in ("127.0.0.1", "::1", "localhost"):
+            fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+            if fwd:
+                client_ip = fwd
+        if scanner_guard.is_banned(client_ip):
+            return JSONResponse(status_code=403, content={"detail": "访问受限"})
+        if is_scanner_probe_path(path):
+            scanner_guard.record_probe(client_ip)
+            return JSONResponse(status_code=403, content={"detail": "访问受限"})
+        if is_blocked_bot_ua(request.headers.get("user-agent")):
+            return JSONResponse(status_code=403, content={"detail": "禁止自动化爬虫访问"})
+        return await call_next(request)
 
     @app.middleware("http")
     async def _auth_middleware(request: Request, call_next: Any) -> Any:

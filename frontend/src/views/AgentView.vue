@@ -385,7 +385,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   App as AntApp,
@@ -412,6 +412,8 @@ import {
 import AppHeader from '../components/AppHeader.vue'
 import AgentPlanBar from '../components/AgentPlanBar.vue'
 import CameraPanel from '../components/CameraPanel.vue'
+import { useRobotStatus } from '../composables/useRobotStatus'
+import { useSmartPoll } from '../composables/useSmartPoll'
 import { api, errorMessage } from '../api'
 import type {
   AgentLoopStep,
@@ -423,7 +425,6 @@ import type {
   LlmConfigResponse,
   LlmProfile,
   LlmProfilesResponse,
-  StatusResponse,
 } from '../types'
 
 interface AgentTurn {
@@ -449,8 +450,8 @@ const QUICK_PROMPTS = [
 
 const { message, modal } = AntApp.useApp()
 const router = useRouter()
+const { liveConnected: connected, refreshSharedRobotStatus } = useRobotStatus()
 
-const connected = ref(false)
 const llmModel = ref('')
 const llmReady = ref(false)
 const llmProfiles = ref<LlmProfile[]>([])
@@ -702,9 +703,6 @@ function stepFailureDetail(step: AgentLoopStep): string {
   return typeof err === 'string' ? err.trim() : ''
 }
 
-let pollTimer: ReturnType<typeof setTimeout> | null = null
-let unmounted = false
-
 async function loadHandeyeStatus(): Promise<void> {
   try {
     const res = await api<{ calibration: { calibrated: boolean } }>('/api/calibration/state')
@@ -889,9 +887,6 @@ async function fetchState(): Promise<void> {
   if (resetting.value) return
   try {
     const wasRunning = loopRunning.value
-    const statusData = await api<StatusResponse>('/api/status')
-    connected.value = statusData.connected
-
     const loopData = await api<AgentRunStatusResponse>('/api/agent/run/status')
     if (loopData.status !== 'idle' || runStatus.value.status === 'running') {
       runStatus.value = loopData
@@ -915,14 +910,9 @@ async function fetchState(): Promise<void> {
   }
 }
 
-function scheduleNextPoll(): void {
-  if (unmounted) return
-  const delayMs = loopRunning.value ? 700 : 2500
-  pollTimer = setTimeout(async () => {
-    await fetchState()
-    scheduleNextPoll()
-  }, delayMs)
-}
+const agentPoller = useSmartPoll(fetchState, {
+  getIntervalMs: () => (loopRunning.value ? 700 : 2500),
+})
 
 function onComposerKeydown(e: KeyboardEvent): void {
   if (e.isComposing || e.keyCode === 229) return
@@ -966,6 +956,7 @@ async function startClosedLoop(): Promise<void> {
       camera_view: 'wrist_eye_in_hand',
     })
     await fetchState()
+    agentPoller.kick(false)
   } catch (err) {
     const errText = errorMessage(err)
     liveTurn.value = {
@@ -1016,13 +1007,8 @@ async function emergencyStop(): Promise<void> {
 
 onMounted(async () => {
   void loadHandeyeStatus()
-  await Promise.all([loadMeta(), loadSessions(), fetchState()])
-  scheduleNextPoll()
-})
-
-onBeforeUnmount(() => {
-  unmounted = true
-  if (pollTimer) clearTimeout(pollTimer)
+  await Promise.all([refreshSharedRobotStatus(false), loadMeta(), loadSessions(), fetchState()])
+  agentPoller.start(false)
 })
 </script>
 
