@@ -1058,3 +1058,124 @@ def test_no_english_reasoning_leak_and_scan3d_auto_descend_fallback(monkeypatch)
     assert out.get("auto_descend") is True
     assert out.get("auto_descend_source") == "scan_3d_verified"
     assert holding is True
+
+
+def test_depth_worker_min_timestamp_skips_stale_motion_frames_and_keepalive_refcount(monkeypatch) -> None:
+    """采深 min_timestamp 严格剔除运动期旧帧，rotate copy=True 独立连续，DepthHub 保活计数准确同步。"""
+    import threading
+    import time
+    from so101.hardware.depth_cam import DepthHub, _DepthWorker, rotate_depth_array
+
+    # 1. rotate_depth_array(..., copy=True) 一次生成独立连续数组
+    src = np.arange(12, dtype=np.uint16).reshape(3, 4)
+    for deg in (0, 90, 180, 270):
+        rot = rotate_depth_array(src, deg, copy=True)
+        assert rot.flags["C_CONTIGUOUS"]
+        assert not np.shares_memory(src, rot)
+    assert np.array_equal(rotate_depth_array(src, 180, copy=True), np.rot90(src, 2))
+
+    # 2. min_timestamp 严格跳过早于阈值的运动期旧帧
+    w = _DepthWorker(
+        depth_device="/dev/video0",
+        width=4,
+        height=4,
+        rotate=0,
+        depth_scale_mm=0.1,
+        usb_speed_mbps=5000,
+    )
+    w._running = True
+    monkeypatch.setattr(w, "ensure_started", lambda: None)
+
+    t0 = time.monotonic()
+    stale = np.full((4, 4), 1000, dtype=np.uint16)
+    fresh = np.full((4, 4), 2500, dtype=np.uint16)
+    with w._cond:
+        w._ring.append((t0 - 0.5, stale))
+        w._ring.append((t0 - 0.2, stale))
+        w._seq = 2
+        w._last_ts = t0 - 0.2
+
+    def _inject_fresh() -> None:
+        time.sleep(0.05)
+        now = time.monotonic()
+        with w._cond:
+            w._ring.append((now, fresh))
+            w._ring.append((now + 0.01, fresh))
+            w._seq += 2
+            w._last_ts = now + 0.01
+            w._cond.notify_all()
+
+    th = threading.Thread(target=_inject_fresh, daemon=True)
+    th.start()
+    frame = w.capture_fresh(min_timestamp=t0, timeout_s=0.6, temporal_frames=2)
+    th.join(timeout=1.0)
+    assert frame is not None
+    assert int(frame.depth_u16[0, 0]) == 2500
+
+    # 3. DepthHub keepalive 引用计数可透传到已建/新建 worker 且释放归零
+    hub = DepthHub()
+    fake_info = {
+        "depth_device": "/dev/video0",
+        "rgb_device": "/dev/video4",
+        "vendor_id": "8086",
+        "product_id": "0b5b",
+        "product": "D405",
+        "usb_speed_mbps": 5000,
+        "depth_scale_mm": 0.1,
+    }
+    monkeypatch.setattr("so101.hardware.depth_cam.discover_paired_depth_device", lambda dev: fake_info)
+    tok1 = hub.acquire_keepalive("/dev/video4")
+    tok2 = hub.acquire_keepalive("/dev/video4")
+    assert tok1 == "/dev/video0" and tok2 == "/dev/video0"
+    assert hub._keepalive_counts["/dev/video0"] == 2
+    hub._workers["/dev/video0"] = w
+    w.set_keepalive_count(hub._keepalive_counts["/dev/video0"])
+    assert w._keepalive_count == 2
+    hub.release_keepalive(tok1)
+    assert w._keepalive_count == 1
+    hub.release_keepalive(tok2)
+    assert w._keepalive_count == 0
+    assert "/dev/video0" not in hub._keepalive_counts
+
+
+def test_scan_depth_geometry_and_scale_caches_and_delta_tail_resistance() -> None:
+    """同标定/同帧深度几何与刻度缓存命中且一致；verify_depth_region_delta 抗远端负拖尾噪点。"""
+    from so101.domain.rgbd_perception import (
+        _GEOM_CACHE,
+        _SCALE_CACHE,
+        build_scan_depth_geometry,
+        verify_depth_region_delta,
+        verify_depth_scale_mm,
+    )
+
+    calib = _make_vertical_scan_calib(zc_mm=220.0, z_table_mm=-6.0)
+    g1 = build_scan_depth_geometry(calib)
+    g2 = build_scan_depth_geometry(calib)
+    assert g1 is not None and g1 is g2
+
+    calib_shifted = {**calib, "surface_z_mm": float(calib["surface_z_mm"]) + 10.0}
+    g3 = build_scan_depth_geometry(calib_shifted)
+    assert g3 is not None and g3 is not g1
+    assert len(_GEOM_CACHE) >= 2
+
+    # 深度刻度自校验缓存命中并准确修正 1.0 -> 0.1
+    h_before = np.zeros((480, 640), dtype=np.float64)
+    h_before[215:265, 295:345] = 36.0  # 画面中心 (205, 0) 放置 36mm 高物体
+    h_after = np.zeros((480, 640), dtype=np.float64)
+    # 模拟 D405 远端 18% 像素出现 -40mm 负拖尾（旧 q15 会把平桌面抬高 +40mm 导致误判未移走）
+    h_before[:88, :] = -40.0
+    h_after[:88, :] = -40.0
+    fb = _make_depth_frame(h_before, zc_mm=220.0, z_table_mm=-6.0, scale_mm=0.1)
+    fa = _make_depth_frame(h_after, zc_mm=220.0, z_table_mm=-6.0, scale_mm=0.1)
+
+    s1 = verify_depth_scale_mm(fb.depth_u16, 1.0, calib)
+    s2 = verify_depth_scale_mm(fb.depth_u16, 1.0, calib)
+    assert s1 == 0.1 and s2 == 0.1
+    assert len(_SCALE_CACHE) >= 1
+
+    delta = verify_depth_region_delta(fb, fa, calib, (205.0, 0.0))
+    assert delta["reliable"] is True
+    assert delta["before_h90_mm"] >= 28.0
+    assert delta["after_h90_mm"] <= 8.0
+    assert delta["confirmed_removed"] is True
+

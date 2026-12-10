@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import io
 import math
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,6 +27,11 @@ from so101.hardware.depth_cam import DepthFrame
 DEPTH_MIN_VALID_MM = 65.0
 DEPTH_MAX_VALID_MM = 750.0
 MIN_RELIABLE_VALID_RATIO = 0.35
+
+_CACHE_LOCK = threading.Lock()
+_GEOM_CACHE: OrderedDict[tuple[Any, ...], ScanDepthGeometry] = OrderedDict()
+_SCALE_CACHE: OrderedDict[tuple[Any, ...], float] = OrderedDict()
+_MAX_CACHE_ENTRIES = 16
 
 
 @dataclass(frozen=True)
@@ -49,7 +56,6 @@ def build_scan_depth_geometry(calib: dict[str, Any] | None) -> ScanDepthGeometry
         return None
     try:
         h_p2w = np.asarray(calib["homography"], dtype=np.float64).reshape(3, 3)
-        h_w2p = np.linalg.inv(h_p2w)
         img_w = float(calib.get("image_width") or 640.0)
         img_h = float(calib.get("image_height") or 480.0)
         if img_w < 80.0 or img_h < 60.0:
@@ -71,6 +77,22 @@ def build_scan_depth_geometry(calib: dict[str, Any] | None) -> ScanDepthGeometry
                     dz_prior = float(zc_urdf) - z_table
             except Exception:
                 pass
+
+        cache_key = (
+            tuple(round(float(v), 9) for v in h_p2w.ravel()),
+            round(img_w, 2),
+            round(img_h, 2),
+            round(z_table, 3),
+            tuple(round(float(v), 8) for v in table_plane) if table_plane else None,
+            round(dz_prior, 3),
+        )
+        with _CACHE_LOCK:
+            cached_geom = _GEOM_CACHE.get(cache_key)
+            if cached_geom is not None:
+                _GEOM_CACHE.move_to_end(cache_key)
+                return cached_geom
+
+        h_w2p = np.linalg.inv(h_p2w)
 
         # 用图像中心在桌面上的投影点校验相机前方符号（Z_cam > 0）
         x_mid, y_mid = pixel_to_robot_xy(h_p2w, cx, cy)
@@ -129,7 +151,7 @@ def build_scan_depth_geometry(calib: dict[str, Any] | None) -> ScanDepthGeometry
             r_c2b[2, :] *= -1.0
             c_base[2] = z_table + abs(float(c_est[2]))
 
-        return ScanDepthGeometry(
+        geom_out = ScanDepthGeometry(
             fx=float(f),
             fy=float(f),
             cx=float(cx),
@@ -141,6 +163,12 @@ def build_scan_depth_geometry(calib: dict[str, Any] | None) -> ScanDepthGeometry
             z_table=z_table,
             table_plane=table_plane,
         )
+        with _CACHE_LOCK:
+            _GEOM_CACHE[cache_key] = geom_out
+            _GEOM_CACHE.move_to_end(cache_key)
+            while len(_GEOM_CACHE) > _MAX_CACHE_ENTRIES:
+                _GEOM_CACHE.popitem(last=False)
+        return geom_out
     except Exception:
         return None
 
@@ -162,18 +190,39 @@ def verify_depth_scale_mm(
         return scale
     h, w = depth_u16.shape
     patch = depth_u16[int(h * 0.25) : int(h * 0.75), int(w * 0.25) : int(w * 0.75)]
+    ph, pw = patch.shape
+    sample_sig = patch[:: max(1, ph // 5), :: max(1, pw // 5)].tobytes() if ph > 0 and pw > 0 else b""
+    scale_key = (
+        int(depth_u16.ctypes.data),
+        (int(h), int(w)),
+        round(scale, 6),
+        round(expected_dz, 2),
+        sample_sig,
+    )
+    with _CACHE_LOCK:
+        cached_scale = _SCALE_CACHE.get(scale_key)
+        if cached_scale is not None:
+            _SCALE_CACHE.move_to_end(scale_key)
+            return cached_scale
+
     valid = patch[patch > 0]
     if valid.size < 50:
         return scale
     med_raw = float(np.median(valid))
     med_mm = med_raw * scale
+    out_scale = scale
     # 若与预期距离相差超过 4 倍，尝试 0.1 / 1.0 常见尺度并选最接近者
     if med_mm < expected_dz * 0.25 or med_mm > expected_dz * 4.0:
         cand_scales = (0.1, 1.0)
         best = min(cand_scales, key=lambda s: abs(math.log(max(1e-3, (med_raw * s) / expected_dz))))
         if expected_dz * 0.35 <= med_raw * best <= expected_dz * 3.0:
-            return best
-    return scale
+            out_scale = best
+    with _CACHE_LOCK:
+        _SCALE_CACHE[scale_key] = out_scale
+        _SCALE_CACHE.move_to_end(scale_key)
+        while len(_SCALE_CACHE) > _MAX_CACHE_ENTRIES:
+            _SCALE_CACHE.popitem(last=False)
+    return out_scale
 
 
 def _project_roi_to_base(
@@ -1073,16 +1122,18 @@ def verify_depth_region_delta(
         return {"reliable": False, "reason": "invalid_geometry"}
 
     cx, cy = float(center_xy_mm[0]), float(center_xy_mm[1])
+    self_ticks = ticks or _scan_ticks_from_calib(calib)
     res_h: list[float] = []
     for frame in (before_frame, after_frame):
         scale = verify_depth_scale_mm(frame.depth_u16, frame.depth_scale_mm, calib)
         dh, dw = frame.depth_u16.shape
         xyz, _, _, vr = _project_roi_to_base(frame, geom, 0, dw, 0, dh, scale_mm=scale)
+        if xyz.shape[0] > 0 and self_ticks is not None:
+            xyz = xyz[filter_robot_self_points(xyz, self_ticks, is_hover=bool(ticks))]
         if vr < 0.20 or xyz.shape[0] < 100:
             return {"reliable": False, "reason": "low_valid_ratio"}
         h_raw = _relative_heights_mm(xyz, geom)
-        q15 = float(np.percentile(h_raw, 15))
-        bias = q15 if (-45.0 <= q15 <= 45.0) else 0.0
+        bias = _estimate_table_bias_from_h(h_raw)
         h_rel = h_raw - bias
         in_r = np.hypot(xyz[:, 0] - cx, xyz[:, 1] - cy) <= float(radius_mm)
         if int(np.count_nonzero(in_r)) < 18:

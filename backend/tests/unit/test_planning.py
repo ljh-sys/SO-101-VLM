@@ -378,3 +378,276 @@ def test_multi_object_pick_place_handover_and_six_subtask_cap() -> None:
     assert "[当前] 2." in runner.build_subtask_prompt_note()
 
 
+def test_planner_budget_bool_tolerance_and_no_xy_mismatch() -> None:
+    """Planner 具备充足 max_tokens、容忍字符串布尔值、不再向用户提示塞入错位基座 (X, Y) 坐标。"""
+    captured_kwargs: dict = {}
+    captured_prompt: list[str] = []
+
+    def fake_llm(cfg, messages, tools, **kwargs):
+        captured_kwargs.update(kwargs)
+        user_content = messages[1]["content"]
+        captured_prompt.append(str(user_content[0]["text"]))
+        return {
+            "tool_name": "submit_task_plan",
+            "tool_args": {
+                "feasible": True,
+                "subtasks": [
+                    {
+                        "title": "红番茄放左盒",
+                        "instruction": "把红番茄放进左侧木盒",
+                        "goal_type": "pick_place",
+                        "source_instances": [
+                            {"source": "左下红番茄", "at_destination": "false"},
+                            {"source": "左盒内红番茄", "at_destination": "true"},
+                        ],
+                    }
+                ],
+            },
+            "latency_ms": 600,
+        }
+
+    plan = plan_complex_task(
+        instruction="把桌上的番茄分类放好",
+        scan_image_b64="AAAA",
+        cfg={"llm_model": "qwen3.8-flash"},
+        llm_caller=fake_llm,
+        scene_3d_summary=[
+            {"x_mm": 210.0, "y_mm": 50.0, "height_mm": 35.0, "span_mm": 40.0},
+            {"x_mm": 280.0, "y_mm": -60.0, "height_mm": 85.0, "span_mm": 70.0},
+        ],
+    )
+    assert captured_kwargs.get("max_tokens") == 2560
+    assert captured_prompt
+    assert "35~85mm" in captured_prompt[0]
+    assert "X≈" not in captured_prompt[0] and "Y≈" not in captured_prompt[0]
+    assert plan.used_planner is True
+    assert len(plan.subtasks) == 1
+    assert "左下红番茄" in plan.subtasks[0].instruction
+    assert "当前画面" in plan.subtasks[0].instruction
+    assert "初始全景" not in plan.subtasks[0].instruction
+
+
+def test_complex_cover_loop_rebuilds_stage1_obs_and_no_consecutive_user_msgs() -> None:
+    """复杂任务首帧激活后应按子阶段 1 重建观测文本，且 [pick]->[cover] 交接绝不发出连续两条 user 消息。"""
+    import copy
+    from so101.agent.planning.decomposer import SubtaskItem, TaskPlan
+
+    fake_plan = TaskPlan(
+        feasible=True,
+        used_planner=True,
+        latency_ms=420,
+        subtasks=[
+            SubtaskItem(index=1, title="抓起倒扣纸杯", instruction="抓起倒扣纸杯", goal_type="pick", status="running"),
+            SubtaskItem(
+                index=2,
+                title="罩落到小球上",
+                instruction="将纸杯罩落到小球上",
+                goal_type="cover",
+                place_height_hint_mm=75.0,
+                status="pending",
+            ),
+        ],
+    )
+
+    seen_messages: list[list[dict]] = []
+    call_idx = 0
+
+    def fake_llm(cfg, messages, tools, **kwargs):
+        nonlocal call_idx
+        seen_messages.append(copy.deepcopy(messages))
+        call_idx += 1
+        if call_idx == 1:
+            return {
+                "tool_name": "descend_and_pick",
+                "tool_args": {"object_height_mm": 80, "why": "抓起纸杯"},
+                "thought": "抓起纸杯",
+                "latency_ms": 15,
+                "has_native_tool_call": True,
+                "assistant_message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {"name": "descend_and_pick", "arguments": '{"object_height_mm": 80}'},
+                        }
+                    ],
+                },
+                "tool_call_id": "c1",
+            }
+        return {
+            "tool_name": "done",
+            "tool_args": {"success": False, "summary": "stop-after-stage2-check"},
+            "thought": "exit",
+            "latency_ms": 10,
+            "has_native_tool_call": True,
+            "assistant_message": {"role": "assistant", "content": ""},
+            "tool_call_id": "c2",
+        }
+
+    def fake_dispatch(ctx, tool_name, tool_args, curr_ticks):
+        if tool_name == "descend_and_pick":
+            ctx.ever_held = True
+            ctx.last_holding = True
+            ctx.close_commanded = True
+            ctx.at_scan_pose = False
+            if ctx.dry_arm is not None:
+                ctx.dry_arm.ticks[6] = kinematics.gripper_close_tick() + 250
+            return (
+                {"ok": True, "holding": True, "achieved": {"x_mm": 210.0, "y_mm": 20.0, "z_mm": 120.0}},
+                0.5,
+                False,
+                False,
+                True,
+            )
+        return ({"ok": False, "summary": "stop-after-stage2-check"}, 0.0, True, False, True)
+
+    spec = AgentRunSpec(instruction="把纸杯盖到小球上", max_motion_s=40.0, dry_run=True)
+    state.begin("sess_cover_msg_seq", spec.instruction, True, 40.0)
+
+    with (
+        patch("so101.agent.loop.plan_complex_task", return_value=fake_plan),
+        patch("so101.agent.loop.call_llm_step", side_effect=fake_llm),
+        patch("so101.agent.loop.dispatch_tool_call", side_effect=fake_dispatch),
+        patch("so101.agent.loop.agent_repo.add_step"),
+        patch("so101.agent.loop.agent_repo.finish_session"),
+        patch("so101.agent.observe.capture_fresh_frame", return_value=b"\xff\xd8\xff\xd9"),
+        patch(
+            "so101.agent.loop.load_handeye_calibration",
+            return_value={"scan_ticks": dict(kinematics.SAFE_HOME_TICKS), "surface_z_mm": 0.0},
+        ),
+        patch("so101.agent.loop.check_handeye_reprojection", return_value={"ok": True}),
+    ):
+        run_closed_loop(
+            "sess_cover_msg_seq",
+            spec,
+            {"llm_model": "qwen3.8-flash", "llm_base_url": "http://x", "llm_api_key": "k"},
+            get_bus=lambda: None,  # type: ignore[return-value]
+            get_ticks=lambda: dict(kinematics.SAFE_HOME_TICKS),
+            append_step=state.append_step,
+        )
+
+    assert len(seen_messages) == 2
+
+    # Turn 1：阶段 1 首帧观测文本已按子任务 1 重建，不残留总指令且不重复注入 subtask_note
+    m1 = seen_messages[0]
+    assert [m["role"] for m in m1] == ["system", "user"]
+    txt1 = str(m1[1]["content"][0]["text"])
+    assert "用户任务：抓起倒扣纸杯" in txt1
+    assert "尚未夹住目标" in txt1
+    assert "阶段 1/2" not in txt1
+    assert "【复杂任务全局规划" not in txt1
+    assert "【复杂任务全局规划" in str(m1[0]["content"])
+
+    # Turn 2：[pick] -> [cover] 交接后严格保持 system -> user（无连续 user），初始扫描图合并入同一条 user 且步骤历史隔离
+    m2 = seen_messages[1]
+    assert [m["role"] for m in m2] == ["system", "user"]
+    parts2 = m2[1]["content"]
+    img_parts2 = [p for p in parts2 if isinstance(p, dict) and p.get("type") == "image_url"]
+    assert len(img_parts2) == 2
+    txt2 = str(parts2[0]["text"])
+    assert "用户任务：将纸杯罩落到小球上" in txt2
+    assert "（尚无历史步骤）" in txt2
+    assert "descend_and_pick" not in txt2
+
+
+def test_multi_pick_place_handover_isolates_steps_and_clears_place_cache() -> None:
+    """多阶段 pick_place 交接后，步骤历史完全隔离且跨阶段放置坐标缓存被彻底清空。"""
+    import copy
+    from so101.agent.planning.decomposer import SubtaskItem, TaskPlan
+
+    fake_plan = TaskPlan(
+        feasible=True,
+        used_planner=True,
+        latency_ms=300,
+        subtasks=[
+            SubtaskItem(index=1, title="红球放左盒", instruction="把红球放到左盒", goal_type="pick_place", status="running"),
+            SubtaskItem(index=2, title="绿球放左盒", instruction="把绿球放到左盒", goal_type="pick_place", status="pending"),
+        ],
+    )
+
+    seen_messages: list[list[dict]] = []
+    cache_after_handover: list[dict] = []
+    call_idx = 0
+
+    def fake_llm(cfg, messages, tools, **kwargs):
+        nonlocal call_idx
+        seen_messages.append(copy.deepcopy(messages))
+        call_idx += 1
+        if call_idx == 1:
+            return {
+                "tool_name": "descend_and_pick",
+                "tool_args": {"object_height_mm": 30, "place_height_mm": 60, "why": "抓放红球"},
+                "thought": "抓放红球",
+                "latency_ms": 15,
+                "has_native_tool_call": True,
+                "assistant_message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {"name": "descend_and_pick", "arguments": '{"object_height_mm": 30}'},
+                        }
+                    ],
+                },
+                "tool_call_id": "c1",
+            }
+        return {
+            "tool_name": "done",
+            "tool_args": {"success": False, "summary": "stop-after-stage2-cache-check"},
+            "thought": "exit",
+            "latency_ms": 10,
+            "has_native_tool_call": True,
+            "assistant_message": {"role": "assistant", "content": ""},
+            "tool_call_id": "c2",
+        }
+
+    def fake_dispatch(ctx, tool_name, tool_args, curr_ticks):
+        if tool_name == "descend_and_pick":
+            ctx._store_place_cache(250.0, 220.0, 50.0, {"ok": True, "u": 252.0, "v": 221.0, "why": "stage1"})
+            ctx.ever_held = True
+            ctx.placed_ok = True
+            ctx.last_holding = False
+            ctx.at_scan_pose = True
+            return (
+                {"ok": True, "placed": True, "holding": False, "achieved": {"x_mm": 200.0, "y_mm": 0.0, "z_mm": 90.0}},
+                0.8,
+                False,
+                False,
+                False,
+            )
+        cache_after_handover.append(list(ctx._refined_place_cache))
+        return ({"ok": False, "summary": "stop-after-stage2-cache-check"}, 0.0, True, False, False)
+
+    spec = AgentRunSpec(instruction="把红球放到左盒，把绿球放到左盒", max_motion_s=40.0, dry_run=True)
+    state.begin("sess_sort_cache_clear", spec.instruction, True, 40.0)
+
+    with (
+        patch("so101.agent.loop.plan_complex_task", return_value=fake_plan),
+        patch("so101.agent.loop.call_llm_step", side_effect=fake_llm),
+        patch("so101.agent.loop.dispatch_tool_call", side_effect=fake_dispatch),
+        patch("so101.agent.loop.agent_repo.add_step"),
+        patch("so101.agent.loop.agent_repo.finish_session"),
+        patch("so101.agent.observe.capture_fresh_frame", return_value=b"\xff\xd8\xff\xd9"),
+    ):
+        run_closed_loop(
+            "sess_sort_cache_clear",
+            spec,
+            {"llm_model": "qwen3.8-flash", "llm_base_url": "http://x", "llm_api_key": "k"},
+            get_bus=lambda: None,  # type: ignore[return-value]
+            get_ticks=lambda: dict(kinematics.SAFE_HOME_TICKS),
+            append_step=state.append_step,
+        )
+
+    assert len(seen_messages) == 2
+    assert cache_after_handover == [[]]
+    txt2 = str(seen_messages[1][1]["content"][0]["text"])
+    assert "用户任务：把绿球放到左盒" in txt2
+    assert "（尚无历史步骤）" in txt2
+    assert "placed=true" not in txt2
+
+
+

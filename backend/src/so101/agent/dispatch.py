@@ -1061,7 +1061,13 @@ def _dispatch_inner(
 
                 _, cw, ch, crot = _cam_hub.get_camera_params_for_device(ctx.primary_camera)
                 h_dframe = _dep_hub.capture_for_rgb(
-                    ctx.primary_camera, width=cw, height=ch, rotate=crot, timeout_s=0.8, temporal_frames=2
+                    ctx.primary_camera,
+                    width=cw,
+                    height=ch,
+                    rotate=crot,
+                    min_timestamp=time.monotonic(),
+                    timeout_s=0.8,
+                    temporal_frames=2,
                 )
                 if h_dframe is not None:
                     ctx.hover_depth_frame = h_dframe

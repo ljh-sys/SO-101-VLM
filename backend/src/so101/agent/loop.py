@@ -14,7 +14,7 @@ from typing import Any, Callable
 from so101 import kinematics
 from so101.agent.dispatch import SessionContext, dispatch_tool_call
 from so101.agent.harness import HarnessMetrics, LoopGuard, validate_tool_call
-from so101.agent.observe import build_observation, format_depth_context_note
+from so101.agent.observe import build_observation, build_observation_text, format_depth_context_note
 from so101.agent.planning import SubtaskRunner, is_complex_instruction, plan_complex_task
 from so101.agent.prompts import build_system_prompt, prune_message_images
 from so101.agent.sim import DryRunArm
@@ -496,10 +496,16 @@ def run_closed_loop(
     db_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="agent-db")
     final_status = "failed"
     final_summary = "未完成任务"
+    depth_keepalive_token: str | None = None
 
     try:
         if not spec.dry_run and not primary_camera:
             raise RuntimeError("未配置腕部相机，请先前往「相机」页面选择设备")
+        if not spec.dry_run and primary_camera:
+            try:
+                depth_keepalive_token = depth_hub.acquire_keepalive(primary_camera)
+            except Exception:
+                depth_keepalive_token = None
         if spec.dry_run:
             try:
                 init_ticks = get_ticks()
@@ -682,6 +688,8 @@ def run_closed_loop(
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
 
         step_idx = 0
+        subtask_start_step = 0
+        inject_initial_scan_once = False
         last_seq_primary = camera_hub.current_seq(primary_camera)
         no_tool_strikes = 0
         done_rejects = 0
@@ -723,6 +731,8 @@ def run_closed_loop(
 
             active_instruction = subtask_runner.current_instruction()
             active_is_place = subtask_runner.current_is_place_phase(is_place_task)
+            active_wants_home = wants_home and not (subtask_runner.active and subtask_runner.has_next)
+            stage_recent_steps = recent_steps[subtask_start_step:]
             ctx.active_instruction = active_instruction
 
             hover_depth_note = (
@@ -742,6 +752,7 @@ def run_closed_loop(
             ):
                 try:
                     _, _cam_w, _cam_h, _cam_rot = camera_hub.get_camera_params_for_device(primary_camera)
+                    _scan_min_ts = time.monotonic()
                     parallel_depth_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="scan-depth")
                     parallel_depth_fut = parallel_depth_pool.submit(
                         depth_hub.capture_for_rgb,
@@ -749,6 +760,7 @@ def run_closed_loop(
                         width=_cam_w,
                         height=_cam_h,
                         rotate=_cam_rot,
+                        min_timestamp=_scan_min_ts,
                         timeout_s=1.0,
                         temporal_frames=2,
                     )
@@ -773,12 +785,12 @@ def run_closed_loop(
                     is_place_task=active_is_place,
                     placed_ok=ctx.placed_ok,
                     ever_held=ctx.ever_held,
-                    wants_home=wants_home,
+                    wants_home=active_wants_home,
                     at_home_after_task=ctx.at_home_after_task,
                     grasp_z=ctx.grasp_z,
                     max_motion_s=effective_max_motion_s,
                     motion_used=motion_used,
-                    recent_steps=recent_steps,
+                    recent_steps=stage_recent_steps,
                     last_motion_alert=last_motion_alert,
                     has_initial_empty_scan=ctx.has_initial_empty_scan,
                     saved_place_uv=ctx.saved_place_uv,
@@ -791,6 +803,7 @@ def run_closed_loop(
             last_seq_primary = obs.seq_primary
             # 缓存最新标定扫描位原图供 place_pixel 局部 3x 放大精读，并接住已并行采集完成的配对深度帧
             scan_scene_3d: list[dict[str, float]] | None = None
+            scan_depth_note = ""
             if ctx.at_scan_pose and obs.raw_primary:
                 need_scan_depth = False
                 if not obs.holding_est:
@@ -812,6 +825,7 @@ def run_closed_loop(
                                 width=cam_w,
                                 height=cam_h,
                                 rotate=cam_rot,
+                                min_timestamp=time.monotonic(),
                                 timeout_s=1.0,
                                 temporal_frames=2,
                             )
@@ -930,14 +944,58 @@ def run_closed_loop(
                     state.set_plan(subtask_runner.ui_plan())
                     active_instruction = subtask_runner.current_instruction()
                     active_is_place = subtask_runner.current_is_place_phase(is_place_task)
+                    active_wants_home = wants_home and not (subtask_runner.active and subtask_runner.has_next)
                     ctx.active_instruction = active_instruction
                     ctx.next_subtask_needs_rescan = subtask_runner.next_needs_rescan()
                     messages[0] = {"role": "system", "content": _make_system_prompt()}
                     if isinstance(obs.content, list) and obs.content and isinstance(obs.content[0], dict):
+                        combined_depth_note = "\n".join(
+                            part for part in (hover_depth_note, scan_depth_note) if part and part.strip()
+                        )
                         obs.content[0] = {
                             "type": "text",
-                            "text": f"{subtask_runner.build_subtask_prompt_note()}\n\n{obs.content[0].get('text', '')}",
+                            "text": build_observation_text(
+                                step_idx=step_idx,
+                                instruction=active_instruction,
+                                curr_ticks=obs.curr_ticks,
+                                curr_pose=obs.curr_pose,
+                                holding_est=obs.holding_est,
+                                at_scan_pose=ctx.at_scan_pose,
+                                held_object_width_mm=ctx.held_object_width_mm,
+                                surface_z_mm=ctx.surface_z_mm,
+                                table_plane=ctx.table_plane,
+                                is_place_task=active_is_place,
+                                placed_ok=ctx.placed_ok,
+                                ever_held=ctx.ever_held,
+                                wants_home=active_wants_home,
+                                at_home_after_task=ctx.at_home_after_task,
+                                grasp_z=ctx.grasp_z,
+                                max_motion_s=effective_max_motion_s,
+                                motion_used=motion_used,
+                                recent_steps=stage_recent_steps,
+                                last_motion_alert=last_motion_alert,
+                                has_initial_empty_scan=ctx.has_initial_empty_scan,
+                                saved_place_uv=ctx.saved_place_uv,
+                                depth_context_note=combined_depth_note,
+                            ),
                         }
+
+            if inject_initial_scan_once and first_empty_scan_b64 and isinstance(obs.content, list):
+                inject_initial_scan_once = False
+                obs.content.insert(
+                    1,
+                    {
+                        "type": "text",
+                        "text": "【初始空爪扫描位全景图（无遮挡，供当前放置/罩扣阶段直接读取目标中心坐标）】",
+                    },
+                )
+                obs.content.insert(
+                    2,
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{first_empty_scan_b64}"},
+                    },
+                )
 
             last_motion_alert = ""
             messages.append({"role": "user", "content": obs.content})
@@ -1120,7 +1178,6 @@ def run_closed_loop(
 
             # 复杂任务子阶段物理自动交接：当前子任务达成后清空冗余对话历史、切换到下一原子子指令
             if subtask_runner.active and subtask_runner.has_next:
-                prev_goal_type = subtask_runner.current.goal_type if subtask_runner.current else ""
                 handover = subtask_runner.evaluate_handover(
                     tool_name=tool_name,
                     tool_out=tool_out,
@@ -1134,6 +1191,7 @@ def run_closed_loop(
                 )
                 if handover.advanced:
                     state.set_plan(subtask_runner.ui_plan())
+                    subtask_start_step = step_idx
                     done_rejects = 0
                     last_motion_alert = ""
                     if handover.reset_place_flags:
@@ -1149,10 +1207,10 @@ def run_closed_loop(
                         ctx.consecutive_empty_grasps = 0
                         ctx.last_grasp_height_mm = None
                         ctx.last_descent_contact = False
-                        if prev_goal_type in ("move", "cover"):
-                            ctx.clear_place_cache(clear_prefetch=True)
+                        ctx.clear_place_cache(clear_prefetch=True)
                         loop_guard = LoopGuard()
                         first_empty_scan_b64 = None
+                        inject_initial_scan_once = False
                     if handover.need_rescan and ctx.scan_ticks_map is not None and not abort_event.is_set():
                         ctx.scan_raw_primary = None
                         ctx.scan_depth_frame = None
@@ -1182,26 +1240,11 @@ def run_closed_loop(
                     ctx.active_instruction = subtask_runner.current_instruction()
                     ctx.next_subtask_needs_rescan = subtask_runner.next_needs_rescan()
                     messages = [{"role": "system", "content": _make_system_prompt()}]
-                    if (
+                    inject_initial_scan_once = bool(
                         first_empty_scan_b64
                         and subtask_runner.current_is_place_phase(is_place_task)
                         and not handover.reset_place_flags
-                    ):
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": [
-                                    {
-                                        "type": "text",
-                                        "text": "【初始空爪扫描位全景图（无遮挡，供当前放置/罩扣阶段直接读取目标中心坐标）】",
-                                    },
-                                    {
-                                        "type": "image_url",
-                                        "image_url": {"url": f"data:image/jpeg;base64,{first_empty_scan_b64}"},
-                                    },
-                                ],
-                            }
-                        )
+                    )
                     continue
 
             if is_done:
@@ -1312,6 +1355,11 @@ def run_closed_loop(
         with state.lock:
             state.data["error"] = str(exc)
     finally:
+        if depth_keepalive_token is not None:
+            try:
+                depth_hub.release_keepalive(depth_keepalive_token)
+            except Exception:
+                pass
         if "subtask_runner" in locals() and subtask_runner.active:
             subtask_runner.mark_finished(final_status)
             state.set_plan(subtask_runner.ui_plan())

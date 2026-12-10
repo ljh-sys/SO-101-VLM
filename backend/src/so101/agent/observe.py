@@ -99,6 +99,130 @@ def format_depth_context_note(
     return "\n".join(lines)
 
 
+def build_observation_text(
+    *,
+    step_idx: int,
+    instruction: str,
+    curr_ticks: dict[int, int],
+    curr_pose: dict[str, Any],
+    holding_est: bool,
+    at_scan_pose: bool,
+    held_object_width_mm: float | None,
+    surface_z_mm: float | None,
+    table_plane: list[float] | None,
+    is_place_task: bool,
+    placed_ok: bool,
+    ever_held: bool,
+    wants_home: bool,
+    at_home_after_task: bool,
+    grasp_z: float,
+    max_motion_s: float,
+    motion_used: float,
+    recent_steps: list[dict[str, Any]],
+    last_motion_alert: str,
+    has_initial_empty_scan: bool = False,
+    saved_place_uv: tuple[float, float] | None = None,
+    depth_context_note: str = "",
+) -> str:
+    """组装发给 VLM 的结构化文本观测上下文（可在 Planner 激活子任务后零耗时重建首帧语义）。"""
+    curr_joints = kinematics.joints_deg_from_ticks(curr_ticks)
+    hover_overhead = (not at_scan_pose) and (not holding_est) and float(curr_pose["pitch_deg"]) >= 68.0
+    local_table_z = (
+        round(eval_table_z(table_plane, curr_pose["x_mm"], curr_pose["y_mm"], surface_z_mm), 1)
+        if surface_z_mm is not None
+        else None
+    )
+    holding_banner = (
+        f"- [注意] 当前夹爪正稳稳持物（holding=true，估计物宽≈{held_object_width_mm or kinematics.estimate_jaw_opening_mm(curr_ticks.get(6, 0)):.0f}mm），"
+        "严禁在空中张爪或调用 hover_pixel/pick_pixel！若要稳稳放回桌面，请直接调用 `place_here(place_height_mm=...)`。\n"
+        if holding_est
+        else ""
+    )
+    pitch_now = float(curr_pose.get("pitch_deg", 90.0))
+    roll_now = float(curr_pose.get("roll_deg", -90.0))
+    pan_now = float(curr_joints.get("shoulder_pan", 0.0))
+    tilt_note = (
+        f"当前悬停倾角 pitch={pitch_now:.0f}° 略前倾，正下方物体在画面中自然偏下（v≈520..660 均属已对准），切勿对照 v=500 盲目 backward；"
+        if pitch_now < 85.0
+        else ""
+    )
+    rotated_dir_note = ""
+    if hover_overhead and (abs(roll_now - (-90.0)) > 15.0 or abs(pan_now) > 15.0):
+        dirs = kinematics.hover_image_directions(curr_ticks)
+        rotated_dir_note = (
+            f"当前底座偏航 pan={pan_now:.0f}° / 腕翻 roll={roll_now:.0f}°（画面坐标系随腕部同步旋转），"
+            f"如确需微调请严格按实时映射：偏上→{dirs['up']}、偏下→{dirs['down']}、偏左→{dirs['left']}、偏右→{dirs['right']}；"
+        )
+    view_mode_desc = (
+        "标定扫描位（已就位，无需重复调用 scan_tabletop；直接读取物体/目的地网格坐标 u,v 调用 hover_pixel / place_pixel）"
+        if at_scan_pose
+        else (
+            "持物悬空视角（当前已抓稳物体，严禁再次下抓或调用 scan_tabletop；请对照初始空爪扫描图直接调用 place_pixel，或调用 place_here 轻放）"
+            if holding_est
+            else (
+                f"正上方悬停俯拍（hover_pixel 已内置 3D 视差、长轴垂直对角与单动爪左侧退让，**物体位于 u≈550..690 属完全居中，严禁右移拉回 u=500**，默认直接调用 descend_and_pick！{tilt_note}{rotated_dir_note}"
+                "普通/宽大/长条物体只要两片黑色爪尖跨在短边两侧且定爪未压顶，直接下抓不要微调；仅圆球等易滚/高精度目标明显偏出两爪前后连线或定爪将砸顶时，才最多微调 1 次后立刻下抓）"
+                if hover_overhead
+                else "非扫描位视角（如需重新从全局读取像素坐标，先调用 scan_tabletop）"
+            )
+        )
+    )
+    if is_place_task:
+        if placed_ok and ever_held and not holding_est:
+            if wants_home and not at_home_after_task:
+                progress_line = "- 【当前任务进度】[已完成] 抓取与放置已完成（placed=true），只差最后一步：请调用 `go_home()` 回到初始位置，随后立即调用 `done(success=true)` 结束。\n"
+            else:
+                progress_line = (
+                    "- 【当前任务进度】[已完成] 抓取与放置均已完成（ever_held=true, placed=true）！"
+                    "若画面已确认目标到位，请**立即调用 `done(success=true)` 结束任务**；若视野受限不确定落点，最多调用 1 次 `scan_tabletop` 复核后立刻调用 `done(success=true)`。\n"
+                )
+        elif holding_est:
+            if saved_place_uv is not None:
+                progress_line = (
+                    f"- 【当前任务进度】[阶段 1/2 已完成] 已抓起物体（holding=true）-> 空爪扫描位已预记录放置目的地 `(u={saved_place_uv[0]}, v={saved_place_uv[1]})`，"
+                    "请直接调用 `place_pixel(u, v, place_height_mm=...)`（严禁持物调用 `scan_tabletop` 避免手中物体遮挡镜头）！\n"
+                )
+            elif has_initial_empty_scan:
+                progress_line = (
+                    "- 【当前任务进度】[阶段 1/2 已完成] 已抓起物体（holding=true）-> 请直接对照上下文保留的**第 1 步空爪无遮挡扫描图**读取容器/目标精确 `(u, v)` 并调用 `place_pixel`（严禁持物调用 `scan_tabletop`，手中物体会遮挡腕部镜头导致偏位）！\n"
+                )
+            else:
+                progress_line = "- 【当前任务进度】[阶段 1/2 已完成] 已抓起物体（holding=true）-> 请执行阶段 2/2 放置（`place_pixel` 或 `place_here`）。\n"
+        else:
+            progress_line = "- 【当前任务进度】[进行中] 阶段 1/2 尚未抓起物体（holding=false）-> 必须先夹起并确认 `holding=true`，严禁空爪调用放置工具。\n"
+    else:
+        if holding_est and curr_pose["z_mm"] >= grasp_z + 25.0:
+            if wants_home and not at_home_after_task:
+                progress_line = "- 【当前任务进度】[已完成] 已抓起并抬离桌面（holding=true），请调用 `go_home()` 后再调用 `done(success=true)`。\n"
+            else:
+                progress_line = "- 【当前任务进度】[已完成] 目标已稳稳抓起并抬离桌面（holding=true），确认画面无误后请**立即调用 `done(success=true)` 结束任务**！\n"
+        elif holding_est:
+            progress_line = "- 【当前任务进度】[已夹持] 已夹住物体（holding=true），请垂直抬升至安全高度后调用 `done(success=true)`。\n"
+        else:
+            progress_line = "- 【当前任务进度】[进行中] 尚未夹住目标（holding=false），请继续视觉对准并抓取。\n"
+
+    depth_line = f"{depth_context_note.strip()}\n" if depth_context_note and depth_context_note.strip() else ""
+    alert_line = f"- {last_motion_alert}\n" if last_motion_alert else ""
+    history_text = format_step_history(recent_steps)
+    return (
+        f"第 {step_idx + 1} 步观测：\n"
+        f"【本次执行上下文】\n"
+        f"- 用户任务：{instruction}\n"
+        f"{progress_line}"
+        f"{holding_banner}"
+        f"{depth_line}"
+        f"- 当前视角状态：{view_mode_desc}\n"
+        f"- 已完成步骤（最近 6 步）：\n{history_text}\n"
+        f"- 当前指尖位姿：{json.dumps(curr_pose, ensure_ascii=False)}"
+        + (f"（当前处桌面高度 Z≈{local_table_z}mm）\n" if local_table_z is not None else "\n")
+        + f"- 当前关节角度：{json.dumps(curr_joints, ensure_ascii=False)}\n"
+        f"- 夹爪估计持物：{holding_est} (开度 {curr_pose['gripper_pct']}%)\n"
+        f"- 剩余运动时间预算：{max(0.0, max_motion_s - motion_used):.1f}s\n"
+        f"{alert_line}"
+        "请结合带 0..1000 网格的最新画面与历史步骤，调用 1 个最合适的控制工具。"
+    )
+
+
 def build_observation(
     *,
     step_idx: int,
@@ -140,8 +264,15 @@ def build_observation(
     new_seq_primary = camera_hub.current_seq(primary_camera)
 
     curr_pose = kinematics.fk_ticks(curr_ticks)
-    curr_joints = kinematics.joints_deg_from_ticks(curr_ticks)
-    hover_overhead = (not at_scan_pose) and float(curr_pose["pitch_deg"]) >= 68.0
+    g_tick = curr_ticks.get(6, kinematics.gripper_open_tick())
+    holding_est = close_commanded and (
+        kinematics.is_gripper_holding(g_tick)
+        or (
+            last_holding
+            and kinematics.is_gripper_holding(g_tick, load=kinematics.GRIPPER_HOLD_LOAD_THRESHOLD)
+        )
+    )
+    hover_overhead = (not at_scan_pose) and (not holding_est) and float(curr_pose["pitch_deg"]) >= 68.0
     img_primary = draw_vlm_coordinate_grid(
         raw_primary,
         show_center_cross=False,
@@ -151,104 +282,29 @@ def build_observation(
 
     img_secondary: bytes | None = None
     new_seq_secondary = last_seq_secondary
-
-    g_tick = curr_ticks.get(6, kinematics.gripper_open_tick())
-    holding_est = close_commanded and (
-        kinematics.is_gripper_holding(g_tick)
-        or (
-            last_holding
-            and kinematics.is_gripper_holding(g_tick, load=kinematics.GRIPPER_HOLD_LOAD_THRESHOLD)
-        )
-    )
-    local_table_z = (
-        round(eval_table_z(table_plane, curr_pose["x_mm"], curr_pose["y_mm"], surface_z_mm), 1)
-        if surface_z_mm is not None
-        else None
-    )
-    holding_banner = (
-        f"- [注意] 当前夹爪正稳稳持物（holding=true，估计物宽≈{held_object_width_mm or kinematics.estimate_jaw_opening_mm(curr_ticks.get(6, 0)):.0f}mm），"
-        "严禁在空中张爪或调用 hover_pixel/pick_pixel！若要稳稳放回桌面，请直接调用 `place_here(place_height_mm=...)`。\n"
-        if holding_est
-        else ""
-    )
-    pitch_now = float(curr_pose.get("pitch_deg", 90.0))
-    roll_now = float(curr_pose.get("roll_deg", -90.0))
-    pan_now = float(curr_joints.get("shoulder_pan", 0.0))
-    tilt_note = (
-        f"当前悬停倾角 pitch={pitch_now:.0f}° 略前倾，正下方物体在画面中自然偏下（v≈520..660 均属已对准），切勿对照 v=500 盲目 backward；"
-        if pitch_now < 85.0
-        else ""
-    )
-    rotated_dir_note = ""
-    if hover_overhead and (abs(roll_now - (-90.0)) > 15.0 or abs(pan_now) > 15.0):
-        dirs = kinematics.hover_image_directions(curr_ticks)
-        rotated_dir_note = (
-            f"当前底座偏航 pan={pan_now:.0f}° / 腕翻 roll={roll_now:.0f}°（画面坐标系随腕部同步旋转），"
-            f"如确需微调请严格按实时映射：偏上→{dirs['up']}、偏下→{dirs['down']}、偏左→{dirs['left']}、偏右→{dirs['right']}；"
-        )
-    view_mode_desc = (
-        "标定扫描位（已就位，无需重复调用 scan_tabletop；直接读取物体/目的地网格坐标 u,v 调用 hover_pixel / place_pixel）"
-        if at_scan_pose
-        else (
-            f"正上方悬停俯拍（hover_pixel 已内置 3D 视差、长轴垂直对角与单动爪左侧退让，**物体位于 u≈550..690 属完全居中，严禁右移拉回 u=500**，默认直接调用 descend_and_pick！{tilt_note}{rotated_dir_note}"
-            "普通/宽大/长条物体只要两片黑色爪尖跨在短边两侧且定爪未压顶，直接下抓不要微调；仅圆球等易滚/高精度目标明显偏出两爪前后连线或定爪将砸顶时，才最多微调 1 次后立刻下抓）"
-            if hover_overhead
-            else "非扫描位视角（如需重新从全局读取像素坐标，先调用 scan_tabletop）"
-        )
-    )
-    if is_place_task:
-        if placed_ok and ever_held and not holding_est:
-            if wants_home and not at_home_after_task:
-                progress_line = "- 【当前任务进度】[已完成] 抓取与放置已完成（placed=true），只差最后一步：请调用 `go_home()` 回到初始位置，随后立即调用 `done(success=true)` 结束。\n"
-            else:
-                progress_line = (
-                    "- 【当前任务进度】[已完成] 抓取与放置均已完成（ever_held=true, placed=true）！"
-                    "若画面已确认目标到位，请**立即调用 `done(success=true)` 结束任务**；若视野受限不确定落点，最多调用 1 次 `scan_tabletop` 复核后立刻调用 `done(success=true)`。\n"
-                )
-        elif holding_est:
-            if saved_place_uv is not None:
-                progress_line = (
-                    f"- 【当前任务进度】[阶段 1/2 已完成] 已抓起物体（holding=true）-> 空爪扫描位已预记录放置目的地 `(u={saved_place_uv[0]}, v={saved_place_uv[1]})`，"
-                    "请直接调用 `place_pixel(u, v, place_height_mm=...)`（严禁持物调用 `scan_tabletop` 避免手中物体遮挡镜头）！\n"
-                )
-            elif has_initial_empty_scan:
-                progress_line = (
-                    "- 【当前任务进度】[阶段 1/2 已完成] 已抓起物体（holding=true）-> 请直接对照上下文保留的**第 1 步空爪无遮挡扫描图**读取容器/目标精确 `(u, v)` 并调用 `place_pixel`（严禁持物调用 `scan_tabletop`，手中物体会遮挡腕部镜头导致偏位）！\n"
-                )
-            else:
-                progress_line = "- 【当前任务进度】[阶段 1/2 已完成] 已抓起物体（holding=true）-> 请执行阶段 2/2 放置（`place_pixel` 或 `place_here`）。\n"
-        else:
-            progress_line = "- 【当前任务进度】[进行中] 阶段 1/2 尚未抓起物体（holding=false）-> 必须先夹起并确认 `holding=true`，严禁空爪调用放置工具。\n"
-    else:
-        if holding_est and curr_pose["z_mm"] >= grasp_z + 25.0:
-            if wants_home and not at_home_after_task:
-                progress_line = "- 【当前任务进度】[已完成] 已抓起并抬离桌面（holding=true），请调用 `go_home()` 后再调用 `done(success=true)`。\n"
-            else:
-                progress_line = "- 【当前任务进度】[已完成] 目标已稳稳抓起并抬离桌面（holding=true），确认画面无误后请**立即调用 `done(success=true)` 结束任务**！\n"
-        elif holding_est:
-            progress_line = "- 【当前任务进度】[已夹持] 已夹住物体（holding=true），请垂直抬升至安全高度后调用 `done(success=true)`。\n"
-        else:
-            progress_line = "- 【当前任务进度】[进行中] 尚未夹住目标（holding=false），请继续视觉对准并抓取。\n"
-
-    depth_line = f"{depth_context_note.strip()}\n" if depth_context_note and depth_context_note.strip() else ""
-    alert_line = f"- {last_motion_alert}\n" if last_motion_alert else ""
-    history_text = format_step_history(recent_steps)
-    state_text = (
-        f"第 {step_idx + 1} 步观测：\n"
-        f"【本次执行上下文】\n"
-        f"- 用户任务：{instruction}\n"
-        f"{progress_line}"
-        f"{holding_banner}"
-        f"{depth_line}"
-        f"- 当前视角状态：{view_mode_desc}\n"
-        f"- 已完成步骤（最近 6 步）：\n{history_text}\n"
-        f"- 当前指尖位姿：{json.dumps(curr_pose, ensure_ascii=False)}"
-        + (f"（当前处桌面高度 Z≈{local_table_z}mm）\n" if local_table_z is not None else "\n")
-        + f"- 当前关节角度：{json.dumps(curr_joints, ensure_ascii=False)}\n"
-        f"- 夹爪估计持物：{holding_est} (开度 {curr_pose['gripper_pct']}%)\n"
-        f"- 剩余运动时间预算：{max(0.0, max_motion_s - motion_used):.1f}s\n"
-        f"{alert_line}"
-        "请结合带 0..1000 网格的最新画面与历史步骤，调用 1 个最合适的控制工具。"
+    state_text = build_observation_text(
+        step_idx=step_idx,
+        instruction=instruction,
+        curr_ticks=curr_ticks,
+        curr_pose=curr_pose,
+        holding_est=holding_est,
+        at_scan_pose=at_scan_pose,
+        held_object_width_mm=held_object_width_mm,
+        surface_z_mm=surface_z_mm,
+        table_plane=table_plane,
+        is_place_task=is_place_task,
+        placed_ok=placed_ok,
+        ever_held=ever_held,
+        wants_home=wants_home,
+        at_home_after_task=at_home_after_task,
+        grasp_z=grasp_z,
+        max_motion_s=max_motion_s,
+        motion_used=motion_used,
+        recent_steps=recent_steps,
+        last_motion_alert=last_motion_alert,
+        has_initial_empty_scan=has_initial_empty_scan,
+        saved_place_uv=saved_place_uv,
+        depth_context_note=depth_context_note,
     )
 
     content: list[dict[str, Any]] = [

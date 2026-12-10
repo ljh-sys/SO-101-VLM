@@ -125,6 +125,19 @@ def _planner_system_prompt(*, inventory_sort: bool = False) -> str:
     )
 
 
+def _coerce_bool(val: Any) -> bool | None:
+    """兼容模型返回布尔值或字符串形式的 'true'/'false'。"""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "yes", "1"):
+            return True
+        if low in ("false", "no", "0"):
+            return False
+    return None
+
+
 def plan_complex_task(
     *,
     instruction: str,
@@ -138,6 +151,19 @@ def plan_complex_task(
     if abort_event is not None and abort_event.is_set():
         return TaskPlan(feasible=True, used_planner=False)
 
+    height_hint_text = ""
+    if scene_3d_summary:
+        heights = [
+            float(b["height_mm"])
+            for b in scene_3d_summary
+            if isinstance(b, dict) and b.get("height_mm") is not None
+        ]
+        if heights:
+            height_hint_text = (
+                f"【深度相机实测参考】桌面共检测到 {len(heights)} 处凸起物体/容器，"
+                f"实测顶高约 {min(heights):.0f}~{max(heights):.0f}mm（仅作高度参考，物体方位请直接以全景图为准）。\n"
+            )
+
     inventory_sort = bool(_SORTING_RE.search(instruction) and not _QUANTITY_RE.search(instruction))
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _planner_system_prompt(inventory_sort=inventory_sort)},
@@ -148,16 +174,7 @@ def plan_complex_task(
                     "type": "text",
                     "text": (
                         f"用户原始指令：「{instruction}」\n"
-                        + (
-                            "【深度相机实测桌面 3D 凸起物体/容器摘要（客观几何参考，单位 mm）】\n"
-                            + "\n".join(
-                                f"- 位置(X≈{b['x_mm']:.0f}, Y≈{b['y_mm']:.0f})：实测顶高 {b['height_mm']:.0f}mm，水平跨度约 {b['span_mm']:.0f}mm"
-                                for b in scene_3d_summary[:6]
-                            )
-                            + "\n"
-                            if scene_3d_summary
-                            else ""
-                        )
+                        + height_hint_text
                         + "请观察当前桌面全景图，判断物理可行性并调用 `submit_task_plan` 输出极简拆解方案。"
                     ),
                 },
@@ -175,7 +192,7 @@ def plan_complex_task(
             cfg,
             messages,
             PLANNER_TOOLS,
-            max_tokens=1536,
+            max_tokens=2560,
             timeout_s=35.0,
             max_retries=1,
             thinking_budget=1024,
@@ -243,16 +260,18 @@ def plan_complex_task(
                 isinstance(item, dict)
                 and isinstance(item.get("source"), str)
                 and item["source"].strip()
-                and isinstance(item.get("at_destination"), bool)
+                and _coerce_bool(item.get("at_destination")) is not None
                 for item in instances
             )
         ):
             counted_groups += 1
             sources = dict.fromkeys(
-                item["source"].strip() for item in instances if not item["at_destination"]
+                item["source"].strip()
+                for item in instances
+                if not _coerce_bool(item.get("at_destination"))
             )
             actions = [
-                (f"{source}·{title}", f"仅处理初始全景中的{source}。{sub_inst}")
+                (f"{source}·{title}", f"优先处理当前画面中对应的{source}。{sub_inst}")
                 for source in sources
             ]
         for action_title, action_instruction in actions:

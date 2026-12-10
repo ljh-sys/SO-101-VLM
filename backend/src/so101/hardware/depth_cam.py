@@ -163,16 +163,16 @@ def discover_paired_depth_device(rgb_device: str | None) -> dict[str, Any] | Non
     return result
 
 
-def rotate_depth_array(arr: np.ndarray, rotate_deg: int) -> np.ndarray:
-    """将 2D 深度数组按与 RGB 一致的方向顺时针旋转 0/90/180/270 度。"""
+def rotate_depth_array(arr: np.ndarray, rotate_deg: int, *, copy: bool = False) -> np.ndarray:
+    """将 2D 深度数组按与 RGB 一致的方向顺时针旋转 0/90/180/270 度；copy=True 时保证返回独立连续副本。"""
     rot = int(rotate_deg) % 360
     if rot == 90:
         return np.ascontiguousarray(np.rot90(arr, k=3))
     if rot == 180:
-        return np.ascontiguousarray(np.rot90(arr, k=2))
+        return np.ascontiguousarray(arr[::-1, ::-1])
     if rot == 270:
         return np.ascontiguousarray(np.rot90(arr, k=1))
-    return arr
+    return arr.copy() if copy else arr
 
 
 def temporal_median_depth(frames: list[np.ndarray]) -> np.ndarray:
@@ -356,8 +356,14 @@ class _DepthWorker:
         self._seq = 0
         self._last_ts = 0.0
         self._last_use_ts = time.monotonic()
-        self._ring: deque[np.ndarray] = deque(maxlen=3)
+        self._keepalive_count = 0
+        self._ring: deque[tuple[float, np.ndarray]] = deque(maxlen=4)
         self._last_error: str | None = None
+
+    def set_keepalive_count(self, count: int) -> None:
+        with self._lock:
+            self._keepalive_count = max(0, int(count))
+            self._last_use_ts = time.monotonic()
 
     def matches(self, depth_device: str, width: int, height: int, rotate: int) -> bool:
         return (
@@ -471,12 +477,13 @@ class _DepthWorker:
             )
 
             expected_bytes = self.cap_width * self.cap_height * 2
+            pixel_count = self.cap_width * self.cap_height
             while True:
                 with self._lock:
                     if self._closed or not self._running:
                         break
                     idle_s = time.monotonic() - self._last_use_ts
-                    if idle_s >= self.idle_timeout_s:
+                    if self._keepalive_count <= 0 and idle_s >= self.idle_timeout_s:
                         logger.info("深度相机 %s 空闲 %.1fs，自动释放采集句柄", self.depth_device, idle_s)
                         break
 
@@ -489,16 +496,23 @@ class _DepthWorker:
                 fcntl.ioctl(fd, _VIDIOC_DQBUF, dq)
                 idx = struct.unpack_from("<I", dq, 0)[0]
                 used = struct.unpack_from("<I", dq, 8)[0]
-                raw = bytes(bufs[idx][0][: min(used, expected_bytes)])
-                fcntl.ioctl(fd, _VIDIOC_QBUF, dq)
+                arr: np.ndarray | None = None
+                try:
+                    if used >= expected_bytes:
+                        # 直接基于 mmap 视图一次旋转并拷贝，消除 bytes + copy + rot90 三重拷贝
+                        view = np.frombuffer(bufs[idx][0], dtype="<u2", count=pixel_count).reshape(
+                            (self.cap_height, self.cap_width)
+                        )
+                        arr = rotate_depth_array(view, self.rotate, copy=True)
+                        del view
+                finally:
+                    fcntl.ioctl(fd, _VIDIOC_QBUF, dq)
 
-                if len(raw) < expected_bytes:
+                if arr is None:
                     continue
-                arr = np.frombuffer(raw, dtype="<u2").reshape((self.cap_height, self.cap_width)).copy()
-                arr = rotate_depth_array(arr, self.rotate)
                 now = time.monotonic()
                 with self._cond:
-                    self._ring.append(arr)
+                    self._ring.append((now, arr))
                     self._seq += 1
                     self._last_ts = now
                     self._cond.notify_all()
@@ -531,26 +545,32 @@ class _DepthWorker:
         self,
         *,
         after_seq: int = 0,
+        min_timestamp: float = 0.0,
         timeout_s: float = 2.5,
         temporal_frames: int = 3,
     ) -> DepthFrame | None:
         self.ensure_started()
         deadline = time.monotonic() + max(0.3, float(timeout_s))
         want_n = max(1, min(3, int(temporal_frames)))
+        min_ts = float(min_timestamp or 0.0)
         with self._cond:
             self._last_use_ts = time.monotonic()
             while True:
                 if self._closed:
                     return None
-                if self._seq > after_seq and len(self._ring) >= want_n:
-                    frames = list(self._ring)[-want_n:]
+                if min_ts > 0.0:
+                    eligible = [arr for (ts, arr) in self._ring if ts >= min_ts]
+                else:
+                    eligible = [arr for (_, arr) in self._ring]
+                if self._seq > after_seq and len(eligible) >= want_n:
+                    frames = eligible[-want_n:]
                     seq_now = self._seq
                     ts_now = self._last_ts
                     break
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
-                    if self._seq > after_seq and len(self._ring) >= 1:
-                        frames = list(self._ring)
+                    if self._seq > after_seq and len(eligible) >= 1:
+                        frames = eligible[-want_n:]
                         seq_now = self._seq
                         ts_now = self._last_ts
                         break
@@ -580,7 +600,7 @@ class _DepthWorker:
                 return None
             if time.monotonic() - self._last_ts > float(max_age_s):
                 return None
-            arr = self._ring[-1].copy()
+            arr = self._ring[-1][1].copy()
             seq_now = self._seq
             ts_now = self._last_ts
         h, w = arr.shape
@@ -626,7 +646,49 @@ class DepthHub:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._workers: dict[str, _DepthWorker] = {}
+        self._keepalive_counts: dict[str, int] = {}
         self._shutdown = False
+
+    def acquire_keepalive(self, rgb_device: str | None) -> str | None:
+        """在活跃会话期间保活配对深度流，避免推理间隔超过空闲阈值引发冷启动与 UVC 重协商。"""
+        if self._shutdown or not rgb_device:
+            return None
+        info = discover_paired_depth_device(rgb_device)
+        if info is None:
+            return None
+        depth_dev = str(info["depth_device"])
+        with self._lock:
+            if self._shutdown:
+                return None
+            cnt = self._keepalive_counts.get(depth_dev, 0) + 1
+            self._keepalive_counts[depth_dev] = cnt
+            worker = self._workers.get(depth_dev)
+        if worker is not None:
+            worker.set_keepalive_count(cnt)
+        return depth_dev
+
+    def release_keepalive(self, token_or_rgb: str | None) -> None:
+        """释放会话保活计数，计数归零后自动恢复 12s 空闲释放策略。"""
+        if not token_or_rgb:
+            return
+        with self._lock:
+            depth_dev = token_or_rgb if token_or_rgb in self._keepalive_counts else None
+        if depth_dev is None:
+            info = discover_paired_depth_device(token_or_rgb)
+            if info is not None:
+                depth_dev = str(info["depth_device"])
+        if not depth_dev:
+            return
+        with self._lock:
+            cur = self._keepalive_counts.get(depth_dev, 0)
+            nxt = max(0, cur - 1)
+            if nxt == 0:
+                self._keepalive_counts.pop(depth_dev, None)
+            else:
+                self._keepalive_counts[depth_dev] = nxt
+            worker = self._workers.get(depth_dev)
+        if worker is not None:
+            worker.set_keepalive_count(nxt)
 
     def status_for_rgb(self, rgb_device: str | None) -> dict[str, Any]:
         info = discover_paired_depth_device(rgb_device)
@@ -673,6 +735,9 @@ class DepthHub:
                     usb_speed_mbps=int(info["usb_speed_mbps"]),
                     rgb_device=rgb_device,
                 )
+                ka_cnt = self._keepalive_counts.get(depth_dev, 0)
+                if ka_cnt > 0:
+                    worker.set_keepalive_count(ka_cnt)
                 self._workers[depth_dev] = worker
         try:
             worker.ensure_started()
@@ -688,6 +753,7 @@ class DepthHub:
         height: int = 480,
         rotate: int = 0,
         after_seq: int = 0,
+        min_timestamp: float = 0.0,
         timeout_s: float = 2.5,
         temporal_frames: int = 3,
     ) -> DepthFrame | None:
@@ -713,10 +779,14 @@ class DepthHub:
                     usb_speed_mbps=int(info["usb_speed_mbps"]),
                     rgb_device=rgb_device,
                 )
+                ka_cnt = self._keepalive_counts.get(depth_dev, 0)
+                if ka_cnt > 0:
+                    worker.set_keepalive_count(ka_cnt)
                 self._workers[depth_dev] = worker
         try:
             return worker.capture_fresh(
                 after_seq=after_seq,
+                min_timestamp=min_timestamp,
                 timeout_s=timeout_s,
                 temporal_frames=temporal_frames,
             )
@@ -753,6 +823,9 @@ class DepthHub:
                     usb_speed_mbps=int(info["usb_speed_mbps"]),
                     rgb_device=rgb_device,
                 )
+                ka_cnt = self._keepalive_counts.get(depth_dev, 0)
+                if ka_cnt > 0:
+                    worker.set_keepalive_count(ka_cnt)
                 self._workers[depth_dev] = worker
         if worker is None:
             return None
