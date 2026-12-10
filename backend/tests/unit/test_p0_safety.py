@@ -287,8 +287,10 @@ def test_thin_pen_dual_factor_holding_and_tight_close_tol(monkeypatch):
     assert pen_res["holding"] is True
     assert pen_res["gripper_tick"] == 1644
     assert pen_res["load"] == 580
-    # 初次目标 1590，收敛后持物微泄压目标为 max(1590, 1644-40)=1604，绝不会出现反向张开(>1644)
-    assert pen_goals == [1590, 1604]
+    # 初次目标 1590，高负载 580 时仅由稳力闭环做有界微退泄压（每次 +4 tick，上限 +16 tick），绝不大张丢物
+    assert pen_goals[0] == 1590
+    assert len(pen_goals) >= 2
+    assert all(1590 <= g <= 1644 + 16 for g in pen_goals)
 
     # 3. 空爪闭合：tol=8 不会在 1614 提前退出，会继续走到 1595 收敛并判 holding=False
     empty_seq = iter([2500, 1900, 1614, 1605, 1595])

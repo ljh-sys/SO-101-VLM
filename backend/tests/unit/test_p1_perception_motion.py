@@ -245,8 +245,10 @@ def test_slow_synchronized_motion_never_winds_up_trim_or_overshoots():
     assert all(g[1] <= 2110 for g in sent_goals)
     assert all(g[2] <= 2100 for g in sent_goals)
     assert all(g[5] <= 2090 for g in sent_goals)
-    # 目标在 LEAD_TICKS 内只需发 1 次 sync_set_goals，不重复刷写打断舵机内部减速曲线
-    assert len(sent_goals) == 1
+    # 开启力矩前先同步 1 次当前位置防上电跳变，随后在 LEAD_TICKS 内仅发 1 次目标 Goal_Position，不打断硬件减速曲线
+    motion_goals = [g for g in sent_goals if any(g[sid] != 2048 for sid in range(1, 6))]
+    assert len(motion_goals) == 1
+    assert len(sent_goals) <= 2
 
 
     # 同样验证大行程（450 ticks > 旧 240 LEAD_TICKS）在放宽牵引绳后只需发 1 次 Goal_Position，不打断硬件 S 曲线
@@ -274,7 +276,9 @@ def test_slow_synchronized_motion_never_winds_up_trim_or_overshoots():
         enable_gravity_trim=False,
     )
     assert not mr_big.aborted and not mr_big.blocked
-    assert len(big_goals) == 1
+    big_motion_goals = [g for g in big_goals if any(g[sid] != 2048 for sid in range(1, 6))]
+    assert len(big_motion_goals) == 1
+    assert len(big_goals) <= 2
 
 
 def test_gravity_trim_overshoot_damps_without_halving_bounce():

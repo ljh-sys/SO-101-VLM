@@ -544,6 +544,46 @@ def sanitize_messages_for_llm(messages: list[dict[str, Any]]) -> list[dict[str, 
     return cleaned
 
 
+def extract_usage_telemetry(data: dict[str, Any]) -> dict[str, int]:
+    """统一提取 Chat Completions / Responses API 响应中的 Token 用量与前缀缓存命中统计。"""
+    raw = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+
+    def _int_val(val: Any) -> int:
+        try:
+            return max(0, int(val))
+        except (TypeError, ValueError):
+            return 0
+
+    prompt_tokens = _int_val(raw.get("prompt_tokens", raw.get("input_tokens", 0)))
+    completion_tokens = _int_val(raw.get("completion_tokens", raw.get("output_tokens", 0)))
+    total_tokens = _int_val(raw.get("total_tokens", prompt_tokens + completion_tokens))
+
+    p_details = raw.get("prompt_tokens_details") or raw.get("input_tokens_details") or {}
+    c_details = raw.get("completion_tokens_details") or raw.get("output_tokens_details") or {}
+    cached_tokens = _int_val(
+        (p_details.get("cached_tokens") if isinstance(p_details, dict) else 0)
+        or raw.get("cached_tokens")
+        or raw.get("cache_read_input_tokens")
+        or 0
+    )
+    reasoning_tokens = _int_val(
+        (c_details.get("reasoning_tokens") if isinstance(c_details, dict) else 0)
+        or raw.get("reasoning_tokens")
+        or 0
+    )
+    if prompt_tokens == 0 and completion_tokens == 0 and total_tokens == 0:
+        return {}
+    return {
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "completion_tokens": completion_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "total_tokens": total_tokens,
+    }
+
+
 def _call_responses_step(
     cfg: dict[str, str],
     messages: list[dict[str, Any]],
@@ -628,8 +668,10 @@ def _call_responses_step(
                 }
             ],
         }
+        usage_info = extract_usage_telemetry(data)
         return {
             "latency_ms": latency_ms,
+            "usage": usage_info,
             "assistant_message": assistant_message,
             "tool_call_id": call_id,
             "has_native_tool_call": True,
@@ -639,11 +681,13 @@ def _call_responses_step(
             "thought": str(args.get("why") or args.get("summary") or "").strip() or f"执行 {tool_name}",
         }
 
+    usage_info = extract_usage_telemetry(data)
     parsed = extract_json_fallback(content)
     if parsed is not None:
         tool_name, args = parsed
         return {
             "latency_ms": latency_ms,
+            "usage": usage_info,
             "assistant_message": {"role": "assistant", "content": content},
             "tool_call_id": None,
             "has_native_tool_call": False,
@@ -654,6 +698,7 @@ def _call_responses_step(
 
     return {
         "latency_ms": latency_ms,
+        "usage": usage_info,
         "assistant_message": {"role": "assistant", "content": content},
         "tool_call_id": None,
         "has_native_tool_call": False,
@@ -714,6 +759,7 @@ def call_llm_step(
         else:
             raise
 
+    usage_info = extract_usage_telemetry(data)
     choice = (data.get("choices") or [{}])[0]
     message = choice.get("message") or {}
     content = (message.get("content") or "").strip()
@@ -743,6 +789,7 @@ def call_llm_step(
         }
         return {
             "latency_ms": latency_ms,
+            "usage": usage_info,
             "assistant_message": clean_assistant_msg,
             "tool_call_id": call_id,
             "has_native_tool_call": True,
@@ -758,6 +805,7 @@ def call_llm_step(
         tool_name, args = parsed
         return {
             "latency_ms": latency_ms,
+            "usage": usage_info,
             "assistant_message": {"role": "assistant", "content": content},
             "tool_call_id": None,
             "has_native_tool_call": False,
@@ -768,6 +816,7 @@ def call_llm_step(
 
     return {
         "latency_ms": latency_ms,
+        "usage": usage_info,
         "assistant_message": {"role": "assistant", "content": content},
         "tool_call_id": None,
         "has_native_tool_call": False,

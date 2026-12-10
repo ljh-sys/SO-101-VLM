@@ -168,9 +168,6 @@ def build_system_prompt(
     subtask_block = f"\n\n{subtask_note.strip()}" if subtask_note and subtask_note.strip() else ""
     return f"""你是 SO-101 五轴机械臂的纯视觉（VLM）通用操作大脑，能识别并抓取桌面上任意指定物体，通过标定坐标工具与视觉闭环自主完成任务。
 
-【用户任务】
-"{instruction}"{subtask_block}
-
 【机械臂坐标系与安全边界（单位：mm / deg）】
 - +X：机械臂正前方，桌面高度水平最远可达约 {max_x_reach:.0f} mm（受肩部三维球形包络约束，高度升高时水平最远距离自然收缩）；+Y：机械臂自身左侧，-Y：自身右侧 [-240, 240] mm；+Z：垂直向上 [-160, 260] mm。
 - `pitch_deg=90` 表示指尖竖直朝下；`roll_deg` 控制第 5 轴腕翻（决定两指张合朝向）。
@@ -186,4 +183,7 @@ def build_system_prompt(
   - 纯抓取任务：确认 `holding=true` 且已抬离桌面（如任务要求归位则先 `go_home`）→ **立即调用 `done(success=true)` 结束**；
   - 抓放任务：确认 `ever_held=true` 且 `placed=true`（如任务要求归位则先 `go_home`；若放完后想目视确认落点最多回扫 1 次 `scan_tabletop`）→ 看到物体已落位后**立即调用 `done(success=true)` 结束**，不要继续循环或重复抓取！
 - 禁止在同一位置重复完全相同的失败动作；**严禁长篇英文/中文自我纠结**，直接果断调用 **1 个工具**，`why` 字段**必填**且用 1 句简明中文（25 字以内）。{dry_note}
+
+【用户任务】
+"{instruction}"{subtask_block}
 """

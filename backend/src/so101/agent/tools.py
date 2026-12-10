@@ -385,3 +385,12 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+from so101.agent.tool_registry import tool_registry  # noqa: E402
+
+tool_registry.register_schemas(AGENT_TOOLS)
+
+
+def get_agent_tools() -> list[dict[str, Any]]:
+    """返回全部可用工具的 OpenAI Function Schema（内置工具 + 注册表动态扩展工具）。"""
+    return tool_registry.list_schemas()

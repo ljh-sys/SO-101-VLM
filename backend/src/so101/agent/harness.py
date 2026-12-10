@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from so101 import kinematics
+from so101.agent.tool_registry import tool_registry
 
 VALID_TOOLS = {
     "scan_tabletop",
@@ -97,13 +98,27 @@ def validate_tool_call(
     surface_z_mm: float | None = None,
 ) -> ValidationResult:
     """在执行真机/仿真运动前校验工具名、必填字段与工作空间安全边界。"""
-    if tool_name not in VALID_TOOLS:
+    allowed_tools = VALID_TOOLS | tool_registry.names()
+    if tool_name not in allowed_tools:
         return ValidationResult(
             ok=False,
-            error=f"未知工具 `{tool_name}`，可用工具: {', '.join(sorted(VALID_TOOLS))}",
+            error=f"未知工具 `{tool_name}`，可用工具: {', '.join(sorted(allowed_tools))}",
         )
 
     args = dict(raw_args or {})
+    custom_validator = tool_registry.get_validator(tool_name)
+    if custom_validator is not None:
+        return custom_validator(args, surface_z_mm)
+
+    if tool_name not in VALID_TOOLS:
+        spec = tool_registry.get(tool_name)
+        schema = spec.schema if spec is not None else None
+        params = (schema or {}).get("function", {}).get("parameters", {}) if isinstance(schema, dict) else {}
+        for req in params.get("required") or ():
+            if req not in args or args.get(req) is None:
+                return ValidationResult(ok=False, error=f"{tool_name} 缺少必填参数 `{req}`")
+        return ValidationResult(ok=True, sanitized_args=args)
+
     warnings: list[str] = []
     min_safe_z = float(getattr(kinematics, 'Z_MIN_MM', -160.0))
     if surface_z_mm is not None:
@@ -607,22 +622,42 @@ class HarnessMetrics:
     motion_total_s: float = 0.0
     guardrail_blocks: int = 0
     verify_rejects: int = 0
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+    reasoning_tokens: int = 0
     tool_counts: dict[str, int] = field(default_factory=dict)
 
-    def record_llm(self, latency_ms: int) -> None:
+    def record_llm(self, latency_ms: int, usage: dict[str, Any] | None = None) -> None:
         self.llm_calls += 1
         self.llm_total_ms += max(0, int(latency_ms))
+        if isinstance(usage, dict):
+            self.prompt_tokens += max(0, int(usage.get("prompt_tokens", 0) or 0))
+            self.cached_tokens += max(0, int(usage.get("cached_tokens", 0) or 0))
+            self.completion_tokens += max(0, int(usage.get("completion_tokens", 0) or 0))
+            self.reasoning_tokens += max(0, int(usage.get("reasoning_tokens", 0) or 0))
 
     def record_tool(self, tool_name: str, move_s: float) -> None:
         self.tool_counts[tool_name] = self.tool_counts.get(tool_name, 0) + 1
         self.motion_total_s = round(self.motion_total_s + max(0.0, float(move_s)), 2)
 
     def to_dict(self) -> dict[str, Any]:
+        cache_hit_pct = (
+            round(self.cached_tokens / self.prompt_tokens * 100.0, 1) if self.prompt_tokens > 0 else 0.0
+        )
         return {
             "llm_calls": self.llm_calls,
             "llm_avg_ms": round(self.llm_total_ms / self.llm_calls, 1) if self.llm_calls else 0.0,
             "motion_total_s": self.motion_total_s,
             "guardrail_blocks": self.guardrail_blocks,
             "verify_rejects": self.verify_rejects,
+            "token_usage": {
+                "prompt_tokens": self.prompt_tokens,
+                "cached_tokens": self.cached_tokens,
+                "completion_tokens": self.completion_tokens,
+                "reasoning_tokens": self.reasoning_tokens,
+                "total_tokens": self.prompt_tokens + self.completion_tokens,
+                "cache_hit_pct": cache_hit_pct,
+            },
             "tool_counts": dict(self.tool_counts),
         }

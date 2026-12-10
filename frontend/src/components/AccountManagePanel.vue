@@ -71,16 +71,6 @@
           </button>
           <button
             type="button"
-            class="row-btn"
-            :disabled="kickingId === item.id"
-            title="强制下线该账号的全部已登录会话"
-            @click="confirmForceLogout(item)"
-          >
-            <LogoutOutlined />
-            <span>{{ kickingId === item.id ? '下线中' : '下线' }}</span>
-          </button>
-          <button
-            type="button"
             class="row-btn danger"
             :disabled="deletingId === item.id"
             title="删除该设备账号及其全部数据"
@@ -194,7 +184,6 @@ import {
 import {
   DeleteOutlined,
   EditOutlined,
-  LogoutOutlined,
   PlusOutlined,
   SearchOutlined,
   SyncOutlined,
@@ -226,7 +215,7 @@ interface AccountListResp {
   total: number
 }
 
-const { message, modal } = AntApp.useApp()
+const { message } = AntApp.useApp()
 
 const accounts = ref<ManagedAccount[]>([])
 const loading = ref(false)
@@ -234,7 +223,6 @@ const searchText = ref('')
 const modalOpen = ref(false)
 const saving = ref(false)
 const deletingId = ref<string | null>(null)
-const kickingId = ref<string | null>(null)
 const editingItem = ref<ManagedAccount | null>(null)
 const deleteModalOpen = ref(false)
 const deleteTarget = ref<ManagedAccount | null>(null)
@@ -337,35 +325,6 @@ async function submitForm(): Promise<void> {
   } finally {
     saving.value = false
   }
-}
-
-function confirmForceLogout(item: ManagedAccount): void {
-  modal.confirm({
-    title: `下线账号「${item.username}」的全部设备？`,
-    content: item.is_current
-      ? '这是你当前正在使用的账号，确认后将立即退出并返回登录页。'
-      : '该账号在所有浏览器上已保存的登录态将立即失效，需重新输入密码登录。',
-    okText: '确认下线',
-    cancelText: '取消',
-    async onOk() {
-      kickingId.value = item.id
-      try {
-        const res = await api<{ ok: boolean; logged_out_self?: boolean }>(
-          `/api/auth/users/${encodeURIComponent(item.id)}/force-logout`,
-          'POST',
-        )
-        message.success(`已强制下线 ${item.username}`)
-        if (res.logged_out_self) {
-          clearAuthState()
-          window.location.href = '/login'
-        }
-      } catch (err) {
-        message.error(errorMessage(err))
-      } finally {
-        kickingId.value = null
-      }
-    },
-  })
 }
 
 function confirmDelete(item: ManagedAccount): void {

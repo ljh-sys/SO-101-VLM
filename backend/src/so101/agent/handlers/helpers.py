@@ -1,0 +1,268 @@
+"""工具处理器共享几何、尺寸融合、长轴找角与门面解析辅助函数。"""
+from __future__ import annotations
+
+import math
+import re
+from typing import Any
+
+from so101 import kinematics
+from so101.agent.context import SessionContext
+from so101.domain.vision import (
+    correct_ray_height_parallax,
+    estimate_object_footprint_mm,
+    norm_pixel_to_robot_xyz,
+)
+from so101.motion.trajectory import reachable_grasp_roll
+
+
+def _dp():
+    """延迟解析 dispatch 门面模块，确保单测对 so101.agent.dispatch.* 的 monkeypatch 透明生效。"""
+    import so101.agent.dispatch as _facade
+
+    return _facade
+
+
+def _holding_live(ctx: SessionContext, curr_ticks: dict[int, int]) -> bool:
+    curr_g_tick = curr_ticks.get(6, kinematics.gripper_open_tick())
+    return bool(ctx.last_holding or (ctx.close_commanded and kinematics.is_gripper_holding(curr_g_tick)))
+
+
+_COVER_OR_STACK_RE = re.compile(r"盖|罩|扣|叠|堆|摞|cover|stack", re.IGNORECASE)
+_CONTAINER_INSTR_RE = re.compile(
+    r"杯|盒|桶|碗|框|篮|盘|碟|槽|袋|罐|cup|box|bin|mug|bowl|basket|plate|tray|jar|container",
+    re.IGNORECASE,
+)
+_OPEN_CONTAINER_DROP_RE = re.compile(
+    r"杯|盒|桶|碗|框|篮|盘|碟|槽|袋|罐|cup|box|bin|mug|bowl|basket|plate|tray|jar|container|drop",
+    re.IGNORECASE,
+)
+
+
+def _workspace_reach_error(
+    x_mm: float,
+    y_mm: float,
+    z_mm: float | None = None,
+    *,
+    margin_mm: float = 10.0,
+) -> str | None:
+    """检查手眼换算出的桌面坐标是否超出机械臂三维球形可达包络，避免静默截断造成假到位。"""
+    ok_env, env_msg = kinematics.check_spherical_reach(x_mm, y_mm, z_mm, margin_mm=margin_mm)
+    if not ok_env:
+        return (
+            f"换算后的桌面坐标超出机械臂物理三维球形工作区（{env_msg}）；"
+            "若读取了高容器/物体顶部口沿，请改读底部与桌面接触处中心，否则说明物体过远无法触及。"
+        )
+    return None
+
+
+def _is_depth_height_plausible(
+    d_h: float,
+    footprint_meta: dict[str, float] | None,
+    vlm_h: float | None,
+) -> bool:
+    """结合 2D 单应脚印跨度与 VLM 估值过滤极端异常深度物高（如夹爪/杯沿/噪点导致的 115~134mm 或 19mm 误报）。"""
+    if d_h < 4.0 or d_h > 165.0:
+        return False
+    if footprint_meta is not None:
+        fp_long = float(footprint_meta.get("long_mm", 0.0))
+        fp_short = float(footprint_meta.get("short_mm", 0.0))
+        if fp_long > 5.0 and d_h > fp_long * 1.65 + 14.0 and (vlm_h is None or d_h > float(vlm_h) * 1.55 + 14.0):
+            return False
+        if fp_short >= 35.0 and vlm_h is not None and float(vlm_h) >= 45.0:
+            if d_h < fp_short * 0.42 and d_h < float(vlm_h) * 0.45:
+                return False
+    elif vlm_h is not None and float(vlm_h) >= 10.0:
+        if d_h > float(vlm_h) * 2.15 + 22.0:
+            return False
+    return True
+
+
+def _fuse_homography_object_size(
+    calib: dict[str, Any] | None,
+    u_norm: float,
+    v_norm: float,
+    args: dict[str, Any],
+    obj_w: float,
+    obj_h_opt: float | None,
+    *,
+    preserve_local_width: bool = False,
+) -> tuple[float, float | None, dict[str, float] | None]:
+    """用标定单应矩阵实测的物体像素跨度 (span_u, span_v) 校准 VLM 估算的物理宽高，避免任意未知物体被估大擦顶。
+
+    当 `preserve_local_width=True`（如斜放细长物或头重脚轻物体的偏心局部抓点）时，仅保留「防估大压顶」截断，
+    禁止用轴对齐外接框短边反向把细长物/局部抓点宽度拉胖。
+    """
+    fp = estimate_object_footprint_mm(
+        calib, u_norm, v_norm, args.get("span_u"), args.get("span_v")
+    )
+    if fp is None:
+        return obj_w, obj_h_opt, None
+    meas_short = float(fp["short_mm"])
+    meas_long = float(fp["long_mm"])
+    fused_w = float(obj_w)
+    if fused_w > meas_short * 1.40 + 6.0 or (not preserve_local_width and fused_w < meas_short * 0.45):
+        fused_w = round(max(6.0, min(90.0, meas_short)), 1)
+    fused_h = obj_h_opt
+    if fused_h is not None and fused_h > meas_long * 1.55 + 8.0:
+        fused_h = round(max(6.0, min(140.0, meas_long * 1.30 + 4.0)), 1)
+    return fused_w, fused_h, fp
+
+
+def _extract_place_axis_uv(args: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    keys = ("place_axis_u1", "place_axis_v1", "place_axis_u2", "place_axis_v2")
+    if all(args.get(k) is not None for k in keys):
+        return (
+            round(float(args["place_axis_u1"]), 1),
+            round(float(args["place_axis_v1"]), 1),
+            round(float(args["place_axis_u2"]), 1),
+            round(float(args["place_axis_v2"]), 1),
+        )
+    return None
+
+
+def _is_off_center_grasp(
+    args: dict[str, Any],
+    calib: dict[str, Any] | None,
+    tx: float,
+    ty: float,
+    center_height_mm: float,
+) -> bool:
+    """判断本次抓取是否为有意偏离几何中心的平衡/重心抓点（显式标记或抓点偏离长轴中点 >=12mm）。"""
+    if bool(args.get("off_center_grasp")):
+        return True
+    axis_keys = ("axis_u1", "axis_v1", "axis_u2", "axis_v2")
+    if calib is None or not all(args.get(k) is not None for k in axis_keys):
+        return False
+    raw_x1, raw_y1, z1 = norm_pixel_to_robot_xyz(calib, float(args["axis_u1"]), float(args["axis_v1"]))
+    raw_x2, raw_y2, z2 = norm_pixel_to_robot_xyz(calib, float(args["axis_u2"]), float(args["axis_v2"]))
+    x1, y1, _ = correct_ray_height_parallax(calib, raw_x1, raw_y1, z1, object_center_height_mm=center_height_mm)
+    x2, y2, _ = correct_ray_height_parallax(calib, raw_x2, raw_y2, z2, object_center_height_mm=center_height_mm)
+    axis_len = math.hypot(x2 - x1, y2 - y1)
+    if axis_len < 30.0:
+        return False
+    mid_x, mid_y = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+    return math.hypot(tx - mid_x, ty - mid_y) >= 12.0
+
+
+def _resolve_auto_grasp_roll(
+    ctx: SessionContext,
+    args: dict[str, Any],
+    *,
+    target_x_mm: float,
+    target_y_mm: float,
+    target_z_mm: float,
+    center_height_mm: float,
+    curr_ticks: dict[int, int],
+) -> tuple[float, dict[str, Any] | None]:
+    """若提供了长条物体首尾像素端点 axis_u1..v2，则由手眼矩阵与运动学自动求解垂直抓取腕角 roll_deg。"""
+    base_roll = float(args.get("roll_deg", -90.0))
+    axis_keys = ("axis_u1", "axis_v1", "axis_u2", "axis_v2")
+    if ctx.handeye_calib is None or not all(args.get(k) is not None for k in axis_keys):
+        return base_roll, None
+
+    raw_x1, raw_y1, z1 = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["axis_u1"]), float(args["axis_v1"]))
+    raw_x2, raw_y2, z2 = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["axis_u2"]), float(args["axis_v2"]))
+    x1, y1, _ = correct_ray_height_parallax(
+        ctx.handeye_calib, raw_x1, raw_y1, z1, object_center_height_mm=center_height_mm
+    )
+    x2, y2, _ = correct_ray_height_parallax(
+        ctx.handeye_calib, raw_x2, raw_y2, z2, object_center_height_mm=center_height_mm
+    )
+    dx_mm, dy_mm = x2 - x1, y2 - y1
+    solved_roll, rotated, axis_len = kinematics.solve_perpendicular_roll_deg(
+        target_x_mm,
+        target_y_mm,
+        target_z_mm,
+        dx_mm,
+        dy_mm,
+        pitch_deg=90.0,
+        preferred_roll_deg=base_roll,
+        seed_ticks=curr_ticks,
+    )
+    return solved_roll, {
+        "roll_deg": solved_roll,
+        "rotated": rotated,
+        "axis_len_mm": axis_len,
+        "axis_dx_mm": round(dx_mm, 1),
+        "axis_dy_mm": round(dy_mm, 1),
+    }
+
+
+def _record_held_axis_from_grasp(
+    ctx: SessionContext,
+    grasp_ticks: dict[int, int],
+    *,
+    hover_ref_meta: dict[str, Any] | None = None,
+) -> None:
+    """在抓取成功确认后记录手持长条物体的长度与腕部系内真实偏角，供放置时对齐容器长边。"""
+    axis_xy = ctx.pending_pick_axis_world_xy
+    axis_len = ctx.pending_pick_length_mm
+    if (axis_xy is None or not axis_len or axis_len < 25.0) and isinstance(hover_ref_meta, dict):
+        el = float(hover_ref_meta.get("elongation", 0.0) or 0.0)
+        hl = float(hover_ref_meta.get("length_mm", 0.0) or 0.0)
+        maj = hover_ref_meta.get("major_axis_xy")
+        if el >= 1.55 and hl >= 35.0 and isinstance(maj, (list, tuple)) and len(maj) == 2:
+            axis_xy = (float(maj[0]) * hl, float(maj[1]) * hl)
+            axis_len = hl
+    if axis_xy is not None and axis_len is not None and float(axis_len) >= 25.0:
+        ctx.held_axis_skew_deg = kinematics.compute_held_axis_skew_deg(grasp_ticks, axis_xy[0], axis_xy[1])
+        ctx.held_object_length_mm = round(float(axis_len), 1)
+        ctx.held_axis_known = True
+    else:
+        ctx.held_axis_skew_deg = 0.0
+        ctx.held_object_length_mm = None
+        ctx.held_axis_known = False
+
+
+def _resolve_auto_place_roll(
+    ctx: SessionContext,
+    args: dict[str, Any],
+    *,
+    place_x_mm: float,
+    place_y_mm: float,
+    place_z_mm: float,
+    place_target_height_mm: float,
+    curr_ticks: dict[int, int],
+) -> tuple[float | None, float, dict[str, Any] | None]:
+    """当手持长条物体且提供了目标容器长轴 `place_axis_u1..v2` 时，自动解算对齐放置腕角与杆端倾斜下垂量。"""
+    if args.get("roll_deg") is not None:
+        return round(float(args["roll_deg"]), 1), 0.0, None
+    place_axis = _extract_place_axis_uv(args) or ctx.saved_place_axis_uv
+    if place_axis is None or ctx.handeye_calib is None:
+        return None, 0.0, None
+    eff_w = float(ctx.held_object_width_mm or 25.0)
+    held_len = float(ctx.held_object_length_mm or 0.0)
+    if not ctx.held_axis_known and held_len < max(1.7 * eff_w, 35.0):
+        return None, 0.0, None
+
+    u1, v1, u2, v2 = place_axis
+    raw_x1, raw_y1, z1 = norm_pixel_to_robot_xyz(ctx.handeye_calib, u1, v1)
+    raw_x2, raw_y2, z2 = norm_pixel_to_robot_xyz(ctx.handeye_calib, u2, v2)
+    x1, y1, _ = correct_ray_height_parallax(
+        ctx.handeye_calib, raw_x1, raw_y1, z1, object_center_height_mm=place_target_height_mm
+    )
+    x2, y2, _ = correct_ray_height_parallax(
+        ctx.handeye_calib, raw_x2, raw_y2, z2, object_center_height_mm=place_target_height_mm
+    )
+    curr_pose = kinematics.fk_ticks(curr_ticks)
+    start_j5 = int(curr_ticks.get(5, kinematics.POSITION_CENTER))
+    solved_roll, rotated, target_axis_len, tip_drop = kinematics.solve_aligned_place_roll_deg(
+        place_x_mm,
+        place_y_mm,
+        place_z_mm,
+        x2 - x1,
+        y2 - y1,
+        held_axis_skew_deg=ctx.held_axis_skew_deg,
+        held_length_mm=held_len,
+        pitch_deg=90.0,
+        current_roll_deg=float(curr_pose["roll_deg"]),
+        seed_ticks=curr_ticks,
+        roll_validator=lambda cand: reachable_grasp_roll(start_j5, cand),
+    )
+    return solved_roll, tip_drop, {
+        "roll_deg": solved_roll,
+        "rotated": rotated,
+        "place_axis_len_mm": target_axis_len,
+        "shaft_tip_drop_mm": tip_drop,
+        "held_axis_skew_deg": ctx.held_axis_skew_deg,
+    }

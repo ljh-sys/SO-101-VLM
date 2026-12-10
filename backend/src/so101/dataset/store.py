@@ -1,31 +1,51 @@
-"""LeRobot Dataset v2.1 仓库管理：PostgreSQL 结构化元数据 + S3/OSS 对象存储（保留显式本地目录模式供单元测试）。"""
+"""LeRobot Dataset v2.1 仓库管理：PostgreSQL 结构化元数据 + S3/OSS 对象存储（保留显式本地目录模式供单元测试）。
+
+辅助能力已按职责拆分至：
+- `media.py`：视频转码、Parquet 序列化与 LeRobot 元数据文件生成
+- `quality.py`：数据集格式校验、轨迹体检告警与 v2.1/v3.0 归档导出
+"""
 from __future__ import annotations
 
-import io
 import json
 import logging
-import re
 import shutil
-import subprocess
-import tarfile
-import tempfile
 import threading
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
-from PIL import Image
 
+from so101.core.auth import DEFAULT_PRIMARY_USER_ID, get_current_user_id
+from so101.dataset.media import (
+    DATASET_VIDEO_CRF,
+    DATASET_VIDEO_PRESET,
+    _SLUG_RE,
+    _decode_rgb_frame,
+    _encode_mp4_from_jpegs,
+    _export_calibration_snapshot,
+    _get_ffmpeg_exe,
+    _parquet_schema,
+    _render_dataset_readme,
+    _render_lerobot_meta_files,
+    _slugify,
+    _table_to_parquet_bytes,
+    _utc_now_iso,
+    _vector_stats,
+)
+from so101.dataset.quality import (
+    build_export_tar_gz_store,
+    inspect_episode_trajectory_warnings,
+    validate_dataset_store,
+)
 from so101.dataset.schema import (
     CAMERA_KEY,
     CHUNKS_SIZE,
-    DEPTH_CAMERA_KEY,
     DATASETS_ROOT,
     DEFAULT_FPS,
+    DEPTH_CAMERA_KEY,
     IMAGE_HEIGHT,
     IMAGE_WIDTH,
     JOINT_NAMES,
@@ -35,287 +55,10 @@ from so101.dataset.schema import (
     build_lerobot_info,
     compute_actions,
 )
-from so101.core.auth import DEFAULT_PRIMARY_USER_ID, get_current_user_id
 from so101.repositories import DatasetRepository, dataset_repo, settings_repo
 from so101.storage import ObjectStorageError, get_object_storage, load_storage_config
 
 logger = logging.getLogger(__name__)
-
-# 数采视频编码参数（对齐 LeRobot 官方标准并略高画质）：
-# - 保持 640x480 + libx264 + yuv420p + 1s GOP（兼容现有 ACT ResNet-18 输入、训练随机抽帧与浏览器直播）；
-# - 由原先 veryfast + crf=20 调优为 medium + crf=27（高于 LeRobot 默认 crf=30），体积缩减约 60%~75%，
-#   滤除无意义的摄像头传感高频噪点，边缘/颜色几何信息无损，不影响 ACT 策略训练精度。
-DATASET_VIDEO_PRESET = "medium"
-DATASET_VIDEO_CRF = 27
-
-_SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-
-
-def _slugify(name: str) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", name.strip()).strip("_-")
-    if not cleaned:
-        cleaned = f"so101_act_{int(time.time())}"
-    if not cleaned[0].isalnum():
-        cleaned = "d_" + cleaned
-    return cleaned[:64]
-
-
-def _get_ffmpeg_exe() -> str:
-    exe = shutil.which("ffmpeg")
-    if exe:
-        return exe
-    import imageio_ffmpeg
-
-    return imageio_ffmpeg.get_ffmpeg_exe()
-
-
-def _decode_rgb_frame(jpeg_bytes: bytes, width: int, height: int) -> np.ndarray:
-    with Image.open(io.BytesIO(jpeg_bytes)) as img:
-        rgb = img.convert("RGB")
-        if rgb.size != (width, height):
-            rgb = rgb.resize((width, height), Image.Resampling.BILINEAR)
-        return np.asarray(rgb, dtype=np.uint8)
-
-
-def _encode_mp4_from_jpegs(
-    jpeg_frames: list[bytes],
-    out_path: Path,
-    *,
-    fps: int = DEFAULT_FPS,
-    width: int = IMAGE_WIDTH,
-    height: int = IMAGE_HEIGHT,
-    crf: int = DATASET_VIDEO_CRF,
-    preset: str = DATASET_VIDEO_PRESET,
-) -> dict[str, Any]:
-    """将 JPEG 序列编码为标准 H.264 yuv420p MP4，并顺带计算 LeRobot 图像统计量 (3,1,1)。"""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    ffmpeg_exe = _get_ffmpeg_exe()
-    tmp_out = out_path.with_suffix(".tmp.mp4")
-
-    cmd = [
-        ffmpeg_exe,
-        "-y",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-vcodec",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        f"{width}x{height}",
-        "-r",
-        str(int(fps)),
-        "-i",
-        "-",
-        "-an",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-preset",
-        str(preset),
-        "-crf",
-        str(int(crf)),
-        "-g",
-        str(int(fps)),
-        "-movflags",
-        "+faststart",
-        str(tmp_out),
-    ]
-
-    n = len(jpeg_frames)
-    stat_step = max(1, n // 64)
-    sampled_pixels: list[np.ndarray] = []
-
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    stderr_out = b""
-    try:
-        assert proc.stdin is not None
-        for idx, jpg in enumerate(jpeg_frames):
-            arr = _decode_rgb_frame(jpg, width, height)
-            proc.stdin.write(arr.tobytes())
-            if idx % stat_step == 0 or idx == n - 1:
-                sampled_pixels.append(arr[::4, ::4, :].astype(np.float32) / 255.0)
-        proc.stdin.close()
-        stderr_out = proc.stderr.read() if proc.stderr is not None else b""
-        rc = proc.wait(timeout=60)
-        if rc != 0:
-            raise RuntimeError(f"ffmpeg 编码 MP4 失败 (code={rc}): {stderr_out.decode('utf-8', 'replace')}")
-        tmp_out.replace(out_path)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        if tmp_out.exists():
-            tmp_out.unlink(missing_ok=True)
-        raise
-
-    stack = np.stack(sampled_pixels, axis=0)
-    c_min = stack.min(axis=(0, 1, 2))
-    c_max = stack.max(axis=(0, 1, 2))
-    c_mean = stack.mean(axis=(0, 1, 2))
-    c_std = stack.std(axis=(0, 1, 2))
-
-    def _to_311(v: np.ndarray) -> list[list[list[float]]]:
-        return [[[round(float(x), 6)]] for x in v.tolist()]
-
-    return {
-        "min": _to_311(c_min),
-        "max": _to_311(c_max),
-        "mean": _to_311(c_mean),
-        "std": _to_311(c_std),
-        "count": [len(sampled_pixels)],
-    }
-
-
-def _vector_stats(arr: np.ndarray) -> dict[str, Any]:
-    if arr.ndim == 1:
-        arr = arr[:, None]
-    return {
-        "min": [round(float(x), 6) for x in arr.min(axis=0).tolist()],
-        "max": [round(float(x), 6) for x in arr.max(axis=0).tolist()],
-        "mean": [round(float(x), 6) for x in arr.mean(axis=0).tolist()],
-        "std": [round(float(x), 6) for x in arr.std(axis=0).tolist()],
-        "count": [int(arr.shape[0])],
-    }
-
-
-def _parquet_schema() -> pa.Schema:
-    return pa.schema(
-        [
-            pa.field("observation.state", pa.list_(pa.float32(), 6)),
-            pa.field("action", pa.list_(pa.float32(), 6)),
-            pa.field("timestamp", pa.float32()),
-            pa.field("frame_index", pa.int64()),
-            pa.field("episode_index", pa.int64()),
-            pa.field("index", pa.int64()),
-            pa.field("task_index", pa.int64()),
-        ]
-    )
-
-
-def _table_to_parquet_bytes(table: pa.Table) -> bytes:
-    sink = pa.BufferOutputStream()
-    pq.write_table(table, sink)
-    return sink.getvalue().to_pybytes()
-
-
-def _export_calibration_snapshot() -> dict[str, Any]:
-    snapshot: dict[str, Any] = {
-        "captured_at": _utc_now_iso(),
-        "robot_type": ROBOT_TYPE,
-        "joint_names": list(JOINT_NAMES),
-        "units": {
-            "shoulder_pan..wrist_roll": "deg (URDF calibrated)",
-            "gripper": "percent [0=closed, 100=open]",
-        },
-    }
-    for key in (
-        "arm_view_calibration",
-        "end_effector_calibration_json",
-        "handeye_calibration_json",
-        "camera_lock_controls_json",
-    ):
-        raw = settings_repo.get(key)
-        if raw:
-            try:
-                snapshot[key] = json.loads(raw)
-            except Exception:
-                snapshot[key] = raw
-    return snapshot
-
-
-def _render_dataset_readme(slug: str, reg: dict[str, Any]) -> str:
-    eps = reg.get("episodes", [])
-    total_frames = sum(int(e.get("length", 0)) for e in eps)
-    fps = int(reg.get("fps", DEFAULT_FPS))
-    lines = [
-        f"# {reg['name']} ({slug})",
-        "",
-        f"- **Format**: LeRobot Dataset `{LEROBOT_CODEBASE_VERSION}` (ACT ready)",
-        f"- **Robot**: `{ROBOT_TYPE}` (6-DOF: `{', '.join(JOINT_NAMES)}`)",
-        f"- **Task**: `{reg['task']}`",
-        f"- **Camera**: Single wrist RGB (`{CAMERA_KEY}`, `{IMAGE_WIDTH}x{IMAGE_HEIGHT}` @ `{fps}fps`, H.264 `yuv420p`)",
-        f"- **Episodes**: `{len(eps)}` (`{total_frames}` frames, `{total_frames / max(fps, 1):.1f}s` active motion)",
-        f"- **Updated**: `{reg['updated_at']}`",
-        "",
-        "## Training with LeRobot ACT",
-        "```bash",
-        "lerobot-train \\",
-        f"  --dataset.repo_id=local/{slug} \\",
-        f"  --dataset.root=./{slug} \\",
-        "  --policy.type=act \\",
-        "  --policy.device=cuda",
-        "```",
-        "",
-        "## Notes",
-        "- VLM thinking pauses are gated out; only active motion & grasp execution frames are recorded at 30 Hz.",
-        "- `observation.state` & `action`: J1..J5 in calibrated degrees (`deg`), J6 gripper in `[0, 100]`%.",
-        "- Gripper `action` preserves commanded closing/holding force target to ensure firm grasps.",
-        "- Calibration snapshot is included in `calibration_snapshot.json`.",
-        "",
-    ]
-    return "\n".join(lines)
-
-
-def _render_lerobot_meta_files(slug: str, reg: dict[str, Any]) -> dict[str, str]:
-    """生成完整 LeRobot v2.1 meta + calibration_snapshot + README 文本映射（相对数据集根路径）。"""
-    eps = reg.get("episodes", [])
-    fps = int(reg.get("fps", DEFAULT_FPS))
-    task_text = str(reg["task"])
-    total_frames = sum(int(e["length"]) for e in eps)
-
-    info = build_lerobot_info(
-        total_episodes=len(eps),
-        total_frames=total_frames,
-        total_tasks=1,
-        fps=fps,
-        width=IMAGE_WIDTH,
-        height=IMAGE_HEIGHT,
-        include_depth=False,
-    )
-    ep_lines = [
-        json.dumps(
-            {
-                "episode_index": int(e["episode_index"]),
-                "tasks": [task_text],
-                "length": int(e["length"]),
-            },
-            ensure_ascii=False,
-        )
-        for e in eps
-    ]
-    stats_lines = [
-        json.dumps(
-            {
-                "episode_index": int(e["episode_index"]),
-                "stats": e["stats"],
-            },
-            ensure_ascii=False,
-        )
-        for e in eps
-        if "stats" in e
-    ]
-    return {
-        "meta/info.json": json.dumps(info, ensure_ascii=False, indent=2),
-        "meta/tasks.jsonl": json.dumps({"task_index": 0, "task": task_text}, ensure_ascii=False) + "\n",
-        "meta/episodes.jsonl": ("\n".join(ep_lines) + "\n") if ep_lines else "",
-        "meta/episodes_stats.jsonl": ("\n".join(stats_lines) + "\n") if stats_lines else "",
-        "calibration_snapshot.json": json.dumps(_export_calibration_snapshot(), ensure_ascii=False, indent=2),
-        "README.md": _render_dataset_readme(slug, reg),
-    }
 
 
 class DatasetStore:
@@ -906,218 +649,12 @@ class DatasetStore:
             }
 
     def validate_dataset(self, slug: str) -> dict[str, Any]:
-        """自动化体检：校验 LeRobot v2.1 元数据、Parquet 数值合法性、索引连续性与 MP4 完整性。"""
-        with self._lock:
-            reg = self._read_registry(slug)
-            use_db = self._use_db()
-            cli = self._require_cloud() if use_db else None
-            prefix = self.dataset_prefix(slug)
-            ds_dir = self.dataset_dir(slug)
-            meta_dir = ds_dir / "meta"
-            issues: list[str] = []
-            warnings: list[str] = []
-
-            for req_file in ("info.json", "tasks.jsonl", "episodes.jsonl", "episodes_stats.jsonl"):
-                ok = cli.exists(f"{prefix}/meta/{req_file}") if use_db else (meta_dir / req_file).is_file()
-                if not ok:
-                    issues.append(f"缺少元数据文件 meta/{req_file}")
-
-            info: dict[str, Any] = {}
-            try:
-                info_raw = (
-                    cli.get_text(f"{prefix}/meta/info.json")
-                    if use_db
-                    else (meta_dir / "info.json").read_text(encoding="utf-8")
-                )
-                info = json.loads(info_raw)
-                if info.get("codebase_version") != LEROBOT_CODEBASE_VERSION:
-                    warnings.append(f"codebase_version={info.get('codebase_version')} 与期望 v2.1 不一致")
-            except FileNotFoundError:
-                pass
-            except Exception as exc:
-                issues.append(f"meta/info.json 解析失败: {exc}")
-
-            eps = reg.get("episodes", [])
-            if not eps:
-                warnings.append("数据集当前为 0 条 Episode，请先采集至少 1 条成功任务")
-
-            expected_global_idx = 0
-            checked_frames = 0
-            required_cols = {
-                "observation.state",
-                "action",
-                "timestamp",
-                "frame_index",
-                "episode_index",
-                "index",
-                "task_index",
-            }
-            for idx, entry in enumerate(eps):
-                if use_db:
-                    pq_rel = self.episode_parquet_rel(slug, idx)
-                    vid_rel = self.episode_video_rel(slug, idx)
-                    pq_head = cli.head(pq_rel)
-                    vid_head = cli.head(vid_rel)
-                    if pq_head is None:
-                        issues.append(f"Episode #{idx:03d} 缺少 Parquet 文件")
-                        continue
-                    if vid_head is None or int(vid_head.get("size", 0)) < 1024:
-                        issues.append(f"Episode #{idx:03d} 缺少有效 MP4 视频文件")
-                else:
-                    pq_p = self.episode_parquet_path(slug, idx)
-                    vid_p = self.episode_video_path(slug, idx)
-                    if not pq_p.is_file():
-                        issues.append(f"Episode #{idx:03d} 缺少 Parquet 文件")
-                        continue
-                    if not vid_p.is_file() or vid_p.stat().st_size < 1024:
-                        issues.append(f"Episode #{idx:03d} 缺少有效 MP4 视频文件")
-
-                try:
-                    if use_db:
-                        raw = cli.get_bytes(self.episode_parquet_rel(slug, idx))
-                        tbl = pq.read_table(pa.BufferReader(raw))
-                    else:
-                        tbl = pq.read_table(self.episode_parquet_path(slug, idx))
-                    cols = set(tbl.column_names)
-                    missing = required_cols - cols
-                    if missing:
-                        issues.append(f"Episode #{idx:03d} 缺少字段: {sorted(missing)}")
-                        continue
-                    n = tbl.num_rows
-                    if n != int(entry["length"]):
-                        issues.append(f"Episode #{idx:03d} 行数 {n} 与元数据 {entry['length']} 不一致")
-                    if n < 15:
-                        warnings.append(f"Episode #{idx:03d} 帧数偏短 ({n} 帧)")
-
-                    states_np = np.asarray(tbl.column("observation.state").to_pylist(), dtype=np.float32)
-                    actions_np = np.asarray(tbl.column("action").to_pylist(), dtype=np.float32)
-                    ts_np = np.asarray(tbl.column("timestamp").to_pylist(), dtype=np.float32)
-                    g_idx_list = tbl.column("index").to_pylist()
-                    ep_idx_list = tbl.column("episode_index").to_pylist()
-
-                    if states_np.shape != (n, 6) or actions_np.shape != (n, 6):
-                        issues.append(f"Episode #{idx:03d} state/action 维度非法")
-                    if not np.isfinite(states_np).all() or not np.isfinite(actions_np).all():
-                        issues.append(f"Episode #{idx:03d} 含 NaN/Inf 非法数值")
-                    if n > 1 and np.any(np.diff(ts_np) <= 0):
-                        issues.append(f"Episode #{idx:03d} 时间戳非严格递增")
-                    if any(x != idx for x in ep_idx_list):
-                        issues.append(f"Episode #{idx:03d} episode_index 列不一致")
-                    expected_range = list(range(expected_global_idx, expected_global_idx + n))
-                    if g_idx_list != expected_range:
-                        issues.append(f"Episode #{idx:03d} 全局 index 不连续")
-                    expected_global_idx += n
-                    checked_frames += n
-                except Exception as exc:
-                    issues.append(f"Episode #{idx:03d} Parquet 读取失败: {exc}")
-
-            if info and int(info.get("total_frames", -1)) != checked_frames:
-                issues.append(f"info.json total_frames={info.get('total_frames')} 与实测 {checked_frames} 不一致")
-
-            return {
-                "ok": len(issues) == 0,
-                "slug": slug,
-                "checked_episodes": len(eps),
-                "checked_frames": checked_frames,
-                "issues": issues,
-                "warnings": warnings,
-                "checked_at": _utc_now_iso(),
-            }
+        """对指定数据集执行 LeRobot v2.1 格式完整性校验与轨迹体检，返回结构化质检报告。"""
+        return validate_dataset_store(self, slug)
 
     def build_export_tar_gz(self, slug: str, *, version: str = "v2.1") -> Path:
         """将数据集按指定 LeRobot 格式（v2.1 或 v3.0）打包为一次性临时 .tar.gz（调用方下载后自动清理）。"""
-        fmt = version.strip().lower()
-        if fmt in ("v2.1", "2.1", "v21"):
-            fmt = "v2.1"
-        elif fmt in ("v3.0", "3.0", "v30"):
-            fmt = "v3.0"
-        else:
-            raise ValueError(f"不支持的导出格式版本: {version}（仅支持 v2.1 或 v3.0）")
-
-        with self._lock:
-            reg = self._read_registry(slug)
-            export_dir = Path(tempfile.gettempdir()) / "so101_dataset_exports"
-            export_dir.mkdir(parents=True, exist_ok=True)
-            archive_path = export_dir / f"{slug}_{int(time.time() * 1000)}_lerobot_{fmt}.tar.gz"
-            tmp_archive = archive_path.with_suffix(".tmp.tar.gz")
-
-            if fmt == "v3.0":
-                from so101.dataset.export_v30 import build_v30_dataset_tree
-
-                eps = reg.get("episodes", [])
-                if not eps:
-                    raise ValueError("数据集当前为 0 条 Episode，请先采集至少 1 条轨迹再导出 v3.0")
-
-                use_db = self._use_db()
-                cli = self._require_cloud() if use_db else None
-                prefix = self.dataset_prefix(slug)
-                with tempfile.TemporaryDirectory(prefix=f"so101_v30_{slug}_") as tmp_dir_str:
-                    tmp_root = Path(tmp_dir_str)
-                    src_dir = tmp_root / "src"
-                    out_dir = tmp_root / slug
-                    src_dir.mkdir(parents=True, exist_ok=True)
-
-                    if use_db:
-                        assert cli is not None
-                        info_raw = cli.get_text(f"{prefix}/meta/info.json")
-                        info_v21 = json.loads(info_raw)
-                        ep_pqs: list[Path] = []
-                        ep_vids: list[Path] = []
-                        for idx in range(len(eps)):
-                            pq_local = src_dir / f"ep_{idx:06d}.parquet"
-                            vid_local = src_dir / f"ep_{idx:06d}.mp4"
-                            pq_local.write_bytes(cli.get_bytes(self.episode_parquet_rel(slug, idx)))
-                            vid_local.write_bytes(cli.get_bytes(self.episode_video_rel(slug, idx)))
-                            ep_pqs.append(pq_local)
-                            ep_vids.append(vid_local)
-                    else:
-                        ds_dir = self.dataset_dir(slug)
-                        info_path = ds_dir / "meta" / "info.json"
-                        if not info_path.is_file():
-                            raise FileNotFoundError(f"缺少元数据文件: {info_path}")
-                        info_v21 = json.loads(info_path.read_text(encoding="utf-8"))
-                        ep_pqs = [self.episode_parquet_path(slug, idx) for idx in range(len(eps))]
-                        ep_vids = [self.episode_video_path(slug, idx) for idx in range(len(eps))]
-
-                    build_v30_dataset_tree(
-                        out_root=out_dir,
-                        info_v21=info_v21,
-                        task_text=str(reg.get("task", "")),
-                        episode_entries=eps,
-                        episode_parquets=ep_pqs,
-                        episode_videos=ep_vids,
-                        ffmpeg_exe=_get_ffmpeg_exe(),
-                    )
-                    with tarfile.open(tmp_archive, "w:gz") as tar:
-                        tar.add(out_dir, arcname=slug)
-
-                tmp_archive.replace(archive_path)
-                return archive_path
-
-            if self._use_db():
-                cli = self._require_cloud()
-                prefix = self.dataset_prefix(slug)
-                objs = cli.list_objects(prefix)
-                if not objs:
-                    raise FileNotFoundError(f"云端数据集 {slug} 不存在任何文件")
-                with tarfile.open(tmp_archive, "w:gz") as tar:
-                    for obj in objs:
-                        rel_path = str(obj["rel_path"])
-                        inner = rel_path[len(prefix) + 1 :] if rel_path.startswith(prefix + "/") else rel_path
-                        data = cli.get_bytes(rel_path)
-                        ti = tarfile.TarInfo(name=f"{slug}/{inner}")
-                        ti.size = len(data)
-                        ti.mtime = int(time.time())
-                        tar.addfile(ti, io.BytesIO(data))
-            else:
-                ds_dir = self.dataset_dir(slug)
-                if not ds_dir.is_dir():
-                    raise FileNotFoundError(f"数据集目录不存在: {ds_dir}")
-                with tarfile.open(tmp_archive, "w:gz") as tar:
-                    tar.add(ds_dir, arcname=slug)
-
-            tmp_archive.replace(archive_path)
-            return archive_path
+        return build_export_tar_gz_store(self, slug, version=version)
 
 
 dataset_store = DatasetStore()
