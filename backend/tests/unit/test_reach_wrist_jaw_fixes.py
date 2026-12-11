@@ -907,3 +907,45 @@ def test_low_object_grasp_z_balanced_jaw_margin_and_hover_rgb_edge() -> None:
     assert isinstance(edge, dict) and edge["reliable"] is True
     assert 9.5 <= edge["span_mm"] <= 14.5
     assert 7.0 <= edge["s_fixed_mm"] <= 11.0
+
+
+def test_llm_post_retry_escalates_stream_socket_timeout_and_recovers(monkeypatch):
+    """流式多模态首包慢时，_post_json_with_retry 必须给足首包窗口并逐次放宽 socket timeout，不再 15s 连续掐死。"""
+    import io
+    from so101.integrations import llm as llm_mod
+
+    seen_timeouts: list[float] = []
+    seen_streams: list[bool] = []
+
+    class _FakeResp:
+        headers = {"Content-Type": "application/json"}
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return b'{"choices":[{"message":{"role":"assistant","content":"ok"}}]}'
+
+    def fake_urlopen(req, timeout=None):
+        seen_timeouts.append(float(timeout))
+        body = __import__("json").loads(req.data.decode("utf-8"))
+        seen_streams.append(bool(body.get("stream")))
+        if len(seen_timeouts) < 3:
+            raise TimeoutError("The read operation timed out")
+        return _FakeResp()
+
+    monkeypatch.setattr(llm_mod.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda _s: None)
+
+    data, _ = llm_mod._post_json_with_retry(
+        "https://example.com/v1/chat/completions",
+        "sk-test",
+        {"model": "qwen3.8-flash", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+        timeout_s=75.0,
+        max_retries=3,
+    )
+    assert data["choices"][0]["message"]["content"] == "ok"
+    assert len(seen_timeouts) == 3
+    assert seen_timeouts[0] >= 25.0
+    assert seen_timeouts[1] > seen_timeouts[0]
+    assert seen_timeouts[2] >= seen_timeouts[1]

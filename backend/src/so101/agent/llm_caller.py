@@ -157,7 +157,7 @@ def _call_llm_with_format_retry(
         prune_message_images(messages, keep_last=keep_last_images, keep_first=keep_first_image),
         ev,
         max_tokens=3072,
-        timeout_s=35.0 if enable_thinking is False else 60.0,
+        timeout_s=45.0 if enable_thinking is False else 75.0,
         max_retries=3,
         thinking_budget=None if enable_thinking is False else thinking_budget,
         enable_thinking=enable_thinking,

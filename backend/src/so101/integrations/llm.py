@@ -5,6 +5,7 @@ import base64
 import io
 import ipaddress
 import json
+import logging
 import re
 import time
 import urllib.error
@@ -20,6 +21,8 @@ from so101.core.errors import ConfigurationError
 from so101.repositories import settings_repo
 
 _TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
+logger = logging.getLogger(__name__)
+
 _TRANSIENT_MARKERS = ("rpm", "rate", "timeout", "temporarily", "overloaded", "thinking")
 
 _LLM_SETTING_KEYS = (
@@ -557,11 +560,31 @@ def _post_json_with_retry(
     req_timeout = max(5.0, float(timeout_s))
 
     endpoint = validate_llm_endpoint_url(endpoint)
-    for attempt in range(len(backoff_delays) + 1):
+    total_attempts = len(backoff_delays) + 1
+    for attempt in range(total_attempts):
         is_stream = bool(payload.get("stream"))
-        # 流式模式下健康节点首包 1~3s 即持续流式保活；非思考快速核对（enable_thinking=False）10s 内无首包即判定卡死快速重试
-        per_chunk_cap = 10.0 if payload.get("enable_thinking") is False else 15.0
-        sock_timeout = min(req_timeout, per_chunk_cap) if is_stream else req_timeout
+        # 多模态首帧预填充 + 思考模型首包在云网关高峰期常需 15~30s：
+        # 首轮给足合理首包窗口（非思考 20s / 思考 30s），若发生读超时重试则逐次放宽至 req_timeout，
+        # 避免固定 15s 连续 4 次把正常推理中的请求全部掐断导致 "The read operation timed out"。
+        base_chunk_cap = 20.0 if payload.get("enable_thinking") is False else 30.0
+        if not is_stream:
+            sock_timeout = req_timeout
+        elif attempt == 0:
+            sock_timeout = min(req_timeout, base_chunk_cap)
+        elif attempt < len(backoff_delays):
+            sock_timeout = min(req_timeout, base_chunk_cap * 1.5)
+        else:
+            sock_timeout = req_timeout
+        # 若流式通道连续遇到网关提前断连（RemoteDisconnected / 空 SSE），末次兜底自动降级为非流式请求
+        if (
+            is_stream
+            and attempt == len(backoff_delays)
+            and last_err is not None
+            and any(k in str(last_err).lower() for k in ("remote end closed", "remotedisconnected", "incompleteread", "sse 响应为空"))
+        ):
+            payload = {k: v for k, v in payload.items() if k not in ("stream", "stream_options")}
+            is_stream = False
+            sock_timeout = req_timeout
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(payload).encode("utf-8"),
@@ -572,7 +595,7 @@ def _post_json_with_retry(
             },
         )
         try:
-            attempt_deadline = time.monotonic() + req_timeout
+            attempt_deadline = time.monotonic() + max(req_timeout, sock_timeout)
             with urllib.request.urlopen(req, timeout=sock_timeout) as resp:
                 if is_stream:
                     data = _read_sse_chat_response(resp, total_deadline=attempt_deadline)
@@ -622,6 +645,14 @@ def _post_json_with_retry(
         except Exception as exc:
             last_err = exc
             if attempt < len(backoff_delays):
+                logger.warning(
+                    "LLM API 第 %d/%d 次请求异常 (%s, timeout=%.1fs)，%.1fs 后重试",
+                    attempt + 1,
+                    total_attempts,
+                    exc,
+                    sock_timeout,
+                    backoff_delays[attempt],
+                )
                 time.sleep(backoff_delays[attempt])
                 continue
 
