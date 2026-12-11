@@ -68,6 +68,7 @@ class SessionContext:
     hover_table_z_mm: float | None = None
     depth_measured_height_mm: float | None = None
     last_pick_obj_xy_mm: tuple[float, float] | None = None
+    hover_jaw_edges_xy_mm: tuple[tuple[float, float], tuple[float, float]] | None = None
     abort_event: threading.Event | None = None
     refine_pixel_fn: Callable[..., dict[str, Any] | None] | None = None
     refine_pick_fn: Callable[..., dict[str, Any] | None] | None = None
@@ -90,6 +91,7 @@ class SessionContext:
         self.hover_depth_frame = None
         self.hover_3d_refinement = None
         self.hover_table_z_mm = None
+        self.hover_jaw_edges_xy_mm = None
         self.depth_measured_height_mm = None
         self.pending_pick_axis_world_xy = None
         self.pending_pick_length_mm = None

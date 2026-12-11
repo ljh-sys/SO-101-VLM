@@ -78,9 +78,11 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
     ctx.last_hover_target_xy = None
     hover_table_z = ctx.hover_table_z_mm
     ctx.hover_table_z_mm = None
-    # 物体真实中心（悬停阶段由单应/3D 贴边伺服写入），下探前用于实测定爪/动爪两侧净隙
+    # 物体真实中心与实测外缘（悬停/扫描阶段由单应/3D 贴边伺服写入），下探前用于实测定爪/动爪两侧净隙
     obj_center_xy = ctx.last_pick_obj_xy_mm
     ctx.last_pick_obj_xy_mm = None
+    jaw_edges_xy = ctx.hover_jaw_edges_xy_mm
+    ctx.hover_jaw_edges_xy_mm = None
     if args.get("place_u") is not None and args.get("place_v") is not None:
         new_pu = round(float(args["place_u"]), 1)
         new_pv = round(float(args["place_v"]), 1)
@@ -191,6 +193,7 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
         min_table_z_mm=hover_table_z,
         fast_approach=bool(args.get("_fast_approach") or (depth_h_ref is not None)),
         object_center_xy_mm=obj_center_xy,
+        object_jaw_edges_xy_mm=jaw_edges_xy,
         abort_fn=abort_ev.is_set,
     )
     if auto_lowered_h is not None:
@@ -214,11 +217,15 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
             ctx.consecutive_empty_grasps += 1
             ctx.last_grasp_height_mm = eff_obj_h
             ctx.last_descent_contact = bool(res_dp.get("descent_contact", False))
-            # 抓空未挪动时保留原标定悬停 XY，避免连续重抓因轻微机械欠程累积漂移
+            # 抓空未挪动时保留原标定悬停 XY 与外缘约束，避免连续重抓因轻微机械欠程累积漂移
             if hover_tgt_xy is not None:
                 ctx.last_hover_target_xy = hover_tgt_xy
             if hover_table_z is not None:
                 ctx.hover_table_z_mm = hover_table_z
+            if obj_center_xy is not None:
+                ctx.last_pick_obj_xy_mm = obj_center_xy
+            if jaw_edges_xy is not None:
+                ctx.hover_jaw_edges_xy_mm = jaw_edges_xy
     ctx.ever_held = ctx.ever_held or ctx.last_holding
     ctx.last_blocked = bool(res_dp.get("blocked", False))
     total_elapsed = float(res_dp.get("elapsed_s", 0.0))

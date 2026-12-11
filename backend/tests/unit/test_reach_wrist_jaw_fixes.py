@@ -949,3 +949,214 @@ def test_llm_post_retry_escalates_stream_socket_timeout_and_recovers(monkeypatch
     assert seen_timeouts[0] >= 25.0
     assert seen_timeouts[1] > seen_timeouts[0]
     assert seen_timeouts[2] >= seen_timeouts[1]
+
+
+def test_projected_grasp_gaps_accounts_for_measured_edge_and_tcp_taper() -> None:
+    """实测外缘比对称模型更偏定爪侧、或高肩部受 TCP 斜度影响时，净隙应按保守下界并驱动下探避让。"""
+    sol, _, _ = kinematics.solve_ik_flexible_pitch(220.0, 20.0, -75.0, preferred_pitch_deg=82.0, roll_deg=-90.0)
+    assert sol is not None
+    ticks = {**sol, 6: kinematics.gripper_open_tick()}
+    tip = fk.fk_ticks(ticks)
+    ex, ey, _ = fk.jaw_opening_dir_world(ticks)
+    h_exy = math.hypot(ex, ey)
+    ux, uy = ex / h_exy, ey / h_exy
+
+    # 物体标称中心在 +30mm、宽 30mm（对称左缘在 +15mm，定爪指尖本有 15mm），但实测固定爪侧外缘突出到 +9mm（且肩部高 45mm）
+    obj_xy = (tip["x_mm"] + ux * 30.0, tip["y_mm"] + uy * 30.0)
+    fe_xy = (tip["x_mm"] + ux * 9.0, tip["y_mm"] + uy * 9.0)
+    me_xy = (tip["x_mm"] + ux * 58.0, tip["y_mm"] + uy * 58.0)
+    gaps_sym = _projected_grasp_gaps(ticks, obj_xy, 30.0, tip["z_mm"] + 45.0)
+    gaps_edge = _projected_grasp_gaps(ticks, obj_xy, 30.0, tip["z_mm"] + 45.0, jaw_edges_xy=(fe_xy, me_xy))
+    assert gaps_sym is not None and gaps_edge is not None
+    assert gaps_sym[0] < 15.0  # TCP 斜度 + 腕俯仰侵占应压低纯指尖净隙
+    assert gaps_edge[0] < gaps_sym[0] - 4.0  # 实测突出外缘进一步拉近定爪
+
+
+def test_descend_and_pick_retreats_using_measured_jaw_edges_and_keeps_widened_tick(monkeypatch) -> None:
+    """当悬停透传的实测外缘距定爪过近时，execute_descend_and_pick 必须沿 -e_x 外退且保留加宽后的张口刻度。"""
+    from so101.motion import calibrated_pick as cp
+
+    sol_h, _, _ = kinematics.solve_ik_flexible_pitch(258.0, 168.0, 25.0, preferred_pitch_deg=90.0, roll_deg=15.0)
+    assert sol_h is not None
+    init_ticks = {**sol_h, 6: kinematics.gripper_tick_for_opening_mm(80.0)}
+    pose_h = fk.fk_ticks(init_ticks)
+    ex, ey, _ = fk.jaw_opening_dir_world(init_ticks)
+    h_exy = math.hypot(ex, ey)
+    ux, uy = ex / h_exy, ey / h_exy
+
+    # 复现梨偏心抓取场景：对称中心看似有偏置，但真实定爪侧外缘距悬停点仅 -1.5mm（定爪已贴入物体边缘内）
+    obj_xy = (pose_h["x_mm"] + ux * 26.0, pose_h["y_mm"] + uy * 26.0)
+    fe_xy = (pose_h["x_mm"] - ux * 1.5, pose_h["y_mm"] - uy * 1.5)
+    me_xy = (pose_h["x_mm"] + ux * 52.0, pose_h["y_mm"] + uy * 52.0)
+
+    seen_pre_ticks: list[int] = []
+
+    class _DummyBus:
+        def sync_set_goal_speeds(self, _sp):
+            pass
+
+        def set_goal(self, sid, val, ignore_status=True):
+            if sid == 6:
+                seen_pre_ticks.append(int(val))
+
+    def fake_linear(_bus, ticks, **kw):
+        sol_d, _, _ = kinematics.solve_ik_flexible_pitch(
+            kw["tx"], kw["ty"], kw["tz"], preferred_pitch_deg=kw["pitch_deg"], roll_deg=kw["roll_deg"], seed_ticks=ticks
+        )
+        out = dict(ticks)
+        if sol_d is not None:
+            out.update(sol_d)
+        return out, 0.2, False, False, 0.1
+
+    monkeypatch.setattr(cp, "preflight_cartesian_waypoints", lambda wps, seed_ticks=None: (True, "ok", seed_ticks or {}))
+    monkeypatch.setattr(cp, "_move_cartesian_linear", fake_linear)
+    monkeypatch.setattr(cp.motion, "read_arm_ticks", lambda _bus, fb=None: dict(fb or {}))
+    monkeypatch.setattr(
+        cp.motion,
+        "execute_gripper",
+        lambda _bus, open_gripper=False, abort_fn=None: (
+            seen_pre_ticks.append(kinematics.gripper_open_tick())
+            if open_gripper
+            else None
+        ) or {"holding": not open_gripper, "position_tick": 2100, "load": 180, "elapsed_s": 0.2, "aborted": False},
+    )
+    monkeypatch.setattr(
+        cp.motion,
+        "verify_holding_after_lift",
+        lambda _bus, abort_fn=None: {"holding": True, "samples": [(2100, 180)], "elapsed_s": 0.1, "aborted": False},
+    )
+
+    res = cp.execute_descend_and_pick(
+        _DummyBus(),
+        init_ticks,
+        surface_z_mm=-84.0,
+        object_height_mm=40.0,
+        object_width_mm=50.0,
+        roll_deg=15.0,
+        target_xy_mm=(pose_h["x_mm"], pose_h["y_mm"]),
+        object_center_xy_mm=obj_xy,
+        object_jaw_edges_xy_mm=(fe_xy, me_xy),
+    )
+    assert res["ok"] is True
+    assert float(res.get("fixed_gap_shift_mm", 0.0)) >= 12.0
+    assert float(res.get("fixed_gap_mm", 0.0)) >= 10.0
+
+
+def test_hover_off_center_grasp_keeps_measured_jaw_span_and_never_pulls_fixed_jaw_into_edge() -> None:
+    """off_center_grasp 局部 PCA 偏窄时，hover_pixel 不得拉窄宽度，且必须凭 jaw_edge_3d 保底定爪安全外退。"""
+    import time
+    from unittest.mock import patch
+    from so101.agent.context import SessionContext
+    from so101.agent.handlers.hover import handle_hover_pixel
+    from so101.domain.agent import AgentRunSpec
+
+    calib = {
+        "calibrated": True,
+        "homography": [[0.0, -0.35, 390.0], [-0.35, 0.0, 175.0], [0.0, 0.0, 1.0]],
+        "image_width": 640,
+        "image_height": 480,
+        "surface_z_mm": -84.0,
+        "scan_ticks": dict(kinematics.SAFE_HOME_TICKS),
+    }
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="把梨放盘里", dry_run=False),
+        bus=object(),
+        dry_arm=None,
+        init_ticks=dict(kinematics.SAFE_HOME_TICKS),
+        handeye_calib=calib,
+        surface_z_mm=-84.0,
+        table_plane=None,
+        scan_ticks_map=dict(kinematics.SAFE_HOME_TICKS),
+        cruise_z=120.0,
+        grasp_z=-60.0,
+        at_scan_pose=True,
+        has_initial_empty_scan=True,
+        primary_camera="/dev/video4",
+        scan_depth_frame=object(),
+    )
+
+    sol_hover, _, _ = kinematics.solve_ik_flexible_pitch(250.0, 165.0, 30.0, preferred_pitch_deg=90.0, roll_deg=15.0)
+    assert sol_hover is not None
+    hover_ticks = {**sol_hover, 6: kinematics.gripper_open_tick()}
+    tip_hover = fk.fk_ticks(hover_ticks)
+    ex, ey, _ = fk.jaw_opening_dir_world(hover_ticks)
+    h_exy = math.hypot(ex, ey)
+    ux, uy = ex / h_exy, ey / h_exy
+
+    scan_meta = {
+        "reliable": True,
+        "height_mm": 40.0,
+        "width_mm": 50.0,
+        "length_mm": 60.0,
+        "center_xy_mm": [275.0, 145.0],
+        "valid_ratio": 0.99,
+        "fg_points": 3000,
+    }
+    # 悬停 3D 局部切片 PCA 偏窄为 26.0，但同帧 jaw_edge_3d 沿张合轴实测跨度 44.0、定爪外缘距现仅 8.0mm
+    fe_3d = [round(tip_hover["x_mm"] + ux * 8.0, 1), round(tip_hover["y_mm"] + uy * 8.0, 1)]
+    me_3d = [round(tip_hover["x_mm"] + ux * 52.0, 1), round(tip_hover["y_mm"] + uy * 52.0, 1)]
+    hover_3d = {
+        "reliable": True,
+        "reason": None,
+        "height_mm": 40.0,
+        "width_mm": 26.0,
+        "length_mm": 51.0,
+        "elongation": 1.96,
+        "delta_xy_mm": [-4.0, -3.0],
+        "delta_norm_mm": 5.0,
+        "table_bias_mm": 0.0,
+        "valid_ratio": 0.94,
+        "fg_points": 3200,
+        "off_center_grasp": True,
+        "is_hollow_container": False,
+        "recommended_roll_deg": None,
+        "jaw_edge_3d": {
+            "s_fixed_mm": 8.0,
+            "s_moving_mm": 52.0,
+            "span_mm": 44.0,
+            "fixed_edge_xy_mm": fe_3d,
+            "moving_edge_xy_mm": me_3d,
+            "jaw_dir_xy": [round(ux, 4), round(uy, 4)],
+            "band_points": 3000,
+        },
+    }
+
+    with (
+        patch("so101.agent.handlers.hover._dp") as dp_mock,
+        patch("so101.hardware.camera_hub.camera_hub.get_camera_params_for_device", return_value=(30, 640, 480, 0)),
+        patch("so101.hardware.depth_cam.depth_hub.capture_for_rgb", return_value=object()),
+        patch.object(ctx, "read_ticks_now", return_value=hover_ticks),
+    ):
+        dp_inst = dp_mock.return_value
+        dp_inst.measure_scan_target_3d.return_value = scan_meta
+        dp_inst.measure_scan_jaw_edges_3d.return_value = None
+        dp_inst.execute_hover_xy.return_value = {
+            "ok": True,
+            "aborted": False,
+            "blocked": False,
+            "target_xy_mm": [round(tip_hover["x_mm"], 1), round(tip_hover["y_mm"], 1)],
+            "hover_z_mm": 30.0,
+            "achieved": tip_hover,
+            "elapsed_s": 0.5,
+        }
+        dp_inst.analyze_hover_target_3d.return_value = hover_3d
+        out, _, _, _, _ = handle_hover_pixel(
+            ctx,
+            {
+                "u": 500,
+                "v": 400,
+                "object_width_mm": 55,
+                "object_height_mm": 45,
+                "off_center_grasp": True,
+                "auto_descend": False,
+                "why": "偏心抓取防撞测试",
+            },
+            hover_ticks,
+        )
+    assert out["ok"] is True
+    assert float(ctx.held_object_width_mm or 0.0) >= 44.0
+    assert ctx.hover_jaw_edges_xy_mm == ((fe_3d[0], fe_3d[1]), (me_3d[0], me_3d[1]))
+    assert ctx.last_hover_target_xy is not None
+    # 验证最终目标 XY 相对实测固定爪外缘保持 >= 11mm 安全净隙，绝不被拉近物体内部
+    final_gap = (fe_3d[0] - ctx.last_hover_target_xy[0]) * ux + (fe_3d[1] - ctx.last_hover_target_xy[1]) * uy
+    assert final_gap >= 11.0

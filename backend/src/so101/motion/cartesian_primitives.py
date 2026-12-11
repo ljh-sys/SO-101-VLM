@@ -271,13 +271,35 @@ def _target_on_closing_line(
     return (dx * ex + dy * ey) / horizontal, abs(dx * ey - dy * ex) / horizontal
 
 
+def _fixed_jaw_inward_mm(
+    tip: dict[str, float],
+    wrist: list[list[float]],
+    object_top_z_mm: float,
+) -> float:
+    """计算定爪上方指身相对指尖沿 +e_x（朝物体侧）的最大倾占量（mm），含腕部俯仰与 TCP 指身斜度。"""
+    ex, ey = wrist[0][0], wrist[1][0]
+    horizontal = math.hypot(ex, ey)
+    if horizontal < 1e-6:
+        return 0.0
+    depth = max(0.0, float(object_top_z_mm) - float(tip["z_mm"]))
+    tip_to_wrist_z = max(10.0, float(wrist[2][3]) * 1000.0 - float(tip["z_mm"]))
+    extent = min(52.0, depth, tip_to_wrist_z)
+    tip_to_wrist_ex = (
+        (float(wrist[0][3]) * 1000.0 - float(tip["x_mm"])) * ex
+        + (float(wrist[1][3]) * 1000.0 - float(tip["y_mm"])) * ey
+    ) / horizontal
+    return (extent / tip_to_wrist_z) * max(0.0, tip_to_wrist_ex)
+
+
 def _projected_grasp_gaps(
     ticks: dict[int, int],
     center_xy: tuple[float, float],
     object_width_mm: float,
     object_top_z_mm: float,
+    *,
+    jaw_edges_xy: tuple[tuple[float, float], tuple[float, float]] | None = None,
 ) -> tuple[float, float] | None:
-    """基于 URDF 单动爪圆弧与定爪倾角投影，实算当前姿态下 (定爪侧净隙, 动爪侧净隙)（mm）。"""
+    """基于 URDF 单动爪圆弧、腕部俯仰倾角及指尖偏心几何，实算当前姿态下 (定爪侧净隙, 动爪侧净隙)（mm）。"""
     from so101.domain.servo import DEG_PER_TICK
 
     tip = _cp().kinematics.fk_ticks(ticks)
@@ -294,12 +316,23 @@ def _projected_grasp_gaps(
     depth = max(0.0, float(object_top_z_mm) - float(tip["z_mm"]))
     span = _moving_pad_span(angle, depth, wrist)
     w = max(0.0, float(object_width_mm))
+    inward = _fixed_jaw_inward_mm(tip, wrist, object_top_z_mm)
+    sym_fixed = along - w * 0.5 - inward
+    sym_moving = span - along - w * 0.5
+    if jaw_edges_xy is not None:
+        fe_xy, me_xy = jaw_edges_xy
+        edge_along_f = (
+            (float(fe_xy[0]) - float(tip["x_mm"])) * ex + (float(fe_xy[1]) - float(tip["y_mm"])) * ey
+        ) / horizontal
+        edge_along_m = (
+            (float(me_xy[0]) - float(tip["x_mm"])) * ex + (float(me_xy[1]) - float(tip["y_mm"])) * ey
+        ) / horizontal
+        if not (across < w * 0.5 + 8.0 and (0.0 < along < span or edge_along_f > -14.0)):
+            return None
+        return round(min(sym_fixed, edge_along_f - inward), 2), round(min(sym_moving, span - edge_along_m), 2)
     if not (0.0 < along < span and across < w * 0.5 + 4.0):
         return None
-    # 非 90° 俯仰时，定爪上方指腹会向物体侧略微倾斜侵占间隙
-    extent = min(52.0, depth / max(0.1, wrist[2][2]))
-    inward = extent * max(0.0, (wrist[0][2] * ex + wrist[1][2] * ey) / horizontal)
-    return round(along - w * 0.5 - inward, 2), round(span - along - w * 0.5, 2)
+    return round(sym_fixed, 2), round(sym_moving, 2)
 
 
 def compute_pre_grasp_tick(object_width_mm: float, fixed_jaw_clearance_mm: float) -> int:

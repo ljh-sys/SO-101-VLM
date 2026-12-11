@@ -11,6 +11,7 @@ from so101.hardware.servo_bus import ServoBus
 from so101.motion.cartesian_primitives import (
     _clamp_xy,
     _compute_grasp_z,
+    _fixed_jaw_inward_mm,
     _move_cart_step,
     _projected_grasp_gaps,
     _target_on_closing_line,
@@ -237,6 +238,7 @@ def execute_descend_and_pick(
     min_table_z_mm: float | None = None,
     fast_approach: bool = False,
     object_center_xy_mm: tuple[float, float] | None = None,
+    object_jaw_edges_xy_mm: tuple[tuple[float, float], tuple[float, float]] | None = None,
     abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """保持当前悬停 (x, y)（或融合近距 3D 悬停精对准目标点）：张爪 → 悬停对齐 → 纯垂直下探 → 闭爪复核 → 垂直抬升。"""
@@ -274,37 +276,66 @@ def execute_descend_and_pick(
     #   1) 动爪侧不足 -> 加宽开口（只影响动爪侧弧线）；
     #   2) 定爪侧不足 -> 整个抓取点沿 -e_x 平移补足（定爪相对臂体的位置是刚性的，只能整体让开）。
     gap_meta: dict[str, Any] = {}
+    resolved_pre_tick: int | None = None
     if object_center_xy_mm is not None and object_width_mm is not None:
         try:
             obj_cx, obj_cy = float(object_center_xy_mm[0]), float(object_center_xy_mm[1])
             w_gap = max(0.0, float(object_width_mm))
             open_span_gap = effective_open_span_mm()
-            need_fixed = round(min(14.0, max(3.0, compute_fixed_jaw_clearance_mm(w_gap, open_span_gap) * 0.80)), 1)
-            shoulder_z = local_z + max(12.0, w_gap * 0.65)
-            grip_probe = compute_pre_grasp_tick(
-                w_gap, compute_fixed_jaw_clearance_mm(w_gap, open_span_gap)
-            )
+            base_clear = compute_fixed_jaw_clearance_mm(w_gap, open_span_gap)
+            droop_pad = max(0.0, min(3.5, (math.hypot(px, py) - 240.0) * 0.04))
+            need_fixed = round(min(15.0, max(4.0, base_clear + droop_pad)), 1)
+            # 用真实物高算肩部高度，避免高窄物体低估指腹斜率侵占
+            shoulder_z = local_z + max(12.0, float(object_height_mm) * 0.85, w_gap * 0.65)
+            grip_probe = compute_pre_grasp_tick(w_gap, base_clear)
+            any_gap_solved = False
             for _ in range(4):
                 sol_gap, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
                     px, py, grasp_z, preferred_pitch_deg=descent_pitch, roll_deg=use_roll, seed_ticks=ticks
                 )
                 if sol_gap is None:
                     break
+                any_gap_solved = True
                 probe = {**ticks, **sol_gap, 6: grip_probe}
-                gaps = _projected_grasp_gaps(probe, (obj_cx, obj_cy), w_gap, shoulder_z)
+                gaps = _projected_grasp_gaps(
+                    probe,
+                    (obj_cx, obj_cy),
+                    w_gap,
+                    shoulder_z,
+                    jaw_edges_xy=object_jaw_edges_xy_mm,
+                )
                 if gaps is not None:
                     fixed_gap, moving_gap = float(gaps[0]), float(gaps[1])
                 else:
                     # 指尖已落入物体投影内部/超出动爪弧线时 _projected_grasp_gaps 会拒答，
-                    # 此处按张合轴投影自行分解，保证任何姿态下都有可用净隙值（泛化关键）。
+                    # 此处按张合轴投影自行分解，叠加实测外缘与指身斜率侵占，保证任何姿态都有可用净隙值
                     tip_probe = _cp().kinematics.fk_ticks(probe)
                     wrist_probe = _cp().kinematics.fk_wrist_tf_ticks(probe)
                     along_p, across_p = _target_on_closing_line((obj_cx, obj_cy), tip_probe, wrist_probe)
                     if across_p > w_gap * 0.5 + 8.0:
                         gap_meta["gap_unknown"] = True
                         break
-                    fixed_gap = along_p - w_gap * 0.5
-                    moving_gap = max(0.0, (open_span_gap * 0.5) - (along_p + w_gap * 0.5))
+                    ex_p, ey_p = wrist_probe[0][0], wrist_probe[1][0]
+                    h_p = max(1e-6, math.hypot(ex_p, ey_p))
+                    inward_p = _fixed_jaw_inward_mm(tip_probe, wrist_probe, shoulder_z)
+                    cur_span_p = _cp().kinematics.estimate_jaw_opening_mm(grip_probe)
+                    sym_fixed_p = along_p - w_gap * 0.5 - inward_p
+                    sym_moving_p = cur_span_p - (along_p + w_gap * 0.5)
+                    if object_jaw_edges_xy_mm is not None:
+                        fe_xy, me_xy = object_jaw_edges_xy_mm
+                        edge_f_p = (
+                            (float(fe_xy[0]) - float(tip_probe["x_mm"])) * ex_p
+                            + (float(fe_xy[1]) - float(tip_probe["y_mm"])) * ey_p
+                        ) / h_p - inward_p
+                        edge_m_along = (
+                            (float(me_xy[0]) - float(tip_probe["x_mm"])) * ex_p
+                            + (float(me_xy[1]) - float(tip_probe["y_mm"])) * ey_p
+                        ) / h_p
+                        fixed_gap = min(sym_fixed_p, edge_f_p)
+                        moving_gap = max(0.0, min(sym_moving_p, cur_span_p - edge_m_along))
+                    else:
+                        fixed_gap = sym_fixed_p
+                        moving_gap = max(0.0, sym_moving_p)
                     gap_meta["gap_fallback_projection"] = [round(along_p, 1), round(across_p, 1)]
                 gap_meta["fixed_gap_mm"] = round(fixed_gap, 1)
                 gap_meta["moving_gap_mm"] = round(moving_gap, 1)
@@ -339,6 +370,8 @@ def execute_descend_and_pick(
                     break
                 px, py = nx, ny
                 gap_meta["fixed_gap_shift_mm"] = round(float(gap_meta.get("fixed_gap_shift_mm", 0.0)) + shift, 1)
+            if any_gap_solved:
+                resolved_pre_tick = grip_probe
             gap_meta["need_fixed_mm"] = need_fixed
         except Exception as exc:
             gap_meta["gap_check_error"] = str(exc)[:120]
@@ -381,7 +414,9 @@ def execute_descend_and_pick(
     # 1. 若夹爪当前开口小于预抓取安全口度才先张开，避免悬停已按自适应口度就位时重复串行等待
     open_tick = _cp().kinematics.gripper_open_tick()
     close_tick = _cp().kinematics.gripper_close_tick()
-    if object_width_mm is not None:
+    if resolved_pre_tick is not None:
+        pre_tick = resolved_pre_tick
+    elif object_width_mm is not None:
         open_span_mm = effective_open_span_mm()
         pre_tick = compute_pre_grasp_tick(float(object_width_mm), compute_fixed_jaw_clearance_mm(float(object_width_mm), open_span_mm))
     else:

@@ -350,7 +350,17 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
     ctx.hover_depth_frame = None
     ctx.hover_3d_refinement = None
     ctx.hover_table_z_mm = round(float(local_z), 1)
-    ctx.last_pick_obj_xy_mm = (tx, ty)
+    ctx.last_pick_obj_xy_mm = (hover_obj_x, hover_obj_y)
+    if (
+        isinstance(scan_jaw_edge_meta, dict)
+        and isinstance(scan_jaw_edge_meta.get("fixed_edge_xy_mm"), (list, tuple))
+        and isinstance(scan_jaw_edge_meta.get("moving_edge_xy_mm"), (list, tuple))
+    ):
+        sfe = scan_jaw_edge_meta["fixed_edge_xy_mm"]
+        sme = scan_jaw_edge_meta["moving_edge_xy_mm"]
+        ctx.hover_jaw_edges_xy_mm = ((float(sfe[0]), float(sfe[1])), (float(sme[0]), float(sme[1])))
+    else:
+        ctx.hover_jaw_edges_xy_mm = None
 
     # 阶段 2：悬停 7-15cm 黄金区自动近距 3D 精对准（零 VLM 延迟），悬停受阻时跳过以防歪姿误检
     if res_h.get("ok") and not res_h.get("aborted") and not res_h.get("blocked") and ctx.primary_camera:
@@ -446,9 +456,18 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                         new_mov_clear = open_span_fb - (live_mov - shift_along)
                         if (
                             6.0 <= live_span <= open_span_fb - 10.0
+                            and isinstance(jedge_fb.get("fixed_edge_xy_mm"), (list, tuple))
+                            and isinstance(jedge_fb.get("moving_edge_xy_mm"), (list, tuple))
+                        ):
+                            fe_fb = jedge_fb["fixed_edge_xy_mm"]
+                            me_fb = jedge_fb["moving_edge_xy_mm"]
+                            ctx.hover_jaw_edges_xy_mm = ((float(fe_fb[0]), float(fe_fb[1])), (float(me_fb[0]), float(me_fb[1])))
+                        need_shift_fb = (live_clear < g_target - 1.5) or (not off_center_grasp and live_clear > g_target + 6.0)
+                        if (
+                            6.0 <= live_span <= open_span_fb - 10.0
                             and abs(shift_along) <= 18.0
                             and new_mov_clear >= 10.0
-                            and (live_clear < g_target - 1.5 or live_clear > g_target + 6.0)
+                            and need_shift_fb
                         ):
                             jdir = jedge_fb.get("jaw_dir_xy") or [0.0, 0.0]
                             edge_tx = round(float(tip_live["x_mm"]) + shift_along * float(jdir[0]), 1)
@@ -503,6 +522,14 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                                 new_mov_rgb = open_span_rgb - (live_mov_rgb - shift_rgb)
                                 if (
                                     4.0 <= live_span_rgb <= open_span_rgb - 12.0
+                                    and isinstance(rgb_edge.get("fixed_edge_xy_mm"), (list, tuple))
+                                    and isinstance(rgb_edge.get("moving_edge_xy_mm"), (list, tuple))
+                                ):
+                                    fe_rgb = rgb_edge["fixed_edge_xy_mm"]
+                                    me_rgb = rgb_edge["moving_edge_xy_mm"]
+                                    ctx.hover_jaw_edges_xy_mm = ((float(fe_rgb[0]), float(fe_rgb[1])), (float(me_rgb[0]), float(me_rgb[1])))
+                                if (
+                                    4.0 <= live_span_rgb <= open_span_rgb - 12.0
                                     and abs(shift_rgb) <= 16.0
                                     and new_mov_rgb >= 12.0
                                     and (live_clear_rgb < g_target_rgb - 1.5 or live_clear_rgb > g_target_rgb + 6.0)
@@ -550,6 +577,13 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                     ):
                         ref_h = round(float(depth_measured_h), 1)
                         h3d["height_mm"] = ref_h
+                    # 无论是否 off_center_grasp，沿实际张合轴实测到的局部真实跨度都应约束宽度下界，避免局部 PCA 切片腰斩宽度导致定爪挤进物体
+                    jedge_span_check = h3d.get("jaw_edge_3d")
+                    if isinstance(jedge_span_check, dict):
+                        live_span_check = float(jedge_span_check.get("span_mm", 0.0))
+                        if 6.0 <= live_span_check <= 98.0 and live_span_check > ref_w:
+                            ref_w = round(live_span_check, 1)
+                            h3d["width_mm"] = ref_w
                     # 悬停近距局部月牙自遮挡护栏：若无遮挡扫描位已通过 3D 实测出明显更宽的跨度（如 68mm），
                     # 严禁悬停残缺月牙把物体宽度砍半（如 35mm）导致定爪直落物体内部
                     has_scan_3d_width = (scan_jaw_edge_meta is not None) or (
@@ -558,9 +592,10 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                     if not (has_axis_arg or off_center_grasp) and has_scan_3d_width and obj_w > ref_w * 1.30 + 6.0:
                         ref_w = round(max(ref_w, obj_w * 0.90), 1)
                         h3d["width_mm"] = ref_w
-                    # 偏心重心抓点：若局部 3D 宽度明显大于 VLM 局部抓宽，保留更紧致的局部抓宽，避免拉宽偏位
+                    # 偏心重心抓点：若局部 3D 宽度明显大于 VLM 局部抓宽，保留局部跨度，但不低于沿张合轴实测跨度
                     if off_center_grasp and ref_w > obj_w * 1.30 + 6.0:
-                        ref_w = obj_w
+                        jedge_span_floor = float(jedge_span_check.get("span_mm", 0.0)) if isinstance(jedge_span_check, dict) else 0.0
+                        ref_w = round(max(obj_w, jedge_span_floor if 6.0 <= jedge_span_floor <= 98.0 else 0.0), 1)
                         h3d["width_mm"] = ref_w
                     # 悬停 3D 宽度与单应脚印交叉保护：若悬停宽度明显虚胖，优先回落至单应短边
                     if footprint_meta is not None and not off_center_grasp:
@@ -599,9 +634,10 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                         clearance_mm=ref_clear,
                     )
                     # 悬停实时 3D 固定爪贴边闭环：直接按实测「当前定爪尖 → 物体固定爪侧真实外缘」净距微调，
-                    # 使固定爪刚好擦着外缘下降（防顶边又防偏太远导致动爪包不住）
+                    # 使固定爪刚好擦着外缘下降（防顶边又防偏太远导致动爪包不住）；
+                    # 偏心抓取模式下放开“定爪侧净隙不足时外退”保底，同时把真实外缘坐标写入上下文供下探闭环复用
                     jedge = h3d.get("jaw_edge_3d")
-                    if isinstance(jedge, dict) and abs(ref_roll - roll_val) <= 6.0 and not off_center_grasp:
+                    if isinstance(jedge, dict) and abs(ref_roll - roll_val) <= 6.0:
                         from so101.domain.rgbd_perception import compute_graze_margin_mm
 
                         live_clear = float(jedge.get("s_fixed_mm", 0.0))
@@ -611,17 +647,35 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                         reach_r = math.hypot(float(tip_live["x_mm"]), float(tip_live["y_mm"]))
                         droop_pad = max(0.0, min(3.5, (reach_r - 240.0) * 0.04))
                         g_target = round(compute_graze_margin_mm(max(live_span, ref_w), open_span_now) + droop_pad, 1)
+                        jdir = jedge.get("jaw_dir_xy") or [0.0, 0.0]
+                        jx, jy = float(jdir[0]), float(jdir[1])
+                        fe_3d = jedge.get("fixed_edge_xy_mm")
+                        me_3d = jedge.get("moving_edge_xy_mm")
+                        if 6.0 <= live_span <= open_span_now - 10.0 and isinstance(fe_3d, (list, tuple)) and isinstance(me_3d, (list, tuple)):
+                            ctx.hover_jaw_edges_xy_mm = ((float(fe_3d[0]), float(fe_3d[1])), (float(me_3d[0]), float(me_3d[1])))
+                            # 直接校核 ref_tx/ref_ty 自身相对实测外缘的净隙，避免 ref_tx 被前一步窄宽拉回物体内
+                            ref_edge_gap = (float(fe_3d[0]) - ref_tx) * jx + (float(fe_3d[1]) - ref_ty) * jy
+                            if ref_edge_gap < g_target - 1.5 and math.hypot(jx, jy) > 0.5:
+                                push_out = g_target - ref_edge_gap
+                                if push_out <= 18.0 and (open_span_now - (live_span + g_target)) >= 10.0:
+                                    cand_tx = round(ref_tx - push_out * jx, 1)
+                                    cand_ty = round(ref_ty - push_out * jy, 1)
+                                    if _workspace_reach_error(cand_tx, cand_ty) is None:
+                                        ref_tx, ref_ty = cand_tx, cand_ty
+                                        h3d["edge_servo_shift_mm"] = round(live_clear - g_target, 1)
+                                        h3d["target_graze_mm"] = g_target
                         shift_along = live_clear - g_target
                         new_mov_clear = open_span_now - (live_mov - shift_along)
+                        need_shift = (live_clear < g_target - 1.5) or (not off_center_grasp and live_clear > g_target + 6.0)
                         if (
                             6.0 <= live_span <= open_span_now - 10.0
                             and abs(shift_along) <= 18.0
                             and new_mov_clear >= 10.0
-                            and (live_clear < g_target - 1.5 or live_clear > g_target + 6.0)
+                            and need_shift
+                            and "edge_servo_shift_mm" not in h3d
                         ):
-                            jdir = jedge.get("jaw_dir_xy") or [0.0, 0.0]
-                            edge_tx = round(float(tip_live["x_mm"]) + shift_along * float(jdir[0]), 1)
-                            edge_ty = round(float(tip_live["y_mm"]) + shift_along * float(jdir[1]), 1)
+                            edge_tx = round(float(tip_live["x_mm"]) + shift_along * jx, 1)
+                            edge_ty = round(float(tip_live["y_mm"]) + shift_along * jy, 1)
                             if _workspace_reach_error(edge_tx, edge_ty) is None:
                                 ref_tx, ref_ty = edge_tx, edge_ty
                                 h3d["edge_servo_shift_mm"] = round(shift_along, 1)
