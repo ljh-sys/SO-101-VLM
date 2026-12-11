@@ -36,9 +36,11 @@ from so101.domain.handeye import (
     compute_homography,
     eval_table_z,
     evaluate_reprojection,
+    fit_residual_field,
     fit_table_plane,
     pixel_to_robot_xy,
     shift_homography_xy,
+    shift_residual_field_xy,
 )
 from so101.hardware.camera_hub import CAMERA_GST, camera_hub
 from so101.hardware.runtime import runtime
@@ -51,6 +53,7 @@ from so101.services.calibration_service import (
     _default_calib,
     _finite_float_or_none,
     _is_convex_quad,
+    _last_servo_cmd_by_user,
     _live_ee_robot_info,
     _live_robot_info,
     _load_calib,
@@ -72,6 +75,14 @@ class PointPixelRequest(BaseModel):
 
 class PointRobotRequest(BaseModel):
     point_id: str = Field(..., pattern="^(P1|P2|P3|P4|P0)$")
+    hover_offset_mm: float = Field(0.0, ge=0.0, le=60.0)
+    use_commanded: bool = True
+
+
+class CalibrationJogRequest(BaseModel):
+    dx_mm: float = Field(0.0, ge=-50.0, le=50.0)
+    dy_mm: float = Field(0.0, ge=-50.0, le=50.0)
+    dz_mm: float = Field(0.0, ge=-50.0, le=50.0)
 
 
 class VerifyGotoRequest(BaseModel):
@@ -152,6 +163,9 @@ def goto_scan_pose() -> dict[str, Any]:
         raise HTTPException(status_code=409, detail="未读取到机械臂实时位置")
     target = {int(k): int(v) for k, v in scan_ticks_raw.items()}
     _, mr = motion.safe_move_to_preset(bus, curr, target, enable_gravity_trim=True, settle_after_s=0.14)
+    uid = get_current_user_id()
+    with _lock:
+        _last_servo_cmd_by_user.pop(uid, None)
     return {"ok": True, "achieved": mr.achieved_pose, "elapsed_s": mr.elapsed_s}
 
 
@@ -202,6 +216,11 @@ def capture_calibration_image() -> dict[str, Any]:
                 )
         snap_ts = time.time()
         _captured_by_user[uid] = (jpg, (width, height), snap_ts)
+        _last_servo_cmd_by_user.pop(uid, None)
+        # 重新拍图后原有像素坐标与爪尖坐标已与新底图失配，保留扫描位并清空旧点与旧解算结果
+        saved_scan_ticks = calib.get("scan_ticks")
+        calib = _default_calib()
+        calib["scan_ticks"] = saved_scan_ticks
         calib["image_width"] = width
         calib["image_height"] = height
         _save_calib(calib)
@@ -212,6 +231,7 @@ def capture_calibration_image() -> dict[str, Any]:
         "height": height,
         "snapshot_ts": snap_ts,
         "bytes": len(jpg),
+        "calibration": calib,
         "warning": "；".join(warnings),
         "warnings": warnings,
     }
@@ -240,17 +260,113 @@ def record_point_pixel(req: PointPixelRequest) -> dict[str, Any]:
     return {"ok": True, "point_id": req.point_id, "point": pt, "calibration": calib}
 
 
+@router.post("/jog")
+def jog_calibration_cartesian(req: CalibrationJogRequest) -> dict[str, Any]:
+    """通电伺服笛卡尔精调：保持竖直腕姿并开启重力补偿，让用户在真实承重悬停态下毫米级对准靶点十字中心。"""
+    if runtime.teach_mode():
+        raise HTTPException(status_code=409, detail="请先关闭「示教模式」（通电锁紧机械臂）再使用通电点动微调")
+    bus = runtime.bus()
+    curr = runtime.get_servo_ticks()
+    if len(curr) < 5:
+        raise HTTPException(status_code=409, detail="未读取到完整舵机实时位置，请确认串口已连接")
+
+    uid = get_current_user_id()
+    curr_pose = kinematics.fk_ticks(curr)
+    now_ts = time.time()
+
+    with _lock:
+        calib = _load_calib()
+        last_cmd = _last_servo_cmd_by_user.get(uid)
+
+    # 若上次通电指令在 120s 内且与当前实测位置接近（未被人手移动或归扫描位），基于上次指令坐标累加，杜绝重复微调时被重力静差吃掉步长
+    if (
+        last_cmd is not None
+        and (now_ts - last_cmd[4]) <= 120.0
+        and math.hypot(last_cmd[0] - float(curr_pose["x_mm"]), last_cmd[1] - float(curr_pose["y_mm"])) <= 22.0
+        and abs(last_cmd[2] - float(curr_pose["z_mm"])) <= 22.0
+    ):
+        base_x, base_y, base_z, target_roll = last_cmd[0], last_cmd[1], last_cmd[2], last_cmd[3]
+    else:
+        base_x = float(curr_pose["x_mm"])
+        base_y = float(curr_pose["y_mm"])
+        base_z = float(curr_pose["z_mm"])
+        rec_roll = calib.get("record_roll_deg")
+        if isinstance(rec_roll, (int, float)) and math.isfinite(float(rec_roll)):
+            target_roll = float(rec_roll)
+        else:
+            target_roll = float(curr_pose["roll_deg"])
+
+    target_x = round(base_x + float(req.dx_mm), 2)
+    target_y = round(base_y + float(req.dy_mm), 2)
+    target_z = round(max(kinematics.Z_FLOOR_MM, min(kinematics.Z_MAX_MM, base_z + float(req.dz_mm))), 2)
+
+    sol_ticks, err_mm, msg = kinematics.solve_ik_flexible_pitch(
+        target_x,
+        target_y,
+        target_z,
+        preferred_pitch_deg=90.0,
+        roll_deg=target_roll,
+        seed_ticks=curr,
+    )
+    if sol_ticks is None:
+        raise HTTPException(status_code=400, detail=f"点动目标 ({target_x}, {target_y}, {target_z})mm 逆解不可达: {msg}")
+    sol_ticks[5] = kinematics.joint_deg_to_tick(5, target_roll)
+    sol_ticks[6] = int(curr.get(6, kinematics.gripper_close_tick()))
+
+    mr = motion.execute_cartesian_path(
+        bus,
+        curr,
+        [sol_ticks],
+        timeout_s=3.5,
+        keep_vertical=False,
+        settle_after_s=0.06,
+        max_speed_rad_s=0.85,
+        enable_gravity_trim=True,
+    )
+    with _lock:
+        _last_servo_cmd_by_user[uid] = (target_x, target_y, target_z, target_roll, time.time())
+
+    return {
+        "ok": True,
+        "commanded": {"x_mm": target_x, "y_mm": target_y, "z_mm": target_z, "roll_deg": round(target_roll, 1)},
+        "achieved": mr.achieved_pose,
+        "ik_err_mm": round(err_mm, 2),
+        "blocked": bool(mr.blocked),
+        "robot": _live_robot_info(),
+    }
+
+
 @router.post("/point/robot")
 def record_point_robot(req: PointRobotRequest) -> dict[str, Any]:
     ticks = runtime.get_servo_ticks()
     if len(ticks) < 5:
         raise HTTPException(status_code=409, detail="未读取到舵机实时位置，请确认串口已连接")
+    uid = get_current_user_id()
+    is_teach = bool(runtime.teach_mode())
     pose = kinematics.fk_ticks(ticks)
+    hover_off = float(req.hover_offset_mm or 0.0)
+    record_mode = "teach" if is_teach else "servo"
+
     x_mm = round(float(pose["x_mm"]), 2)
     y_mm = round(float(pose["y_mm"]), 2)
-    z_mm = round(float(pose["z_mm"]), 2)
+    z_mm = round(float(pose["z_mm"]) - hover_off, 2)
     roll_deg = round(float(pose["roll_deg"]), 1)
     pitch_deg = round(float(pose["pitch_deg"]), 1)
+
+    # 通电伺服同态精录：使用最新通电指令坐标（自动把 D405 重力形变与舵机静差吸收进标定表）
+    if not is_teach and req.use_commanded:
+        with _lock:
+            last_cmd = _last_servo_cmd_by_user.get(uid)
+        if (
+            last_cmd is not None
+            and (time.time() - last_cmd[4]) <= 120.0
+            and math.hypot(last_cmd[0] - float(pose["x_mm"]), last_cmd[1] - float(pose["y_mm"])) <= 22.0
+            and abs(last_cmd[2] - float(pose["z_mm"])) <= 22.0
+        ):
+            x_mm = round(float(last_cmd[0]), 2)
+            y_mm = round(float(last_cmd[1]), 2)
+            z_mm = round(float(last_cmd[2]) - hover_off, 2)
+            roll_deg = round(float(last_cmd[3]), 1)
 
     warnings: list[str] = []
     ok_reach, reach_msg = kinematics.check_spherical_reach(x_mm, y_mm, z_mm)
@@ -276,10 +392,17 @@ def record_point_robot(req: PointRobotRequest) -> dict[str, Any]:
         pt["z_mm"] = z_mm
         pt["roll_deg"] = roll_deg
         pt["pitch_deg"] = pitch_deg
+        pt["mode"] = record_mode
+        pt["ticks"] = {str(sid): int(ticks[sid]) for sid in range(1, 6)}
+        if hover_off > 0.0:
+            pt["hover_offset_mm"] = round(hover_off, 2)
+        else:
+            pt.pop("hover_offset_mm", None)
         _save_calib(calib)
     return {
         "ok": True,
         "point_id": req.point_id,
+        "mode": record_mode,
         "point": pt,
         "calibration": calib,
         "warning": "；".join(warnings),
@@ -345,7 +468,8 @@ def solve_calibration() -> dict[str, Any]:
             except Exception:
                 h_final = h4
 
-        eval_res = evaluate_reprojection(h_final, all_uvs, all_xys)
+        residual_field = fit_residual_field(h_final, all_uvs, all_xys)
+        eval_res = evaluate_reprojection(h_final, all_uvs, all_xys, residual_field=residual_field)
         table_plane = fit_table_plane(all_xyzs)
         surface_z = round(sum(p[2] for p in all_xyzs) / len(all_xyzs), 2)
 
@@ -358,6 +482,7 @@ def solve_calibration() -> dict[str, Any]:
         calib["record_roll_deg"] = round(rec_rolls[len(rec_rolls) // 2], 1) if rec_rolls else None
 
         calib["homography"] = [[float(v) for v in row] for row in h_final.tolist()]
+        calib["residual_field"] = residual_field
         calib["surface_z_mm"] = surface_z
         calib["table_plane"] = table_plane
         calib["offset_dx_mm"] = 0.0
@@ -384,7 +509,9 @@ def predict_pixel_to_robot(req: PredictRequest) -> dict[str, Any]:
         calib = _load_calib()
     if not calib.get("calibrated") or not calib.get("homography"):
         raise HTTPException(status_code=400, detail="尚未完成标定解算")
-    x_mm, y_mm = pixel_to_robot_xy(calib["homography"], req.u, req.v)
+    x_mm, y_mm = pixel_to_robot_xy(
+        calib["homography"], req.u, req.v, residual_field=calib.get("residual_field")
+    )
     z_mm = eval_table_z(calib.get("table_plane"), x_mm, y_mm, float(calib.get("surface_z_mm") or 0.0))
     return {
         "ok": True,
@@ -405,22 +532,28 @@ def verify_goto_pixel(req: VerifyGotoRequest) -> dict[str, Any]:
     if runtime.teach_mode():
         raise HTTPException(status_code=409, detail="请先退出示教模式再执行验收移动")
 
-    x_mm, y_mm = pixel_to_robot_xy(calib["homography"], req.u, req.v)
+    x_mm, y_mm = pixel_to_robot_xy(
+        calib["homography"], req.u, req.v, residual_field=calib.get("residual_field")
+    )
     local_z = eval_table_z(calib.get("table_plane"), x_mm, y_mm, float(calib.get("surface_z_mm") or 0.0))
 
-    # 悬停验收防敲桌安全地板：若个别倾斜录点拉低了拟合平面，悬停模式以「局部拟合 Z 与实测最高桌面点 Z 的较高值」为基准，
-    # 并对远伸臂展（r > 250mm）叠加轻度重力下垂补偿，确保物理指尖真正悬空不砸桌
+    # 悬停与贴桌高度计算：
+    # - 悬停模式以拟合桌面 local_z 为主，仅做有界安全地板（防止个别远端倾斜录点把全局悬停多抬 10+ mm）与轻度远伸下垂补偿；
+    # - 贴桌模式（hover_mm <= 2）同样补偿远伸轻度下垂，并关闭末段重力积分微调，避免指尖触桌后积分顶死桌面
+    r_xy = math.hypot(x_mm, y_mm)
     base_z = local_z
-    if req.hover_mm > 0.0:
+    if req.hover_mm > 2.0:
         recorded_zs = [
             float(pt["z_mm"])
             for pt in (calib.get("points") or {}).values()
             if isinstance(pt, dict) and pt.get("z_mm") is not None
         ]
         if recorded_zs:
-            base_z = max(base_z, max(recorded_zs))
-        r_xy = math.hypot(x_mm, y_mm)
-        gravity_droop_mm = max(0.0, min(8.0, (r_xy - 240.0) * 0.08))
+            base_z = max(base_z, min(max(recorded_zs), local_z + 3.0))
+        gravity_droop_mm = max(0.0, min(4.0, (r_xy - 250.0) * 0.05))
+        base_z += gravity_droop_mm
+    else:
+        gravity_droop_mm = max(0.0, min(4.0, (r_xy - 240.0) * 0.05))
         base_z += gravity_droop_mm
 
     target_z = max(kinematics.Z_FLOOR_MM, min(kinematics.Z_MAX_MM, base_z + req.hover_mm))
@@ -531,18 +664,23 @@ def verify_goto_pixel(req: VerifyGotoRequest) -> dict[str, Any]:
         keep_vertical=False,
         settle_after_s=0.08,
         max_speed_rad_s=0.95,
+        enable_gravity_trim=req.hover_mm > 2.0,
     )
+    uid = get_current_user_id()
+    with _lock:
+        _last_servo_cmd_by_user[uid] = (round(x_mm, 2), round(y_mm, 2), round(target_z, 2), round(verify_roll_deg, 1), time.time())
     total_elapsed += mr.elapsed_s
     ach = mr.achieved_pose
     achieved_err_mm = round(math.hypot(float(ach["x_mm"]) - x_mm, float(ach["y_mm"]) - y_mm), 2)
     close_t = kinematics.gripper_close_tick()
     open_t = kinematics.gripper_open_tick()
     sign = 1 if open_t >= close_t else -1
-    warning = (
-        "当前夹爪处于张开状态，请以左侧定爪尖为基准核对十字中心（建议闭合夹爪验收更直观）"
-        if (curr_j6_tick - close_t) * sign > 120
-        else ""
-    )
+    warn_parts: list[str] = []
+    if mr.blocked:
+        warn_parts.append("下降末段受阻（疑似轻顶桌面或接近行程边界），建议改用悬停 +10mm 验收或将标定板移近舒适区")
+    if (curr_j6_tick - close_t) * sign > 120:
+        warn_parts.append("当前夹爪处于张开状态，请以左侧定爪尖为基准核对十字中心（建议闭合夹爪验收更直观）")
+    warning = "；".join(warn_parts)
     return {
         "ok": True,
         "predicted": {"x_mm": round(x_mm, 1), "y_mm": round(y_mm, 1), "z_mm": round(target_z, 1)},
@@ -567,12 +705,27 @@ def refine_calibration_offset(req: RefineOffsetRequest) -> dict[str, Any]:
         _require_handeye_unlocked(calib)
         if not calib.get("calibrated") or not calib.get("homography"):
             raise HTTPException(status_code=400, detail="请先完成基础标定解算")
-        pred_x, pred_y = pixel_to_robot_xy(calib["homography"], req.u, req.v)
+        pred_x, pred_y = pixel_to_robot_xy(
+            calib["homography"], req.u, req.v, residual_field=calib.get("residual_field")
+        )
         pred_z = eval_table_z(calib.get("table_plane"), pred_x, pred_y, float(calib.get("surface_z_mm") or 0.0))
 
-        dx = round(float(pose["x_mm"]) - pred_x, 2)
-        dy = round(float(pose["y_mm"]) - pred_y, 2)
-        dz = round(float(pose["z_mm"]) - pred_z, 2)
+        # 若当前在通电点动精调态，优先使用指令坐标计算残差（与通电悬停执行态严格对齐）
+        uid = get_current_user_id()
+        ref_x, ref_y, ref_z = float(pose["x_mm"]), float(pose["y_mm"]), float(pose["z_mm"])
+        if not runtime.teach_mode():
+            last_cmd = _last_servo_cmd_by_user.get(uid)
+            if (
+                last_cmd is not None
+                and (time.time() - last_cmd[4]) <= 120.0
+                and math.hypot(last_cmd[0] - ref_x, last_cmd[1] - ref_y) <= 22.0
+                and abs(last_cmd[2] - ref_z) <= 22.0
+            ):
+                ref_x, ref_y, ref_z = last_cmd[0], last_cmd[1], last_cmd[2]
+
+        dx = round(ref_x - pred_x, 2)
+        dy = round(ref_y - pred_y, 2)
+        dz = round(ref_z - pred_z, 2)
         if abs(dx) > 40.0 or abs(dy) > 40.0:
             raise HTTPException(
                 status_code=400,
@@ -581,11 +734,12 @@ def refine_calibration_offset(req: RefineOffsetRequest) -> dict[str, Any]:
         if abs(dz) > 25.0:
             raise HTTPException(
                 status_code=400,
-                detail=f"高度残差偏置过大 ({dz:+.1f} mm)，请先开启示教模式将闭合爪尖轻触桌面靶点中心（而非悬停空中）后再点「清残差」",
+                detail=f"高度残差偏置过大 ({dz:+.1f} mm)，请将闭合爪尖轻触桌面靶点中心（而非悬停空中）后再点「清残差」",
             )
 
         h_new = shift_homography_xy(calib["homography"], dx, dy)
         calib["homography"] = [[float(v) for v in row] for row in h_new.tolist()]
+        calib["residual_field"] = shift_residual_field_xy(calib.get("residual_field"), dx, dy)
 
         # 同步平移已录标定点，确保 points 与 homography 保持一致，避免启动自检误报回投误差过大
         all_uvs: list[list[float]] = []
@@ -606,7 +760,12 @@ def refine_calibration_offset(req: RefineOffsetRequest) -> dict[str, Any]:
                 all_xys.append([float(pt["x_mm"]), float(pt["y_mm"])])
 
         if len(all_uvs) >= 4:
-            ev = evaluate_reprojection(calib["homography"], all_uvs, all_xys)
+            ev = evaluate_reprojection(
+                calib["homography"],
+                all_uvs,
+                all_xys,
+                residual_field=calib.get("residual_field"),
+            )
             calib["mean_error_mm"] = ev["mean_error_mm"]
 
         if calib.get("table_plane") and len(calib["table_plane"]) == 3:
@@ -646,6 +805,7 @@ def reset_calibration() -> dict[str, Any]:
     uid = get_current_user_id()
     with _lock:
         _captured_by_user.pop(uid, None)
+        _last_servo_cmd_by_user.pop(uid, None)
         calib = _default_calib()
         _save_calib(calib)
     return {"ok": True, "calibration": calib}

@@ -12,6 +12,7 @@ from so101.agent.handlers.helpers import (
     _dp,
     _resolve_auto_place_roll,
     _workspace_reach_error,
+    resolve_default_grasp_roll,
 )
 from so101.agent.state import state
 from so101.agent.tool_registry import ToolReturn, tool_registry
@@ -273,7 +274,7 @@ def handle_pick_and_place_xy(ctx: SessionContext, args: dict[str, Any], curr_tic
         object_width_mm=obj_w,
         place_height_mm=place_h,
         place_z_mm=float(args["place_z_mm"]) if args.get("place_z_mm") is not None else None,
-        roll_deg=float(args.get("roll_deg", -90.0)),
+        roll_deg=resolve_default_grasp_roll(ctx, args, curr_ticks),
         scan_ticks=ctx.scan_ticks_map,
         abort_fn=ctx.abort_fn(),
     )

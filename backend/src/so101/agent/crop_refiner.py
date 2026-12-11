@@ -121,17 +121,17 @@ def _refine_place_pixel_crop(
                 ],
             },
         ]
-        # 384px + thinking_budget=384 + max_tokens=1024 + 强制 confirm_place_pixel + timeout=16s：
-        # 既保持 25/50 细网格清晰与足够输出余量避免截断工具调用，又将精读耗时压至 ~4.5~5.5s，与抓取飞行并行重叠
+        # 384px + SSE 流式 + 关闭冗长思考（enable_thinking=False）+ timeout=18s + 1次重试：
+        # 实测 1.5s 内即完成局部 25/50 细网格精读，在悬停飞行（~3.5s）结束前即落盘缓存，彻底消除与主循环争抢云端并发！
         res = _lp()._call_llm_abortable(
             cfg,
             messages,
             abort_event,
             tools=_REFINE_PLACE_TOOLS,
-            max_tokens=1024,
-            timeout_s=16.0,
-            max_retries=0,
-            thinking_budget=384,
+            max_tokens=512,
+            timeout_s=18.0,
+            max_retries=1,
+            enable_thinking=False,
             tool_choice={"type": "function", "function": {"name": "confirm_place_pixel"}},
         )
         if abort_event.is_set() or res.get("aborted"):
@@ -223,10 +223,10 @@ def _refine_pick_pixel_crop(
             messages,
             abort_event,
             tools=_REFINE_PLACE_TOOLS,
-            max_tokens=1024,
+            max_tokens=512,
             timeout_s=18.0,
-            max_retries=0,
-            thinking_budget=512,
+            max_retries=1,
+            enable_thinking=False,
             tool_choice={"type": "function", "function": {"name": "confirm_place_pixel"}},
         )
         if abort_event.is_set() or res.get("aborted"):

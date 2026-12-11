@@ -52,8 +52,8 @@ def compute_homography(
     return h
 
 
-def pixel_to_robot_xy(homography: Sequence[Sequence[float]] | np.ndarray, u: float, v: float) -> tuple[float, float]:
-    """将图像像素 (u, v) 映射到机械臂基坐标系桌面坐标 (x_mm, y_mm)。"""
+def _raw_pixel_to_robot_xy(homography: Sequence[Sequence[float]] | np.ndarray, u: float, v: float) -> tuple[float, float]:
+    """仅用 3x3 平面单应性矩阵将图像像素 (u, v) 映射到机械臂基座桌面坐标 (x_mm, y_mm)。"""
     h = np.asarray(homography, dtype=np.float64).reshape(3, 3)
     vec = h @ np.array([float(u), float(v), 1.0], dtype=np.float64)
     if abs(float(vec[2])) < 1e-12:
@@ -61,15 +61,148 @@ def pixel_to_robot_xy(homography: Sequence[Sequence[float]] | np.ndarray, u: flo
     return float(vec[0] / vec[2]), float(vec[1] / vec[2])
 
 
+def fit_residual_field(
+    homography: Sequence[Sequence[float]] | np.ndarray,
+    uv_points: Sequence[Sequence[float]],
+    xy_points: Sequence[Sequence[float]],
+    *,
+    max_correction_mm: float = 18.0,
+) -> dict[str, Any] | None:
+    """在平面单应基础上拟合局部化高斯 RBF 非线性残差补偿场（吸收镜头径向畸变与机械臂近远端形变）。
+
+    相比无衰减薄板样条，高斯核在标定板内部可精准插值消残差，而在标定板外推区平滑衰减回 0，杜绝外推发散。
+    """
+    if len(uv_points) < 5 or len(uv_points) != len(xy_points):
+        return None
+    centers: list[list[float]] = []
+    residuals: list[list[float]] = []
+    max_res = 0.0
+    for (u, v), (x_true, y_true) in zip(uv_points, xy_points):
+        xb, yb = _raw_pixel_to_robot_xy(homography, float(u), float(v))
+        rx = float(x_true) - xb
+        ry = float(y_true) - yb
+        centers.append([xb, yb])
+        residuals.append([rx, ry])
+        max_res = max(max_res, float(np.hypot(rx, ry)))
+
+    if max_res < 0.25:
+        return None
+
+    c_arr = np.asarray(centers, dtype=np.float64)
+    r_arr = np.asarray(residuals, dtype=np.float64)
+    n = c_arr.shape[0]
+    diff = c_arr[:, None, :] - c_arr[None, :, :]
+    dist_sq = np.sum(diff * diff, axis=2)
+
+    # 核宽 sigma 取控制点对间距中位数的 0.65 倍（典型 A4 标定板约 75~95mm），保证内部平滑、外部安全衰减
+    upper = dist_sq[np.triu_indices(n, k=1)]
+    pos_d = np.sqrt(upper[upper > 1e-6])
+    median_d = float(np.median(pos_d)) if pos_d.size else 100.0
+    sigma = max(45.0, min(125.0, median_d * 0.65))
+
+    K = np.exp(-dist_sq / (2.0 * sigma * sigma))
+    K_reg = K + 0.015 * np.eye(n, dtype=np.float64)
+    try:
+        weights = np.linalg.solve(K_reg, r_arr)
+    except np.linalg.LinAlgError:
+        return None
+    if not np.all(np.isfinite(weights)):
+        return None
+
+    return {
+        "kind": "gaussian_rbf_xy",
+        "sigma_mm": round(sigma, 2),
+        "max_correction_mm": round(float(max_correction_mm), 2),
+        "centers_xy": [[round(float(x), 3), round(float(y), 3)] for x, y in c_arr],
+        "weights_xy": [[round(float(wx), 4), round(float(wy), 4)] for wx, wy in weights],
+    }
+
+
+def eval_residual_field(
+    residual_field: dict[str, Any] | None,
+    x_base: float,
+    y_base: float,
+) -> tuple[float, float]:
+    """在单应预测坐标 (x_base, y_base) 处评估平滑非线性残差补偿 (dx_mm, dy_mm)。"""
+    if not isinstance(residual_field, dict) or residual_field.get("kind") != "gaussian_rbf_xy":
+        return 0.0, 0.0
+    centers = residual_field.get("centers_xy")
+    weights = residual_field.get("weights_xy")
+    sigma = float(residual_field.get("sigma_mm") or 0.0)
+    if (
+        not isinstance(centers, list)
+        or not isinstance(weights, list)
+        or len(centers) == 0
+        or len(centers) != len(weights)
+        or sigma <= 1e-3
+    ):
+        return 0.0, 0.0
+
+    inv_2s2 = 1.0 / (2.0 * sigma * sigma)
+    dx = 0.0
+    dy = 0.0
+    for c, w in zip(centers, weights):
+        if len(c) < 2 or len(w) < 2:
+            continue
+        ddx = float(x_base) - float(c[0])
+        ddy = float(y_base) - float(c[1])
+        k = float(np.exp(-(ddx * ddx + ddy * ddy) * inv_2s2))
+        dx += k * float(w[0])
+        dy += k * float(w[1])
+
+    max_corr = float(residual_field.get("max_correction_mm") or 18.0)
+    mag = float(np.hypot(dx, dy))
+    if mag > max_corr and mag > 1e-9:
+        scale = max_corr / mag
+        dx *= scale
+        dy *= scale
+    return dx, dy
+
+
+def shift_residual_field_xy(
+    residual_field: dict[str, Any] | None,
+    dx_mm: float,
+    dy_mm: float,
+) -> dict[str, Any] | None:
+    """平移单应矩阵 (dx_mm, dy_mm) 时同步平移残差场中心，保持坐标一致性。"""
+    if not isinstance(residual_field, dict) or residual_field.get("kind") != "gaussian_rbf_xy":
+        return None
+    centers = residual_field.get("centers_xy")
+    if not isinstance(centers, list):
+        return None
+    out = dict(residual_field)
+    out["centers_xy"] = [
+        [round(float(c[0]) + float(dx_mm), 3), round(float(c[1]) + float(dy_mm), 3)]
+        for c in centers
+        if isinstance(c, list) and len(c) >= 2
+    ]
+    return out
+
+
+def pixel_to_robot_xy(
+    homography: Sequence[Sequence[float]] | np.ndarray,
+    u: float,
+    v: float,
+    residual_field: dict[str, Any] | None = None,
+) -> tuple[float, float]:
+    """将图像像素 (u, v) 映射到机械臂基坐标系桌面坐标 (x_mm, y_mm)（可选叠加非线性残差补偿场）。"""
+    xb, yb = _raw_pixel_to_robot_xy(homography, u, v)
+    if residual_field is not None:
+        dx, dy = eval_residual_field(residual_field, xb, yb)
+        return xb + dx, yb + dy
+    return xb, yb
+
+
 def evaluate_reprojection(
     homography: Sequence[Sequence[float]] | np.ndarray,
     uv_points: Sequence[Sequence[float]],
     xy_points: Sequence[Sequence[float]],
+    residual_field: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """评估每组标定点的重投影误差（mm）。"""
     errors: list[float] = []
     for (u, v), (x_true, y_true) in zip(uv_points, xy_points):
-        x_pred, y_pred = pixel_to_robot_xy(homography, u, v)
+        x_pred, y_pred = pixel_to_robot_xy(homography, u, v, residual_field=residual_field)
         err = float(np.hypot(x_pred - x_true, y_pred - y_true))
         errors.append(round(err, 2))
     return {

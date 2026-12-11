@@ -172,6 +172,13 @@ def update_arm_view_calibration(req: ArmViewCalibrationRequest) -> dict[str, Any
     try:
         settings_repo.set(ARM_VIEW_CALIBRATION_KEY, json.dumps(payload, ensure_ascii=False))
         kinematics.refresh_arm_calib()
+        if joints_changed:
+            from so101.services.calibration_service import sync_calibrations_after_posture_change
+
+            sync_calibrations_after_posture_change(
+                prev_data.get("joints") if isinstance(prev_data, dict) else None,
+                payload.get("joints"),
+            )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"保存姿态标定失败: {exc}") from exc
     return {"ok": True, "configured": True, "joints_changed": joints_changed, "calibration": payload}

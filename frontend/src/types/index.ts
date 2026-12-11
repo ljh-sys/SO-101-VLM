@@ -304,6 +304,9 @@ export interface CalibrationPointData {
   x_mm: number | null
   y_mm: number | null
   z_mm: number | null
+  roll_deg?: number | null
+  pitch_deg?: number | null
+  mode?: 'teach' | 'servo'
 }
 
 export interface CalibrationStateResponse {
@@ -322,11 +325,19 @@ export interface CalibrationStateResponse {
     offset_dz_mm?: number
     points: Record<'P1' | 'P2' | 'P3' | 'P4' | 'P0', CalibrationPointData>
     homography: number[][] | null
+    residual_field?: {
+      kind: string
+      sigma_mm: number
+      max_correction_mm?: number
+      centers_xy: number[][]
+      weights_xy: number[][]
+    } | null
     mean_error_mm: number | null
     check_error_mm: number | null
     diagnostics?: {
       quad_distortion_mm?: number | null
       near_v_norm?: number | null
+      p0_delta_mm?: { dx_mm: number; dy_mm: number } | null
       warnings?: string[]
     } | null
     updated_at: string | null

@@ -313,7 +313,7 @@ def compensate_single_jaw_xy(
     *,
     object_width_mm: float,
     pitch_deg: float = 90.0,
-    roll_deg: float = -90.0,
+    roll_deg: float = 0.0,
     seed_ticks: dict[int, int] | None = None,
     clearance_mm: float = 4.0,
     grip_center_up_mm: float = 0.0,
@@ -349,9 +349,9 @@ def compensate_single_jaw_xy(
         if ref_sol is not None:
             ex, ey, _ = jaw_opening_dir_world(ref_sol)
         else:
-            # 无法求参考逆解时用 J1 + J5 几何近似（向下俯仰时 +e_x 在水平面旋转角为 q1 + q5）
+            # 无法求参考逆解时用 J1 + J5 几何近似（J5=0° 向下俯仰时定爪在左 +Y、动爪沿 -Y 张开）
             q1_rad = -math.atan2(cmd_y, max(10.0, cmd_x))
-            ang = -q1_rad + math.radians(roll_deg)
+            ang = -q1_rad + math.radians(roll_deg - 90.0)
             ex, ey = math.cos(ang), math.sin(ang)
 
         if shift_dist > 0.0 and math.hypot(ex, ey) < 1e-6:
@@ -396,7 +396,7 @@ def solve_perpendicular_roll_deg(
     axis_dy_mm: float,
     *,
     pitch_deg: float = 90.0,
-    preferred_roll_deg: float = -90.0,
+    preferred_roll_deg: float = 0.0,
     seed_ticks: dict[int, int] | None = None,
     min_axis_len_mm: float = 20.0,
     deadband_deg: float = 12.0,
@@ -507,7 +507,7 @@ def solve_aligned_place_roll_deg(
     held_axis_skew_deg: float = 0.0,
     held_length_mm: float = 0.0,
     pitch_deg: float = 90.0,
-    current_roll_deg: float = -90.0,
+    current_roll_deg: float = 0.0,
     seed_ticks: dict[int, int] | None = None,
     roll_validator: Callable[[float], float | None] | None = None,
     min_axis_len_mm: float = 20.0,

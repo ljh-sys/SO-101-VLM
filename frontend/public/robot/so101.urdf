@@ -349,9 +349,9 @@
     </actuator>
   </transmission>
 
-  <!-- Joint from wrist to gripper -->
+  <!-- Joint from wrist to gripper (J5=0°: 固定爪在左 +Y、活动爪在右 -Y、腕部相机朝前 +X) -->
   <joint name="wrist_roll" type="revolute">
-    <origin xyz="5.55112e-17 -0.0611 0.0181" rpy="1.5708 0.0486795 3.14159"/>
+    <origin xyz="5.55112e-17 -0.0611 0.0181" rpy="-1.5708717 1.5221168 -0.0000781"/>
     <parent link="wrist_link"/>
     <child link="gripper_link"/>
     <axis xyz="0 0 1"/>

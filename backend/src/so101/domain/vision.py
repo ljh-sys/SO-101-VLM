@@ -70,7 +70,12 @@ def check_handeye_reprojection(
             "warning": "",
         }
     try:
-        metrics = evaluate_reprojection(calib["homography"], uvs, xys)
+        metrics = evaluate_reprojection(
+            calib["homography"],
+            uvs,
+            xys,
+            residual_field=calib.get("residual_field"),
+        )
     except Exception as exc:
         return {
             "ok": False,
@@ -141,7 +146,12 @@ def norm_pixel_to_robot_xyz(
     img_h = float(calib.get("image_height") or 480)
     u_px = max(0.0, min(img_w, (float(u_norm) / 1000.0) * img_w))
     v_px = max(0.0, min(img_h, (float(v_norm) / 1000.0) * img_h))
-    x_mm, y_mm = pixel_to_robot_xy(homography, u_px, v_px)
+    x_mm, y_mm = pixel_to_robot_xy(
+        homography,
+        u_px,
+        v_px,
+        residual_field=calib.get("residual_field"),
+    )
     surface_z = float(calib.get("surface_z_mm") or 0.0)
     z_mm = eval_table_z(calib.get("table_plane"), x_mm, y_mm, surface_z)
     return round(float(x_mm), 1), round(float(y_mm), 1), round(float(z_mm), 1)

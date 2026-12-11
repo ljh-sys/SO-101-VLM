@@ -544,7 +544,7 @@ def execute_pick_and_place_xy(
     object_width_mm: float = 25.0,
     place_height_mm: float = 35.0,
     place_z_mm: float | None = None,
-    roll_deg: float = -90.0,
+    roll_deg: float = 0.0,
     scan_ticks: dict[int, int] | None = None,
     abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:

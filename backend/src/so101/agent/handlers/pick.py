@@ -18,6 +18,7 @@ from so101.agent.handlers.helpers import (
     _resolve_auto_grasp_roll,
     _resolve_auto_place_roll,
     _workspace_reach_error,
+    resolve_default_grasp_roll,
 )
 from so101.agent.state import state
 from so101.agent.tool_registry import ToolReturn, tool_registry
@@ -75,6 +76,8 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
     place_h_opt = float(args["place_height_mm"]) if args.get("place_height_mm") is not None else None
     hover_tgt_xy = ctx.last_hover_target_xy
     ctx.last_hover_target_xy = None
+    hover_table_z = ctx.hover_table_z_mm
+    ctx.hover_table_z_mm = None
     if args.get("place_u") is not None and args.get("place_v") is not None:
         new_pu = round(float(args["place_u"]), 1)
         new_pv = round(float(args["place_v"]), 1)
@@ -182,6 +185,7 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
         settle_after_lift_s=0.0 if can_chain_place else 0.14,
         target_xy_mm=hover_tgt_xy,
         max_target_xy_shift_mm=28.0 if hover_ref_meta is not None else 12.0,
+        min_table_z_mm=hover_table_z,
         fast_approach=bool(args.get("_fast_approach") or (depth_h_ref is not None)),
         abort_fn=abort_ev.is_set,
     )
@@ -209,6 +213,8 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
             # 抓空未挪动时保留原标定悬停 XY，避免连续重抓因轻微机械欠程累积漂移
             if hover_tgt_xy is not None:
                 ctx.last_hover_target_xy = hover_tgt_xy
+            if hover_table_z is not None:
+                ctx.hover_table_z_mm = hover_table_z
     ctx.ever_held = ctx.ever_held or ctx.last_holding
     ctx.last_blocked = bool(res_dp.get("blocked", False))
     total_elapsed = float(res_dp.get("elapsed_s", 0.0))
@@ -557,7 +563,7 @@ def handle_pick_xy(ctx: SessionContext, args: dict[str, Any], curr_ticks: dict[i
     surface_z_val = float(ctx.surface_z_mm) if ctx.surface_z_mm is not None else 0.0
     obj_h = float(args.get("object_height_mm", 25.0))
     obj_w = float(args.get("object_width_mm", 25.0))
-    roll_val = float(args.get("roll_deg", -90.0))
+    roll_val = resolve_default_grasp_roll(ctx, args, curr_ticks)
     ctx.at_scan_pose = False
     ctx.held_object_width_mm = obj_w
     if ctx.dry_arm is not None:

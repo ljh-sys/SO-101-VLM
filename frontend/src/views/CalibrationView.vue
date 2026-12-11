@@ -221,7 +221,13 @@
                   >
                   <div v-else class="stage-empty">未配置腕部相机</div>
                 </div>
-                <div v-else class="stage-wrap interactive" @click="onCanvasClick">
+                <div
+                  v-else
+                  class="stage-wrap interactive"
+                  @click="onCanvasClick"
+                  @mousemove="onCanvasMouseMove"
+                  @mouseleave="onCanvasMouseLeave"
+                >
                   <img
                     ref="snapshotImgEl"
                     :src="snapshotUrl"
@@ -229,6 +235,16 @@
                     class="stage-img"
                     draggable="false"
                   >
+                  <div
+                    v-if="loupe.visible"
+                    class="pixel-loupe"
+                    :class="loupe.placeRight ? 'pos-right' : 'pos-left'"
+                    :style="loupeStyle"
+                  >
+                    <span class="loupe-cross-h" />
+                    <span class="loupe-cross-v" />
+                    <span class="loupe-coord">{{ loupe.u.toFixed(1) }}, {{ loupe.v.toFixed(1) }}</span>
+                  </div>
                   <svg
                     class="overlay-svg"
                     :viewBox="`0 0 ${calib.image_width || 640} ${calib.image_height || 480}`"
@@ -491,7 +507,12 @@
                   </div>
                 </template>
 
-                <div class="stage-wrap interactive" @click="onCanvasClick">
+                <div
+                  class="stage-wrap interactive"
+                  @click="onCanvasClick"
+                  @mousemove="onCanvasMouseMove"
+                  @mouseleave="onCanvasMouseLeave"
+                >
                   <img
                     ref="snapshotImgEl"
                     :src="snapshotUrl"
@@ -499,6 +520,16 @@
                     class="stage-img"
                     draggable="false"
                   >
+                  <div
+                    v-if="loupe.visible"
+                    class="pixel-loupe"
+                    :class="loupe.placeRight ? 'pos-right' : 'pos-left'"
+                    :style="loupeStyle"
+                  >
+                    <span class="loupe-cross-h" />
+                    <span class="loupe-cross-v" />
+                    <span class="loupe-coord">{{ loupe.u.toFixed(1) }}, {{ loupe.v.toFixed(1) }}</span>
+                  </div>
                   <svg
                     class="overlay-svg"
                     :viewBox="`0 0 ${calib.image_width || 640} ${calib.image_height || 480}`"
@@ -679,7 +710,7 @@
                 </template>
 
                 <div class="step-guide-tip">
-                  开启示教模式并保持夹爪<strong>完全闭合</strong>，保持相近的正面垂直腕姿，依次轻触 P1(近左) → P2(近右) → P3(远左) → P4(远右) → P0(中心) 录入（保持在桌面常规可达区内，避开极限伸展边缘）。
+                  推荐先用示教模式粗录或直接<strong>关闭示教（通电态）</strong>，用下方微调键把完全闭合的爪尖在贴近纸面（0~2mm）处对准十字中心录入，可把 D405 重力形变与舵机静差一并吸收。
                 </div>
 
                 <div class="point-list">
@@ -696,6 +727,13 @@
                       />
                       <strong>{{ pid }}</strong>
                       <span class="pt-hint">{{ POINT_HINTS[pid] }}</span>
+                      <span
+                        v-if="calib.points[pid]?.mode"
+                        class="pt-mode-tag"
+                        :class="calib.points[pid]?.mode"
+                      >
+                        {{ calib.points[pid]?.mode === 'servo' ? '通电' : '示教' }}
+                      </span>
                     </div>
                     <div class="pt-vals">
                       <span class="pt-val" :class="{ ok: calib.points[pid]?.x_mm != null }">
@@ -706,16 +744,70 @@
                         }}
                       </span>
                     </div>
-                    <a-button
-                      size="small"
-                      type="primary"
-                      :disabled="!robot.connected"
-                      :loading="busy === `robot_${pid}`"
-                      @click="recordRobotPoint(pid)"
-                    >
-                      <template #icon><PushpinOutlined /></template>
-                      录入
-                    </a-button>
+                    <div class="pt-actions">
+                      <a-button
+                        v-if="calib.calibrated && calib.points[pid]?.u != null && calib.points[pid]?.v != null"
+                        size="small"
+                        :disabled="!robot.connected || robot.teach_mode"
+                        :loading="busy === `fly_${pid}`"
+                        title="通电飞到该点上方 +5mm，再用下方点动键微调对准"
+                        @click="flyToPointForRefine(pid)"
+                      >
+                        飞往
+                      </a-button>
+                      <a-button
+                        size="small"
+                        type="primary"
+                        :disabled="!robot.connected"
+                        :loading="busy === `robot_${pid}`"
+                        @click="recordRobotPoint(pid)"
+                      >
+                        <template #icon><PushpinOutlined /></template>
+                        录入
+                      </a-button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 通电伺服毫米级微调面板（同态标定） -->
+                <div class="servo-jog-box">
+                  <div class="servo-jog-head">
+                    <span class="servo-jog-title">通电伺服微调</span>
+                    <div class="servo-jog-opts">
+                      <div class="step-pills">
+                        <button
+                          v-for="s in [1, 5, 15]"
+                          :key="s"
+                          type="button"
+                          class="step-pill"
+                          :class="{ active: jogStepMm === s }"
+                          @click="jogStepMm = s"
+                        >
+                          {{ s }}mm
+                        </button>
+                      </div>
+                      <a-select
+                        v-model:value="recordHoverOffset"
+                        size="small"
+                        style="width: 96px"
+                        title="通电悬停对准纸面时设置该悬空余量，录入时自动从 Z 轴扣减"
+                      >
+                        <a-select-option :value="0">贴桌 0mm</a-select-option>
+                        <a-select-option :value="2">悬空 2mm</a-select-option>
+                        <a-select-option :value="5">悬空 5mm</a-select-option>
+                      </a-select>
+                    </div>
+                  </div>
+                  <div v-if="robot.teach_mode" class="servo-jog-hint">
+                    当前为卸力示教模式；关闭顶部「示教模式」后可用下方按键通电点动精调。
+                  </div>
+                  <div class="servo-jog-grid">
+                    <a-button size="small" :disabled="!robot.connected || robot.teach_mode || busy === 'jog'" @click="jogCalib(jogStepMm, 0, 0)">前 +X</a-button>
+                    <a-button size="small" :disabled="!robot.connected || robot.teach_mode || busy === 'jog'" @click="jogCalib(-jogStepMm, 0, 0)">后 -X</a-button>
+                    <a-button size="small" :disabled="!robot.connected || robot.teach_mode || busy === 'jog'" @click="jogCalib(0, jogStepMm, 0)">左 +Y</a-button>
+                    <a-button size="small" :disabled="!robot.connected || robot.teach_mode || busy === 'jog'" @click="jogCalib(0, -jogStepMm, 0)">右 -Y</a-button>
+                    <a-button size="small" :disabled="!robot.connected || robot.teach_mode || busy === 'jog'" @click="jogCalib(0, 0, jogStepMm)">上 +Z</a-button>
+                    <a-button size="small" :disabled="!robot.connected || robot.teach_mode || busy === 'jog'" @click="jogCalib(0, 0, -jogStepMm)">下 -Z</a-button>
                   </div>
                 </div>
 
@@ -764,7 +856,13 @@
                   >
                   <div v-else class="stage-empty">未配置腕部相机</div>
                 </div>
-                <div v-else class="stage-wrap interactive" @click="onCanvasClick">
+                <div
+                  v-else
+                  class="stage-wrap interactive"
+                  @click="onCanvasClick"
+                  @mousemove="onCanvasMouseMove"
+                  @mouseleave="onCanvasMouseLeave"
+                >
                   <img
                     ref="snapshotImgEl"
                     :src="snapshotUrl"
@@ -772,6 +870,16 @@
                     class="stage-img"
                     draggable="false"
                   >
+                  <div
+                    v-if="loupe.visible"
+                    class="pixel-loupe"
+                    :class="loupe.placeRight ? 'pos-right' : 'pos-left'"
+                    :style="loupeStyle"
+                  >
+                    <span class="loupe-cross-h" />
+                    <span class="loupe-cross-v" />
+                    <span class="loupe-coord">{{ loupe.u.toFixed(1) }}, {{ loupe.v.toFixed(1) }}</span>
+                  </div>
                   <svg
                     class="overlay-svg"
                     :viewBox="`0 0 ${calib.image_width || 640} ${calib.image_height || 480}`"
@@ -872,8 +980,8 @@
                     <span class="res-v">{{ calib.surface_z_mm ?? '--' }} mm</span>
                   </div>
                   <div class="res-box">
-                    <span class="res-k">拟合误差</span>
-                    <span class="res-v">{{ calib.mean_error_mm ?? '--' }} mm</span>
+                    <span class="res-k">拟合误差{{ calib.residual_field ? ' · RBF' : '' }}</span>
+                    <span class="res-v good">{{ calib.mean_error_mm ?? '--' }} mm</span>
                   </div>
                   <div class="res-box">
                     <span class="res-k">P0 检验</span>
@@ -1025,6 +1133,27 @@ const cameraRotation = ref(0)
 const snapshotImgEl = ref<HTMLImageElement | null>(null)
 const verifyPin = ref<{ u: number; v: number; x_mm: number; y_mm: number } | null>(null)
 const pageActive = ref(true)
+const jogStepMm = ref(5)
+const recordHoverOffset = ref(0)
+
+const LOUPE_SIZE = 120
+const LOUPE_ZOOM = 4
+const loupe = reactive({
+  visible: false,
+  u: 0,
+  v: 0,
+  placeRight: true,
+})
+
+const loupeStyle = computed(() => {
+  const natW = calib.image_width || 640
+  const natH = calib.image_height || 480
+  return {
+    backgroundImage: `url("${snapshotUrl.value}")`,
+    backgroundSize: `${natW * LOUPE_ZOOM}px ${natH * LOUPE_ZOOM}px`,
+    backgroundPosition: `${LOUPE_SIZE / 2 - loupe.u * LOUPE_ZOOM}px ${LOUPE_SIZE / 2 - loupe.v * LOUPE_ZOOM}px`,
+  }
+})
 
 const calib = reactive<CalibrationStateResponse['calibration']>({
   calibrated: false,
@@ -1045,6 +1174,7 @@ const calib = reactive<CalibrationStateResponse['calibration']>({
     P0: { u: null, v: null, x_mm: null, y_mm: null, z_mm: null },
   },
   homography: null,
+  residual_field: null,
   mean_error_mm: null,
   check_error_mm: null,
   updated_at: null,
@@ -1132,29 +1262,20 @@ function parseCalibStamp(ts: string | null | undefined): number | null {
   return Number.isFinite(ms) ? ms : null
 }
 
-const isEeStale = computed(() => {
-  if (!eeStatus.calibrated) return false
-  const pMs = parseCalibStamp(postureStatus.updated_at)
-  const eeMs = parseCalibStamp(eeStatus.updated_at)
-  return pMs !== null && eeMs !== null && pMs > eeMs + 5000
-})
+// 姿态校准修改后由后端自动联动同步末端 TCP 与手眼参数，不再将末端/手眼标为「需重标」
+const isEeStale = computed(() => false)
 
 const isHandeyeStale = computed(() => {
   if (!calib.calibrated) return false
   const heMs = parseCalibStamp(calib.updated_at)
   if (heMs === null) return false
   const eeMs = eeStatus.calibrated ? parseCalibStamp(eeStatus.updated_at) : null
-  const pMs = parseCalibStamp(postureStatus.updated_at)
-  return (eeMs !== null && eeMs > heMs + 5000) || (pMs !== null && pMs > heMs + 5000)
+  return eeMs !== null && eeMs > heMs + 5000
 })
 
 const handeyeStaleMessage = computed(() => {
   const heMs = parseCalibStamp(calib.updated_at)
-  const pMs = parseCalibStamp(postureStatus.updated_at)
   const eeMs = eeStatus.calibrated ? parseCalibStamp(eeStatus.updated_at) : null
-  if (heMs !== null && pMs !== null && pMs > heMs + 5000) {
-    return `检测到「姿态校准」更新时间（${postureStatus.updated_at}）晚于「手眼标定」（${calib.updated_at}），关节零位已变化，建议先复核末端标定再清空重标手眼。`
-  }
   if (heMs !== null && eeMs !== null && eeMs > heMs + 5000) {
     return `检测到「末端标定」更新时间（${eeStatus.updated_at}）晚于「手眼标定」（${calib.updated_at}），当前手眼参数基于旧指尖 TCP，建议清空后重新标定手眼。`
   }
@@ -1479,15 +1600,27 @@ async function gotoScanPose(): Promise<void> {
 async function captureSnapshot(): Promise<void> {
   busy.value = 'capture'
   try {
-    const res = await api<{ snapshot_ts: number; width: number; height: number; warning?: string }>('/api/calibration/capture', 'POST')
+    const res = await api<{
+      snapshot_ts: number
+      width: number
+      height: number
+      calibration?: CalibrationStateResponse['calibration']
+      warning?: string
+    }>('/api/calibration/capture', 'POST')
     snapshotTs.value = res.snapshot_ts
     hasSnapshot.value = true
     showLive.value = false
-    await fetchState()
+    verifyPin.value = null
+    pickingPoint.value = 'P1'
+    if (res.calibration) {
+      Object.assign(calib, res.calibration)
+    } else {
+      await fetchState()
+    }
     if (res.warning) {
       message.warning(res.warning, 6)
     } else {
-      message.success(`标定图拍摄成功 (${res.width}×${res.height})`)
+      message.success(`标定图拍摄成功 (${res.width}×${res.height})，请按顺序重新点选 P1~P4 与 P0`)
       goHandeyeStep(1)
     }
   } catch (err) {
@@ -1497,9 +1630,9 @@ async function captureSnapshot(): Promise<void> {
   }
 }
 
-async function onCanvasClick(ev: MouseEvent): Promise<void> {
+function pointerToImageUv(ev: MouseEvent): { u: number; v: number; natW: number; natH: number } | null {
   const img = snapshotImgEl.value
-  if (!img) return
+  if (!img) return null
   const rect = img.getBoundingClientRect()
   const natW = calib.image_width || img.naturalWidth || 640
   const natH = calib.image_height || img.naturalHeight || 480
@@ -1510,7 +1643,30 @@ async function onCanvasClick(ev: MouseEvent): Promise<void> {
   const offsetY = (rect.height - dispH) / 2
   const u = (ev.clientX - rect.left - offsetX) / scale
   const v = (ev.clientY - rect.top - offsetY) / scale
-  if (u < 0 || u > natW || v < 0 || v > natH) return
+  if (u < 0 || u > natW || v < 0 || v > natH) return null
+  return { u, v, natW, natH }
+}
+
+function onCanvasMouseMove(ev: MouseEvent): void {
+  const hit = pointerToImageUv(ev)
+  if (!hit) {
+    loupe.visible = false
+    return
+  }
+  loupe.visible = true
+  loupe.u = hit.u
+  loupe.v = hit.v
+  loupe.placeRight = hit.u < hit.natW * 0.5
+}
+
+function onCanvasMouseLeave(): void {
+  loupe.visible = false
+}
+
+async function onCanvasClick(ev: MouseEvent): Promise<void> {
+  const hit = pointerToImageUv(ev)
+  if (!hit) return
+  const { u, v } = hit
 
   if (handeyeStep.value === 1 && pickingPoint.value) {
     const pid = pickingPoint.value
@@ -1521,8 +1677,12 @@ async function onCanvasClick(ev: MouseEvent): Promise<void> {
         v,
       })
       Object.assign(calib, res.calibration)
-      const nextMissing = POINT_IDS.find((id) => id !== pid && calib.points[id]?.u == null)
-      pickingPoint.value = nextMissing ?? 'P0'
+      const curIdx = POINT_IDS.indexOf(pid)
+      const nextMissing =
+        POINT_IDS.slice(curIdx + 1).find((id) => calib.points[id]?.u == null) ??
+        POINT_IDS.find((id) => id !== pid && calib.points[id]?.u == null)
+      const nextSequential = curIdx >= 0 && curIdx + 1 < POINT_IDS.length ? POINT_IDS[curIdx + 1] : null
+      pickingPoint.value = nextMissing ?? nextSequential ?? 'P0'
       message.success(`已记录 ${pid} 像素 (${Math.round(u)}, ${Math.round(v)})`)
     } catch (err) {
       message.error(errorMessage(err))
@@ -1540,17 +1700,69 @@ async function onCanvasClick(ev: MouseEvent): Promise<void> {
   }
 }
 
+async function jogCalib(dxMm: number, dyMm: number, dzMm: number): Promise<void> {
+  busy.value = 'jog'
+  try {
+    const res = await api<{
+      commanded: { x_mm: number; y_mm: number; z_mm: number }
+      robot?: CalibrationStateResponse['robot']
+      blocked?: boolean
+    }>('/api/calibration/jog', 'POST', {
+      dx_mm: dxMm,
+      dy_mm: dyMm,
+      dz_mm: dzMm,
+    })
+    if (res.robot) {
+      Object.assign(robot, res.robot)
+    }
+    if (res.blocked) {
+      message.warning('微调到位疑似遇阻，请勿继续向桌面或限位方向下压')
+    }
+  } catch (err) {
+    message.error(errorMessage(err))
+  } finally {
+    busy.value = null
+  }
+}
+
+async function flyToPointForRefine(pid: PointId): Promise<void> {
+  const pt = calib.points[pid]
+  if (!pt || pt.u == null || pt.v == null) return
+  busy.value = `fly_${pid}`
+  try {
+    await api('/api/calibration/verify-goto', 'POST', {
+      u: pt.u,
+      v: pt.v,
+      hover_mm: Math.max(2, recordHoverOffset.value || 5),
+    })
+    await fetchState()
+    message.success(`已飞往 ${pid} 上方，请用下方微调键对准十字中心后点「录入」`)
+  } catch (err) {
+    message.error(errorMessage(err))
+  } finally {
+    busy.value = null
+  }
+}
+
 async function recordRobotPoint(pid: PointId): Promise<void> {
   busy.value = `robot_${pid}`
   try {
-    const res = await api<{ calibration: CalibrationStateResponse['calibration']; warning?: string }>('/api/calibration/point/robot', 'POST', {
+    const hoverOff = robot.teach_mode ? 0 : recordHoverOffset.value
+    const res = await api<{
+      calibration: CalibrationStateResponse['calibration']
+      mode?: string
+      warning?: string
+    }>('/api/calibration/point/robot', 'POST', {
       point_id: pid,
+      hover_offset_mm: hoverOff,
+      use_commanded: true,
     })
     Object.assign(calib, res.calibration)
+    const modeLabel = res.mode === 'servo' ? '（通电同态）' : ''
     if (res.warning) {
       message.warning(res.warning, 5)
     } else {
-      message.success(`已记录 ${pid} 爪尖坐标`)
+      message.success(`已记录 ${pid} 爪尖坐标${modeLabel}`)
     }
   } catch (err) {
     message.error(errorMessage(err))
@@ -2292,6 +2504,150 @@ onMounted(async () => {
 
 .wizard-footer.end {
   justify-content: flex-end;
+}
+
+.pixel-loupe {
+  position: absolute;
+  top: 10px;
+  width: 120px;
+  height: 120px;
+  border-radius: 50%;
+  border: 2px solid rgba(15, 23, 42, 0.85);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.28);
+  background-repeat: no-repeat;
+  background-color: #0f172a;
+  pointer-events: none;
+  z-index: 8;
+  overflow: hidden;
+}
+
+.pixel-loupe.pos-left { left: 10px; }
+.pixel-loupe.pos-right { right: 10px; }
+
+.loupe-cross-h,
+.loupe-cross-v {
+  position: absolute;
+  background: rgba(239, 68, 68, 0.92);
+  pointer-events: none;
+}
+
+.loupe-cross-h {
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 1px;
+  transform: translateY(-0.5px);
+}
+
+.loupe-cross-v {
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-0.5px);
+}
+
+.loupe-coord {
+  position: absolute;
+  left: 50%;
+  bottom: 4px;
+  transform: translateX(-50%);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.78);
+  color: #f8fafc;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pt-mode-tag {
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-radius: 4px;
+  line-height: 17px;
+  background: #f1f5f9;
+  color: #64748b;
+}
+
+.pt-mode-tag.servo {
+  background: #ecfdf5;
+  color: #059669;
+  font-weight: 500;
+}
+
+.pt-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.servo-jog-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.servo-jog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.servo-jog-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.servo-jog-opts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.step-pills {
+  display: inline-flex;
+  background: #e2e8f0;
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.step-pill {
+  border: none;
+  background: transparent;
+  color: #475569;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.step-pill.active {
+  background: #ffffff;
+  color: #0f172a;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
+}
+
+.servo-jog-hint {
+  font-size: 11.5px;
+  color: #64748b;
+}
+
+.servo-jog-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
 }
 
 @media (max-width: 1080px) {

@@ -27,6 +27,7 @@ def _call_llm_abortable(
     timeout_s: float = 45.0,
     max_retries: int = 3,
     thinking_budget: int | None = None,
+    enable_thinking: bool | None = None,
     tool_choice: Any = "auto",
 ) -> dict[str, Any]:
     """在独立守护线程中调用 VLM，并在急停触发后 50ms 内立即解除阻塞。"""
@@ -54,6 +55,8 @@ def _call_llm_abortable(
             }
             if thinking_budget is not None:
                 call_kwargs["thinking_budget"] = thinking_budget
+            if enable_thinking is not None:
+                call_kwargs["enable_thinking"] = enable_thinking
             if tool_choice != "auto":
                 call_kwargs["tool_choice"] = tool_choice
             box["res"] = _lp().call_llm_step(
@@ -143,19 +146,21 @@ def _call_llm_with_format_retry(
     keep_first_image: bool = False,
     keep_last_images: int = 1,
     thinking_budget: int = 1536,
+    enable_thinking: bool | None = None,
     abort_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """调用 VLM 决策；若出现无工具调用、JSON 解析失败或参数格式错误，不扣步数原地静默重试 1 次。"""
     ev = abort_event or state.abort_event
-    # 按场景动态收敛思考预算（扫描位全图定位 1536，悬停快速复核 512），加速闭环决策响应
+    # 按场景动态收敛思考预算（扫描位全图定位 1024，悬停快速复核关闭长思考直出工具调用），消除连贯动作中途长停顿
     llm_res = _lp()._call_llm_abortable(
         cfg,
         prune_message_images(messages, keep_last=keep_last_images, keep_first=keep_first_image),
         ev,
         max_tokens=3072,
-        timeout_s=40.0,
-        max_retries=1,
-        thinking_budget=thinking_budget,
+        timeout_s=35.0 if enable_thinking is False else 60.0,
+        max_retries=3,
+        thinking_budget=None if enable_thinking is False else thinking_budget,
+        enable_thinking=enable_thinking,
         tool_choice="auto",
     )
     if ev.is_set():

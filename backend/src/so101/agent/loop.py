@@ -596,7 +596,8 @@ def run_closed_loop(
                 surface_z_mm=ctx.surface_z_mm,
                 keep_first_image=need_first_scan,
                 keep_last_images=1,
-                thinking_budget=512 if is_quick_hover_check else 1024,
+                thinking_budget=0 if is_quick_hover_check else 1024,
+                enable_thinking=False if is_quick_hover_check else None,
                 abort_event=abort_event,
             )
 

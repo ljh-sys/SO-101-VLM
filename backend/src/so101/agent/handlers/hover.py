@@ -22,6 +22,7 @@ from so101.agent.handlers.helpers import (
 from so101.agent.tool_registry import ToolReturn, tool_registry
 from so101.domain.vision import correct_ray_height_parallax, norm_pixel_to_robot_xyz
 from so101.motion.calibrated_pick import compute_fixed_jaw_clearance_mm
+from so101.motion.cartesian_primitives import effective_open_span_mm
 
 logger = logging.getLogger(__name__)
 
@@ -97,11 +98,18 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                 depth_res = {**depth_res, "reliable": False, "reason": "height_conflicts_with_footprint"}
                 depth_target_meta = depth_res
             else:
-                # 若单应跨度与深度宽度同时存在且深度被边缘遮挡显著压窄，避免把大物体预张口误收窄
-                if footprint_meta is not None and not (has_axis_arg or explicit_off_center):
-                    fp_short = float(footprint_meta["short_mm"])
-                    if d_w < fp_short * 0.72 and d_h > fp_short * 1.8:
-                        d_w = max(d_w, fp_short * 0.90)
+                # 若单应跨度与深度宽度同时存在且深度被斜视自遮挡显著压窄，避免把大/圆物体预张口与定爪退让误收窄
+                d_l = float(depth_res.get("length_mm", d_w))
+                if not (has_axis_arg or explicit_off_center):
+                    # 非细长/近等轴立体物（如球/果/块）在斜视扫描下沿视线方向易自遮挡压扁短轴 d_w，
+                    # 但横向主轴 d_l 不受遮挡；结合单应长边上限还原真实外径，确保定爪退到物体外侧而不压肩
+                    if d_l > d_w and (d_l / max(1.0, d_w)) <= 1.48:
+                        cap_l = float(footprint_meta["long_mm"]) * 1.05 if footprint_meta is not None else d_l
+                        d_w = max(d_w, min(d_l, cap_l))
+                    if footprint_meta is not None:
+                        fp_short = float(footprint_meta["short_mm"])
+                        if d_w < fp_short * 0.72 and d_h > fp_short * 1.8:
+                            d_w = max(d_w, fp_short * 0.90)
                 obj_h_opt = round(max(5.0, min(150.0, d_h)), 1)
                 if explicit_off_center:
                     # 偏心重心抓点：仅防局部宽度估大，不用整物聚类宽度拉胖局部抓宽
@@ -110,8 +118,14 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                 else:
                     obj_w = round(max(6.0, min(100.0, d_w)), 1)
                 depth_measured_h = obj_h_opt
-                # 自动抬高悬停净空下限：兼顾防高物擦顶与 D405 72mm+ 黄金立体测距区
-                clearance = round(max(clearance, min(152.0, obj_h_opt + 46.0)), 1)
+    # 无论扫描位 3D 测高是否通过，只要配对深度相机在场，均按最高估计物高动态抬足悬停净空以跳出 70mm 立体盲区
+    if ctx.scan_depth_frame is not None and ctx.dry_arm is None:
+        hover_top_est = max(
+            float(obj_h_opt or 0.0),
+            (float(vlm_h_orig) * 0.90) if vlm_h_orig is not None else 0.0,
+        )
+        if hover_top_est > 0.0:
+            clearance = round(max(clearance, min(162.0, hover_top_est + 52.0)), 1)
     # 立体物体视觉中心距桌面高度 h ≈ height/2（未传 height 时按宽度保守估计，上限 35mm）
     center_h = (obj_h_opt * 0.5) if obj_h_opt is not None else min(35.0, obj_w * 0.45)
     raw_tx0, raw_ty0, local_z0 = norm_pixel_to_robot_xyz(ctx.handeye_calib, u_init, v_init)
@@ -161,6 +175,67 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
         center_height_mm=center_h,
         curr_ticks=curr_ticks,
     )
+    # 扫描位 3D 沿真实张合轴外缘贴边修正：只要扫描位有足够前景点云（哪怕外推桌面导致测高被拒），
+    # 均直接投影点云到规划张合轴 e_x 实测固定爪侧真实外缘，消除 VLM 点击偏心或物体不对称
+    scan_jaw_edge_meta: dict[str, Any] | None = None
+    hover_obj_x, hover_obj_y, hover_obj_w = tx, ty, obj_w
+    scan_has_fg = isinstance(depth_target_meta, dict) and (
+        bool(depth_target_meta.get("reliable"))
+        or (
+            depth_target_meta.get("reason") == "height_conflicts_with_footprint"
+            and int(depth_target_meta.get("fg_points", 0)) >= 200
+        )
+    )
+    if (
+        not off_center_grasp
+        and ctx.scan_depth_frame is not None
+        and ctx.dry_arm is None
+        and scan_has_fg
+    ):
+        try:
+            from so101.domain.rgbd_perception import measure_scan_jaw_edges_3d
+
+            open_span_plan = effective_open_span_mm()
+            plan_clear = compute_fixed_jaw_clearance_mm(obj_w, open_span_plan)
+            plan_x, plan_y, _ = kinematics.compensate_single_jaw_xy(
+                tx, ty, local_z + clearance, object_width_mm=obj_w, pitch_deg=90.0, roll_deg=roll_val, seed_ticks=curr_ticks, clearance_mm=plan_clear
+            )
+            sol_plan, _, _ = kinematics.solve_ik_flexible_pitch(
+                plan_x, plan_y, local_z + clearance, preferred_pitch_deg=90.0, roll_deg=roll_val, seed_ticks=curr_ticks
+            )
+            if sol_plan is not None:
+                pex, pey, _ = kinematics.jaw_opening_dir_world(sol_plan)
+                band_mm = max(22.0, min(42.0, obj_w * 0.65))
+                s_edge = measure_scan_jaw_edges_3d(
+                    ctx.scan_depth_frame,
+                    ctx.handeye_calib,
+                    u_use,
+                    v_use,
+                    (tx, ty),
+                    (pex, pey),
+                    span_u_norm=args.get("span_u"),
+                    span_v_norm=args.get("span_v"),
+                    cross_band_mm=band_mm,
+                )
+                if isinstance(s_edge, dict):
+                    scan_jaw_edge_meta = s_edge
+                    s_fix = float(s_edge["s_fixed_mm"])
+                    s_mov = float(s_edge["s_moving_mm"])
+                    s_span = float(s_edge["span_mm"])
+                    asym_mid = 0.5 * (s_fix + s_mov)
+                    if s_fix < -2.0 and s_mov > 2.0 and 6.0 <= s_span <= 98.0 and abs(asym_mid) <= 18.0:
+                        # 仅向外扩展不缩窄已测宽度，把单应中心与宽度精确对齐到固定爪侧真实外缘
+                        s_fix_eff = min(s_fix, -obj_w * 0.5)
+                        s_mov_eff = max(s_mov, obj_w * 0.5) if not has_axis_arg else s_mov
+                        w_eff = round(max(6.0, min(96.0, s_mov_eff - s_fix_eff)), 1)
+                        mid_eff = 0.5 * (s_fix_eff + s_mov_eff)
+                        cand_x = round(tx + mid_eff * pex, 1)
+                        cand_y = round(ty + mid_eff * pey, 1)
+                        if _workspace_reach_error(cand_x, cand_y, local_z) is None:
+                            hover_obj_x, hover_obj_y, hover_obj_w = cand_x, cand_y, w_eff
+                            obj_w = w_eff
+        except Exception:
+            pass
     ctx.at_scan_pose = False
     ctx.placed_ok = False
     ctx.close_commanded = False
@@ -235,12 +310,12 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
     res_h = _dp().execute_hover_xy(
         ctx.bus,
         curr_ticks,
-        target_x_mm=tx,
-        target_y_mm=ty,
+        target_x_mm=hover_obj_x,
+        target_y_mm=hover_obj_y,
         surface_z_mm=float(ctx.surface_z_mm) if ctx.surface_z_mm is not None else 0.0,
         table_plane=ctx.table_plane,
         hover_clearance_mm=clearance,
-        object_width_mm=obj_w,
+        object_width_mm=hover_obj_w,
         roll_deg=roll_val,
         open_gripper=True,
         corridor_obstacle_z_mm=hover_corridor_obs if hover_corridor_obs > 15.0 else None,
@@ -248,6 +323,8 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
     )
     if hover_corridor_obs > 15.0:
         res_h["corridor_obstacle_z_mm"] = hover_corridor_obs
+    if scan_jaw_edge_meta is not None:
+        res_h["scan_jaw_edge_3d"] = scan_jaw_edge_meta
     res_h["pixel_uv"] = [round(u_use, 1), round(v_use, 1)]
     res_h["parallax_shift_mm"] = [parallax_shift[0], parallax_shift[1]]
     res_h["roll_deg"] = roll_val
@@ -272,10 +349,11 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
     ctx.last_blocked = bool(res_h.get("blocked", False))
     ctx.hover_depth_frame = None
     ctx.hover_3d_refinement = None
+    ctx.hover_table_z_mm = round(float(local_z), 1)
     ctx.last_pick_obj_xy_mm = (tx, ty)
 
-    # 阶段 2：悬停 7-15cm 黄金区自动近距 3D 精对准（零 VLM 延迟），自动锁真实质心、尺寸与细长物主轴 roll_deg
-    if res_h.get("ok") and not res_h.get("aborted") and ctx.primary_camera:
+    # 阶段 2：悬停 7-15cm 黄金区自动近距 3D 精对准（零 VLM 延迟），悬停受阻时跳过以防歪姿误检
+    if res_h.get("ok") and not res_h.get("aborted") and not res_h.get("blocked") and ctx.primary_camera:
         try:
             from so101.hardware.camera_hub import camera_hub as _cam_hub
             from so101.hardware.depth_cam import depth_hub as _dep_hub
@@ -306,24 +384,176 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                     float(h3d.get("height_mm", 0.0)), footprint_meta, vlm_h_orig
                 ):
                     h3d = {**h3d, "reliable": False, "reason": "height_conflicts_with_footprint"}
+                elif (
+                    h3d.get("reliable")
+                    and has_axis_arg
+                    and isinstance(auto_roll_meta, dict)
+                    and float(auto_roll_meta.get("axis_len_mm", 0.0)) >= 40.0
+                    and float(h3d.get("length_mm", 0.0)) < 15.0
+                ):
+                    # 明确长条物抓取（如笔/杆 >=40mm），悬停仅扫到 <15mm 孤立小点说明未完整扫到杆身，拒绝用噪点改写物高/物宽
+                    h3d = {**h3d, "reliable": False, "reason": "slender_cluster_too_small"}
                 res_h["hover_3d_servo"] = h3d
+                # 动态实时桌面高度防护：若悬停深度测得当前处真实桌面高于外推标定平面（table_bias_mm > 0），动态抬高下探底板防顶桌
+                h3_bias = h3d.get("table_bias_mm")
+                if isinstance(h3_bias, (int, float)) and math.isfinite(float(h3_bias)) and float(h3_bias) > 1.0:
+                    ctx.hover_table_z_mm = round(float(local_z) + min(12.0, float(h3_bias)), 1)
                 if not h3d.get("reliable"):
                     # 悬停 3D 检出异常/与脚印冲突时同步清空扫描期物高保护，防止错误高度带入下探
                     if h3d.get("reason") in (
                         "height_exceeds_tip_z",
                         "height_conflicts_with_footprint",
+                        "spurious_depth_spike",
+                        "slender_cluster_too_small",
                         "no_hover_foreground",
                         "too_few_cluster_points",
                     ):
-                        ctx.depth_measured_height_mm = None
+                        # 仅当扫描位没有可靠 3D 测高时才清空；若扫描位已可靠测出完整物高，保留扫描位测高
+                        if not (isinstance(depth_target_meta, dict) and depth_target_meta.get("reliable")):
+                            ctx.depth_measured_height_mm = None
+                    # 即使高物体顶部进入 70mm 盲区导致测高不可信（height_conflicts_with_footprint / inside_min_stereo_range），
+                    # 只要悬停点云捕获了 >=200 个中下部赤道外缘点，依然用实时 jaw_edge_3d 执行定爪贴边微调（不改写物高）！
+                    jedge_fb = h3d.get("jaw_edge_3d")
+                    is_tall_clipped_conflict = (
+                        h3d.get("reason") == "height_conflicts_with_footprint"
+                        and vlm_h_orig is not None
+                        and float(vlm_h_orig) >= 35.0
+                        and float(h3d.get("height_mm", 999.0)) < float(vlm_h_orig) * 0.70
+                    )
+                    if (
+                        isinstance(jedge_fb, dict)
+                        and not off_center_grasp
+                        and (h3d.get("reason") == "inside_min_stereo_range" or is_tall_clipped_conflict)
+                        and int(h3d.get("fg_points", 0)) >= 200
+                        and float(h3d.get("delta_norm_mm", 999.0)) <= 36.0
+                    ):
+                        from so101.domain.rgbd_perception import compute_graze_margin_mm
+
+                        open_span_fb = effective_open_span_mm()
+                        live_clear = float(jedge_fb.get("s_fixed_mm", 0.0))
+                        live_mov = float(jedge_fb.get("s_moving_mm", 0.0))
+                        live_span = float(jedge_fb.get("span_mm", obj_w))
+                        # 远端伸展臂下垂补偿（r>240mm 时平滑增加 0~3.5mm 外侧余量，防止无重力微调下探时拉近碰边）
+                        tip_live = kinematics.fk_ticks(hover_ticks_now)
+                        reach_r = math.hypot(float(tip_live["x_mm"]), float(tip_live["y_mm"]))
+                        droop_pad = max(0.0, min(3.5, (reach_r - 240.0) * 0.04))
+                        g_target = round(compute_graze_margin_mm(max(live_span, obj_w), open_span_fb) + droop_pad, 1)
+                        shift_along = live_clear - g_target
+                        new_mov_clear = open_span_fb - (live_mov - shift_along)
+                        if (
+                            6.0 <= live_span <= open_span_fb - 10.0
+                            and abs(shift_along) <= 18.0
+                            and new_mov_clear >= 10.0
+                            and (live_clear < g_target - 1.5 or live_clear > g_target + 6.0)
+                        ):
+                            jdir = jedge_fb.get("jaw_dir_xy") or [0.0, 0.0]
+                            edge_tx = round(float(tip_live["x_mm"]) + shift_along * float(jdir[0]), 1)
+                            edge_ty = round(float(tip_live["y_mm"]) + shift_along * float(jdir[1]), 1)
+                            if _workspace_reach_error(edge_tx, edge_ty) is None:
+                                ctx.last_hover_target_xy = (edge_tx, edge_ty)
+                                h3d["edge_servo_shift_mm"] = round(shift_along, 1)
+                                h3d["target_graze_mm"] = g_target
+                                ctx.hover_3d_refinement = {
+                                    **h3d,
+                                    "refined_target_xy_mm": [edge_tx, edge_ty],
+                                    "refined_roll_deg": roll_val,
+                                }
+                    # 若为细矮/扁平物体（深度无前景或出现深度尖刺，如笔/卡片/薄件），
+                    # 用悬停 RGB 帧沿真实张合轴做 <4ms 自适应色差边缘实测，动态补齐固定爪到物体边缘的贴边闭环！
+                    elif (
+                        not off_center_grasp
+                        and h3d.get("reason")
+                        in ("no_hover_foreground", "spurious_depth_spike", "slender_cluster_too_small", "height_conflicts_with_footprint")
+                        and not is_tall_clipped_conflict
+                        and ctx.primary_camera
+                    ):
+                        try:
+                            from so101.domain.rgbd_perception import (
+                                compute_graze_margin_mm,
+                                measure_hover_rgb_jaw_edges_mm,
+                            )
+
+                            rgb_hover_jpg = _cam_hub.capture_jpeg(ctx.primary_camera, fresh=True)
+                            rgb_edge = measure_hover_rgb_jaw_edges_mm(
+                                rgb_hover_jpg,
+                                hover_ticks_now,
+                                ctx.handeye_calib,
+                                (hover_obj_x, hover_obj_y),
+                                expected_width_mm=obj_w,
+                                object_height_mm=float(obj_h_opt or 12.0),
+                                cross_band_mm=max(18.0, min(32.0, obj_w * 0.9 + 8.0)),
+                            )
+                            if isinstance(rgb_edge, dict) and rgb_edge.get("reliable"):
+                                res_h["hover_rgb_edge"] = rgb_edge
+                                open_span_rgb = effective_open_span_mm()
+                                live_clear_rgb = float(rgb_edge["s_fixed_mm"])
+                                live_mov_rgb = float(rgb_edge["s_moving_mm"])
+                                live_span_rgb = float(rgb_edge["span_mm"])
+                                tip_live_rgb = kinematics.fk_ticks(hover_ticks_now)
+                                reach_r_rgb = math.hypot(float(tip_live_rgb["x_mm"]), float(tip_live_rgb["y_mm"]))
+                                droop_pad_rgb = max(0.0, min(3.5, (reach_r_rgb - 240.0) * 0.04))
+                                g_target_rgb = round(
+                                    compute_graze_margin_mm(max(live_span_rgb, obj_w), open_span_rgb) + droop_pad_rgb, 1
+                                )
+                                shift_rgb = live_clear_rgb - g_target_rgb
+                                new_mov_rgb = open_span_rgb - (live_mov_rgb - shift_rgb)
+                                if (
+                                    4.0 <= live_span_rgb <= open_span_rgb - 12.0
+                                    and abs(shift_rgb) <= 16.0
+                                    and new_mov_rgb >= 12.0
+                                    and (live_clear_rgb < g_target_rgb - 1.5 or live_clear_rgb > g_target_rgb + 6.0)
+                                ):
+                                    jdir_rgb = rgb_edge.get("jaw_dir_xy") or [0.0, 0.0]
+                                    edge_tx_rgb = round(float(tip_live_rgb["x_mm"]) + shift_rgb * float(jdir_rgb[0]), 1)
+                                    edge_ty_rgb = round(float(tip_live_rgb["y_mm"]) + shift_rgb * float(jdir_rgb[1]), 1)
+                                    if _workspace_reach_error(edge_tx_rgb, edge_ty_rgb) is None:
+                                        ctx.last_hover_target_xy = (edge_tx_rgb, edge_ty_rgb)
+                                        rgb_edge["edge_servo_shift_mm"] = round(shift_rgb, 1)
+                                        rgb_edge["target_graze_mm"] = g_target_rgb
+                                        ctx.hover_3d_refinement = {
+                                            **rgb_edge,
+                                            "refined_target_xy_mm": [edge_tx_rgb, edge_ty_rgb],
+                                            "refined_roll_deg": roll_val,
+                                        }
+                        except Exception:
+                            pass
                 elif float(h3d.get("delta_norm_mm", 999.0)) <= 36.0:
                     delta_norm_h3 = float(h3d.get("delta_norm_mm", 999.0))
-                    # 悬停位 5 点手眼单应中心已达 ±2mm 精度；T_wrist_cam 经扫描位推导在悬停大俯仰角下存在系统性 XY 偏置，
-                    # 因此保持单应中心 (tx, ty) 不被拉偏，专注采纳 D405 精准的 3D 物高、物宽、自动 roll_deg 与前景在位确认
-                    ref_cx, ref_cy = tx, ty
+                    # 悬停位 5 点手眼单应中心已达 ±2mm 精度（叠加扫描位 3D 沿张合轴外缘校准），
+                    # 避免悬停大俯仰外参系统性偏置把中心拉歪，专注采纳 D405 精准的 3D 物高、物宽、实时贴边净距与前景确认
+                    ref_cx, ref_cy = hover_obj_x, hover_obj_y
                     h3d["xy_shift_applied"] = False
                     ref_w = float(h3d["width_mm"])
+                    raw_h3_w = ref_w
+                    ref_l = float(h3d.get("length_mm", ref_w))
                     ref_h = float(h3d["height_mm"])
+                    if not (has_axis_arg or off_center_grasp) and ref_l > ref_w and (ref_l / max(1.0, ref_w)) <= 1.48:
+                        cap_l = float(footprint_meta["long_mm"]) * 1.05 if footprint_meta is not None else ref_l
+                        ref_w = round(max(ref_w, min(ref_l, cap_l)), 1)
+                        h3d["width_mm"] = ref_w
+                    # 若悬停近距盲区/自遮挡把高大物体顶部截矮（明显低于无遮挡的扫描位 3D 实测），保留扫描位完整尺寸防止压低抓深撞桌
+                    if depth_measured_h is not None and ref_h < depth_measured_h * 0.75:
+                        ref_h = round(float(depth_measured_h), 1)
+                        h3d["height_mm"] = ref_h
+                        if not (has_axis_arg or off_center_grasp) and ref_w < obj_w * 0.90:
+                            ref_w = round(float(obj_w), 1)
+                            h3d["width_mm"] = ref_w
+                    # 反方向护栏：若悬停近距噪点/自反射把物高虚抬远超无遮挡扫描 3D 与 VLM 估值（如 68mm 物体报出 88mm），回退至可靠扫描高度
+                    elif (
+                        depth_measured_h is not None
+                        and ref_h > depth_measured_h * 1.55 + 12.0
+                        and (vlm_h_orig is None or ref_h > float(vlm_h_orig) * 1.15 + 4.0)
+                    ):
+                        ref_h = round(float(depth_measured_h), 1)
+                        h3d["height_mm"] = ref_h
+                    # 悬停近距局部月牙自遮挡护栏：若无遮挡扫描位已通过 3D 实测出明显更宽的跨度（如 68mm），
+                    # 严禁悬停残缺月牙把物体宽度砍半（如 35mm）导致定爪直落物体内部
+                    has_scan_3d_width = (scan_jaw_edge_meta is not None) or (
+                        isinstance(depth_target_meta, dict) and bool(depth_target_meta.get("reliable"))
+                    )
+                    if not (has_axis_arg or off_center_grasp) and has_scan_3d_width and obj_w > ref_w * 1.30 + 6.0:
+                        ref_w = round(max(ref_w, obj_w * 0.90), 1)
+                        h3d["width_mm"] = ref_w
                     # 偏心重心抓点：若局部 3D 宽度明显大于 VLM 局部抓宽，保留更紧致的局部抓宽，避免拉宽偏位
                     if off_center_grasp and ref_w > obj_w * 1.30 + 6.0:
                         ref_w = obj_w
@@ -335,8 +565,24 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                         if ref_w > fp_long * 1.25 + 8.0:
                             ref_w = round(max(fp_short, min(ref_w, fp_long)), 1)
                             h3d["width_mm"] = ref_w
-                    ref_roll = float(h3d["recommended_roll_deg"]) if h3d.get("recommended_roll_deg") is not None else roll_val
-                    open_span_now = kinematics.estimate_jaw_opening_mm(kinematics.gripper_open_tick())
+                    rec_roll_cand = h3d.get("recommended_roll_deg")
+                    if rec_roll_cand is not None and not has_axis_arg:
+                        # 抑制近距局部月牙遮挡引发的伪细长腕角旋转：无遮挡扫描 3D 呈近等轴（长宽比 <1.35）
+                        # 或悬停实测宽度相对扫描跨度被严重截窄（<72%）时，保持原稳态腕角
+                        scan_is_isotropic = (
+                            isinstance(depth_target_meta, dict)
+                            and bool(depth_target_meta.get("reliable"))
+                            and float(depth_target_meta.get("length_mm", 0.0))
+                            / max(1.0, float(depth_target_meta.get("width_mm", 1.0)))
+                            < 1.35
+                        )
+                        hover_width_clipped = has_scan_3d_width and raw_h3_w < obj_w * 0.72
+                        if scan_is_isotropic or hover_width_clipped:
+                            rec_roll_cand = None
+                            h3d["recommended_roll_deg"] = None
+                            h3d["roll_suppressed_reason"] = "isotropic_or_clipped_hover"
+                    ref_roll = float(rec_roll_cand) if rec_roll_cand is not None else roll_val
+                    open_span_now = effective_open_span_mm()
                     ref_clear = compute_fixed_jaw_clearance_mm(ref_w, open_span_now)
                     ref_tx, ref_ty, _ = kinematics.compensate_single_jaw_xy(
                         ref_cx,
@@ -348,6 +594,34 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                         seed_ticks=hover_ticks_now,
                         clearance_mm=ref_clear,
                     )
+                    # 悬停实时 3D 固定爪贴边闭环：直接按实测「当前定爪尖 → 物体固定爪侧真实外缘」净距微调，
+                    # 使固定爪刚好擦着外缘下降（防顶边又防偏太远导致动爪包不住）
+                    jedge = h3d.get("jaw_edge_3d")
+                    if isinstance(jedge, dict) and abs(ref_roll - roll_val) <= 6.0 and not off_center_grasp:
+                        from so101.domain.rgbd_perception import compute_graze_margin_mm
+
+                        live_clear = float(jedge.get("s_fixed_mm", 0.0))
+                        live_mov = float(jedge.get("s_moving_mm", 0.0))
+                        live_span = float(jedge.get("span_mm", ref_w))
+                        tip_live = kinematics.fk_ticks(hover_ticks_now)
+                        reach_r = math.hypot(float(tip_live["x_mm"]), float(tip_live["y_mm"]))
+                        droop_pad = max(0.0, min(3.5, (reach_r - 240.0) * 0.04))
+                        g_target = round(compute_graze_margin_mm(max(live_span, ref_w), open_span_now) + droop_pad, 1)
+                        shift_along = live_clear - g_target
+                        new_mov_clear = open_span_now - (live_mov - shift_along)
+                        if (
+                            6.0 <= live_span <= open_span_now - 10.0
+                            and abs(shift_along) <= 18.0
+                            and new_mov_clear >= 10.0
+                            and (live_clear < g_target - 1.5 or live_clear > g_target + 6.0)
+                        ):
+                            jdir = jedge.get("jaw_dir_xy") or [0.0, 0.0]
+                            edge_tx = round(float(tip_live["x_mm"]) + shift_along * float(jdir[0]), 1)
+                            edge_ty = round(float(tip_live["y_mm"]) + shift_along * float(jdir[1]), 1)
+                            if _workspace_reach_error(edge_tx, edge_ty) is None:
+                                ref_tx, ref_ty = edge_tx, edge_ty
+                                h3d["edge_servo_shift_mm"] = round(shift_along, 1)
+                                h3d["target_graze_mm"] = g_target
                     if _workspace_reach_error(ref_tx, ref_ty) is None:
                         ctx.last_hover_target_xy = (ref_tx, ref_ty)
                         ctx.last_pick_obj_xy_mm = (ref_cx, ref_cy)
@@ -439,7 +713,14 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
             and 8.0 <= float(obj_h_opt) <= 115.0
             and 8.0 <= float(obj_w) <= 82.0
             and isinstance(res_h.get("hover_3d_servo"), dict)
-            and res_h["hover_3d_servo"].get("reason") in ("no_hover_foreground", "inside_min_stereo_range")
+            and (
+                res_h["hover_3d_servo"].get("reason") in ("no_hover_foreground", "inside_min_stereo_range")
+                or (
+                    res_h["hover_3d_servo"].get("reason") == "height_conflicts_with_footprint"
+                    and int(res_h["hover_3d_servo"].get("fg_points", 0)) >= 200
+                    and float(res_h["hover_3d_servo"].get("delta_norm_mm", 999.0)) <= 28.0
+                )
+            )
         ):
             scan_ref_h = float(obj_h_opt)
             ctx.depth_measured_height_mm = scan_ref_h

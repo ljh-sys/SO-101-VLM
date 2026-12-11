@@ -294,7 +294,7 @@ def filter_robot_self_points(
     if n == 0 or not ticks:
         return np.ones(n, dtype=bool)
     try:
-        from so101.kinematics.fk import fk_ticks
+        from so101.kinematics.fk import estimate_jaw_opening_mm, fk_ticks
         from so101.kinematics.gripper import get_end_effector_calib
 
         t_b_w = _wrist_tf_mm(ticks)
@@ -305,12 +305,19 @@ def filter_robot_self_points(
 
         ee_cal = get_end_effector_calib()
         tip_z_local = float(ee_cal.get("tip_z_mm", -98.0))
+        # 按当前 6 号舵机实际张口动态计算动爪包络，且仅在指尖下方留 6mm 裕量，
+        # 严禁向下多切 34mm 把悬停正下方高大物体（如网球/水杯）的上半部分误裁掉
+        live_open_mm = estimate_jaw_opening_mm(ticks.get(6, ee_cal.get("open_tick", 2850)))
+        jaw_x_max = max(55.0, min(140.0, live_open_mm + 26.0))
+        z_below_margin = 6.0 if is_hover else 14.0
+        # 水平包络完整覆盖腕部支架、6 号舵机及走线（防悬停深度图把黑腕部/线缆漏检成 80+mm 假高物体），
+        # 垂直下界仅低于指尖 6mm，绝不裁切正下方高大物体顶面
         in_gripper_box = (
             (p_w[:, 0] >= -85.0)
-            & (p_w[:, 0] <= 140.0)
+            & (p_w[:, 0] <= jaw_x_max)
             & (p_w[:, 1] >= -75.0)
             & (p_w[:, 1] <= 90.0)
-            & (p_w[:, 2] >= tip_z_local - 34.0)
+            & (p_w[:, 2] >= tip_z_local - z_below_margin)
             & (p_w[:, 2] <= 125.0)
         )
         keep = ~in_gripper_box
@@ -562,6 +569,261 @@ def measure_scan_target_3d(
     }
 
 
+def measure_jaw_axis_edges_mm(
+    fg_xyz: np.ndarray,
+    ref_xy_mm: tuple[float, float],
+    jaw_open_dir_xy: tuple[float, float],
+    *,
+    cross_band_mm: float | None = None,
+) -> dict[str, Any] | None:
+    """将目标 3D 前景点云直接投影到实际张合轴 e_x（定爪→动爪），实测固定爪侧与动爪侧真实外缘位置。"""
+    if fg_xyz is None or fg_xyz.shape[0] < 20:
+        return None
+    ex_raw, ey_raw = float(jaw_open_dir_xy[0]), float(jaw_open_dir_xy[1])
+    norm = math.hypot(ex_raw, ey_raw)
+    if norm < 1e-6:
+        return None
+    ex, ey = ex_raw / norm, ey_raw / norm
+    tx_p, ty_p = -ey, ex
+    dx = fg_xyz[:, 0] - float(ref_xy_mm[0])
+    dy = fg_xyz[:, 1] - float(ref_xy_mm[1])
+    along = dx * ex + dy * ey
+    if cross_band_mm is not None and float(cross_band_mm) > 0.0:
+        across = np.abs(dx * tx_p + dy * ty_p)
+        band = along[across <= float(cross_band_mm)]
+        use_along = band if band.size >= 20 else along
+    else:
+        use_along = along
+    s_fixed = float(np.percentile(use_along, 0.5))
+    s_moving = float(np.percentile(use_along, 99.5))
+    span = max(4.0, s_moving - s_fixed)
+    rx, ry = float(ref_xy_mm[0]), float(ref_xy_mm[1])
+    return {
+        "s_fixed_mm": round(s_fixed, 1),
+        "s_moving_mm": round(s_moving, 1),
+        "span_mm": round(span, 1),
+        "fixed_edge_xy_mm": [round(rx + s_fixed * ex, 1), round(ry + s_fixed * ey, 1)],
+        "moving_edge_xy_mm": [round(rx + s_moving * ex, 1), round(ry + s_moving * ey, 1)],
+        "jaw_dir_xy": [round(ex, 4), round(ey, 4)],
+        "band_points": int(use_along.size),
+    }
+
+
+def compute_graze_margin_mm(jaw_span_mm: float, open_span_mm: float) -> float:
+    """按沿张合轴实测跨度与夹爪物理有效全张口动态均衡分配固定爪外侧安全贴边净距（mm）。"""
+    span = max(4.0, float(jaw_span_mm))
+    free_gap = max(0.0, float(open_span_mm) - span)
+    # 均衡分配可用张口余量：定爪侧分得 ~32%（9.5~12.0mm）避开指身厚度与重复定位偏差，
+    # 同时严格保证动爪侧保留 >=14mm 充裕余量不碰对侧边缘
+    desired = max(9.5, min(12.0, free_gap * 0.32))
+    max_safe = max(5.0, (free_gap - 14.0) * 0.44)
+    return round(min(desired, max_safe), 1)
+
+
+def measure_hover_rgb_jaw_edges_mm(
+    rgb_jpeg: bytes | None,
+    curr_ticks: dict[int, int],
+    calib: dict[str, Any] | None,
+    expected_obj_xy_mm: tuple[float, float],
+    *,
+    expected_width_mm: float = 20.0,
+    object_height_mm: float = 12.0,
+    cross_band_mm: float | None = None,
+) -> dict[str, Any] | None:
+    """在悬停 RGB 图像中沿实际张合轴 e_x 实测扁平/细矮物体的固定爪侧与动爪侧真实外缘（零深度依赖、零颜色硬编码）。
+
+    算法原理（<4ms 纯 NumPy）：
+    1. 利用 6-DoF 悬停外参将上 74% 画面（自动裁除底部夹爪本体）射线投影到物体腰线平面 z_plane；
+    2. 采样目标外环桌面像素计算自适应中位背景色与 MAD 纹理离散度（兼容木纹/纯色/深浅任意桌面）；
+    3. 按自适应色差门限提取目标前景点云，沿真实张合轴 e_x 投影相对定爪尖 tip_live 的 (s_fixed_mm, s_moving_mm)。
+    """
+    if not rgb_jpeg or calib is None or not curr_ticks:
+        return None
+    has_scan_ticks = isinstance(calib.get("scan_ticks"), dict) and len(calib["scan_ticks"]) >= 5
+    geom = camera_pose_at_ticks(calib, curr_ticks, require_wrist=has_scan_ticks)
+    if geom is None:
+        return None
+    try:
+        from so101.kinematics.fk import fk_ticks, jaw_opening_dir_world
+
+        img = Image.open(io.BytesIO(rgb_jpeg)).convert("RGB")
+        orig_w, orig_h = img.size
+        if orig_w < 64 or orig_h < 48:
+            return None
+        step = 2 if orig_w >= 480 else 1
+        arr = np.asarray(img, dtype=np.float32)[::step, ::step, :]
+        sh, sw, _ = arr.shape
+        # 裁除画面底部 26% 夹爪机身与线缆区域，仅分析视野内无遮挡桌面区
+        v_max_idx = max(16, int(round(sh * 0.74)))
+        sub_rgb = arr[:v_max_idx, :, :]
+        ys_grid, xs_grid = np.mgrid[0:v_max_idx, 0:sw]
+        sx = geom.img_w / float(orig_w)
+        sy = geom.img_h / float(orig_h)
+        u_cal = (xs_grid.astype(np.float64) * step) * sx
+        v_cal = (ys_grid.astype(np.float64) * step) * sy
+
+        # 相机射线转换到基坐标系并与物体腰线平面求交
+        dx_c = (u_cal - geom.cx) / geom.fx
+        dy_c = (v_cal - geom.cy) / geom.fy
+        dz_c = np.ones_like(dx_c)
+        dirs_cam = np.stack([dx_c, dy_c, dz_c], axis=-1).reshape(-1, 3)
+        dirs_base = dirs_cam @ geom.r_c2b.T
+
+        exp_x, exp_y = float(expected_obj_xy_mm[0]), float(expected_obj_xy_mm[1])
+        if geom.table_plane is not None and len(geom.table_plane) == 3:
+            local_z = float(geom.table_plane[0]) * exp_x + float(geom.table_plane[1]) * exp_y + float(geom.table_plane[2])
+        else:
+            local_z = float(geom.z_table)
+        z_plane = local_z + max(2.0, min(14.0, float(object_height_mm) * 0.5))
+        dz_b = dirs_base[:, 2]
+        valid_ray = dz_b < -0.18
+        if int(np.count_nonzero(valid_ray)) < 120:
+            return None
+        t_ray = np.zeros_like(dz_b)
+        t_ray[valid_ray] = (z_plane - float(geom.c_base[2])) / dz_b[valid_ray]
+        valid_ray &= (t_ray >= 35.0) & (t_ray <= 360.0)
+        if int(np.count_nonzero(valid_ray)) < 120:
+            return None
+
+        xy = geom.c_base[:2] + t_ray[valid_ray, None] * dirs_base[valid_ray, :2]
+        rgb_flat = sub_rgb.reshape(-1, 3)[valid_ray]
+
+        r_obj = np.hypot(xy[:, 0] - exp_x, xy[:, 1] - exp_y)
+        exp_w = max(6.0, min(90.0, float(expected_width_mm)))
+        ring_in = max(32.0, exp_w * 0.85 + 18.0)
+        ring_out = min(105.0, ring_in + 42.0)
+        bg_mask = (r_obj >= ring_in) & (r_obj <= ring_out)
+        if int(np.count_nonzero(bg_mask)) < 60:
+            return None
+        bg_pts = rgb_flat[bg_mask]
+        bg_med = np.median(bg_pts, axis=0)
+        bg_dist = np.linalg.norm(bg_pts - bg_med, axis=1)
+        bg_mad = float(np.median(bg_dist))
+        # 自适应色差门限：随桌面自身纹理/光照噪声平滑放大，避免花纹桌面误检
+        color_thresh = max(24.0, min(72.0, bg_mad * 4.2 + 14.0))
+
+        tip_now = fk_ticks(curr_ticks)
+        jex, jey, _ = jaw_opening_dir_world(curr_ticks)
+        norm_j = math.hypot(jex, jey)
+        if norm_j < 1e-6:
+            return None
+        ex, ey = jex / norm_j, jey / norm_j
+        tx_p, ty_p = -ey, ex
+
+        search_r = max(28.0, min(75.0, exp_w * 0.85 + 22.0))
+        in_disk = r_obj <= search_r
+        disk_cnt = int(np.count_nonzero(in_disk))
+        if disk_cnt < 50:
+            return None
+
+        band_half = float(cross_band_mm) if (cross_band_mm is not None and float(cross_band_mm) > 0.0) else max(18.0, min(34.0, exp_w * 0.85 + 8.0))
+        dx_o = xy[:, 0] - exp_x
+        dy_o = xy[:, 1] - exp_y
+        across_o = np.abs(dx_o * tx_p + dy_o * ty_p)
+        all_cdist = np.linalg.norm(rgb_flat - bg_med, axis=1)
+        fg_mask = in_disk & (across_o <= band_half) & (all_cdist >= color_thresh)
+        fg_cnt = int(np.count_nonzero(fg_mask))
+        fg_ratio = fg_cnt / float(max(1, int(np.count_nonzero(in_disk & (across_o <= band_half)))))
+        # 杂乱背景/过曝反光护栏：前景点数太少或占满整块区域则拒收，绝不瞎偏移
+        if fg_cnt < 20 or fg_ratio > 0.72:
+            return None
+
+        fg_xy = xy[fg_mask]
+        dx_t = fg_xy[:, 0] - float(tip_now["x_mm"])
+        dy_t = fg_xy[:, 1] - float(tip_now["y_mm"])
+        along_t = dx_t * ex + dy_t * ey
+        s_fixed = float(np.percentile(along_t, 1.5))
+        s_moving = float(np.percentile(along_t, 98.5))
+        span = max(4.0, s_moving - s_fixed)
+        exp_center_along = (exp_x - float(tip_now["x_mm"])) * ex + (exp_y - float(tip_now["y_mm"])) * ey
+        meas_center_along = 0.5 * (s_fixed + s_moving)
+        if span > max(exp_w * 2.4 + 16.0, 92.0) or abs(meas_center_along - exp_center_along) > 22.0:
+            return None
+
+        rx, ry = float(tip_now["x_mm"]), float(tip_now["y_mm"])
+        return {
+            "reliable": True,
+            "source": "hover_rgb_edge",
+            "s_fixed_mm": round(s_fixed, 1),
+            "s_moving_mm": round(s_moving, 1),
+            "span_mm": round(span, 1),
+            "fixed_edge_xy_mm": [round(rx + s_fixed * ex, 1), round(ry + s_fixed * ey, 1)],
+            "moving_edge_xy_mm": [round(rx + s_moving * ex, 1), round(ry + s_moving * ey, 1)],
+            "jaw_dir_xy": [round(ex, 4), round(ey, 4)],
+            "fg_pixels": fg_cnt,
+            "bg_mad": round(bg_mad, 1),
+        }
+    except Exception:
+        return None
+
+
+def measure_scan_jaw_edges_3d(
+    depth_frame: DepthFrame | None,
+    calib: dict[str, Any] | None,
+    u_norm: float,
+    v_norm: float,
+    ref_xy_mm: tuple[float, float],
+    jaw_open_dir_xy: tuple[float, float],
+    *,
+    span_u_norm: float | None = None,
+    span_v_norm: float | None = None,
+    cross_band_mm: float | None = None,
+) -> dict[str, Any] | None:
+    """在标定扫描位直接沿规划张合轴 e_x 实测目标固定爪侧/动爪侧 3D 外缘（零悬停外参漂移）。"""
+    if depth_frame is None or calib is None:
+        return None
+    geom = build_scan_depth_geometry(calib)
+    if geom is None:
+        return None
+    dh, dw = depth_frame.depth_u16.shape
+    scale = verify_depth_scale_mm(depth_frame.depth_u16, depth_frame.depth_scale_mm, calib)
+    u_c = max(0.0, min(1000.0, float(u_norm)))
+    v_c = max(0.0, min(1000.0, float(v_norm)))
+    u_px = u_c / 1000.0 * dw
+    v_px = v_c / 1000.0 * dh
+    su = float(span_u_norm) if (span_u_norm is not None and float(span_u_norm) > 10.0) else 110.0
+    sv = float(span_v_norm) if (span_v_norm is not None and float(span_v_norm) > 10.0) else 110.0
+    rx = int(max(36, min(115, round((su * 0.72) / 1000.0 * dw))))
+    ry = int(max(36, min(115, round((sv * 0.72) / 1000.0 * dh))))
+
+    xyz, u_cal, v_cal, valid_ratio = _project_roi_to_base(
+        depth_frame, geom, int(u_px - rx), int(u_px + rx), int(v_px - ry), int(v_px + ry), scale_mm=scale
+    )
+    scan_ticks = _scan_ticks_from_calib(calib)
+    if xyz.shape[0] > 0 and scan_ticks is not None:
+        self_keep = filter_robot_self_points(xyz, scan_ticks, is_hover=False)
+        xyz = xyz[self_keep]
+        u_cal = u_cal[self_keep]
+        v_cal = v_cal[self_keep]
+    if valid_ratio < 0.15 or xyz.shape[0] < 40:
+        return None
+    outer_r = int(max(rx, ry) + 55)
+    table_bias = _estimate_local_table_bias(depth_frame, geom, u_px, v_px, outer_r, scale_mm=scale, calib=calib)
+    h_rel = _relative_heights_mm(xyz, geom) - table_bias
+    u_target_cal = u_c / 1000.0 * geom.img_w
+    v_target_cal = v_c / 1000.0 * geom.img_h
+    dist_px = np.hypot(u_cal - u_target_cal, v_cal - v_target_cal)
+    core_r_px = max(18.0, min(rx, ry) * 0.45)
+    core_mask = (dist_px <= core_r_px) & (h_rel >= 4.0) & (h_rel <= 190.0)
+    if int(np.count_nonzero(core_mask)) < 12:
+        return None
+    core_h = float(np.percentile(h_rel[core_mask], 88))
+    fg_h_floor = 4.0 if core_h < 14.0 else max(7.0, min(16.0, core_h * 0.26))
+    high_core = core_mask & (h_rel >= max(fg_h_floor, core_h * 0.45))
+    core_xy = np.median(xyz[high_core if int(np.count_nonzero(high_core)) >= 10 else core_mask, :2], axis=0)
+    cluster_radius_mm = max(28.0, min(68.0, max(core_h * 1.05, 36.0)))
+    xy_dist_mm = np.hypot(xyz[:, 0] - core_xy[0], xyz[:, 1] - core_xy[1])
+    fg_mask = (h_rel >= fg_h_floor) & (h_rel <= 190.0) & (xy_dist_mm <= cluster_radius_mm)
+    if int(np.count_nonzero(fg_mask)) < 25:
+        return None
+    return measure_jaw_axis_edges_mm(
+        xyz[fg_mask],
+        ref_xy_mm,
+        jaw_open_dir_xy,
+        cross_band_mm=cross_band_mm,
+    )
+
+
 def measure_container_rim_3d(
     depth_frame: DepthFrame | None,
     calib: dict[str, Any] | None,
@@ -762,7 +1024,7 @@ def analyze_hover_target_3d(
     calib: dict[str, Any] | None,
     expected_obj_xy_mm: tuple[float, float],
     *,
-    preferred_roll_deg: float = -90.0,
+    preferred_roll_deg: float = 0.0,
     expected_obj_height_mm: float | None = None,
     off_center_grasp: bool = False,
 ) -> dict[str, Any]:
@@ -796,16 +1058,21 @@ def analyze_hover_target_3d(
     if valid_ratio < 0.28 or xyz.shape[0] < 80:
         return {"reliable": False, "reason": "low_valid_ratio", "valid_ratio": round(valid_ratio, 3)}
 
-    # 若预期物体顶面距镜头已逼近或进入 D405 70mm 最小立体测距盲区，主动放弃悬停 3D 改写，避免盲区噪点拉偏抓点
+    # 若预期物体顶面进入 D405 70mm 立体盲区，顶高不可信（防止把 66mm 球截成 24mm 压低抓深），
+    # 但物体中下部/赤道外缘仍在 72mm+ 清晰区内，仍可提取高精度 XY 贴边外缘 jaw_edge_3d！
+    top_in_blind_zone = False
+    est_cam_to_top: float | None = None
     if expected_obj_height_mm is not None and float(expected_obj_height_mm) > 0.0:
         est_cam_to_top = float(geom.c_base[2]) - (float(geom.z_table) + float(expected_obj_height_mm))
-        if est_cam_to_top < 72.0:
+        if est_cam_to_top < 40.0:
             return {
                 "reliable": False,
                 "reason": "inside_min_stereo_range",
                 "est_cam_to_top_mm": round(est_cam_to_top, 1),
                 "valid_ratio": round(valid_ratio, 3),
             }
+        if est_cam_to_top < 72.0:
+            top_in_blind_zone = True
 
     # 剔除距离相机光心过近（<72mm）、高度超出相机下方安全区以及机械臂自身夹爪包络内的点
     cam_dists = np.linalg.norm(xyz - geom.c_base, axis=1)
@@ -814,7 +1081,11 @@ def analyze_hover_target_3d(
     keep_mask &= filter_robot_self_points(xyz, curr_ticks, is_hover=True)
     xyz = xyz[keep_mask]
     if xyz.shape[0] < 60:
-        return {"reliable": False, "reason": "too_few_valid_points", "valid_ratio": round(valid_ratio, 3)}
+        return {
+            "reliable": False,
+            "reason": "inside_min_stereo_range" if top_in_blind_zone else "too_few_valid_points",
+            "valid_ratio": round(valid_ratio, 3),
+        }
 
     h_raw = _relative_heights_mm(xyz, geom)
     # 用标定桌面带内中位数消除残余 Z 偏置（杜绝 q12 负拖尾把整张桌面抬成前景噪点）
@@ -828,7 +1099,11 @@ def analyze_hover_target_3d(
     if off_center_grasp and int(np.count_nonzero(near_fg)) < 25:
         near_fg = (h_rel >= 5.0) & (h_rel <= 185.0) & (xy_dist_exp <= 78.0)
     if int(np.count_nonzero(near_fg)) < 35:
-        return {"reliable": False, "reason": "no_hover_foreground", "valid_ratio": round(valid_ratio, 3)}
+        return {
+            "reliable": False,
+            "reason": "inside_min_stereo_range" if top_in_blind_zone else "no_hover_foreground",
+            "valid_ratio": round(valid_ratio, 3),
+        }
 
     # 按近邻前景顶高动态设定切片门限，彻底切净桌面立体噪点；
     # 偏心重心抓点模式（off_center_grasp）严格围绕指定抓点 (exp_x, exp_y) 局部切片测宽高，避免被拉回整物几何质心
@@ -883,6 +1158,18 @@ def analyze_hover_target_3d(
     length_mm = float(max(width_mm, min(220.0, length_mm)))
     elongation = round(length_mm / max(1.0, width_mm), 2)
 
+    # 物理纵横比护栏：拦截悬停深度图中的孤立悬浮尖刺/爪影噪点（如仅 6x7.8mm 水平小点却报出 51.5mm 高）
+    if length_mm < 16.0 and height_mm > length_mm * 2.6 + 10.0:
+        return {
+            "reliable": False,
+            "reason": "spurious_depth_spike",
+            "height_mm": round(height_mm, 1),
+            "width_mm": round(width_mm, 1),
+            "length_mm": round(length_mm, 1),
+            "fg_points": fg_cnt,
+            "valid_ratio": round(valid_ratio, 3),
+        }
+
     cx = float(np.median(xy_pts[:, 0]))
     cy = float(np.median(xy_pts[:, 1]))
     dx = cx - exp_x
@@ -922,8 +1209,26 @@ def analyze_hover_target_3d(
         except Exception:
             rec_roll = None
 
+    jaw_edge_3d: dict[str, Any] | None = None
+    try:
+        from so101.kinematics.fk import fk_ticks, jaw_opening_dir_world
+
+        tip_now = fk_ticks(curr_ticks)
+        jex, jey, _ = jaw_opening_dir_world(curr_ticks)
+        jaw_edge_3d = measure_jaw_axis_edges_mm(
+            fg_xyz,
+            (float(tip_now["x_mm"]), float(tip_now["y_mm"])),
+            (jex, jey),
+            cross_band_mm=max(24.0, min(42.0, width_mm * 0.65)),
+        )
+    except Exception:
+        jaw_edge_3d = None
+
     return {
-        "reliable": True,
+        "reliable": not top_in_blind_zone,
+        "reason": "inside_min_stereo_range" if top_in_blind_zone else None,
+        "height_reliable": not top_in_blind_zone,
+        "est_cam_to_top_mm": round(est_cam_to_top, 1) if est_cam_to_top is not None else None,
         "center_xy_mm": [round(cx, 1), round(cy, 1)],
         "delta_xy_mm": [round(dx, 1), round(dy, 1)],
         "delta_norm_mm": round(delta_norm, 1),
@@ -935,6 +1240,8 @@ def analyze_hover_target_3d(
         "recommended_roll_deg": rec_roll,
         "off_center_grasp": bool(off_center_grasp),
         "is_hollow_container": is_hollow,
+        "table_bias_mm": round(float(table_bias), 1),
+        "jaw_edge_3d": jaw_edge_3d,
         "valid_ratio": round(valid_ratio, 3),
         "fg_points": fg_cnt,
     }

@@ -185,7 +185,8 @@ INSERT INTO schema_migrations (version, description) VALUES
     ('001_initial_schema', '初始化 PostgreSQL 16 标准多账号核心业务表与索引'),
     ('002_users_token_version', '为 users 表增加 token_version 支持服务端吊销会话'),
     ('003_standardize_pg16_schema', '全面规范化 PostgreSQL 16 表结构（BOOLEAN/TIMESTAMPTZ/JSONB/BIGINT IDENTITY/外键级联/CHECK与复合索引）'),
-    ('004_optimize_keys_and_indexes', '优化主键与索引规划（移除冗余索引、强约束用户名小写唯一、补齐部分索引并刷新统计信息）')
+    ('004_optimize_keys_and_indexes', '优化主键与索引规划（移除冗余索引、强约束用户名小写唯一、补齐部分索引并刷新统计信息）'),
+    ('005_j5_zero_left_fixed_right_moving', '统一 J5 零位基准（定爪左/动爪右）并平滑迁移已有账号 J5 姿态偏置与标定 roll_deg')
 ON CONFLICT (version) DO NOTHING;
 
 COMMIT;

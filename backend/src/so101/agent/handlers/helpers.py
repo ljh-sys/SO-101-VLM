@@ -60,20 +60,22 @@ def _is_depth_height_plausible(
     footprint_meta: dict[str, float] | None,
     vlm_h: float | None,
 ) -> bool:
-    """结合 2D 单应脚印跨度与 VLM 估值过滤极端异常深度物高（如夹爪/杯沿/噪点导致的 115~134mm 或 19mm 误报）。"""
+    """结合 2D 单应脚印跨度与 VLM 估值过滤极端异常深度物高（如夹爪/杯沿/噪点导致的 50~134mm 或 19mm 误报）。"""
     if d_h < 4.0 or d_h > 165.0:
         return False
+    # 独立校验 VLM 估算物高上限：斜放扁平长物（如笔）的轴对齐单应脚印 fp_long 很大，
+    # 不能因为存在 footprint_meta 就跳过 vlm_h 防护而放行 10mm->52mm 的悬浮深度尖刺
+    if vlm_h is not None and float(vlm_h) >= 4.0:
+        if d_h > float(vlm_h) * 2.15 + 22.0:
+            return False
     if footprint_meta is not None:
         fp_long = float(footprint_meta.get("long_mm", 0.0))
         fp_short = float(footprint_meta.get("short_mm", 0.0))
         if fp_long > 5.0 and d_h > fp_long * 1.65 + 14.0 and (vlm_h is None or d_h > float(vlm_h) * 1.55 + 14.0):
             return False
         if fp_short >= 35.0 and vlm_h is not None and float(vlm_h) >= 45.0:
-            if d_h < fp_short * 0.42 and d_h < float(vlm_h) * 0.45:
+            if d_h < fp_short * 0.55 and d_h < float(vlm_h) * 0.45:
                 return False
-    elif vlm_h is not None and float(vlm_h) >= 10.0:
-        if d_h > float(vlm_h) * 2.15 + 22.0:
-            return False
     return True
 
 
@@ -144,6 +146,37 @@ def _is_off_center_grasp(
     return math.hypot(tx - mid_x, ty - mid_y) >= 12.0
 
 
+DEFAULT_GRASP_ROLL_DEG = 0.0
+
+
+def resolve_default_grasp_roll(
+    ctx: SessionContext,
+    args: dict[str, Any],
+    curr_ticks: dict[int, int],
+) -> float:
+    """解析安全可达的默认 5 轴腕翻角：显式参数 > 手眼标定 record_roll_deg > 0°，并经 J5 限位保护防止拧死。"""
+    curr_pose = kinematics.fk_ticks(curr_ticks)
+    curr_roll = float(curr_pose.get("roll_deg", DEFAULT_GRASP_ROLL_DEG))
+    start_j5 = int(curr_ticks.get(5, kinematics.POSITION_CENTER))
+
+    if args.get("roll_deg") is not None:
+        raw_cand = float(args["roll_deg"])
+    else:
+        rec_roll = ctx.handeye_calib.get("record_roll_deg") if isinstance(ctx.handeye_calib, dict) else None
+        if isinstance(rec_roll, (int, float)) and math.isfinite(float(rec_roll)):
+            raw_cand = float(rec_roll)
+        else:
+            raw_cand = DEFAULT_GRASP_ROLL_DEG
+
+    # 校验候选角及等价 ±180°/±360° 水平角是否在 J5 安全行程内，杜绝大跨圈撞死限位
+    for delta in (0.0, 180.0, -180.0, 360.0, -360.0):
+        cand = raw_cand + delta
+        safe = reachable_grasp_roll(start_j5, cand)
+        if safe is not None:
+            return round(float(safe), 1)
+    return round(curr_roll, 1)
+
+
 def _resolve_auto_grasp_roll(
     ctx: SessionContext,
     args: dict[str, Any],
@@ -155,7 +188,7 @@ def _resolve_auto_grasp_roll(
     curr_ticks: dict[int, int],
 ) -> tuple[float, dict[str, Any] | None]:
     """若提供了长条物体首尾像素端点 axis_u1..v2，则由手眼矩阵与运动学自动求解垂直抓取腕角 roll_deg。"""
-    base_roll = float(args.get("roll_deg", -90.0))
+    base_roll = resolve_default_grasp_roll(ctx, args, curr_ticks)
     axis_keys = ("axis_u1", "axis_v1", "axis_u2", "axis_v2")
     if ctx.handeye_calib is None or not all(args.get(k) is not None for k in axis_keys):
         return base_roll, None

@@ -134,13 +134,15 @@ def wrist_path_crosses_gap(start: int, end: int, ranges: list[tuple[int, int]]) 
 
 
 def reachable_grasp_roll(start_tick: int, ideal_deg: float, *, tolerance_deg: float = 12.0) -> float | None:
-    """在当前 J5 单圈合法区段内择优接近 ideal_deg（或其 180° 对称角）的腕翻角，避免跨禁区猛甩。"""
+    """在当前 J5 单圈合法区段内择优接近 ideal_deg（或其 180° 对称角）的腕翻角，避免跨禁区猛甩或撞死限位。"""
     segment = next(((lo, hi) for lo, hi in wrist_tick_ranges() if lo <= start_tick <= hi), None)
     if segment is None:
         return None
     lo, hi = segment
     ideal_signed = round((float(ideal_deg) + 180.0) % 360.0 - 180.0, 2)
-    if abs(ideal_signed) <= 135.0 and lo <= joint_deg_to_tick(5, ideal_signed) <= hi:
+    # 必须用未裁剪刻度校验，防止超量程角度（如 4264 被截断成 4095）误判为可达并顶死限位
+    ideal_unclamped = joint_deg_to_unclamped_tick(5, ideal_signed)
+    if abs(ideal_signed) <= 135.0 and lo <= ideal_unclamped <= hi:
         return ideal_signed
     edges = (lo + 8 if lo == POSITION_MIN else lo, hi - 8 if hi == POSITION_MAX else hi)
     candidates = [ideal_signed, ideal_signed - 180.0, ideal_signed + 180.0, -135.0, 135.0]
@@ -150,7 +152,7 @@ def reachable_grasp_roll(start_tick: int, ideal_deg: float, *, tolerance_deg: fl
         angle = round((cand + 180.0) % 360.0 - 180.0, 2)
         if abs(angle) > 135.0:
             continue
-        tick = joint_deg_to_tick(5, angle)
+        tick = joint_deg_to_unclamped_tick(5, angle)
         if not (lo <= tick <= hi):
             continue
         err = abs((angle - ideal_signed + 90.0) % 180.0 - 90.0)
@@ -234,6 +236,7 @@ def execute_cartesian_path(
     max_speed_rad_s: float = DEFAULT_MAX_JOINT_SPEED_RAD_S,
     blend_ticks: int = WAYPOINT_BLEND_TICKS,
     enable_gravity_trim: bool = True,
+    contact_stop_on_load: bool = False,
 ) -> MotionResult:
     """连续平滑轨迹执行器：利用舵机硬件 1kHz 加减速 + 多轴同步速度 + 中间路点无停顿融合，彻底消除步进顿挫。"""
     if not waypoints_ticks:
@@ -371,6 +374,26 @@ def execute_cartesian_path(
                     trim_moved_once[sid] = True
                 stopped_streak[sid] = 0
 
+            # 下探动态触碰保护：垂直下探接近桌面/物体时，若俯仰承重轴 (J2/J3/J4) 负载突变且停滞，立即就地锁位防顶桌压坏舵机
+            if (
+                contact_stop_on_load
+                and sid in (2, 3, 4)
+                and step_start - t0 >= 0.16
+                and abs(tgt[sid] - present[sid]) > 12
+                and (
+                    (loads[sid] >= 340 and stopped_streak[sid] >= 2)
+                    or loads[sid] >= 480
+                )
+            ):
+                hard_blocked = True
+                logger.info(
+                    "下探检测到动态触碰阻力，就地软停防顶压: J%d load=%d err=%d",
+                    sid,
+                    loads[sid],
+                    tgt[sid] - present[sid],
+                )
+                break
+
             # 仅在到达最终路点且该轴已真正停稳后，才对承重俯仰轴 J2/J3/J4（>=3 拍）与底座 J1（>=4 拍）做静差补偿或堵转判定
             # 绝不在正常滑行阶段积分，且绝不对腕翻轴 J5 积分（避免末端晃动/扭动）
             if at_final_wp and sid <= 5 and abs(tgt[sid] - nxt) <= 4 and step_start - t0 >= 0.30:
@@ -447,6 +470,12 @@ def execute_cartesian_path(
 
         if hard_blocked:
             blocked = True
+            if contact_stop_on_load:
+                try:
+                    freeze_sids = range(1, 6) if arm_only else range(1, 7)
+                    bus.sync_set_goals({s: present[s] for s in freeze_sids})
+                except ServoError:
+                    pass
             break
 
         if at_final_wp:
@@ -571,6 +600,7 @@ def execute_safe_trajectory(
     max_speed_rad_s: float = DEFAULT_MAX_JOINT_SPEED_RAD_S,
     blend_ticks: int = WAYPOINT_BLEND_TICKS,
     enable_gravity_trim: bool = True,
+    contact_stop_on_load: bool = False,
 ) -> MotionResult:
     """单目标平滑轨迹（基于舵机硬件加减速 + 多轴同步速度 + 关节限位双重裁剪）。"""
     return execute_cartesian_path(

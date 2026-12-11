@@ -6,6 +6,7 @@ const IDB_NAME = 'so101-robot-assets-v1'
 const IDB_STORE = 'blobs'
 const BUNDLE_URL = '/robot/so101-meshes.bin'
 const URDF_URL = '/robot/so101.urdf'
+const URDF_CACHE_VERSION = 'v2-j5zero'
 // 降级逐个拉取 STL 时限制并发数，避免占满浏览器 HTTP/1.1 的 6 路连接
 const MAX_CONCURRENT_FETCHES = 3
 
@@ -232,17 +233,18 @@ export async function preloadRobotMeshBundle(
 export async function loadCachedUrdfText(url = URDF_URL): Promise<string> {
   if (urdfTextCache !== null) return urdfTextCache
   if (urdfInflight) return urdfInflight
+  const versionedUrl = url.includes('?') ? `${url}&v=${URDF_CACHE_VERSION}` : `${url}?v=${URDF_CACHE_VERSION}`
   urdfInflight = (async () => {
-    const cached = await idbGet(url)
+    const cached = await idbGet(versionedUrl)
     if (typeof cached === 'string' && cached.length > 100) {
       urdfTextCache = cached
       return cached
     }
-    const resp = await fetch(url, { cache: 'force-cache' })
+    const resp = await fetch(versionedUrl, { cache: 'no-cache' })
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
     const text = await resp.text()
     urdfTextCache = text
-    void idbSet(url, text)
+    void idbSet(versionedUrl, text)
     return text
   })().finally(() => {
     urdfInflight = null

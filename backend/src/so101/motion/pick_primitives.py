@@ -15,6 +15,7 @@ from so101.motion.cartesian_primitives import (
     _projected_grasp_gaps,
     compute_fixed_jaw_clearance_mm,
     compute_pre_grasp_tick,
+    effective_open_span_mm,
 )
 
 logger = logging.getLogger(__name__)
@@ -37,7 +38,7 @@ def execute_hover_xy(
     table_plane: list[float] | None = None,
     hover_clearance_mm: float = 95.0,
     object_width_mm: float = 25.0,
-    roll_deg: float = -90.0,
+    roll_deg: float = 0.0,
     open_gripper: bool = True,
     corridor_obstacle_z_mm: float | None = None,
     abort_fn: Callable[[], bool] | None = None,
@@ -57,8 +58,8 @@ def execute_hover_xy(
     clearance = max(min_hover_clearance, min(170.0, float(hover_clearance_mm)))
     hover_z = min(_cp().kinematics.Z_MAX_MM, local_z + clearance)
 
-    # SO-101 单动爪防砸顶补偿：按物体宽度动态分配左侧定爪安全间隙（窄物 16~20mm，宽物/球 7mm）
-    open_span_mm = _cp().kinematics.estimate_jaw_opening_mm(_cp().kinematics.gripper_open_tick())
+    # SO-101 单动爪防砸顶补偿：基于硬件真实有效全张口动态均衡分配左侧定爪安全间隙
+    open_span_mm = effective_open_span_mm()
     fixed_jaw_clear = compute_fixed_jaw_clearance_mm(object_width_mm, open_span_mm)
     tx, ty, jaw_shift = _cp().kinematics.compensate_single_jaw_xy(
         obj_x,
@@ -202,6 +203,7 @@ def execute_descend_and_pick(
     settle_after_lift_s: float = 0.14,
     target_xy_mm: tuple[float, float] | None = None,
     max_target_xy_shift_mm: float = 12.0,
+    min_table_z_mm: float | None = None,
     fast_approach: bool = False,
     abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
@@ -221,6 +223,9 @@ def execute_descend_and_pick(
     descent_pitch = max(78.0, min(90.0, curr_pitch + 6.0))
     lift_pitch = max(72.0, min(descent_pitch, curr_pitch))
     local_z = eval_table_z(table_plane, px, py, surface_z_mm)
+    # 动态桌面底板防护：单爪退让沿倾斜桌面平移或边缘外推时，取当前点与物体处/实测桌面高度的较高者防顶桌
+    if min_table_z_mm is not None and math.isfinite(float(min_table_z_mm)):
+        local_z = max(local_z, float(min_table_z_mm))
     grasp_z = _compute_grasp_z(local_z, object_height_mm)
     # 通用连续抬升净空模型：根据抓取点到物体底面的悬垂深度 (grasp_z - local_z) 与物体高度连续抬升，
     # 自动适配扁平小件到高大容器，无固定物体阈值硬编码；边缘极限处自动回退至最高可达高度。
@@ -269,7 +274,7 @@ def execute_descend_and_pick(
     open_tick = _cp().kinematics.gripper_open_tick()
     close_tick = _cp().kinematics.gripper_close_tick()
     if object_width_mm is not None:
-        open_span_mm = _cp().kinematics.estimate_jaw_opening_mm(open_tick)
+        open_span_mm = effective_open_span_mm()
         pre_tick = compute_pre_grasp_tick(float(object_width_mm), compute_fixed_jaw_clearance_mm(float(object_width_mm), open_span_mm))
     else:
         pre_tick = open_tick
@@ -302,7 +307,8 @@ def execute_descend_and_pick(
                     ticks[6] = pre_tick
             except Exception:
                 pass
-    if (align_xy_err > 4.0 or align_roll_err > 10.0) and float(curr_pose["z_mm"]) > grasp_z + 25.0 and not abort():
+    # 收紧下探前高空水平对齐死区至 1.5mm（配合悬停实时 3D/RGB 贴边伺服），在下探前先消除微米级悬停欠程，避免斜擦物体边缘
+    if (align_xy_err > 1.5 or align_roll_err > 8.0) and float(curr_pose["z_mm"]) > grasp_z + 25.0 and not abort():
         try:
             ticks, dt_al, ab_al, _, _ = _cp()._move_cartesian_linear(
                 bus, ticks,
@@ -331,11 +337,14 @@ def execute_descend_and_pick(
         except RuntimeError:
             pass
 
+    # 下探末端接近桌面/物体时关闭重力积分微调并开启负载动态触停，杜绝触桌后积分顶死或把底盘顶起
     try:
         ticks, dt, aborted, blk_descend, _ = _cp()._move_cartesian_linear(
             bus, ticks,
             tx=px, ty=py, tz=grasp_z,
-            pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort, timeout_s=5.0, settle_after_s=0.0, max_speed_rad_s=1.65 if fast_approach else 1.55,
+            pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
+            timeout_s=5.0, settle_after_s=0.0, max_speed_rad_s=1.65 if fast_approach else 1.55,
+            enable_gravity_trim=False, contact_stop_on_load=True,
         )
     except RuntimeError as exc:
         return {
@@ -527,7 +536,7 @@ def execute_pick_xy(
     table_plane: list[float] | None = None,
     object_height_mm: float = 25.0,
     object_width_mm: float = 25.0,
-    roll_deg: float = -90.0,
+    roll_deg: float = 0.0,
     corridor_obstacle_z_mm: float | None = None,
     abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:

@@ -24,23 +24,35 @@ def _clamp_xy(x_mm: float, y_mm: float, z_mm: float | None = None) -> tuple[floa
     return _cp().kinematics.clamp_xy_to_spherical_envelope(x_mm, y_mm, z_mm)
 
 
-def _compute_grasp_z(local_surface_z: float, object_height_mm: float) -> float:
-    """根据局部桌面高度与物体估算高度计算安全抓取深度（适配单动爪圆弧抬升，抱稳物体腰线且不撞桌）。
+def effective_open_span_mm() -> float:
+    """结合 6 号舵机真实硬件 EEPROM 限位与末端标定，返回夹爪物理最大有效张口（mm）。"""
+    open_t = _cp().kinematics.gripper_open_tick()
+    try:
+        from so101.motion.trajectory import clamp_joint_tick_to_limits
 
-    SO-101 为单铰链动爪结构：当张口达到 55~75mm 时，动爪尖端沿圆弧相对定爪尖额外抬高约 12~18mm。
-    - 扁平/极细物体（<=12mm，如笔/薄卡）：贴桌捏起（+2.5~4.2mm）；
-    - 小物体（12~40mm，如圣女果/小番茄/积木/瓶盖）：抓在下 28% 高度（+4.0~11.2mm），
-      防止圆滑小果被高估尺寸后指尖擦过顶部导致抓空；
-    - 中高/球形物体（>40mm，如网球/橙子/纸杯）：定爪尖压低至下 22%（+11~24mm），
+        open_t = clamp_joint_tick_to_limits(6, open_t)
+    except Exception:
+        pass
+    return float(_cp().kinematics.estimate_jaw_opening_mm(open_t))
+
+
+def _compute_grasp_z(local_surface_z: float, object_height_mm: float) -> float:
+    """根据局部桌面高度与物体估算高度计算安全抓取深度（适配单动爪圆弧抬升，矮物紧贴桌面不碰桌、高物抱稳腰线）。
+
+    SO-101 为单铰链动爪结构：张口时动爪尖端沿圆弧相对定爪尖额外抬高 4~18mm。
+    - 扁平/矮小物体（<=18mm，如笔/卡片/硬币/橡皮）：紧贴桌面仅高 +2.0~3.5mm，
+      确保抬升后的动爪尖仍能可靠包住细矮物体而不撞击桌面；
+    - 中小物体（18~40mm，如圣女果/积木/瓶盖）：平滑过渡到 +3.5~10.0mm；
+    - 中高/球形物体（>40mm，如网球/橙子/纸杯）：定爪尖压低至下 22%（+10~24mm），
       确保铰链动爪尖端依然落在球体赤道下方，避免动爪压在球顶斜面把圆球挤飞。
     """
     h = max(4.0, min(140.0, float(object_height_mm)))
-    if h <= 12.0:
-        offset = max(2.5, h * 0.35)
+    if h <= 18.0:
+        offset = max(2.0, min(3.5, 1.5 + h * 0.11))
     elif h <= 40.0:
-        offset = max(4.0, h * 0.28)
+        offset = 3.5 + (h - 18.0) * (6.5 / 22.0)
     else:
-        offset = max(11.0, min(24.0, h * 0.22))
+        offset = max(10.0, min(24.0, h * 0.22))
     return max(_cp().kinematics.Z_FLOOR_MM, min(_cp().kinematics.Z_MAX_MM, round(local_surface_z + offset, 1)))
 
 
@@ -124,6 +136,7 @@ def _move_cartesian_linear(
     max_speed_rad_s: float | None = None,
     enable_gravity_trim: bool = True,
     blend_ticks: int | None = None,
+    contact_stop_on_load: bool = False,
 ) -> tuple[dict[int, int], float, bool, bool, float]:
     """笛卡尔直线连续融合轨迹：先预解终点可行俯仰角并线性规划逐点 IK，再由 execute_cartesian_path 单次无缝平滑走完。"""
     if abort():
@@ -184,6 +197,8 @@ def _move_cartesian_linear(
         extra_kw["max_speed_rad_s"] = max_speed_rad_s
     if blend_ticks is not None:
         extra_kw["blend_ticks"] = blend_ticks
+    if contact_stop_on_load:
+        extra_kw["contact_stop_on_load"] = True
     mr = _cp().motion.execute_cartesian_path(
         bus,
         ticks,
@@ -199,22 +214,23 @@ def _move_cartesian_linear(
 
 
 def compute_fixed_jaw_clearance_mm(object_width_mm: float, open_span_mm: float) -> float:
-    """按物体宽度与夹爪全张开跨度动态计算左侧定爪安全退让间隙。
+    """按物体宽度与夹爪物理有效全张口动态均衡分配左侧定爪安全退让间隙。
 
-    - 极细物体（<=14mm，如笔/细杆）：留 14.5~16mm 间隙防左侧定爪砸顶；
-    - 小型紧凑物体（14~45mm，如圣女果/小番茄/积木/瓶盖）：收敛至 9.0~13.5mm，
-      既远大于标定误差避免砸顶，又缩短右侧动爪横扫推滚距离，大幅提升小圆物抓取命中率；
-    - 宽物体/圆球（>45mm）：收敛至 5.5~8.0mm 紧凑退让，大幅缩短单动爪侧推距离，
-      避免圆球被长距离侧推时向前/后滚偏导致只夹边缘或抓空。
+    采用「总余量比例分配」而非把宽物定爪硬压到 6mm：
+    - 细矮物体（<=14mm，如笔/细杆）：留 12.5~14.5mm 安全净隙，既防定爪碰边又不拉大扫滚距离；
+    - 中小物体（14~45mm）：平滑过渡至 11.0~13.5mm；
+    - 宽物体/圆球（>45mm）：按可用总余量 (open_span - w) 的 ~35% 均衡分配（9.5~13.0mm），
+      避免定爪仅留 6mm 擦边碰球而动爪侧浪费 30mm 空隙，同时保证动爪侧仍有 >=14mm 充裕余量。
     """
     w = max(0.0, float(object_width_mm))
+    free_gap = max(0.0, float(open_span_mm) - w)
     if w <= 14.0:
-        desired = max(14.5, min(16.0, 17.5 - w * 0.20))
+        desired = max(12.5, min(14.5, 15.5 - w * 0.18))
     elif w <= 45.0:
-        desired = max(9.0, min(13.8, 16.0 - w * 0.15))
+        desired = max(11.0, min(13.5, 14.5 - w * 0.08))
     else:
-        desired = max(5.5, min(8.0, 11.5 - w * 0.09))
-    max_safe = max(4.0, (float(open_span_mm) - w - 16.0) * 0.40)
+        desired = max(9.5, min(13.0, free_gap * 0.35))
+    max_safe = max(4.5, (free_gap - 14.0) * 0.45)
     return round(min(desired, max_safe), 1)
 
 

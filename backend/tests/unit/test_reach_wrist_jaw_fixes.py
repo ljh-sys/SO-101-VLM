@@ -713,3 +713,196 @@ def test_planner_inventory_sort_expands_unplaced_and_handles_already_complete() 
         llm_caller=fake_caller_done,
     )
     assert plan_done.used_planner is True and plan_done.already_complete is True and plan_done.subtasks == []
+
+
+def test_hover_3d_crescent_occlusion_guards_width_height_and_roll() -> None:
+    import numpy as np
+    from unittest.mock import patch
+    from so101.agent import dispatch as dp
+    from so101.agent.context import SessionContext
+    from so101.domain.agent import AgentRunSpec
+    from so101.hardware.depth_cam import DepthFrame
+
+    calib = _make_synthetic_handeye_calib()
+    scan_ticks = dict(kinematics.SAFE_HOME_TICKS)
+    dummy_df = DepthFrame(
+        depth_u16=np.full((60, 80), 2000, dtype=np.uint16),
+        width=80,
+        height=60,
+        timestamp=1.0,
+        seq=1,
+        depth_scale_mm=0.1,
+        device="/dev/video0",
+        rotate=0,
+        usb_speed_mbps=5000,
+    )
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="把桌上的小球放到盘子里", dry_run=False),
+        bus=object(),
+        dry_arm=None,
+        init_ticks=dict(scan_ticks),
+        handeye_calib=calib,
+        surface_z_mm=0.0,
+        table_plane=None,
+        scan_ticks_map=dict(scan_ticks),
+        cruise_z=120.0,
+        grasp_z=15.0,
+        at_scan_pose=True,
+        has_initial_empty_scan=True,
+        scan_depth_frame=dummy_df,
+        primary_camera="/dev/video2",
+    )
+
+    fake_scan_3d = {
+        "reliable": True,
+        "height_mm": 44.9,
+        "width_mm": 54.6,
+        "length_mm": 60.9,
+        "fg_points": 4700,
+        "valid_ratio": 0.98,
+    }
+    fake_hover_3d = {
+        "reliable": True,
+        "reason": None,
+        "height_mm": 88.0,
+        "width_mm": 35.1,
+        "length_mm": 54.8,
+        "elongation": 1.56,
+        "delta_xy_mm": [-8.0, -4.0],
+        "delta_norm_mm": 8.9,
+        "recommended_roll_deg": 69.7,
+        "valid_ratio": 0.92,
+        "fg_points": 5400,
+        "is_hollow_container": False,
+        "table_bias_mm": -10.0,
+    }
+    fake_hover_res = {
+        "ok": True,
+        "aborted": False,
+        "blocked": False,
+        "object_center_xy_mm": [260.0, 0.0],
+        "target_xy_mm": [260.0, 42.0],
+        "hover_z_mm": 110.0,
+        "gravity_trim": {2: -55, 4: -25},
+        "achieved": kinematics.fk_ticks(scan_ticks),
+        "elapsed_s": 1.2,
+    }
+
+    with (
+        patch.object(dp, "measure_scan_target_3d", return_value=dict(fake_scan_3d)),
+        patch.object(dp, "execute_hover_xy", return_value=dict(fake_hover_res)),
+        patch.object(dp, "analyze_hover_target_3d", return_value=dict(fake_hover_3d)),
+        patch("so101.hardware.camera_hub.camera_hub.get_camera_params_for_device", return_value=("/dev/video2", 640, 480, 0)),
+        patch("so101.hardware.depth_cam.depth_hub.capture_for_rgb", return_value=dummy_df),
+        patch.object(ctx, "read_ticks_now", return_value=dict(scan_ticks)),
+    ):
+        out, _, _, _, _ = dp.dispatch_tool_call(
+            ctx,
+            "hover_pixel",
+            {
+                "u": 500,
+                "v": 500,
+                "span_u": 160,
+                "span_v": 160,
+                "object_width_mm": 68,
+                "object_height_mm": 68,
+                "auto_descend": False,
+            },
+            scan_ticks,
+        )
+
+    assert out["ok"] is True
+    h3 = out["hover_3d_servo"]
+    assert h3["recommended_roll_deg"] is None
+    assert h3.get("roll_suppressed_reason") == "isotropic_or_clipped_hover"
+    assert float(h3["width_mm"]) >= 54.0
+    assert float(h3["height_mm"]) == 44.9
+
+
+def test_sse_chat_stream_reassembles_fragmented_tool_calls_and_usage() -> None:
+    import io
+    import time
+    from so101.integrations.llm import _read_sse_chat_response
+
+    sse_payload = (
+        b'data: {"choices":[{"index":0,"delta":{"reasoning_content":"step1 "}}]}\n\n'
+        b'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"hover_","arguments":"{\\"u\\": 290"}}]}}]}\n\n'
+        b'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"pixel","arguments":", \\"v\\": 320}"}}]}}]}\n\n'
+        b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":120,"completion_tokens":35,"total_tokens":155}}\n\n'
+        b'data: [DONE]\n\n'
+    )
+
+    class _FakeResp(io.BytesIO):
+        headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+
+    data = _read_sse_chat_response(_FakeResp(sse_payload), total_deadline=time.monotonic() + 5.0)
+    msg = data["choices"][0]["message"]
+    assert msg["reasoning_content"] == "step1 "
+    assert len(msg["tool_calls"]) == 1
+    assert msg["tool_calls"][0]["id"] == "call_abc"
+    assert msg["tool_calls"][0]["function"]["name"] == "hover_pixel"
+    assert msg["tool_calls"][0]["function"]["arguments"] == '{"u": 290, "v": 320}'
+    assert data["usage"]["total_tokens"] == 155
+
+
+def test_low_object_grasp_z_balanced_jaw_margin_and_hover_rgb_edge() -> None:
+    import io
+    import numpy as np
+    from PIL import Image
+    from so101.domain.rgbd_perception import (
+        ScanDepthGeometry,
+        compute_graze_margin_mm,
+        measure_hover_rgb_jaw_edges_mm,
+    )
+    from so101.motion.cartesian_primitives import _compute_grasp_z, compute_fixed_jaw_clearance_mm
+    from unittest.mock import patch
+
+    # 1. 矮物体贴桌高度（+2.0~3.5mm，不碰桌），高物体保持腰线抓深
+    assert abs((_compute_grasp_z(-80.0, 8.0) - (-80.0)) - 2.4) <= 0.15
+    assert abs((_compute_grasp_z(-80.0, 12.0) - (-80.0)) - 2.8) <= 0.15
+    assert abs((_compute_grasp_z(-80.0, 15.0) - (-80.0)) - 3.2) <= 0.15
+    assert abs((_compute_grasp_z(-80.0, 18.0) - (-80.0)) - 3.5) <= 0.15
+    assert 13.5 <= (_compute_grasp_z(-80.0, 67.0) - (-80.0)) <= 16.0
+
+    # 2. 宽物体定爪净隙均衡分配（67mm 球在 105mm 真实全张口下定爪 >= 10mm 而不再被压窄到 6mm）
+    assert compute_fixed_jaw_clearance_mm(67.0, 105.0) >= 10.0
+    assert compute_graze_margin_mm(67.0, 105.0) >= 10.0
+    assert 12.0 <= compute_fixed_jaw_clearance_mm(10.0, 105.0) <= 14.5
+
+    # 3. 悬停 RGB 自适应色差边缘实测（零深度依赖检测 12mm 细笔外缘）
+    # 构造垂直向下俯拍的合成木色桌面 + 一根位于 x∈[274, 286]mm、y∈[-30, 30]mm 的深色笔杆
+    img_w, img_h = 320, 240
+    fx = fy = 300.0
+    cx, cy = 160.0, 120.0
+    c_base = np.array([275.0, 0.0, 100.0], dtype=np.float64)
+    # 相机光轴竖直向下 (-Z_base)，相机 X 轴 = +X_base，相机 Y 轴 = -Y_base
+    r_c2b = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+    geom = ScanDepthGeometry(
+        fx=fx, fy=fy, cx=cx, cy=cy, img_w=float(img_w), img_h=float(img_h),
+        r_c2b=r_c2b, c_base=c_base, z_table=0.0, table_plane=None,
+    )
+    arr = np.full((img_h, img_w, 3), [196, 168, 136], dtype=np.uint8)
+    # 在 z_plane=5mm (cam_dist=95mm) 上，dx = (u-160)*95/300 -> x = 275 + dx
+    # 笔宽 12mm: x ∈ [274, 286] -> u ∈ [157, 195]；y ∈ [-25, 25] -> v ∈ [41, 199]
+    arr[45:165, 157:195] = [35, 38, 42]
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, format="JPEG", quality=92)
+    rgb_jpg = buf.getvalue()
+
+    fake_tip = {"x_mm": 265.0, "y_mm": 0.0, "z_mm": 55.0}
+    with (
+        patch("so101.domain.rgbd_perception.camera_pose_at_ticks", return_value=geom),
+        patch("so101.kinematics.fk.fk_ticks", return_value=fake_tip),
+        patch("so101.kinematics.fk.jaw_opening_dir_world", return_value=(1.0, 0.0, 0.0)),
+    ):
+        edge = measure_hover_rgb_jaw_edges_mm(
+            rgb_jpg,
+            {1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048, 6: 2200},
+            {"homography": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]},
+            (280.0, 0.0),
+            expected_width_mm=12.0,
+            object_height_mm=10.0,
+        )
+    assert isinstance(edge, dict) and edge["reliable"] is True
+    assert 9.5 <= edge["span_mm"] <= 14.5
+    assert 7.0 <= edge["s_fixed_mm"] <= 11.0

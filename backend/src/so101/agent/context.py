@@ -65,6 +65,7 @@ class SessionContext:
     elevation_map: Any = None
     hover_depth_frame: Any = None
     hover_3d_refinement: dict[str, Any] | None = None
+    hover_table_z_mm: float | None = None
     depth_measured_height_mm: float | None = None
     last_pick_obj_xy_mm: tuple[float, float] | None = None
     abort_event: threading.Event | None = None
@@ -88,6 +89,7 @@ class SessionContext:
         self.last_hover_target_xy = None
         self.hover_depth_frame = None
         self.hover_3d_refinement = None
+        self.hover_table_z_mm = None
         self.depth_measured_height_mm = None
         self.pending_pick_axis_world_xy = None
         self.pending_pick_length_mm = None

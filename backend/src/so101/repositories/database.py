@@ -796,6 +796,104 @@ _MIGRATION_004_STATEMENTS: tuple[str, ...] = (
     "ANALYZE policy_models",
 )
 
+# 005 J5 零位基准统一：URDF 腕部零位调整为「固定爪在左 +Y、活动爪在右 -Y、腕部相机朝前 +X」，
+# 同步将已有账号的姿态校准 J5 偏置与手眼/TCP 录点 roll_deg 平移 +90°（折叠至 (-180, 180]），保证历史标定零误差无缝承接
+_MIGRATION_005_STATEMENTS: tuple[str, ...] = (
+    """
+    DO $$
+    DECLARE
+        rec RECORD;
+        j JSONB;
+        pts JSONB;
+        pt_key TEXT;
+        pt_val JSONB;
+        v_old DOUBLE PRECISION;
+        v_new DOUBLE PRECISION;
+        v_changed BOOLEAN;
+    BEGIN
+        FOR rec IN
+            SELECT user_id, key, value
+            FROM settings
+            WHERE key IN ('arm_view_calibration', 'handeye_calibration_json', 'end_effector_calibration_json')
+              AND value IS NOT NULL
+              AND BTRIM(value) <> ''
+        LOOP
+            BEGIN
+                j := rec.value::jsonb;
+            EXCEPTION WHEN OTHERS THEN
+                CONTINUE;
+            END;
+            v_changed := FALSE;
+
+            IF rec.key = 'arm_view_calibration' THEN
+                IF jsonb_typeof(j #> '{joints,5,offset_deg}') = 'number' THEN
+                    v_old := (j #>> '{joints,5,offset_deg}')::double precision;
+                    v_new := ROUND((((v_old + 270.0) - FLOOR((v_old + 270.0) / 360.0) * 360.0) - 180.0)::numeric, 1);
+                    IF v_new <= -180.0 THEN
+                        v_new := 180.0;
+                    END IF;
+                    j := jsonb_set(j, '{joints,5,offset_deg}', to_jsonb(v_new), FALSE);
+                    v_changed := TRUE;
+                END IF;
+
+            ELSIF rec.key = 'handeye_calibration_json' THEN
+                IF jsonb_typeof(j -> 'record_roll_deg') = 'number' THEN
+                    v_old := (j ->> 'record_roll_deg')::double precision;
+                    v_new := ROUND((((v_old + 270.0) - FLOOR((v_old + 270.0) / 360.0) * 360.0) - 180.0)::numeric, 1);
+                    IF v_new <= -180.0 THEN
+                        v_new := 180.0;
+                    END IF;
+                    j := jsonb_set(j, '{record_roll_deg}', to_jsonb(v_new), FALSE);
+                    v_changed := TRUE;
+                END IF;
+                IF jsonb_typeof(j -> 'points') = 'object' THEN
+                    pts := j -> 'points';
+                    FOR pt_key, pt_val IN SELECT * FROM jsonb_each(pts) LOOP
+                        IF jsonb_typeof(pt_val) = 'object' AND jsonb_typeof(pt_val -> 'roll_deg') = 'number' THEN
+                            v_old := (pt_val ->> 'roll_deg')::double precision;
+                            v_new := ROUND((((v_old + 270.0) - FLOOR((v_old + 270.0) / 360.0) * 360.0) - 180.0)::numeric, 1);
+                            IF v_new <= -180.0 THEN
+                                v_new := 180.0;
+                            END IF;
+                            pts := jsonb_set(pts, ARRAY[pt_key, 'roll_deg'], to_jsonb(v_new), FALSE);
+                            v_changed := TRUE;
+                        END IF;
+                    END LOOP;
+                    IF v_changed THEN
+                        j := jsonb_set(j, '{points}', pts, FALSE);
+                    END IF;
+                END IF;
+
+            ELSIF rec.key = 'end_effector_calibration_json' THEN
+                IF jsonb_typeof(j -> 'tcp_samples') = 'object' THEN
+                    pts := j -> 'tcp_samples';
+                    FOR pt_key, pt_val IN SELECT * FROM jsonb_each(pts) LOOP
+                        IF jsonb_typeof(pt_val) = 'object' AND jsonb_typeof(pt_val -> 'roll_deg') = 'number' THEN
+                            v_old := (pt_val ->> 'roll_deg')::double precision;
+                            v_new := ROUND((((v_old + 270.0) - FLOOR((v_old + 270.0) / 360.0) * 360.0) - 180.0)::numeric, 2);
+                            IF v_new <= -180.0 THEN
+                                v_new := 180.0;
+                            END IF;
+                            pts := jsonb_set(pts, ARRAY[pt_key, 'roll_deg'], to_jsonb(v_new), FALSE);
+                            v_changed := TRUE;
+                        END IF;
+                    END LOOP;
+                    IF v_changed THEN
+                        j := jsonb_set(j, '{tcp_samples}', pts, FALSE);
+                    END IF;
+                END IF;
+            END IF;
+
+            IF v_changed THEN
+                UPDATE settings
+                SET value = j::text
+                WHERE user_id = rec.user_id AND key = rec.key;
+            END IF;
+        END LOOP;
+    END $$;
+    """,
+)
+
 # 版本化增量迁移清单（幂等、按序执行并记录在 schema_migrations 表）
 PG_MIGRATIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("001_initial_schema", "初始化 PostgreSQL 16 标准多账号核心业务表与索引", PG_SCHEMA_STATEMENTS),
@@ -813,6 +911,11 @@ PG_MIGRATIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         "004_optimize_keys_and_indexes",
         "优化主键与索引规划（移除冗余索引、强约束用户名小写唯一、补齐部分索引并刷新统计信息）",
         _MIGRATION_004_STATEMENTS,
+    ),
+    (
+        "005_j5_zero_left_fixed_right_moving",
+        "统一 J5 零位基准（定爪左/动爪右）并平滑迁移已有账号 J5 姿态偏置与标定 roll_deg",
+        _MIGRATION_005_STATEMENTS,
     ),
 )
 

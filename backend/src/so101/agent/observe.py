@@ -139,7 +139,7 @@ def build_observation_text(
         else ""
     )
     pitch_now = float(curr_pose.get("pitch_deg", 90.0))
-    roll_now = float(curr_pose.get("roll_deg", -90.0))
+    roll_now = float(curr_pose.get("roll_deg", 0.0))
     pan_now = float(curr_joints.get("shoulder_pan", 0.0))
     tilt_note = (
         f"当前悬停倾角 pitch={pitch_now:.0f}° 略前倾，正下方物体在画面中自然偏下（v≈520..660 均属已对准），切勿对照 v=500 盲目 backward；"
@@ -147,7 +147,7 @@ def build_observation_text(
         else ""
     )
     rotated_dir_note = ""
-    if hover_overhead and (abs(roll_now - (-90.0)) > 15.0 or abs(pan_now) > 15.0):
+    if hover_overhead and (abs(roll_now) > 15.0 or abs(pan_now) > 15.0):
         dirs = kinematics.hover_image_directions(curr_ticks)
         rotated_dir_note = (
             f"当前底座偏航 pan={pan_now:.0f}° / 腕翻 roll={roll_now:.0f}°（画面坐标系随腕部同步旋转），"

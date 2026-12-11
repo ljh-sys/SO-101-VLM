@@ -450,6 +450,98 @@ def _convert_tools_for_responses(tools: list[dict[str, Any]]) -> list[dict[str, 
     return converted
 
 
+def _read_sse_chat_response(resp: Any, *, total_deadline: float) -> dict[str, Any]:
+    """将 OpenAI 兼容 SSE 流式响应聚合为标准 Chat Completions JSON，防网关无响应断连。"""
+    content_type = str(getattr(resp, "headers", {}).get("Content-Type") or "").lower()
+    if "application/json" in content_type:
+        return json.loads(resp.read().decode("utf-8"))
+
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+    usage: dict[str, Any] | None = None
+    finish_reason: str | None = None
+    first_raw_lines: list[str] = []
+    saw_sse = False
+
+    while True:
+        if time.monotonic() > total_deadline:
+            raise TimeoutError("SSE stream exceeded total deadline")
+        raw_line = resp.readline()
+        if not raw_line:
+            break
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line:
+            continue
+        if not saw_sse and line.startswith("{"):
+            first_raw_lines.append(line)
+            rest = resp.read().decode("utf-8", errors="replace")
+            return json.loads("".join(first_raw_lines) + rest)
+        if not line.startswith("data:"):
+            continue
+        saw_sse = True
+        data_str = line[5:].strip()
+        if not data_str or data_str == "[DONE]":
+            if data_str == "[DONE]":
+                break
+            continue
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+            usage = chunk["usage"]
+        choices = chunk.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            continue
+        ch0 = choices[0]
+        if ch0.get("finish_reason"):
+            finish_reason = str(ch0["finish_reason"])
+        delta = ch0.get("delta") or {}
+        if not isinstance(delta, dict):
+            continue
+        if isinstance(delta.get("content"), str) and delta["content"]:
+            content_parts.append(delta["content"])
+        r_piece = delta.get("reasoning_content")
+        if r_piece is None:
+            r_piece = delta.get("reasoning")
+        if isinstance(r_piece, str) and r_piece:
+            reasoning_parts.append(r_piece)
+        for tc in delta.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            idx = int(tc.get("index", 0))
+            slot = tool_calls_by_idx.setdefault(
+                idx,
+                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+            )
+            if tc.get("id"):
+                slot["id"] = str(tc["id"])
+            if tc.get("type"):
+                slot["type"] = str(tc["type"])
+            fn = tc.get("function") or {}
+            if isinstance(fn, dict):
+                if isinstance(fn.get("name"), str) and fn["name"]:
+                    slot["function"]["name"] += fn["name"]
+                if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                    slot["function"]["arguments"] += fn["arguments"]
+
+    if not saw_sse and not content_parts and not tool_calls_by_idx:
+        raise RuntimeError("SSE 响应为空或连接提前关闭")
+
+    msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+    if reasoning_parts:
+        msg["reasoning_content"] = "".join(reasoning_parts)
+    if tool_calls_by_idx:
+        msg["tool_calls"] = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
+    out: dict[str, Any] = {
+        "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason or "stop"}]
+    }
+    if usage is not None:
+        out["usage"] = usage
+    return out
+
+
 def _post_json_with_retry(
     endpoint: str,
     api_key: str,
@@ -466,21 +558,40 @@ def _post_json_with_retry(
 
     endpoint = validate_llm_endpoint_url(endpoint)
     for attempt in range(len(backoff_delays) + 1):
+        is_stream = bool(payload.get("stream"))
+        # 流式模式下健康节点首包 1~3s 即持续流式保活；非思考快速核对（enable_thinking=False）10s 内无首包即判定卡死快速重试
+        per_chunk_cap = 10.0 if payload.get("enable_thinking") is False else 15.0
+        sock_timeout = min(req_timeout, per_chunk_cap) if is_stream else req_timeout
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {api_key}",
+                **({"Accept": "text/event-stream"} if is_stream else {}),
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            attempt_deadline = time.monotonic() + req_timeout
+            with urllib.request.urlopen(req, timeout=sock_timeout) as resp:
+                if is_stream:
+                    data = _read_sse_chat_response(resp, total_deadline=attempt_deadline)
+                else:
+                    data = json.loads(resp.read().decode("utf-8"))
             break
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
             body_l = body.lower()
+            # 部分网关不支持 stream_options / stream 时自动降级重试
+            if "stream_options" in payload and exc.code in (400, 422) and ("stream_options" in body_l or "extra" in body_l or "unknown" in body_l):
+                payload.pop("stream_options", None)
+                last_err = exc
+                continue
+            if payload.get("stream") and exc.code in (400, 422) and "stream" in body_l:
+                payload.pop("stream", None)
+                payload.pop("stream_options", None)
+                last_err = exc
+                continue
             # 端点不支持 tools 时去掉后重试
             if "tools" in payload and exc.code in (400, 422) and "tool" in body_l:
                 payload.pop("tools", None)
@@ -752,6 +863,7 @@ def call_llm_step(
     timeout_s: float = 45.0,
     max_retries: int = 3,
     thinking_budget: int | None = None,
+    enable_thinking: bool | None = None,
     tool_choice: Any = "auto",
 ) -> dict[str, Any]:
     """调用大模型单步决策（自动适配 Chat Completions 与 Responses API），失败时退避重试。"""
@@ -775,8 +887,13 @@ def call_llm_step(
         "tool_choice": tool_choice,
         "temperature": 0.2,
         "max_tokens": int(max_tokens),
+        # 默认开启 SSE 流式接收，使思考模型首包在 ~1s 内持续保活，彻底避免云网关静默超时断连（RemoteDisconnected）
+        "stream": True,
+        "stream_options": {"include_usage": True},
     }
-    if thinking_budget is not None and int(thinking_budget) > 0:
+    if enable_thinking is False:
+        payload["enable_thinking"] = False
+    elif thinking_budget is not None and int(thinking_budget) > 0:
         payload["thinking_budget"] = int(thinking_budget)
 
     try:

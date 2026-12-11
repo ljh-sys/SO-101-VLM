@@ -193,12 +193,12 @@ class TestVerifierAndPrompt(unittest.TestCase):
         # 1. 短轴/近似方形物体（<20mm）不应无谓转腕
         r_short, rotated_short, _ = kinematics.solve_perpendicular_roll_deg(220.0, 0.0, 90.0, 10.0, 8.0)
         self.assertFalse(rotated_short)
-        self.assertEqual(r_short, -90.0)
+        self.assertEqual(r_short, 0.0)
 
-        # 2. 长轴沿 X 轴（正对默认 -90° 夹爪短边），无需转腕
+        # 2. 长轴沿 X 轴（正对默认 J5=0° 左定右动夹爪短边），无需转腕
         r_x, rotated_x, _ = kinematics.solve_perpendicular_roll_deg(220.0, 0.0, 90.0, 100.0, 0.0)
         self.assertFalse(rotated_x)
-        self.assertEqual(r_x, -90.0)
+        self.assertEqual(r_x, 0.0)
 
         # 3. 任意桌面朝向（含左右偏置 J1 != 0），解出的 roll_deg 应让张合向量精确垂直于长轴
         for tx, ty, dx, dy in [
@@ -216,32 +216,32 @@ class TestVerifierAndPrompt(unittest.TestCase):
             norm_v = math.hypot(dx, dy)
             dot = abs((ex * dx + ey * dy) / norm_v)
             self.assertLess(dot, 0.06, f"非正交: tx={tx}, ty={ty}, axis=({dx},{dy}), roll={r_opt}, dot={dot:.3f}")
-            if abs(r_opt - (-90.0)) > 12.0:
+            if abs(r_opt) > 12.0:
                 self.assertTrue(rotated)
 
-        # 4. 悬停画面方向映射随腕部旋转同步更新
-        sol_m90, _, _ = kinematics.solve_ik_flexible_pitch(220.0, 0.0, 90.0, preferred_pitch_deg=90.0, roll_deg=-90.0)
-        dirs_m90 = kinematics.hover_image_directions(sol_m90)  # type: ignore[arg-type]
-        self.assertEqual(dirs_m90["up"], "forward")
-        self.assertEqual(dirs_m90["right"], "right")
-
+        # 4. 悬停画面方向映射随腕部旋转同步更新（J5=0° 定爪在左 +Y、动爪在右 -Y、相机朝前 +X）
         sol_0, _, _ = kinematics.solve_ik_flexible_pitch(220.0, 0.0, 90.0, preferred_pitch_deg=90.0, roll_deg=0.0)
         dirs_0 = kinematics.hover_image_directions(sol_0)  # type: ignore[arg-type]
-        self.assertEqual(dirs_0["up"], "left")
-        self.assertEqual(dirs_0["right"], "forward")
+        self.assertEqual(dirs_0["up"], "forward")
+        self.assertEqual(dirs_0["right"], "right")
 
-        # 5. 细扁长物（如 8mm 笔）抓深贴桌，球体（60mm）压低至 22%（13.2mm）确保单铰链动爪尖端落在赤道之下
-        self.assertAlmostEqual(_compute_grasp_z(0.0, 8.0), 2.8, places=1)
+        sol_p90, _, _ = kinematics.solve_ik_flexible_pitch(220.0, 0.0, 90.0, preferred_pitch_deg=90.0, roll_deg=90.0)
+        dirs_p90 = kinematics.hover_image_directions(sol_p90)  # type: ignore[arg-type]
+        self.assertEqual(dirs_p90["up"], "left")
+        self.assertEqual(dirs_p90["right"], "forward")
+
+        # 5. 细扁长物（如 8mm 笔）紧贴桌面（+2.4mm 不碰桌），球体（60mm）压低至 22%（13.2mm）确保单铰链动爪尖端落在赤道之下
+        self.assertAlmostEqual(_compute_grasp_z(0.0, 8.0), 2.4, places=1)
         self.assertAlmostEqual(_compute_grasp_z(0.0, 60.0), 13.2, places=1)
 
     def test_narrow_object_dynamic_fixed_jaw_clearance_and_thin_hold_threshold(self) -> None:
         from so101.kinematics.gripper import _sanitize_calib
         from so101.motion.calibrated_pick import compute_fixed_jaw_clearance_mm
 
-        # 细窄/紧凑小物体（15~25mm）左侧定爪留 12~14mm 安全退让；宽球（65mm）紧凑退让至 5.6mm 缩短侧推滚偏距离
-        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(15.0, 105.0), 13.8, places=1)
-        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(25.0, 105.0), 12.2, places=1)
-        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(65.0, 105.0), 5.7, places=1)
+        # 细窄/紧凑小物体（15~25mm）左侧定爪留 12~13.5mm 安全退让；宽球（65mm）按总余量均衡分配 ~11.7mm 净隙防定爪压肩
+        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(15.0, 105.0), 13.3, places=1)
+        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(25.0, 105.0), 12.5, places=1)
+        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(65.0, 105.0), 11.7, places=1)
 
         # 2.5% 持物下限（30~40 ticks）既高于旧空闭上限（1614），又能直接识别 1644 tick 的细笔
         san = _sanitize_calib({"open_tick": 3065, "close_tick": 1590})
