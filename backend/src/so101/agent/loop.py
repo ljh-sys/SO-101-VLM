@@ -25,7 +25,12 @@ from so101.agent.llm_caller import (
     _compact_tool_result_for_llm,
 )
 from so101.agent.harness import HarnessMetrics, LoopGuard, validate_tool_call
-from so101.agent.observe import build_observation, build_observation_text, format_depth_context_note
+from so101.agent.observe import (
+    build_observation,
+    build_observation_text,
+    format_depth_context_note,
+    is_hover_3d_xy_aligned,
+)
 from so101.agent.planning import SubtaskRunner, is_complex_instruction, plan_complex_task
 from so101.agent.prompts import build_system_prompt, prune_message_images
 from so101.agent.sim import DryRunArm
@@ -49,6 +54,15 @@ from so101.motion import execute_gripper, safe_move_to_preset
 from so101.repositories import agent_repo, settings_repo
 
 logger = logging.getLogger(__name__)
+
+
+def _is_hover_edge_confirmed(ctx: SessionContext) -> bool:
+    """仅当悬停 3D/RGB 真实测得安全外缘且未出现 >16mm 大偏差时，才允许隐藏红线并关闭悬停思考直下。"""
+    if isinstance(ctx.hover_3d_refinement, dict):
+        if "delta_norm_mm" in ctx.hover_3d_refinement:
+            return is_hover_3d_xy_aligned(ctx.hover_3d_refinement)
+        return bool(ctx.hover_3d_refinement.get("reliable"))
+    return ctx.hover_jaw_edges_xy_mm is not None
 
 
 def _rotation(key: str) -> int:
@@ -382,9 +396,7 @@ def run_closed_loop(
                     saved_place_uv=ctx.saved_place_uv,
                     last_holding=ctx.last_holding,
                     depth_context_note=hover_depth_note,
-                    hover_edge_confirmed=bool(
-                        ctx.hover_jaw_edges_xy_mm is not None or isinstance(ctx.hover_3d_refinement, dict)
-                    ),
+                    hover_edge_confirmed=_is_hover_edge_confirmed(ctx),
                 )
             finally:
                 if parallel_depth_pool is not None:
@@ -566,9 +578,7 @@ def run_closed_loop(
                                 has_initial_empty_scan=ctx.has_initial_empty_scan,
                                 saved_place_uv=ctx.saved_place_uv,
                                 depth_context_note=combined_depth_note,
-                                hover_edge_confirmed=bool(
-                                    ctx.hover_jaw_edges_xy_mm is not None or isinstance(ctx.hover_3d_refinement, dict)
-                                ),
+                                hover_edge_confirmed=_is_hover_edge_confirmed(ctx),
                             ),
                         }
 
@@ -603,9 +613,7 @@ def run_closed_loop(
                 and ctx.saved_place_uv is None
             )
             is_hover_check = bool((not ctx.at_scan_pose) and (not obs.holding_est) and (not ctx.placed_ok))
-            has_hover_edge_sensor = bool(
-                ctx.hover_jaw_edges_xy_mm is not None or isinstance(ctx.hover_3d_refinement, dict)
-            )
+            has_hover_edge_sensor = _is_hover_edge_confirmed(ctx)
             is_quick_hover_check = bool(is_hover_check and has_hover_edge_sensor)
             is_quick_saved_place = bool(
                 active_is_place

@@ -493,7 +493,15 @@ def execute_cartesian_path(
                     (max(arm_gaps) <= 16 and arm_delta <= 3)
                     or (
                         all(stopped_streak[sid] >= 3 for sid in range(1, 6))
-                        and (max(arm_gaps) <= 28 or step_start - t0 >= 0.45)
+                        and (
+                            max(arm_gaps) <= (22 if contact_stop_on_load else 28)
+                            or (not contact_stop_on_load and step_start - t0 >= 0.55 and max(arm_gaps) <= 45)
+                        )
+                    )
+                    or (
+                        contact_stop_on_load
+                        and step_start - t0 >= 0.75
+                        and all(stopped_streak[sid] >= 6 for sid in range(1, 6))
                     )
                 )
             ):

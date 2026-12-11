@@ -501,12 +501,31 @@ def measure_scan_target_3d(
     table_bias = _estimate_local_table_bias(depth_frame, geom, u_px, v_px, outer_r, scale_mm=scale, calib=calib)
     h_rel = _relative_heights_mm(xyz, geom) - table_bias
 
-    # 先在目标中心紧邻窗口内确认中心高度，再按自适应前景高度门限提取同一目标点云（彻底防桌面噪点膨胀）
+    # 先在目标中心紧邻窗口内确认中心高度，再按自适应前景高度门限提取同一目标点云（彻底防桌面噪点膨胀）；
+    # 若 VLM 点在弯曲物体（如香蕉/弯柄）的凹侧空心桌面上，自动吸附到同一 ROI 内最近的有效前景实体截面，
+    # 避免拿空桌面坐标做单爪退让导致定爪落空或顶偏。
     u_target_cal = u_c / 1000.0 * geom.img_w
     v_target_cal = v_c / 1000.0 * geom.img_h
     dist_px = np.hypot(u_cal - u_target_cal, v_cal - v_target_cal)
     core_r_px = max(18.0, min(rx, ry) * 0.45)
     core_mask = (dist_px <= core_r_px) & (h_rel >= 4.0) & (h_rel <= 190.0)
+    snapped_uv_norm: list[float] | None = None
+    if int(np.count_nonzero(core_mask)) < 12:
+        roi_fg = (h_rel >= 6.0) & (h_rel <= 190.0) & (dist_px <= max(rx, ry) * 0.92)
+        if int(np.count_nonzero(roi_fg)) >= 35:
+            fg_dists = dist_px[roi_fg]
+            nearest_d = float(np.percentile(fg_dists, 5))
+            near_body = roi_fg & (dist_px <= nearest_d + 22.0)
+            if int(np.count_nonzero(near_body)) >= 12:
+                snap_u_cal = float(np.median(u_cal[near_body]))
+                snap_v_cal = float(np.median(v_cal[near_body]))
+                dist_px = np.hypot(u_cal - snap_u_cal, v_cal - snap_v_cal)
+                core_mask = (dist_px <= core_r_px) & (h_rel >= 4.0) & (h_rel <= 190.0)
+                if int(np.count_nonzero(core_mask)) >= 12:
+                    snapped_uv_norm = [
+                        round(max(0.0, min(1000.0, snap_u_cal / max(1.0, float(geom.img_w)) * 1000.0)), 1),
+                        round(max(0.0, min(1000.0, snap_v_cal / max(1.0, float(geom.img_h)) * 1000.0)), 1),
+                    ]
     if int(np.count_nonzero(core_mask)) < 12:
         return {
             "reliable": False,
@@ -556,7 +575,7 @@ def measure_scan_target_3d(
 
     center_x = float(np.median(xy_pts[:, 0]))
     center_y = float(np.median(xy_pts[:, 1]))
-    return {
+    out_scan: dict[str, Any] = {
         "reliable": True,
         "height_mm": round(height_mm, 1),
         "width_mm": round(width_mm, 1),
@@ -567,6 +586,10 @@ def measure_scan_target_3d(
         "fg_points": fg_cnt,
         "depth_scale_mm": scale,
     }
+    if snapped_uv_norm is not None:
+        out_scan["snapped_uv_norm"] = snapped_uv_norm
+        out_scan["snapped_from_empty_hollow"] = True
+    return out_scan
 
 
 def measure_jaw_axis_edges_mm(

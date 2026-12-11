@@ -186,8 +186,15 @@ def _resolve_auto_grasp_roll(
     target_z_mm: float,
     center_height_mm: float,
     curr_ticks: dict[int, int],
+    object_width_mm: float | None = None,
+    grasp_z_mm: float | None = None,
 ) -> tuple[float, dict[str, Any] | None]:
-    """若提供了长条物体首尾像素端点 axis_u1..v2，则由手眼矩阵与运动学自动求解垂直抓取腕角 roll_deg。"""
+    """若提供了长条物体首尾像素端点 axis_u1..v2，则由手眼矩阵与运动学自动求解垂直抓取腕角 roll_deg。
+
+    对于靠近工作区外沿的目标，比较垂直角与其 180° 等效翻转角在单爪退让后的桌面可达性：
+    若首选角向外退让导致桌面抓取点逼近/超出球形臂展，而 180° 等效角向内退让且在 J5 安全行程内可达，
+    则自动选用向内退让的等效腕角，避免飞到悬停位后下探报 unreachable。
+    """
     base_roll = resolve_default_grasp_roll(ctx, args, curr_ticks)
     axis_keys = ("axis_u1", "axis_v1", "axis_u2", "axis_v2")
     if ctx.handeye_calib is None or not all(args.get(k) is not None for k in axis_keys):
@@ -212,13 +219,61 @@ def _resolve_auto_grasp_roll(
         preferred_roll_deg=base_roll,
         seed_ticks=curr_ticks,
     )
-    return solved_roll, {
+    inward_flipped = False
+    if object_width_mm is not None and grasp_z_mm is not None and axis_len >= 20.0:
+        try:
+            from so101.motion.cartesian_primitives import compute_fixed_jaw_clearance_mm, effective_open_span_mm
+            from so101.motion.trajectory import clamp_joint_tick_to_limits, wrist_path_crosses_gap, wrist_tick_ranges
+
+            alt_roll = round(solved_roll + 180.0 if solved_roll <= 0.0 else solved_roll - 180.0, 1)
+            alt_tick = kinematics.joint_deg_to_tick(5, alt_roll)
+            clamped_alt = clamp_joint_tick_to_limits(5, alt_tick)
+            w_ranges = wrist_tick_ranges()
+            start_j5 = int(curr_ticks.get(5, kinematics.joint_deg_to_tick(5, 0.0)))
+            alt_safe = (
+                abs(alt_roll) <= 148.0
+                and abs(clamped_alt - alt_tick) <= 6
+                and (len(w_ranges) < 2 or not wrist_path_crosses_gap(start_j5, alt_tick, w_ranges))
+            )
+            if alt_safe:
+                clr = compute_fixed_jaw_clearance_mm(float(object_width_mm), effective_open_span_mm())
+                c1x, c1y, _ = kinematics.compensate_single_jaw_xy(
+                    target_x_mm, target_y_mm, target_z_mm,
+                    object_width_mm=float(object_width_mm), pitch_deg=90.0, roll_deg=solved_roll,
+                    seed_ticks=curr_ticks, clearance_mm=clr,
+                )
+                c2x, c2y, _ = kinematics.compensate_single_jaw_xy(
+                    target_x_mm, target_y_mm, target_z_mm,
+                    object_width_mm=float(object_width_mm), pitch_deg=90.0, roll_deg=alt_roll,
+                    seed_ticks=curr_ticks, clearance_mm=clr,
+                )
+                r1 = math.hypot(c1x, c1y)
+                r2 = math.hypot(c2x, c2y)
+                sol1, err1, _ = kinematics.solve_ik_flexible_pitch(
+                    c1x, c1y, float(grasp_z_mm), preferred_pitch_deg=84.0, roll_deg=solved_roll, seed_ticks=curr_ticks
+                )
+                ok1 = sol1 is not None and err1 <= 4.0
+                if (not ok1) or (r1 >= 335.0 and r2 <= r1 - 15.0):
+                    sol2, err2, _ = kinematics.solve_ik_flexible_pitch(
+                        c2x, c2y, float(grasp_z_mm), preferred_pitch_deg=84.0, roll_deg=alt_roll, seed_ticks=curr_ticks
+                    )
+                    ok2 = sol2 is not None and err2 <= 4.0
+                    if ok2 and ((not ok1) or r2 <= r1 - 15.0):
+                        solved_roll = alt_roll
+                        rotated = abs(solved_roll - base_roll) >= 12.0
+                        inward_flipped = True
+        except Exception:
+            pass
+    meta: dict[str, Any] = {
         "roll_deg": solved_roll,
         "rotated": rotated,
         "axis_len_mm": axis_len,
         "axis_dx_mm": round(dx_mm, 1),
         "axis_dy_mm": round(dy_mm, 1),
     }
+    if inward_flipped:
+        meta["inward_flipped"] = True
+    return solved_roll, meta
 
 
 def _record_held_axis_from_grasp(

@@ -118,6 +118,15 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                 else:
                     obj_w = round(max(6.0, min(100.0, d_w)), 1)
                 depth_measured_h = obj_h_opt
+                snapped_uv = depth_res.get("snapped_uv_norm")
+                if (
+                    isinstance(snapped_uv, (list, tuple))
+                    and len(snapped_uv) == 2
+                    and math.hypot(float(snapped_uv[0]) - u_init, float(snapped_uv[1]) - v_init) <= 180.0
+                ):
+                    # VLM 扫描点击落在弯曲物凹侧空桌面时，直接采纳 3D 最近实体截面中心作为抓点
+                    u_use = float(snapped_uv[0])
+                    v_use = float(snapped_uv[1])
     # 无论扫描位 3D 测高是否通过，只要配对深度相机在场，均按最高估计物高动态抬足悬停净空以跳出 70mm 立体盲区
     if ctx.scan_depth_frame is not None and ctx.dry_arm is None:
         hover_top_est = max(
@@ -128,7 +137,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
             clearance = round(max(clearance, min(162.0, hover_top_est + 52.0)), 1)
     # 立体物体视觉中心距桌面高度 h ≈ height/2（未传 height 时按宽度保守估计，上限 35mm）
     center_h = (obj_h_opt * 0.5) if obj_h_opt is not None else min(35.0, obj_w * 0.45)
-    raw_tx0, raw_ty0, local_z0 = norm_pixel_to_robot_xyz(ctx.handeye_calib, u_init, v_init)
+    raw_tx0, raw_ty0, local_z0 = norm_pixel_to_robot_xyz(ctx.handeye_calib, u_use, v_use)
     tx0, ty0, _ = correct_ray_height_parallax(
         ctx.handeye_calib, raw_tx0, raw_ty0, local_z0, object_center_height_mm=center_h
     )
@@ -170,6 +179,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
             "achieved": curr_pose,
         }, 0.0, False, False, False
 
+    est_grasp_z = round(local_z + max(0.5, min(20.0, (obj_h_opt or 20.0) * 0.18 if (obj_h_opt or 20.0) > 40.0 else 0.5)), 1)
     roll_val, auto_roll_meta = _resolve_auto_grasp_roll(
         ctx,
         args,
@@ -178,7 +188,33 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
         target_z_mm=local_z + clearance,
         center_height_mm=center_h,
         curr_ticks=curr_ticks,
+        object_width_mm=obj_w,
+        grasp_z_mm=est_grasp_z,
     )
+    # 动臂前预检单爪退让后的实际桌面抓取深度是否可达：避免高空悬停通过、下探瞬间报 unreachable 导致折返重扫
+    if ctx.dry_arm is None:
+        try:
+            open_span_pre = effective_open_span_mm()
+            pre_clr = compute_fixed_jaw_clearance_mm(obj_w, open_span_pre)
+            pre_x, pre_y, _ = kinematics.compensate_single_jaw_xy(
+                tx, ty, local_z + clearance,
+                object_width_mm=obj_w, pitch_deg=90.0, roll_deg=roll_val,
+                seed_ticks=curr_ticks, clearance_mm=pre_clr,
+            )
+            pre_ok, pre_msg = kinematics.check_spherical_reach(pre_x, pre_y, est_grasp_z, margin_mm=3.0)
+            if not pre_ok:
+                return {
+                    "ok": False,
+                    "unreachable": True,
+                    "pixel_uv": [round(u_use, 1), round(v_use, 1)],
+                    "object_center_xy_mm": [tx, ty],
+                    "target_xy_mm": [round(pre_x, 1), round(pre_y, 1)],
+                    "roll_deg": roll_val,
+                    "error": f"悬停前置预检未通过[桌面抓取深度] ({pre_x:.1f}, {pre_y:.1f}, {est_grasp_z:.1f})mm: {pre_msg}；请改选物体更靠近基座的一段抓取。",
+                    "achieved": curr_pose,
+                }, 0.0, False, False, False
+        except Exception:
+            pass
     # 扫描位 3D 沿真实张合轴外缘贴边修正：只要扫描位有足够前景点云（哪怕外推桌面导致测高被拒），
     # 均直接投影点云到规划张合轴 e_x 实测固定爪侧真实外缘，消除 VLM 点击偏心或物体不对称
     scan_jaw_edge_meta: dict[str, Any] | None = None

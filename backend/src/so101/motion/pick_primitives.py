@@ -222,6 +222,71 @@ def _safe_tip_z(ticks: dict[int, int]) -> float | None:
         return None
 
 
+def _joint_limit_margin_ticks(sol: dict[int, int]) -> int:
+    """计算 J2/J3 距离物理/软件限位的最小裕量（ticks）；异常时返回大值不干扰主流程。"""
+    try:
+        from so101.motion.trajectory import clamp_joint_tick_to_limits
+
+        margins: list[int] = []
+        for sid in (2, 3):
+            val = sol.get(sid)
+            if val is None:
+                continue
+            lo = int(clamp_joint_tick_to_limits(sid, 0))
+            hi = int(clamp_joint_tick_to_limits(sid, 4095))
+            t = int(val)
+            margins.append(min(t - lo, hi - t))
+        return min(margins) if margins else 999
+    except Exception:
+        return 999
+
+
+def _select_descent_pitch(
+    px: float,
+    py: float,
+    grasp_z: float,
+    curr_pitch: float,
+    roll_deg: float,
+    seed_ticks: dict[int, int],
+) -> float:
+    """在保持常规区 90° 垂直下探的同时，远端外沿按 J2/J3 限位裕量自动回退至舒展俯仰角，避免硬加陡导致 J2 逼近限位卡滞。"""
+    nominal = max(78.0, min(90.0, float(curr_pitch) + 6.0))
+    try:
+        sol0, err0, _ = _cp().kinematics.solve_ik_flexible_pitch(
+            px, py, grasp_z, preferred_pitch_deg=nominal, roll_deg=roll_deg, seed_ticks=seed_ticks
+        )
+        if sol0 is None:
+            return nominal
+        m0 = _joint_limit_margin_ticks(sol0)
+        if m0 >= 140 and float(err0) <= 1.2:
+            return nominal
+        best_pitch = nominal
+        best_score = (m0, -float(err0))
+        raw_cands = [86.0, 84.0, 82.0, 80.0, round(float(curr_pitch), 1), 78.0, 76.0, 74.0]
+        seen: set[float] = set()
+        cands: list[float] = []
+        for p in sorted(raw_cands, reverse=True):
+            if 72.0 <= p < nominal - 0.5 and p not in seen:
+                seen.add(p)
+                cands.append(p)
+        for cand_p in cands:
+            sol_c, err_c, _ = _cp().kinematics.solve_ik_flexible_pitch(
+                px, py, grasp_z, preferred_pitch_deg=cand_p, roll_deg=roll_deg, seed_ticks=seed_ticks
+            )
+            if sol_c is None:
+                continue
+            mc = _joint_limit_margin_ticks(sol_c)
+            if mc >= 200 and float(err_c) <= 1.2:
+                return cand_p
+            score = (mc, -float(err_c))
+            if score > best_score and float(err_c) <= max(1.5, float(err0) + 0.3):
+                best_score = score
+                best_pitch = cand_p
+        return best_pitch
+    except Exception:
+        return nominal
+
+
 def execute_descend_and_pick(
     bus: ServoBus,
     curr_ticks: dict[int, int],
@@ -253,14 +318,14 @@ def execute_descend_and_pick(
             px, py = tx_cand, ty_cand
     use_roll = float(roll_deg) if roll_deg is not None else float(curr_pose["roll_deg"])
     curr_pitch = float(curr_pose.get("pitch_deg", 90.0))
-    # 保持下探与悬停俯仰平滑衔接（常规区保持 90°；外沿悬停倾角较大时温和过渡，避免 J2/J3/J4 大幅甩动撞桌或顶限位）
-    descent_pitch = max(78.0, min(90.0, curr_pitch + 6.0))
-    lift_pitch = max(72.0, min(descent_pitch, curr_pitch))
     local_z = eval_table_z(table_plane, px, py, surface_z_mm)
     # 动态桌面底板防护：单爪退让沿倾斜桌面平移或边缘外推时，取当前点与物体处/实测桌面高度的较高者防顶桌
     if min_table_z_mm is not None and math.isfinite(float(min_table_z_mm)):
         local_z = max(local_z, float(min_table_z_mm))
     grasp_z = _compute_grasp_z(local_z, object_height_mm)
+    # 保持下探与悬停俯仰平滑衔接（常规区保持 90°；远端外沿自动检查 J2/J3 限位裕量，避免硬加 +6° 把 J2 逼到限位边缘导致欠程）
+    descent_pitch = _select_descent_pitch(px, py, grasp_z, curr_pitch, use_roll, ticks)
+    lift_pitch = max(72.0, min(descent_pitch, curr_pitch))
     # 通用连续抬升净空模型：根据抓取点到物体底面的悬垂深度 (grasp_z - local_z) 与物体高度连续抬升，
     # 自动适配扁平小件到高大容器，无固定物体阈值硬编码；边缘极限处自动回退至最高可达高度。
     bottom_drop = max(0.0, grasp_z - local_z)
@@ -339,7 +404,9 @@ def execute_descend_and_pick(
                     gap_meta["gap_fallback_projection"] = [round(along_p, 1), round(across_p, 1)]
                 gap_meta["fixed_gap_mm"] = round(fixed_gap, 1)
                 gap_meta["moving_gap_mm"] = round(moving_gap, 1)
-                need_moving = round(min(10.0, max(3.0, open_span_gap - w_gap - need_fixed - 2.0)), 1)
+                reach_r_gap = math.hypot(px, py)
+                far_mov_pad = max(0.0, min(4.0, (reach_r_gap - 275.0) * 0.1))
+                need_moving = round(min(14.0, max(3.0, open_span_gap - w_gap - need_fixed - 2.0 + far_mov_pad)), 1)
                 # 动爪侧不足：先加到全张（动爪弧线外扩不影响定爪侧净隙）
                 if moving_gap < need_moving - 0.5 and grip_probe != _cp().kinematics.gripper_open_tick():
                     grip_probe = _cp().kinematics.gripper_open_tick()
@@ -505,45 +572,41 @@ def execute_descend_and_pick(
     total_s += dt
 
     # 下探落点 Z 闭环（防静态下垂扎穿桌面）：
-    # 下探段关闭了重力积分微调（防贴桌后积分顶死），承重轴因此保留 3~5mm 静态下垂，
-    # 加上轨迹收敛容差，实测落点可能比目标深 2~6mm，直接闭爪会把指尖压进桌面或把物体按扁。
-    # 只做"向上回补"方向：仅在实测深于目标时抬回目标高度，绝不向上超调后再往下压。
+    # 下探段关闭了重力积分微调（防贴桌后积分顶死），承重轴因此保留 2~4mm 静态下垂。
+    # 当实测深于目标 >2.0mm 时做 1 次干脆的向上回补（附带 +1.2mm 死区补偿），
+    # 避免反复 2~3 次低速试探把单次抓取拖到 11s；仅在回补后仍低于桌面 >2.5mm 时才触发硬护栏。
     descent_final_z = _safe_tip_z(ticks)
-    for _correct_i in range(2):
-        if abort() or descent_final_z is None:
-            break
+    if not abort() and descent_final_z is not None:
         overshoot = float(grasp_z) - float(descent_final_z)  # >0 表示比目标更深
-        if overshoot <= 1.5:
-            break
-        # 抬回量取整到 0.5mm 并封顶，避免大幅回弹甩动
-        back_mm = min(8.0, round(overshoot, 1))
-        try:
-            ticks, dt_fix, ab_fix, _, _ = _cp()._move_cartesian_linear(
-                bus, ticks,
-                tx=px, ty=py, tz=float(descent_final_z) + back_mm,
-                pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
-                timeout_s=2.5, settle_after_s=0.02, max_speed_rad_s=0.9,
-                enable_gravity_trim=True,
-            )
-            total_s += dt_fix
-            if ab_fix:
-                break
-        except RuntimeError:
-            break
-        descent_final_z = _safe_tip_z(ticks)
+        if overshoot > 2.0:
+            back_mm = min(8.0, round(overshoot + 1.2, 1))
+            target_fix_z = min(float(grasp_z) + 1.5, float(descent_final_z) + back_mm)
+            try:
+                ticks, dt_fix, ab_fix, _, _ = _cp()._move_cartesian_linear(
+                    bus, ticks,
+                    tx=px, ty=py, tz=target_fix_z,
+                    pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
+                    timeout_s=1.5, settle_after_s=0.02, max_speed_rad_s=1.35,
+                    enable_gravity_trim=True,
+                )
+                total_s += dt_fix
+                aborted = aborted or ab_fix
+            except RuntimeError:
+                pass
+            descent_final_z = _safe_tip_z(ticks)
 
-    # 硬护栏：任何情况下指尖都不得低于局部桌面（下探最深只允许到桌面）
-    if descent_final_z is not None and float(descent_final_z) < float(local_z) - 0.3:
+    # 硬护栏：回补后仍明显低于局部桌面（>2.5mm）时再强制抬至桌面安全余量，防顶压桌面
+    if not abort() and descent_final_z is not None and float(descent_final_z) < float(local_z) - 2.5:
         logger.warning(
-            "下探落点低于桌面: tip=%.1fmm table=%.1fmm，已触发回补但仍有下压", 
+            "下探落点低于桌面: tip=%.1fmm table=%.1fmm，已触发回补但仍有下压",
             float(descent_final_z), float(local_z),
         )
         try:
             ticks, dt_fix, _, _, _ = _cp()._move_cartesian_linear(
                 bus, ticks,
-                tx=px, ty=py, tz=float(local_z),
+                tx=px, ty=py, tz=float(local_z) + 1.5,
                 pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
-                timeout_s=2.5, settle_after_s=0.02, max_speed_rad_s=0.9,
+                timeout_s=1.5, settle_after_s=0.02, max_speed_rad_s=1.35,
                 enable_gravity_trim=True,
             )
             total_s += dt_fix
@@ -551,10 +614,60 @@ def execute_descend_and_pick(
         except RuntimeError:
             pass
 
-    # 下探实测落点遥测：descent_shortfall_mm > 0 说明被负载触停/限位提前截停，尚未到达目标抓取深度
+    # 下探欠程安全补降闭环（防远端大阻力/静摩擦停在半空直接闭空爪）：
+    # 仅在未触发负载触碰保护（not blk_descend）且距目标深度仍欠缺 >4.0mm 时执行 1 次受限轻柔补降，
+    # 保留 contact_stop_on_load=True 与桌面硬护栏，避免硬顶桌面。
     descent_shortfall = (
         round(max(0.0, float(descent_final_z) - float(grasp_z)), 1) if descent_final_z is not None else None
     )
+    underreach_recovered = False
+    if (
+        not abort()
+        and not aborted
+        and not blk_descend
+        and descent_start_z is not None
+        and descent_final_z is not None
+        and (float(descent_start_z) - float(descent_final_z)) >= 2.0
+        and descent_shortfall is not None
+        and descent_shortfall > 4.0
+    ):
+        prev_shortfall = descent_shortfall
+        recover_pitch = _select_descent_pitch(
+            px, py, grasp_z, max(74.0, descent_pitch - 3.0), use_roll, ticks
+        )
+        try:
+            ticks, dt_rec, ab_rec, blk_rec, _ = _cp()._move_cartesian_linear(
+                bus, ticks,
+                tx=px, ty=py, tz=grasp_z,
+                pitch_deg=recover_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
+                timeout_s=2.8, settle_after_s=0.02, max_speed_rad_s=1.05,
+                enable_gravity_trim=True, contact_stop_on_load=True,
+            )
+            total_s += dt_rec
+            aborted = aborted or ab_rec
+            blk_descend = blk_descend or blk_rec
+            descent_final_z = _safe_tip_z(ticks)
+            if not abort() and descent_final_z is not None and float(descent_final_z) < float(local_z) - 0.3:
+                ticks, dt_fix, _, _, _ = _cp()._move_cartesian_linear(
+                    bus, ticks,
+                    tx=px, ty=py, tz=float(local_z),
+                    pitch_deg=recover_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
+                    timeout_s=2.5, settle_after_s=0.02, max_speed_rad_s=0.9,
+                    enable_gravity_trim=True,
+                )
+                total_s += dt_fix
+                descent_final_z = _safe_tip_z(ticks)
+            descent_shortfall = (
+                round(max(0.0, float(descent_final_z) - float(grasp_z)), 1)
+                if descent_final_z is not None
+                else None
+            )
+            if descent_shortfall is not None and prev_shortfall - descent_shortfall >= 2.0:
+                underreach_recovered = True
+        except RuntimeError:
+            pass
+
+    # 下探实测落点遥测：descent_shortfall_mm > 0 说明被负载触停/限位提前截停，尚未到达目标抓取深度
     descent_stop_reason = (
         "load_contact" if blk_descend
         else ("reached" if (descent_shortfall is not None and descent_shortfall <= 1.0) else "underreach")
@@ -735,6 +848,7 @@ def execute_descend_and_pick(
         "descent_final_z_mm": descent_final_z,
         "descent_shortfall_mm": descent_shortfall,
         "descent_stop_reason": descent_stop_reason,
+        **({"descent_underreach_recovered": True} if underreach_recovered else {}),
         **gap_meta,
         "reason": reason,
         "achieved": achieved,

@@ -64,6 +64,15 @@ class ObservationFrame:
 
 
 
+def is_hover_3d_xy_aligned(hover_3d_refinement: dict[str, Any] | None) -> bool:
+    """判断悬停 3D 实测中心与扫描目标是否一致（<=16mm 且未抑制贴边）；大偏差时不可隐藏红线或误称已锁定。"""
+    if not isinstance(hover_3d_refinement, dict) or not hover_3d_refinement.get("reliable"):
+        return False
+    if hover_3d_refinement.get("edge_servo_suppressed_reason") is not None:
+        return False
+    return float(hover_3d_refinement.get("delta_norm_mm", 0.0) or 0.0) <= 16.0
+
+
 def format_depth_context_note(
     *,
     scene_3d_summary: list[dict[str, Any]] | None = None,
@@ -85,10 +94,16 @@ def format_depth_context_note(
         roll_rec = hover_3d_refinement.get("recommended_roll_deg")
         roll_txt = f"、自动主轴 roll={float(roll_rec):.0f}°" if roll_rec is not None else ""
         hollow_txt = "（检测到开口容器特征）" if hover_3d_refinement.get("is_hollow_container") else ""
-        lines.append(
-            f"- 【D405 悬停 3D 精对准已锁定】实测高≈{h_mm:.0f}mm、宽≈{w_mm:.0f}mm、中心纠偏={d_mm:.1f}mm{roll_txt}{hollow_txt}；"
-            f"下探时后端将自动应用 3D 精对准，请直接调用 `descend_and_pick(object_height_mm={h_mm:.0f})`，无需多余 `move_relative` 微调。"
-        )
+        if is_hover_3d_xy_aligned(hover_3d_refinement):
+            lines.append(
+                f"- 【D405 悬停 3D 精对准已锁定】实测高≈{h_mm:.0f}mm、宽≈{w_mm:.0f}mm、中心纠偏={d_mm:.1f}mm{roll_txt}{hollow_txt}；"
+                f"下探时后端将自动应用 3D 精对准，请直接调用 `descend_and_pick(object_height_mm={h_mm:.0f})`，无需多余 `move_relative` 微调。"
+            )
+        else:
+            lines.append(
+                f"- 【D405 悬停 3D 偏差预警】实测高≈{h_mm:.0f}mm、宽≈{w_mm:.0f}mm，但悬停实体相对扫描初点偏离 {d_mm:.1f}mm（弯曲物中空落空或偏移），后端未强行平移中心；"
+                f"请务必对照实时画面红色定爪禁区线（u=520）核验：若物体实体压在红线附近或红线左侧，先向画面左侧调用 `move_relative` 退让，确认实体完整落在红线右侧后再下探！"
+            )
     if isinstance(depth_delta_check, dict) and depth_delta_check.get("reliable"):
         b_h = float(depth_delta_check.get("before_h90_mm", 0.0))
         a_h = float(depth_delta_check.get("after_h90_mm", 0.0))

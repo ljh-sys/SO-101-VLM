@@ -1024,6 +1024,7 @@ def test_descend_and_pick_retreats_using_measured_jaw_edges_and_keeps_widened_ti
         cp.motion,
         "verify_holding_after_lift",
         lambda _bus, abort_fn=None: {"holding": True, "samples": [(2100, 180)], "elapsed_s": 0.1, "aborted": False},
+        raising=False,
     )
 
     res = cp.execute_descend_and_pick(
@@ -1578,3 +1579,216 @@ def test_hover_axis_grasp_blocks_local_pca_roll_override_and_keeps_jaw_edge_clea
     assert ctx.last_hover_target_xy is not None
     final_gap = (fe_3d[0] - ctx.last_hover_target_xy[0]) * ux + (fe_3d[1] - ctx.last_hover_target_xy[1]) * uy
     assert final_gap >= 12.0
+
+
+def test_select_descent_pitch_relaxes_at_far_reach_and_keeps_90_midrange() -> None:
+    """复现 57696ed4acc1 vs f9545074cc99：中距保持 90°，远端外沿自动放宽俯仰留足 J2/J3 限位裕量。"""
+    from so101.motion.pick_primitives import _joint_limit_margin_ticks, _select_descent_pitch
+
+    # 1. 中距舒适区（同成功记录 f9545074cc99）：保持 90° 垂直下探不变
+    sol_mid, _, _ = kinematics.solve_ik_flexible_pitch(253.7, 96.2, -5.0, preferred_pitch_deg=90.0, roll_deg=99.1)
+    assert sol_mid is not None
+    seed_mid = {**sol_mid, 6: kinematics.gripper_open_tick()}
+    assert _select_descent_pitch(253.7, 96.2, -82.0, 89.8, 99.1, seed_mid) == 90.0
+
+    # 2. 远端极限区（同失败记录 57696ed4acc1）：curr_pitch=77.7° 时绝不硬加 +6° 到 83.7° 把 J2 逼到限位边缘
+    sol_far, _, _ = kinematics.solve_ik_flexible_pitch(307.0, 143.7, -3.2, preferred_pitch_deg=77.7, roll_deg=98.9)
+    assert sol_far is not None
+    seed_far = {**sol_far, 6: kinematics.gripper_open_tick()}
+    chosen_pitch = _select_descent_pitch(294.5, 135.8, -78.0, 77.7, 98.9, seed_far)
+    assert chosen_pitch <= 81.0
+    sol_chosen, err_chosen, _ = kinematics.solve_ik_flexible_pitch(
+        294.5, 135.8, -78.0, preferred_pitch_deg=chosen_pitch, roll_deg=98.9, seed_ticks=seed_far
+    )
+    assert sol_chosen is not None and err_chosen <= 1.2
+    assert _joint_limit_margin_ticks(sol_chosen) >= 150
+
+
+def test_descend_and_pick_recovers_from_underreach_but_not_load_contact(monkeypatch) -> None:
+    """下探非触碰欠程（>4mm）自动触发 1 次受限安全补降；若已触发负载触碰保护则严禁继续下压。"""
+    from types import SimpleNamespace
+    from so101.motion import calibrated_pick as cp
+
+    start_sol, _, _ = kinematics.solve_ik_flexible_pitch(210.0, 0.0, 60.0, preferred_pitch_deg=90.0, roll_deg=0.0)
+    assert start_sol is not None
+    start_ticks = {**start_sol, 6: kinematics.gripper_open_tick()}
+    calls: list[dict[str, object]] = []
+
+    def fake_linear_underreach(bus, cur_t, *, tx, ty, tz, pitch_deg, roll_deg, keep_grip, abort, **kwargs):
+        calls.append({"tz": round(float(tz), 1), "trim": bool(kwargs.get("enable_gravity_trim", True)), "contact": bool(kwargs.get("contact_stop_on_load", False))})
+        # 首次下探模拟远端欠程停在目标上方 13mm，补降段（enable_gravity_trim=True）真实落到位
+        actual_z = float(tz) + 13.0 if (len(calls) == 1 and not kwargs.get("enable_gravity_trim", True)) else float(tz)
+        sol, _, _ = kinematics.solve_ik_flexible_pitch(tx, ty, actual_z, preferred_pitch_deg=pitch_deg, roll_deg=roll_deg, seed_ticks=cur_t)
+        assert sol is not None
+        return {**cur_t, **sol}, 0.1, False, False, 0.0
+
+    class _BusOk:
+        def read_status(self, sid):
+            return SimpleNamespace(position=1850, load=240, error=None)
+
+    monkeypatch.setattr(cp, "_move_cartesian_linear", fake_linear_underreach)
+    monkeypatch.setattr(cp.motion, "read_arm_ticks", lambda bus, fb: dict(fb))
+    monkeypatch.setattr(cp.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        cp.motion,
+        "execute_gripper",
+        lambda bus, open_gripper=False, **kw: {
+            "ok": True, "elapsed_s": 0.1, "holding": not open_gripper,
+            "gripper_tick": 1850, "contact_tick": 1850, "gripper_goal_tick": 1840, "load": 240,
+        },
+    )
+    res = cp.execute_descend_and_pick(_BusOk(), start_ticks, surface_z_mm=-80.0, object_height_mm=20.0, object_width_mm=30.0)
+    assert res["ok"] is True
+    assert res.get("descent_underreach_recovered") is True
+    assert res["descent_shortfall_mm"] <= 1.0
+    # 第 1 次为无微调下探，第 2 次为带触停保护的补降
+    assert calls[0]["trim"] is False and calls[0]["contact"] is True
+    assert calls[1]["trim"] is True and calls[1]["contact"] is True
+
+    # Case B: 若首次下探触发负载触碰（blocked=True），绝不继续补降硬顶
+    calls_blk: list[dict[str, object]] = []
+
+    def fake_linear_contact(bus, cur_t, *, tx, ty, tz, pitch_deg, roll_deg, keep_grip, abort, **kwargs):
+        calls_blk.append({"tz": round(float(tz), 1), "trim": bool(kwargs.get("enable_gravity_trim", True))})
+        is_first = len(calls_blk) == 1
+        actual_z = float(tz) + 12.0 if is_first else float(tz)
+        sol, _, _ = kinematics.solve_ik_flexible_pitch(tx, ty, actual_z, preferred_pitch_deg=pitch_deg, roll_deg=roll_deg, seed_ticks=cur_t)
+        assert sol is not None
+        return {**cur_t, **sol}, 0.1, False, is_first, 0.0
+
+    monkeypatch.setattr(cp, "_move_cartesian_linear", fake_linear_contact)
+    res_blk = cp.execute_descend_and_pick(_BusOk(), start_ticks, surface_z_mm=-80.0, object_height_mm=20.0, object_width_mm=30.0)
+    assert res_blk.get("descent_underreach_recovered") is None
+    assert res_blk["descent_stop_reason"] == "load_contact"
+    assert len(calls_blk) == 2  # 仅下探 + 抬升，无补降
+
+
+def test_scan_3d_snaps_empty_curved_hollow_to_nearest_body_and_hover_warns_on_large_drift() -> None:
+    """复现 4d5975c05148：1) 弯曲香蕉中空落空时扫描 3D 自动吸附最近实体；2) 悬停 3D 偏差 >16mm 时保留红线并发出偏差预警。"""
+    import numpy as np
+    from so101.agent.context import SessionContext
+    from so101.agent.loop import _is_hover_edge_confirmed
+    from so101.agent.observe import format_depth_context_note, is_hover_3d_xy_aligned
+    from so101.domain.agent import AgentRunSpec
+    from so101.domain.rgbd_perception import DepthFrame, build_scan_depth_geometry, measure_scan_target_3d
+
+    # 1. 构造扫描深度图：在弯曲香蕉凹侧中心 (u=500, v=500) 为空桌面，偏移 60px 的 (u=500, v=625) 处有 25mm 高香蕉实体
+    calib = {
+        "calibrated": True,
+        "homography": [[0.0, -0.5, 420.0], [-0.5, 0.0, 160.0], [0.0, 0.0, 1.0]],
+        "image_width": 640,
+        "image_height": 480,
+        "surface_z_mm": -80.0,
+        "scan_ticks": dict(kinematics.SAFE_HOME_TICKS),
+    }
+    geom = build_scan_depth_geometry(calib)
+    assert geom is not None
+    # 相机高度 z=120mm、桌面 z=-80mm -> 桌面深度 200mm (2000)，香蕉实体高 25mm -> 深度 175mm (1750)
+    depth_u16 = np.full((480, 640), 2000, dtype=np.uint16)
+    # 在 (u_px=290..350, v_px=285..315) 放一条 25mm 高的弯曲香蕉体，而中心 (320, 240) 为纯空桌面
+    depth_u16[285:315, 290:350] = 1750
+    df = DepthFrame(
+        depth_u16=depth_u16,
+        width=640,
+        height=480,
+        timestamp=1.0,
+        seq=1,
+        device="/dev/video0",
+        rotate=0,
+        depth_scale_mm=0.1,
+        usb_speed_mbps=5000,
+    )
+    res_scan = measure_scan_target_3d(df, calib, 500.0, 500.0, span_u_norm=220.0, span_v_norm=220.0)
+    assert res_scan["reliable"] is True
+    assert res_scan.get("snapped_from_empty_hollow") is True
+    snap_u, snap_v = res_scan["snapped_uv_norm"]
+    assert 440.0 <= snap_u <= 560.0
+    assert 580.0 <= snap_v <= 690.0  # 从 500 空心吸附到实体中心 (~635)
+
+    # 2. 悬停 3D 偏差 27.4mm（复现 4d5975c05148）：绝不可标为 hover_edge_confirmed=True，也不可输出“无需微调”
+    drifted = {
+        "reliable": True,
+        "height_mm": 10.0,
+        "width_mm": 19.2,
+        "delta_norm_mm": 27.4,
+    }
+    assert is_hover_3d_xy_aligned(drifted) is False
+    note_warn = format_depth_context_note(hover_3d_refinement=drifted)
+    assert "偏差预警" in note_warn
+    assert "无需多余" not in note_warn
+
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="把香蕉拿起来", dry_run=False),
+        bus=object(),
+        dry_arm=None,
+        init_ticks=dict(kinematics.SAFE_HOME_TICKS),
+        handeye_calib=calib,
+        surface_z_mm=-80.0,
+        table_plane=None,
+        scan_ticks_map=dict(kinematics.SAFE_HOME_TICKS),
+        cruise_z=120.0,
+        grasp_z=-60.0,
+        hover_3d_refinement=drifted,
+        hover_jaw_edges_xy_mm=((296.8, 131.0), (314.3, 138.9)),
+    )
+    assert _is_hover_edge_confirmed(ctx) is False
+
+    # 3. 正常对齐（delta_norm_mm <= 16mm）：仍保持极速直下锁定
+    aligned = {"reliable": True, "height_mm": 24.0, "width_mm": 32.0, "delta_norm_mm": 8.5}
+    assert is_hover_3d_xy_aligned(aligned) is True
+    assert "精对准已锁定" in format_depth_context_note(hover_3d_refinement=aligned)
+    ctx.hover_3d_refinement = aligned
+    assert _is_hover_edge_confirmed(ctx) is True
+
+
+def test_auto_grasp_roll_flips_inward_when_outward_jaw_shift_exceeds_reach() -> None:
+    """复现 0ee403e602d4 Step 1/4：外沿长条物默认垂直角往外退超臂展时，自动选用 180° 等效内退腕角。"""
+    from so101.agent.context import SessionContext
+    from so101.agent.handlers.helpers import _resolve_auto_grasp_roll
+    from so101.domain.agent import AgentRunSpec
+
+    # 简单线性手眼：u=0..1000 -> y=200..-200, v=0..1000 -> x=420..120
+    calib = {
+        "calibrated": True,
+        "homography": [[0.0, -0.625, 420.0], [-0.625, 0.0, 200.0], [0.0, 0.0, 1.0]],
+        "image_width": 640,
+        "image_height": 480,
+        "surface_z_mm": -80.0,
+        "scan_ticks": dict(kinematics.SAFE_HOME_TICKS),
+    }
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="把香蕉拿起来", dry_run=False),
+        bus=object(),
+        dry_arm=None,
+        init_ticks=dict(kinematics.SAFE_HOME_TICKS),
+        handeye_calib=calib,
+        surface_z_mm=-80.0,
+        table_plane=None,
+        scan_ticks_map=dict(kinematics.SAFE_HOME_TICKS),
+        cruise_z=120.0,
+        grasp_z=-79.5,
+    )
+    # 远端目标 (324.6, 143.4)，长轴沿 (-138.7, +57.5) 方向（u2 < u1 使 dy > 0）：
+    # -45.9° 会向外推出去 (>360mm 超球形臂展)，而 +134.1° 向内退回 ~336mm 轻松可达
+    roll_chosen, meta = _resolve_auto_grasp_roll(
+        ctx,
+        {"axis_u1": 310, "axis_v1": 150, "axis_u2": 160, "axis_v2": 580},
+        target_x_mm=324.6,
+        target_y_mm=143.4,
+        target_z_mm=-10.0,
+        center_height_mm=15.0,
+        curr_ticks=dict(kinematics.SAFE_HOME_TICKS),
+        object_width_mm=26.0,
+        grasp_z_mm=-79.5,
+    )
+    assert meta is not None
+    assert meta.get("inward_flipped") is True
+    assert roll_chosen > 90.0
+    cx, cy, _ = kinematics.compensate_single_jaw_xy(
+        324.6, 143.4, -10.0, object_width_mm=26.0, pitch_deg=90.0, roll_deg=roll_chosen,
+        seed_ticks=dict(kinematics.SAFE_HOME_TICKS), clearance_mm=12.5,
+    )
+    sol, err, _ = kinematics.solve_ik_flexible_pitch(
+        cx, cy, -79.5, preferred_pitch_deg=84.0, roll_deg=roll_chosen, seed_ticks=dict(kinematics.SAFE_HOME_TICKS)
+    )
+    assert sol is not None and err <= 4.0
