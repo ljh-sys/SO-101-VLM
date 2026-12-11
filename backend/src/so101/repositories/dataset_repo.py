@@ -23,9 +23,7 @@ class DatasetRepository:
             "task": str(row["task"]),
             "target_episodes": int(row["target_episodes"]),
             "fps": int(row["fps"]),
-            "only_clean_success": bool(row["only_clean_success"]),
             "auto_return_scan": bool(row["auto_return_scan"]),
-            "max_clean_steps": int(row["max_clean_steps"]),
             "storage_backend": str(row["storage_backend"] or "oss"),
             "storage_prefix": str(row["storage_prefix"] or f"datasets/{row['slug']}"),
             "created_at": format_ts(row["created_at"]),
@@ -105,17 +103,14 @@ class DatasetRepository:
                 """
                 INSERT INTO datasets (
                     user_id, slug, name, task, target_episodes, fps,
-                    only_clean_success, auto_return_scan, max_clean_steps,
-                    storage_backend, storage_prefix, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, '')::timestamptz, NOW()), COALESCE(NULLIF(?, '')::timestamptz, NOW()))
+                    auto_return_scan, storage_backend, storage_prefix, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, '')::timestamptz, NOW()), COALESCE(NULLIF(?, '')::timestamptz, NOW()))
                 ON CONFLICT(user_id, slug) DO UPDATE SET
                     name = excluded.name,
                     task = excluded.task,
                     target_episodes = excluded.target_episodes,
                     fps = excluded.fps,
-                    only_clean_success = excluded.only_clean_success,
                     auto_return_scan = excluded.auto_return_scan,
-                    max_clean_steps = excluded.max_clean_steps,
                     storage_backend = excluded.storage_backend,
                     storage_prefix = excluded.storage_prefix,
                     updated_at = excluded.updated_at
@@ -127,9 +122,7 @@ class DatasetRepository:
                     str(reg["task"]),
                     int(reg.get("target_episodes", 50)),
                     int(reg.get("fps", 30)),
-                    bool(reg.get("only_clean_success", True)),
                     bool(reg.get("auto_return_scan", True)),
-                    int(reg.get("max_clean_steps", 8)),
                     str(reg.get("storage_backend") or "oss"),
                     str(reg.get("storage_prefix") or f"datasets/{slug}"),
                     str(reg.get("created_at") or ""),

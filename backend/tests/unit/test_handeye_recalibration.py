@@ -406,8 +406,8 @@ class HandeyeRecalibrationTests(unittest.TestCase):
         self.assertAlmostEqual(edges_from_tip["s_fixed_mm"], 3.0, delta=1.8)
         g_ball = compute_graze_margin_mm(edges_from_tip["span_mm"], 108.0)
         g_pen = compute_graze_margin_mm(12.0, 108.0)
-        self.assertTrue(9.5 <= g_ball <= 12.5)
-        self.assertTrue(10.5 <= g_pen <= 12.5)
+        self.assertTrue(19.0 <= g_ball <= 26.5)
+        self.assertTrue(24.5 <= g_pen <= 26.5)
         # 需向外（-e_x = +Y）退让 shift_along = s_fixed - g_ball < 0
         self.assertLess(edges_from_tip["s_fixed_mm"] - g_ball, -1.5)
 

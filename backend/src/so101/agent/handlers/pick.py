@@ -194,6 +194,7 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
         fast_approach=bool(args.get("_fast_approach") or (depth_h_ref is not None)),
         object_center_xy_mm=obj_center_xy,
         object_jaw_edges_xy_mm=jaw_edges_xy,
+        empty_return_scan_ticks=ctx.scan_ticks_map,
         abort_fn=abort_ev.is_set,
     )
     if auto_lowered_h is not None:
@@ -217,15 +218,21 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
             ctx.consecutive_empty_grasps += 1
             ctx.last_grasp_height_mm = eff_obj_h
             ctx.last_descent_contact = bool(res_dp.get("descent_contact", False))
-            # 抓空未挪动时保留原标定悬停 XY 与外缘约束，避免连续重抓因轻微机械欠程累积漂移
-            if hover_tgt_xy is not None:
-                ctx.last_hover_target_xy = hover_tgt_xy
-            if hover_table_z is not None:
-                ctx.hover_table_z_mm = hover_table_z
-            if obj_center_xy is not None:
-                ctx.hover_obj_center_xy_mm = obj_center_xy
-            if jaw_edges_xy is not None:
-                ctx.hover_jaw_edges_xy_mm = jaw_edges_xy
+            if res_dp.get("returned_to_scan"):
+                # 空爪已迅速回到初始扫描位：清空旧悬停态并标记 at_scan_pose=True，下一步立即以最新全景图继续抓取
+                ctx.clear_hover_state()
+                ctx.size_measured_by_homography = False
+                ctx.at_scan_pose = True
+            else:
+                # 未回到扫描位时保留原标定悬停 XY 与外缘约束，避免原地重抓因轻微机械欠程累积漂移
+                if hover_tgt_xy is not None:
+                    ctx.last_hover_target_xy = hover_tgt_xy
+                if hover_table_z is not None:
+                    ctx.hover_table_z_mm = hover_table_z
+                if obj_center_xy is not None:
+                    ctx.hover_obj_center_xy_mm = obj_center_xy
+                if jaw_edges_xy is not None:
+                    ctx.hover_jaw_edges_xy_mm = jaw_edges_xy
     ctx.ever_held = ctx.ever_held or ctx.last_holding
     ctx.last_blocked = bool(res_dp.get("blocked", False))
     total_elapsed = float(res_dp.get("elapsed_s", 0.0))
@@ -570,6 +577,37 @@ def handle_pick_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: dic
         _record_held_axis_from_grasp(ctx, ctx.read_ticks_now())
     elif not ctx.last_holding:
         ctx.clear_held_object_state()
+        if (
+            not res_ppix.get("aborted")
+            and not res_ppix.get("unreachable")
+            and ctx.scan_ticks_map is not None
+            and not ctx.abort_fn()()
+        ):
+            ctx.consecutive_empty_grasps += 1
+            ctx.clear_hover_state()
+            ctx.size_measured_by_homography = False
+            scan_tgt = {int(k): int(v) for k, v in ctx.scan_ticks_map.items()}
+            scan_tgt[6] = int(ctx.scan_ticks_map.get(6, kinematics.gripper_close_tick()))
+            _, mr_ret = _dp().safe_move_to_preset(
+                ctx.bus,
+                ctx.read_ticks_now(),
+                scan_tgt,
+                abort_fn=ctx.abort_fn(),
+                enable_gravity_trim=True,
+                settle_after_s=0.10,
+                max_speed_rad_s=2.2,
+            )
+            ret_ok = (not mr_ret.aborted) and (not mr_ret.blocked)
+            ctx.at_scan_pose = ret_ok
+            res_ppix["elapsed_s"] = round(float(res_ppix.get("elapsed_s", 0.0)) + float(mr_ret.elapsed_s), 2)
+            res_ppix["achieved"] = kinematics.fk_ticks(mr_ret.achieved_ticks)
+            res_ppix["joints_deg"] = kinematics.joints_deg_from_ticks(mr_ret.achieved_ticks)
+            if ret_ok:
+                res_ppix["returned_to_scan"] = True
+                res_ppix["at_scan_pose"] = True
+                res_ppix["reason"] = "闭爪后未检测到夹持物体（holding=false），已迅速回到初始扫描位，请重新识别目标继续抓取"
+            else:
+                res_ppix["blocked"] = bool(res_ppix.get("blocked") or mr_ret.blocked)
     ctx.ever_held = ctx.ever_held or ctx.last_holding
     ctx.last_blocked = bool(res_ppix.get("blocked", False))
     return res_ppix, float(res_ppix.get("elapsed_s", 0.0)), False, False, ctx.last_holding

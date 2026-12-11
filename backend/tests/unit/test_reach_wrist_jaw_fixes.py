@@ -866,9 +866,9 @@ def test_low_object_grasp_z_balanced_jaw_margin_and_hover_rgb_edge() -> None:
     assert 11.0 <= (_compute_grasp_z(-80.0, 67.0) - (-80.0)) <= 13.0
 
     # 2. 宽物体定爪净隙均衡分配（67mm 球在 105mm 真实全张口下定爪 >= 10mm 而不再被压窄到 6mm）
-    assert compute_fixed_jaw_clearance_mm(67.0, 105.0) >= 10.0
-    assert compute_graze_margin_mm(67.0, 105.0) >= 10.0
-    assert 12.5 <= compute_fixed_jaw_clearance_mm(10.0, 105.0) <= 14.5
+    assert compute_fixed_jaw_clearance_mm(67.0, 105.0) >= 18.5
+    assert compute_graze_margin_mm(67.0, 105.0) >= 17.0
+    assert 25.5 <= compute_fixed_jaw_clearance_mm(10.0, 105.0) <= 28.0
 
     # 3. 悬停 RGB 自适应色差边缘实测（零深度依赖检测 12mm 细笔外缘）
     # 构造垂直向下俯拍的合成木色桌面 + 一根位于 x∈[274, 286]mm、y∈[-30, 30]mm 的深色笔杆
@@ -1560,7 +1560,7 @@ def test_hover_axis_grasp_blocks_local_pca_roll_override_and_keeps_jaw_edge_clea
         out, _, _, _, _ = handle_hover_pixel(
             ctx,
             {
-                "u": 350, "v": 250,
+                "u": 350, "v": 340,
                 "axis_u1": 400, "axis_v1": 90, "axis_u2": 390, "axis_v2": 410,
                 "object_width_mm": 45, "object_height_mm": 30,
                 "off_center_grasp": True, "auto_descend": False,
@@ -1792,3 +1792,187 @@ def test_auto_grasp_roll_flips_inward_when_outward_jaw_shift_exceeds_reach() -> 
         cx, cy, -79.5, preferred_pitch_deg=84.0, roll_deg=roll_chosen, seed_ticks=dict(kinematics.SAFE_HOME_TICKS)
     )
     assert sol is not None and err <= 4.0
+
+
+def test_vertical_j5_defaults_and_blocks_offcenter_blind_auto_descend() -> None:
+    """验证：1) 默认 J5=0° 且中距下探优先严格 90° 垂直桌面；2) 悬停偏差 20mm 时禁止 scan_3d_verified 盲降。"""
+    from unittest.mock import patch
+    from so101.agent.context import SessionContext
+    from so101.agent.handlers.helpers import resolve_default_grasp_roll
+    from so101.agent.handlers.hover import handle_hover_pixel
+    from so101.domain.agent import AgentRunSpec
+    from so101.motion.pick_primitives import _select_descent_pitch
+
+    calib = {
+        "calibrated": True,
+        "homography": [[0.0, -0.35, 310.0], [-0.35, 0.0, 110.0], [0.0, 0.0, 1.0]],
+        "image_width": 640,
+        "image_height": 480,
+        "surface_z_mm": -90.0,
+        "record_roll_deg": 14.8,
+        "scan_ticks": dict(kinematics.SAFE_HOME_TICKS),
+    }
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="把圣女果拿起来", dry_run=False),
+        bus=object(),
+        dry_arm=None,
+        init_ticks=dict(kinematics.SAFE_HOME_TICKS),
+        handeye_calib=calib,
+        surface_z_mm=-90.0,
+        table_plane=None,
+        scan_ticks_map=dict(kinematics.SAFE_HOME_TICKS),
+        cruise_z=120.0,
+        grasp_z=-86.0,
+        at_scan_pose=True,
+        has_initial_empty_scan=True,
+        primary_camera="/dev/video4",
+        scan_depth_frame=object(),
+    )
+    # 1. 默认腕角不再沿用标定倾斜的 record_roll_deg=14.8°，而是保持 J5=0° 标准中位
+    assert resolve_default_grasp_roll(ctx, {}, dict(kinematics.SAFE_HOME_TICKS)) == 0.0
+    # 2. 即使悬停时略倾（78°），中距桌面下探仍自动拉回 90° 保持 J5 垂直桌面
+    sol_h, _, _ = kinematics.solve_ik_flexible_pitch(210.0, 40.0, -10.0, preferred_pitch_deg=78.0, roll_deg=0.0)
+    assert sol_h is not None
+    hover_ticks = {**sol_h, 6: kinematics.gripper_open_tick()}
+    assert _select_descent_pitch(210.0, 40.0, -86.0, 78.0, 0.0, hover_ticks) == 90.0
+
+    # 3. 复现 3c49ef0ee9ca：悬停 3D 检出偏心 20mm 时，严禁走 scan_3d_verified 盲降，必须停在悬停位找准正上方
+    tip_h = kinematics.fk_ticks(hover_ticks)
+    with (
+        patch("so101.agent.handlers.hover._dp") as dp_mock,
+        patch("so101.hardware.camera_hub.camera_hub.get_camera_params_for_device", return_value=(30, 640, 480, 0)),
+        patch("so101.hardware.depth_cam.depth_hub.capture_for_rgb", return_value=object()),
+        patch.object(ctx, "read_ticks_now", return_value=hover_ticks),
+    ):
+        dp_inst = dp_mock.return_value
+        dp_inst.measure_scan_target_3d.return_value = {
+            "reliable": True, "height_mm": 28.0, "width_mm": 28.0, "length_mm": 30.0,
+            "valid_ratio": 0.99, "fg_points": 1200, "center_xy_mm": [210.0, 40.0],
+        }
+        dp_inst.execute_hover_xy.return_value = {
+            "ok": True, "aborted": False, "blocked": False,
+            "target_xy_mm": [round(tip_h["x_mm"], 1), round(tip_h["y_mm"], 1)],
+            "hover_z_mm": -10.0, "achieved": tip_h, "elapsed_s": 0.5,
+        }
+        dp_inst.analyze_hover_target_3d.return_value = {
+            "reliable": False, "reason": "inside_min_stereo_range",
+            "fg_points": 3500, "delta_norm_mm": 20.0, "width_mm": 32.0, "height_mm": 28.0,
+        }
+        out, _, _, _, _ = handle_hover_pixel(
+            ctx,
+            {"u": 300, "v": 300, "object_width_mm": 28, "object_height_mm": 25, "why": "找准正上方"},
+            hover_ticks,
+        )
+    assert out["ok"] is True
+    assert out.get("auto_descend") is not True
+    dp_inst.dispatch_tool_call.assert_not_called()
+
+
+def test_empty_grasp_returns_rapidly_to_scan_pose_and_clears_hover_state(monkeypatch) -> None:
+    """空爪后应通过 safe_move_to_preset(enable_gravity_trim=True) 迅速回到初始扫描位并清空旧悬停态；回位受阻绝不误标 at_scan_pose。"""
+    from unittest.mock import patch
+    from so101.agent.context import SessionContext
+    from so101.agent.handlers.pick import handle_descend_and_pick
+    from so101.domain.agent import AgentRunSpec
+    from so101.domain.pose import MotionResult
+    from so101.motion import calibrated_pick as cp
+
+    scan_ticks = dict(kinematics.SAFE_HOME_TICKS)
+    start_sol, _, _ = kinematics.solve_ik_flexible_pitch(220.0, 40.0, 20.0, preferred_pitch_deg=90.0, roll_deg=0.0)
+    assert start_sol is not None
+    start_ticks = {**start_sol, 6: kinematics.gripper_open_tick()}
+
+    preset_calls: list[dict[str, object]] = []
+    linear_calls: list[dict[str, object]] = []
+
+    def fake_linear(bus, cur_t, *, tx, ty, tz, pitch_deg, roll_deg, keep_grip, abort, **kwargs):
+        linear_calls.append({"tz": round(float(tz), 1), "trim": bool(kwargs.get("enable_gravity_trim", True))})
+        sol, _, _ = kinematics.solve_ik_flexible_pitch(tx, ty, tz, preferred_pitch_deg=pitch_deg, roll_deg=roll_deg, seed_ticks=cur_t)
+        assert sol is not None
+        return {**cur_t, **sol}, 0.2, False, False, 0.0
+
+    def fake_preset(bus, cur_t, tgt, **kwargs):
+        preset_calls.append({"tgt": dict(tgt), **kwargs})
+        blocked_flag = bool(getattr(fake_preset, "force_blocked", False))
+        return False, MotionResult(
+            achieved_ticks=dict(tgt),
+            achieved_pose=kinematics.fk_ticks(tgt),
+            elapsed_s=0.8,
+            blocked=blocked_flag,
+            aborted=False,
+        )
+
+    monkeypatch.setattr(cp, "_move_cartesian_linear", fake_linear)
+    monkeypatch.setattr(cp.motion, "safe_move_to_preset", fake_preset)
+    monkeypatch.setattr(cp.motion, "read_arm_ticks", lambda bus, fb: dict(fb))
+    monkeypatch.setattr(cp.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        cp.motion,
+        "execute_gripper",
+        lambda bus, open_gripper=False, **kw: {
+            "ok": True, "elapsed_s": 0.1, "holding": False,
+            "gripper_tick": kinematics.gripper_close_tick(), "load": 40,
+        },
+    )
+
+    # 1. 空爪正常归位：直接走 safe_move_to_preset(enable_gravity_trim=True) 回扫描位，不浪费悬停抬升
+    res = cp.execute_descend_and_pick(
+        object(),
+        start_ticks,
+        surface_z_mm=-85.0,
+        object_height_mm=24.0,
+        object_width_mm=30.0,
+        empty_return_scan_ticks=scan_ticks,
+    )
+    assert res["ok"] is False
+    assert res["holding"] is False
+    assert res.get("returned_to_scan") is True
+    assert res.get("at_scan_pose") is True
+    assert "初始扫描位" in res["reason"]
+    assert len(linear_calls) == 1  # 仅下探 1 次，无多余悬停抬升
+    assert len(preset_calls) == 1
+    assert preset_calls[0]["enable_gravity_trim"] is True
+    assert preset_calls[0]["max_speed_rad_s"] == 2.2
+
+    # 2. 回扫描位遇阻：严禁误标 returned_to_scan / at_scan_pose
+    fake_preset.force_blocked = True
+    res_blk = cp.execute_descend_and_pick(
+        object(),
+        start_ticks,
+        surface_z_mm=-85.0,
+        object_height_mm=24.0,
+        object_width_mm=30.0,
+        empty_return_scan_ticks=scan_ticks,
+    )
+    assert res_blk.get("returned_to_scan") is None
+    assert res_blk.get("at_scan_pose") is None
+    assert res_blk["blocked"] is True
+    fake_preset.force_blocked = False
+
+    # 3. handle_descend_and_pick 上下文交接：设置 at_scan_pose=True 且彻底清空旧悬停态
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="把山竹拿起来", dry_run=False),
+        bus=object(),
+        dry_arm=None,
+        init_ticks=scan_ticks,
+        handeye_calib={"calibrated": True},
+        surface_z_mm=-85.0,
+        table_plane=None,
+        scan_ticks_map=scan_ticks,
+        cruise_z=120.0,
+        grasp_z=-84.0,
+        at_scan_pose=False,
+        last_hover_target_xy=(220.0, 40.0),
+        hover_obj_center_xy_mm=(235.0, 40.0),
+        hover_jaw_edges_xy_mm=((225.0, 40.0), (255.0, 40.0)),
+    )
+    with patch("so101.agent.handlers.pick._dp") as dp_mock:
+        dp_mock.return_value.execute_descend_and_pick.side_effect = cp.execute_descend_and_pick
+        out, _, _, _, holding = handle_descend_and_pick(ctx, {"object_height_mm": 24}, start_ticks)
+    assert holding is False
+    assert out.get("returned_to_scan") is True
+    assert ctx.at_scan_pose is True
+    assert ctx.consecutive_empty_grasps == 1
+    assert ctx.last_hover_target_xy is None
+    assert ctx.hover_obj_center_xy_mm is None
+    assert ctx.hover_jaw_edges_xy_mm is None

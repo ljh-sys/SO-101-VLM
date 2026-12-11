@@ -726,10 +726,16 @@ def run_closed_loop(
                         f"（本步下探高度距桌面约 {float(grasp_rel):.0f}mm 且未触桌，极可能估高擦过小物品顶部！"
                         "若目标为小番茄/圣女果/积木/瓶盖等小物品，请务必将 `object_height_mm` 调低至 18~28mm 并结合画面微调对准）"
                     )
-                last_motion_alert = (
-                    f"【抓空重追告警】上一步未夹住物体（holding=false），物体仍在桌面或略有移位！{small_hint}"
-                    "绝对不要调用 place_pixel / place_here 飞向放置点！请观察最新画面微调对准后重抓，或先调用 `scan_tabletop` 重新定位。"
-                )
+                if tool_out.get("returned_to_scan"):
+                    last_motion_alert = (
+                        f"【抓空已归位重扫】上一步未夹住物体（holding=false），机械臂已迅速回到初始标定扫描位！{small_hint}"
+                        "绝对不要调用 place_pixel / place_here，也无需再调用 scan_tabletop！请直接从当前最新扫描网格图重新读取目标坐标 (u, v) 并调用 hover_pixel 继续抓取。"
+                    )
+                else:
+                    last_motion_alert = (
+                        f"【抓空重追告警】上一步未夹住物体（holding=false），物体仍在桌面或略有移位！{small_hint}"
+                        "绝对不要调用 place_pixel / place_here 飞向放置点！请观察最新画面微调对准后重抓，或先调用 `scan_tabletop` 重新定位。"
+                    )
             elif tool_out.get("blocked"):
                 last_motion_alert = (
                     "【阻挡告警】上步运动受阻（blocked=true），物体可能被碰滚移位或触底，请先抬高并以最新画面重新定位。"

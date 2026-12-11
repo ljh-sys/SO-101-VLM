@@ -243,10 +243,10 @@ class TestVerifierAndPrompt(unittest.TestCase):
         from so101.kinematics.gripper import _sanitize_calib
         from so101.motion.calibrated_pick import compute_fixed_jaw_clearance_mm
 
-        # 全物宽连续退让（无档位跳变）：细件 ~13.7mm，中件 ~13.0mm，宽球 ~10.6mm，均大于指身厚度
-        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(15.0, 105.0), 13.7, places=1)
-        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(25.0, 105.0), 13.0, places=1)
-        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(65.0, 105.0), 10.6, places=1)
+        # 全物宽连续退让（无档位跳变）：细件 ~27.3mm，中件 ~26.6mm，宽球 ~20.8mm，留足定爪防撞余量
+        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(15.0, 105.0), 27.3, places=1)
+        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(25.0, 105.0), 26.6, places=1)
+        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(65.0, 105.0), 20.8, places=1)
         # 单调性：宽度越大退让越小，且任意宽度都不低于 2.5mm 物理下限
         widths = [8.0, 15.0, 30.0, 50.0, 70.0, 90.0]
         clears = [compute_fixed_jaw_clearance_mm(w, 105.0) for w in widths]

@@ -413,9 +413,7 @@ export interface DatasetSummary {
   task: string
   fps: number
   target_episodes: number
-  only_clean_success: boolean
   auto_return_scan: boolean
-  max_clean_steps: number
   total_episodes: number
   total_frames: number
   total_duration_s: number

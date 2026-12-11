@@ -338,7 +338,7 @@ def compensate_single_jaw_xy(
         _open_span = float(estimate_jaw_opening_mm(gripper_open_tick()))
     except Exception:
         _open_span = 115.0
-    shift_cap = max(48.0, min(58.0, _open_span * 0.5 - 2.0))
+    shift_cap = max(52.0, min(68.0, _open_span * 0.60 - 2.0))
     shift_dist = max(0.0, min(shift_cap, w * 0.5 + max(0.0, float(clearance_mm)))) if w > 1.0 else 0.0
     cmd_x = float(target_x_mm)
     cmd_y = float(target_y_mm)

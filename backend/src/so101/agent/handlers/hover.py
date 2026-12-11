@@ -591,10 +591,25 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                             pass
                 elif float(h3d.get("delta_norm_mm", 999.0)) <= 36.0:
                     delta_norm_h3 = float(h3d.get("delta_norm_mm", 999.0))
-                    # 悬停位 5 点手眼单应中心已达 ±2mm 精度（叠加扫描位 3D 沿张合轴外缘校准），
-                    # 避免悬停大俯仰外参系统性偏置把中心拉歪，专注采纳 D405 精准的 3D 物高、物宽、实时贴边净距与前景确认
-                    ref_cx, ref_cy = hover_obj_x, hover_obj_y
-                    h3d["xy_shift_applied"] = False
+                    # 当悬停 3D 实测可靠（|table_bias_mm| <= 18mm，兼容常规 -11~-14mm 桌面偏置）且非偏心抓点时，
+                    # 若实测正上方 3D 质心与扫描点有 3.0~16.0mm 偏移，直接同步对齐正上方真实 3D 中心
+                    # （同时修正沿张合轴与垂直张合轴两方向偏移，避免球体/高物沿垂直轴偏心擦边）；
+                    # 更大偏差 (>16mm) 交由带红线的悬停视觉复核确认正上方。
+                    abs_h3_bias = abs(float(h3d.get("table_bias_mm", 0.0) or 0.0))
+                    c_h3 = h3d.get("center_xy_mm")
+                    if (
+                        not off_center_grasp
+                        and abs_h3_bias <= 18.0
+                        and 3.0 <= delta_norm_h3 <= 16.0
+                        and isinstance(c_h3, (list, tuple))
+                        and len(c_h3) == 2
+                        and _workspace_reach_error(float(c_h3[0]), float(c_h3[1]), local_z) is None
+                    ):
+                        ref_cx, ref_cy = round(float(c_h3[0]), 1), round(float(c_h3[1]), 1)
+                        h3d["xy_shift_applied"] = True
+                    else:
+                        ref_cx, ref_cy = hover_obj_x, hover_obj_y
+                        h3d["xy_shift_applied"] = False
                     ref_w = float(h3d["width_mm"])
                     raw_h3_w = ref_w
                     ref_l = float(h3d.get("length_mm", ref_w))
@@ -705,7 +720,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                             ref_edge_gap = (float(fe_3d[0]) - ref_tx) * jx + (float(fe_3d[1]) - ref_ty) * jy
                             if ref_edge_gap < g_target - 1.5 and math.hypot(jx, jy) > 0.5:
                                 push_out = g_target - ref_edge_gap
-                                if push_out <= 18.0 and (open_span_now - (live_span + g_target)) >= 10.0:
+                                if push_out <= 24.0 and (open_span_now - (live_span + g_target)) >= 6.0:
                                     cand_tx = round(ref_tx - push_out * jx, 1)
                                     cand_ty = round(ref_ty - push_out * jy, 1)
                                     if _workspace_reach_error(cand_tx, cand_ty) is None:
@@ -716,10 +731,11 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                         new_mov_clear = open_span_now - (live_mov - shift_along)
                         need_shift = (live_clear < g_target - 1.5) or (not off_center_grasp and live_clear > g_target + 6.0)
                         if (
-                            6.0 <= live_span <= open_span_now - 10.0
-                            and abs(shift_along) <= 18.0
-                            and new_mov_clear >= 10.0
+                            6.0 <= live_span <= open_span_now - 8.0
+                            and abs(shift_along) <= 24.0
+                            and new_mov_clear >= 6.0
                             and need_shift
+                            and not h3d.get("xy_shift_applied")
                             and "edge_servo_shift_mm" not in h3d
                         ):
                             edge_tx = round(float(tip_live["x_mm"]) + shift_along * jx, 1)
@@ -753,7 +769,8 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                             "refined_target_xy_mm": [round(ref_tx, 1), round(ref_ty, 1)],
                             "refined_roll_deg": ref_roll,
                         }
-                        # D405 高置信 3D 锁定：直接无缝垂降抓取（若携带 place_height_mm 则一并接力投放），省去整轮 3~5s VLM 悬停复核！
+                        # D405 高置信 3D 锁定：仅在确实找准正上方（delta_norm_h3 <= 12mm）时才无缝自动垂降，
+                        # 偏差偏大时停在悬停位由实时画面 + 红线二次核验正上方，杜绝偏心盲降撞边/抓空！
                         auto_descend_ok = (
                             args.get("auto_descend", True) is not False
                             and not off_center_grasp
@@ -762,7 +779,10 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                             and not ctx.abort_fn()()
                             and float(h3d.get("valid_ratio", 0.0)) >= 0.45
                             and int(h3d.get("fg_points", 0)) >= 120
-                            and delta_norm_h3 <= 34.0
+                            and (
+                                delta_norm_h3 <= 12.0
+                                or (bool(h3d.get("xy_shift_applied")) and delta_norm_h3 <= 16.0)
+                            )
                             and 8.0 <= ref_h <= 115.0
                             and 8.0 <= ref_w <= 82.0
                             and not bool(h3d.get("is_hollow_container"))
@@ -817,10 +837,25 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                             return merged_out, round(h_s + float(dp_move_s), 2), dp_done, dp_succ, dp_hold
         except Exception as exc:
             logger.debug("悬停近距 3D 精对准跳过: %s", exc)
-        # 兜底极速闭环：若悬停镜头过近触发盲区/无前景，但扫描位 D405 已高置信实测目标 3D 尺寸且 5 点单应已居中，直接自动垂降抓取（不白等 S2）
+        # 兜底极速闭环：仅当悬停确实未报明显偏心（未检出 >12mm 偏差）且扫描物高与 VLM 无大幅冲突时才自动垂降，
+        # 否则留在悬停位核验正上方（防止 3c49ef0ee9ca 偏 20mm 仍盲降抓空）
+        h3_fallback = res_h.get("hover_3d_servo")
+        h3_fb_drifted = (
+            isinstance(h3_fallback, dict)
+            and int(h3_fallback.get("fg_points", 0)) >= 100
+            and float(h3_fallback.get("delta_norm_mm", 0.0) or 0.0) > 12.0
+        )
+        scan_h_outlier = (
+            vlm_h_orig is not None
+            and obj_h_opt is not None
+            and float(vlm_h_orig) <= 35.0
+            and float(obj_h_opt) > float(vlm_h_orig) * 1.9
+        )
         if (
             args.get("auto_descend", True) is not False
             and not off_center_grasp
+            and not h3_fb_drifted
+            and not scan_h_outlier
             and ctx.consecutive_empty_grasps == 0
             and not res_h.get("blocked")
             and not ctx.abort_fn()()
@@ -831,13 +866,13 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
             and obj_h_opt is not None
             and 8.0 <= float(obj_h_opt) <= 115.0
             and 8.0 <= float(obj_w) <= 82.0
-            and isinstance(res_h.get("hover_3d_servo"), dict)
+            and isinstance(h3_fallback, dict)
             and (
-                res_h["hover_3d_servo"].get("reason") in ("no_hover_foreground", "inside_min_stereo_range")
+                h3_fallback.get("reason") in ("no_hover_foreground", "inside_min_stereo_range")
                 or (
-                    res_h["hover_3d_servo"].get("reason") == "height_conflicts_with_footprint"
-                    and int(res_h["hover_3d_servo"].get("fg_points", 0)) >= 200
-                    and float(res_h["hover_3d_servo"].get("delta_norm_mm", 999.0)) <= 28.0
+                    h3_fallback.get("reason") == "height_conflicts_with_footprint"
+                    and int(h3_fallback.get("fg_points", 0)) >= 200
+                    and float(h3_fallback.get("delta_norm_mm", 999.0)) <= 12.0
                 )
             )
         ):

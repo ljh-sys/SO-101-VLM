@@ -227,10 +227,10 @@ def compute_fixed_jaw_clearance_mm(object_width_mm: float, open_span_mm: float) 
     """
     w = max(0.0, float(object_width_mm))
     free_gap = max(0.0, float(open_span_mm) - w)
-    # 连续线性收窄：14.0mm(细件) -> 8.0mm(超宽件)，避免档位边界处退让量突然跳变
-    desired = max(8.0, min(14.0, 14.6 - w * 0.062))
-    # 动爪侧必须先留够 12mm 才有包夹能力，其余余量的一半给定爪侧；极端宽物允许压到 2.5mm 物理下限
-    max_safe = max(2.5, (free_gap - 12.0) * 0.5)
+    # 连续线性收窄：27.5mm(细件) -> 21.0mm(超宽件)，优先确保定爪留足充裕防撞间隙
+    desired = max(21.0, min(27.5, 28.2 - w * 0.062))
+    # 优先保障定爪侧防顶撞，同时为动爪侧保留 >=8mm 基础包夹余量；极端宽物允许压到 5.0mm 下限
+    max_safe = max(5.0, (free_gap - 8.0) * 0.65)
     return round(min(desired, max_safe), 1)
 
 

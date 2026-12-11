@@ -248,18 +248,6 @@
         <!-- 极简规则控制条（与策略页统一轻底面控件条） -->
         <section class="control-surface">
           <div class="control-toggles">
-            <a-tooltip :title="`仅收录一次成功、步数 ≤ ${activeDataset.max_clean_steps} 且无空夹/碰撞的干净轨迹`">
-              <label class="opt-toggle">
-                <a-switch
-                  size="small"
-                  :checked="activeDataset.only_clean_success"
-                  :disabled="isCollecting"
-                  @change="onToggleOption('only_clean_success', Boolean($event))"
-                />
-                <span>仅收干净轨迹（≤{{ activeDataset.max_clean_steps }} 步）</span>
-              </label>
-            </a-tooltip>
-
             <a-tooltip title="每条结束后自动回到扫描高位，方便直接摆放下一个物体">
               <label class="opt-toggle">
                 <a-switch
@@ -439,7 +427,7 @@
           <div v-else class="episodes-empty">
             <p class="empty-title">准备就绪，等待采集第一条轨迹</p>
             <p class="empty-desc">
-              放好桌面目标后点击右上角「采集下一条」：系统将自动归扫描位、跳过思考停顿以 30Hz 录制运动帧，并仅收录成功的干净轨迹。
+              放好桌面目标后点击右上角「采集下一条」：系统将自动归扫描位、跳过思考停顿以 30Hz 录制运动帧，并仅收录成功且数据完整的轨迹。
             </p>
           </div>
         </section>
@@ -479,19 +467,10 @@
           placeholder="例如：把小球拿起来"
         />
       </a-form-item>
-      <div class="modal-row-2">
-        <a-form-item label="目标条数">
-          <a-input-number v-model:value="form.target_episodes" :min="1" :max="10000" style="width: 100%" />
-        </a-form-item>
-        <a-form-item label="干净轨迹步数上限">
-          <a-input-number v-model:value="form.max_clean_steps" :min="2" :max="20" style="width: 100%" />
-        </a-form-item>
-      </div>
+      <a-form-item label="目标条数">
+        <a-input-number v-model:value="form.target_episodes" :min="1" :max="10000" style="width: 100%" />
+      </a-form-item>
       <div class="modal-switches">
-        <label class="opt-toggle">
-          <a-switch size="small" v-model:checked="form.only_clean_success" />
-          <span>仅收干净轨迹（自动过滤空夹、碰撞与重抓）</span>
-        </label>
         <label class="opt-toggle">
           <a-switch size="small" v-model:checked="form.auto_return_scan" />
           <span>采完自动回扫描位</span>
@@ -632,9 +611,7 @@ const form = reactive({
   name: '',
   task: '',
   target_episodes: 50,
-  only_clean_success: true,
   auto_return_scan: true,
-  max_clean_steps: 8,
 })
 
 const videoModalOpen = ref(false)
@@ -768,9 +745,7 @@ function openCreateModal() {
   form.name = ''
   form.task = ''
   form.target_episodes = 50
-  form.only_clean_success = true
   form.auto_return_scan = true
-  form.max_clean_steps = 8
   modalOpen.value = true
 }
 
@@ -780,9 +755,7 @@ function openEditModal() {
   form.name = activeDataset.value.name
   form.task = activeDataset.value.task
   form.target_episodes = activeDataset.value.target_episodes
-  form.only_clean_success = activeDataset.value.only_clean_success
   form.auto_return_scan = activeDataset.value.auto_return_scan
-  form.max_clean_steps = activeDataset.value.max_clean_steps
   modalOpen.value = true
 }
 
@@ -798,9 +771,7 @@ async function submitModal() {
         name: form.name.trim(),
         task: form.task.trim(),
         target_episodes: form.target_episodes,
-        only_clean_success: form.only_clean_success,
         auto_return_scan: form.auto_return_scan,
-        max_clean_steps: form.max_clean_steps,
       })
       modalOpen.value = false
       message.success(`已创建数据集「${res.dataset.name}」`)
@@ -814,9 +785,7 @@ async function submitModal() {
           name: form.name.trim(),
           task: form.task.trim(),
           target_episodes: form.target_episodes,
-          only_clean_success: form.only_clean_success,
           auto_return_scan: form.auto_return_scan,
-          max_clean_steps: form.max_clean_steps,
         }
       )
       activeDataset.value = res.dataset
@@ -831,7 +800,7 @@ async function submitModal() {
   }
 }
 
-async function onToggleOption(key: 'only_clean_success' | 'auto_return_scan', val: boolean) {
+async function onToggleOption(key: 'auto_return_scan', val: boolean) {
   if (!activeSlug.value) return
   try {
     const res = await api<{ ok: boolean; dataset: DatasetDetail }>(
@@ -1940,12 +1909,6 @@ onMounted(async () => {
 }
 
 /* 弹窗 */
-.modal-row-2 {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
-}
-
 .modal-switches {
   display: flex;
   flex-direction: column;

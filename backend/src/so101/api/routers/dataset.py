@@ -28,9 +28,7 @@ class DatasetCreateRequest(BaseModel):
     task: str = Field(..., min_length=1, max_length=300)
     slug: str | None = Field(default=None, max_length=64)
     target_episodes: int = Field(default=50, ge=1, le=10000)
-    only_clean_success: bool = True
     auto_return_scan: bool = True
-    max_clean_steps: int = Field(default=8, ge=2, le=20)
     fps: int = Field(default=DEFAULT_FPS, ge=10, le=60)
 
 
@@ -38,9 +36,7 @@ class DatasetUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     task: str | None = Field(default=None, min_length=1, max_length=300)
     target_episodes: int | None = Field(default=None, ge=1, le=10000)
-    only_clean_success: bool | None = None
     auto_return_scan: bool | None = None
-    max_clean_steps: int | None = Field(default=None, ge=2, le=20)
 
 
 class CollectStartRequest(BaseModel):
@@ -68,9 +64,7 @@ def create_router(agent_service: AgentService) -> APIRouter:
                 task=req.task,
                 slug=req.slug,
                 target_episodes=req.target_episodes,
-                only_clean_success=req.only_clean_success,
                 auto_return_scan=req.auto_return_scan,
-                max_clean_steps=req.max_clean_steps,
                 fps=req.fps,
             )
             return {"ok": True, "dataset": ds}
@@ -117,9 +111,7 @@ def create_router(agent_service: AgentService) -> APIRouter:
                 name=req.name,
                 task=req.task,
                 target_episodes=req.target_episodes,
-                only_clean_success=req.only_clean_success,
                 auto_return_scan=req.auto_return_scan,
-                max_clean_steps=req.max_clean_steps,
             )
             return {"ok": True, "dataset": ds}
         except FileNotFoundError as exc:
@@ -160,8 +152,6 @@ def create_router(agent_service: AgentService) -> APIRouter:
                 session_id=session_id,
                 fps=int(ds["fps"]),
                 dry_run=req.dry_run,
-                only_clean_success=bool(ds["only_clean_success"]),
-                max_clean_steps=int(ds["max_clean_steps"]),
                 auto_return_scan=bool(ds["auto_return_scan"]),
                 store=dataset_store,
             )

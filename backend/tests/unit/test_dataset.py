@@ -62,35 +62,24 @@ def test_state_ticks_roundtrip_and_gripper_squeeze_action() -> None:
     assert actions[2][5] == 10.0
 
 
-def test_audit_gate_rejects_failed_and_dirty_episodes() -> None:
+def test_audit_gate_rejects_failed_and_incomplete_episodes() -> None:
     frames = _make_sample_frames(40)
-    clean_steps = [
-        {"step": 1, "tool": "hover_pixel", "failure_tag": "", "blocked": False, "result": {}},
-        {"step": 2, "tool": "descend_and_pick", "failure_tag": "", "blocked": False, "result": {"holding": True}},
-        {"step": 3, "tool": "done", "failure_tag": "", "blocked": False, "result": {"verify_ok": True}},
-    ]
 
     # 1. 非 success 一律拒绝
     for bad_status in ("failed", "aborted", "error"):
-        r = audit_agent_episode(final_status=bad_status, steps=clean_steps, frames=frames)
+        r = audit_agent_episode(final_status=bad_status, frames=frames)
         assert not r.accepted
 
     # 2. 帧数不足拒绝
-    r_short = audit_agent_episode(final_status="success", steps=clean_steps, frames=frames[:10])
+    r_short = audit_agent_episode(final_status="success", frames=frames[:10])
     assert not r_short.accepted
 
-    # 3. 干净模式拒绝空夹/碰撞/超步数
-    dirty_steps = list(clean_steps)
-    dirty_steps.insert(1, {"step": 2, "tool": "descend_and_pick", "failure_tag": "empty_grasp", "blocked": False, "result": {}})
-    r_dirty = audit_agent_episode(final_status="success", steps=dirty_steps, frames=frames, only_clean_success=True)
-    assert not r_dirty.accepted
-    # 关闭仅收干净成功时允许通过
-    r_relaxed = audit_agent_episode(final_status="success", steps=dirty_steps, frames=frames, only_clean_success=False)
-    assert r_relaxed.accepted
-
-    # 4. 干净成功通过
-    r_ok = audit_agent_episode(final_status="success", steps=clean_steps, frames=frames, only_clean_success=True)
+    # 3. 成功的通用轨迹直接通过，不再按步数或轨迹长度过滤
+    r_ok = audit_agent_episode(final_status="success", frames=frames)
     assert r_ok.accepted
+
+    r_long = audit_agent_episode(final_status="success", frames=_make_sample_frames(2000))
+    assert r_long.accepted
 
 
 def test_lerobot_v21_store_commit_delete_reindex_validate_and_export(tmp_path: Path) -> None:
@@ -158,7 +147,6 @@ def test_motion_gated_recorder_skips_vlm_pauses_and_discards_failures(tmp_path: 
         session_id="ok1",
         fps=30,
         dry_run=True,
-        only_clean_success=True,
         store=store,
     )
     hook.start()
@@ -190,7 +178,6 @@ def test_motion_gated_recorder_skips_vlm_pauses_and_discards_failures(tmp_path: 
         session_id="fail1",
         fps=30,
         dry_run=True,
-        only_clean_success=True,
         store=store,
     )
     hook_fail.start()

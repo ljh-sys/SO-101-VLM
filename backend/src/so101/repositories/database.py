@@ -132,9 +132,7 @@ PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         task               TEXT NOT NULL,
         target_episodes    INTEGER NOT NULL DEFAULT 50 CHECK (target_episodes > 0),
         fps                SMALLINT NOT NULL DEFAULT 30 CHECK (fps BETWEEN 1 AND 240),
-        only_clean_success BOOLEAN NOT NULL DEFAULT TRUE,
         auto_return_scan   BOOLEAN NOT NULL DEFAULT TRUE,
-        max_clean_steps    SMALLINT NOT NULL DEFAULT 8 CHECK (max_clean_steps > 0),
         storage_backend    TEXT NOT NULL DEFAULT 'oss',
         storage_prefix     TEXT NOT NULL DEFAULT '',
         created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -530,16 +528,6 @@ _MIGRATION_003_STATEMENTS: tuple[str, ...] = (
         IF EXISTS (
             SELECT 1 FROM information_schema.columns
             WHERE table_schema = current_schema() AND table_name = 'datasets'
-              AND column_name = 'only_clean_success' AND data_type <> 'boolean'
-        ) THEN
-            ALTER TABLE datasets ALTER COLUMN only_clean_success DROP DEFAULT;
-            ALTER TABLE datasets ALTER COLUMN only_clean_success TYPE BOOLEAN USING (only_clean_success <> 0);
-            ALTER TABLE datasets ALTER COLUMN only_clean_success SET DEFAULT TRUE;
-        END IF;
-
-        IF EXISTS (
-            SELECT 1 FROM information_schema.columns
-            WHERE table_schema = current_schema() AND table_name = 'datasets'
               AND column_name = 'auto_return_scan' AND data_type <> 'boolean'
         ) THEN
             ALTER TABLE datasets ALTER COLUMN auto_return_scan DROP DEFAULT;
@@ -555,9 +543,6 @@ _MIGRATION_003_STATEMENTS: tuple[str, ...] = (
             ALTER TABLE datasets ALTER COLUMN fps DROP DEFAULT;
             ALTER TABLE datasets ALTER COLUMN fps TYPE SMALLINT;
             ALTER TABLE datasets ALTER COLUMN fps SET DEFAULT 30;
-            ALTER TABLE datasets ALTER COLUMN max_clean_steps DROP DEFAULT;
-            ALTER TABLE datasets ALTER COLUMN max_clean_steps TYPE SMALLINT;
-            ALTER TABLE datasets ALTER COLUMN max_clean_steps SET DEFAULT 8;
         END IF;
 
         IF EXISTS (
@@ -596,7 +581,7 @@ _MIGRATION_003_STATEMENTS: tuple[str, ...] = (
             WHERE conname = 'chk_datasets_bounds' AND conrelid = 'datasets'::regclass
         ) THEN
             ALTER TABLE datasets ADD CONSTRAINT chk_datasets_bounds CHECK (
-                target_episodes > 0 AND fps BETWEEN 1 AND 240 AND max_clean_steps > 0
+                target_episodes > 0 AND fps BETWEEN 1 AND 240
             );
         END IF;
 
@@ -894,6 +879,26 @@ _MIGRATION_005_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+# 006 数据集录制解除“仅收干净轨迹/步数上限”，统一为通用成功与数据完整性门禁
+_MIGRATION_006_STATEMENTS: tuple[str, ...] = (
+    "ALTER TABLE datasets DROP CONSTRAINT IF EXISTS chk_datasets_bounds",
+    "ALTER TABLE datasets DROP COLUMN IF EXISTS only_clean_success",
+    "ALTER TABLE datasets DROP COLUMN IF EXISTS max_clean_steps",
+    """
+    DO $$
+    BEGIN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'chk_datasets_bounds' AND conrelid = 'datasets'::regclass
+        ) THEN
+            ALTER TABLE datasets ADD CONSTRAINT chk_datasets_bounds CHECK (
+                target_episodes > 0 AND fps BETWEEN 1 AND 240
+            );
+        END IF;
+    END $$;
+    """,
+)
+
 # 版本化增量迁移清单（幂等、按序执行并记录在 schema_migrations 表）
 PG_MIGRATIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("001_initial_schema", "初始化 PostgreSQL 16 标准多账号核心业务表与索引", PG_SCHEMA_STATEMENTS),
@@ -916,6 +921,11 @@ PG_MIGRATIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         "005_j5_zero_left_fixed_right_moving",
         "统一 J5 零位基准（定爪左/动爪右）并平滑迁移已有账号 J5 姿态偏置与标定 roll_deg",
         _MIGRATION_005_STATEMENTS,
+    ),
+    (
+        "006_dataset_universal_episodes",
+        "数据集录制解除仅收干净轨迹与步数上限，统一为通用成功与数据完整性门禁",
+        _MIGRATION_006_STATEMENTS,
     ),
 )
 

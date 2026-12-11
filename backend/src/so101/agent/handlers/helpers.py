@@ -154,7 +154,7 @@ def resolve_default_grasp_roll(
     args: dict[str, Any],
     curr_ticks: dict[int, int],
 ) -> float:
-    """解析安全可达的默认 5 轴腕翻角：显式参数 > 手眼标定 record_roll_deg > 0°，并经 J5 限位保护防止拧死。"""
+    """解析安全可达的默认 5 轴腕翻角：显式参数 > 标准垂直零位 0°（左定爪、右动爪），并经 J5 限位保护防止拧死。"""
     curr_pose = kinematics.fk_ticks(curr_ticks)
     curr_roll = float(curr_pose.get("roll_deg", DEFAULT_GRASP_ROLL_DEG))
     start_j5 = int(curr_ticks.get(5, kinematics.POSITION_CENTER))
@@ -162,11 +162,7 @@ def resolve_default_grasp_roll(
     if args.get("roll_deg") is not None:
         raw_cand = float(args["roll_deg"])
     else:
-        rec_roll = ctx.handeye_calib.get("record_roll_deg") if isinstance(ctx.handeye_calib, dict) else None
-        if isinstance(rec_roll, (int, float)) and math.isfinite(float(rec_roll)):
-            raw_cand = float(rec_roll)
-        else:
-            raw_cand = DEFAULT_GRASP_ROLL_DEG
+        raw_cand = DEFAULT_GRASP_ROLL_DEG
 
     # 校验候选角及等价 ±180°/±360° 水平角是否在 J5 安全行程内，杜绝大跨圈撞死限位
     for delta in (0.0, 180.0, -180.0, 360.0, -360.0):

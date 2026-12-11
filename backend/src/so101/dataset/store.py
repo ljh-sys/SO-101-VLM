@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -220,9 +221,7 @@ class DatasetStore:
             "task": reg["task"],
             "fps": fps,
             "target_episodes": int(reg.get("target_episodes", 50)),
-            "only_clean_success": bool(reg.get("only_clean_success", True)),
             "auto_return_scan": bool(reg.get("auto_return_scan", True)),
-            "max_clean_steps": int(reg.get("max_clean_steps", 8)),
             "total_episodes": len(eps),
             "total_frames": total_frames,
             "total_duration_s": round(total_frames / max(fps, 1), 1),
@@ -278,9 +277,7 @@ class DatasetStore:
         task: str,
         slug: str | None = None,
         target_episodes: int = 50,
-        only_clean_success: bool = True,
         auto_return_scan: bool = True,
-        max_clean_steps: int = 8,
         fps: int = DEFAULT_FPS,
     ) -> dict[str, Any]:
         clean_name = name.strip()
@@ -312,9 +309,7 @@ class DatasetStore:
                 "task": clean_task,
                 "fps": max(10, min(60, int(fps))),
                 "target_episodes": max(1, min(10000, int(target_episodes))),
-                "only_clean_success": bool(only_clean_success),
                 "auto_return_scan": bool(auto_return_scan),
-                "max_clean_steps": max(2, min(20, int(max_clean_steps))),
                 "storage_backend": "oss" if self._use_db() else "local",
                 "storage_prefix": self.dataset_prefix(final_slug),
                 "created_at": now,
@@ -336,9 +331,7 @@ class DatasetStore:
         name: str | None = None,
         task: str | None = None,
         target_episodes: int | None = None,
-        only_clean_success: bool | None = None,
         auto_return_scan: bool | None = None,
-        max_clean_steps: int | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             reg = self._read_registry(slug)
@@ -348,12 +341,8 @@ class DatasetStore:
                 reg["task"] = task.strip()
             if target_episodes is not None:
                 reg["target_episodes"] = max(1, min(10000, int(target_episodes)))
-            if only_clean_success is not None:
-                reg["only_clean_success"] = bool(only_clean_success)
             if auto_return_scan is not None:
                 reg["auto_return_scan"] = bool(auto_return_scan)
-            if max_clean_steps is not None:
-                reg["max_clean_steps"] = max(2, min(20, int(max_clean_steps)))
             reg["updated_at"] = _utc_now_iso()
             self._sync_lerobot_meta(slug, reg)
             self._write_registry(slug, reg)

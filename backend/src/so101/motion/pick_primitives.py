@@ -249,20 +249,23 @@ def _select_descent_pitch(
     roll_deg: float,
     seed_ticks: dict[int, int],
 ) -> float:
-    """在保持常规区 90° 垂直下探的同时，远端外沿按 J2/J3 限位裕量自动回退至舒展俯仰角，避免硬加陡导致 J2 逼近限位卡滞。"""
-    nominal = max(78.0, min(90.0, float(curr_pitch) + 6.0))
+    """严格优先保持 J5 轴线垂直于桌面（pitch=90°）下探；仅在远端极限处 J2/J3 逼近限位时才温和放宽俯仰角。"""
+    nominal = 90.0
     try:
         sol0, err0, _ = _cp().kinematics.solve_ik_flexible_pitch(
             px, py, grasp_z, preferred_pitch_deg=nominal, roll_deg=roll_deg, seed_ticks=seed_ticks
         )
-        if sol0 is None:
-            return nominal
-        m0 = _joint_limit_margin_ticks(sol0)
-        if m0 >= 140 and float(err0) <= 1.2:
-            return nominal
-        best_pitch = nominal
-        best_score = (m0, -float(err0))
-        raw_cands = [86.0, 84.0, 82.0, 80.0, round(float(curr_pitch), 1), 78.0, 76.0, 74.0]
+        if sol0 is not None:
+            m0 = _joint_limit_margin_ticks(sol0)
+            if m0 >= 140 and float(err0) <= 1.2:
+                return nominal
+            best_pitch = nominal
+            best_score = (m0, -float(err0))
+        else:
+            err0 = 99.0
+            best_pitch = max(78.0, min(90.0, float(curr_pitch) + 6.0))
+            best_score = (-1, -99.0)
+        raw_cands = [88.0, 86.0, 84.0, 82.0, 80.0, round(float(curr_pitch), 1), 78.0, 76.0, 74.0]
         seen: set[float] = set()
         cands: list[float] = []
         for p in sorted(raw_cands, reverse=True):
@@ -304,6 +307,7 @@ def execute_descend_and_pick(
     fast_approach: bool = False,
     object_center_xy_mm: tuple[float, float] | None = None,
     object_jaw_edges_xy_mm: tuple[tuple[float, float], tuple[float, float]] | None = None,
+    empty_return_scan_ticks: dict[int, int] | None = None,
     abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """保持当前悬停 (x, y)（或融合近距 3D 悬停精对准目标点）：张爪 → 悬停对齐 → 纯垂直下探 → 闭爪复核 → 垂直抬升。"""
@@ -323,9 +327,9 @@ def execute_descend_and_pick(
     if min_table_z_mm is not None and math.isfinite(float(min_table_z_mm)):
         local_z = max(local_z, float(min_table_z_mm))
     grasp_z = _compute_grasp_z(local_z, object_height_mm)
-    # 保持下探与悬停俯仰平滑衔接（常规区保持 90°；远端外沿自动检查 J2/J3 限位裕量，避免硬加 +6° 把 J2 逼到限位边缘导致欠程）
+    # 严格优先保持 J5 垂直于桌面（90°）下探与抬升；仅在远端 J2/J3 逼近硬限位时温和放宽
     descent_pitch = _select_descent_pitch(px, py, grasp_z, curr_pitch, use_roll, ticks)
-    lift_pitch = max(72.0, min(descent_pitch, curr_pitch))
+    lift_pitch = descent_pitch
     # 通用连续抬升净空模型：根据抓取点到物体底面的悬垂深度 (grasp_z - local_z) 与物体高度连续抬升，
     # 自动适配扁平小件到高大容器，无固定物体阈值硬编码；边缘极限处自动回退至最高可达高度。
     bottom_drop = max(0.0, grasp_z - local_z)
@@ -349,7 +353,7 @@ def execute_descend_and_pick(
             open_span_gap = effective_open_span_mm()
             base_clear = compute_fixed_jaw_clearance_mm(w_gap, open_span_gap)
             droop_pad = max(0.0, min(3.5, (math.hypot(px, py) - 240.0) * 0.04))
-            need_fixed = round(min(15.0, max(4.0, base_clear + droop_pad)), 1)
+            need_fixed = round(min(29.5, max(6.0, base_clear + droop_pad)), 1)
             # 用真实物高算肩部高度，避免高窄物体低估指腹斜率侵占
             shoulder_z = local_z + max(12.0, float(object_height_mm) * 0.85, w_gap * 0.65)
             grip_probe = compute_pre_grasp_tick(w_gap, base_clear)
@@ -405,8 +409,9 @@ def execute_descend_and_pick(
                 gap_meta["fixed_gap_mm"] = round(fixed_gap, 1)
                 gap_meta["moving_gap_mm"] = round(moving_gap, 1)
                 reach_r_gap = math.hypot(px, py)
-                far_mov_pad = max(0.0, min(4.0, (reach_r_gap - 275.0) * 0.1))
-                need_moving = round(min(14.0, max(3.0, open_span_gap - w_gap - need_fixed - 2.0 + far_mov_pad)), 1)
+                far_mov_pad = max(0.0, min(3.0, (reach_r_gap - 275.0) * 0.08))
+                # 宽物（如网球/大果）动爪侧留 5~7mm 即可可靠包夹，避免动爪门槛过高反向把定爪钳死在 12mm 撞球
+                need_moving = round(min(7.5 + far_mov_pad, max(3.5, open_span_gap - w_gap - need_fixed - 2.0)), 1)
                 # 动爪侧不足：先加到全张（动爪弧线外扩不影响定爪侧净隙）
                 if moving_gap < need_moving - 0.5 and grip_probe != _cp().kinematics.gripper_open_tick():
                     grip_probe = _cp().kinematics.gripper_open_tick()
@@ -694,37 +699,58 @@ def execute_descend_and_pick(
     holding_pre_lift = bool(g_close.get("holding", False))
     ticks = _cp().motion.read_arm_ticks(bus, ticks)
 
-    # 4. 笛卡尔直线分段垂直抬升：
+    # 4. 抬升或空爪迅速回初始扫描位：
     # - 持物抬升（holding_pre_lift=True）：按目标越障高度 lift_z 一次直爬，关闭重力积分微调杜绝二次抽动晃落物体；
-    # - 抓空抬回悬停（holding_pre_lift=False）：仅退回原悬停高度（保留正上方俯拍视角，严禁爬升至高空越障高度导致仰头丢失视野），
-    #   并开启重力积分微调消除承重下垂，确保下步重抓或微调不漂移！
-    empty_return_z = min(
-        lift_z,
-        min(_cp().kinematics.Z_MAX_MM, max(float(curr_pose["z_mm"]), local_z + 85.0, grasp_z + 60.0)),
-    )
-    actual_lift_z = lift_z if holding_pre_lift else empty_return_z
-    actual_lift_pitch = lift_pitch if holding_pre_lift else max(78.0, min(90.0, curr_pitch))
-    try:
-        ticks, dt, aborted, blk_lift, _ = _cp()._move_cartesian_linear(
-            bus, ticks,
-            tx=px, ty=py, tz=actual_lift_z,
-            pitch_deg=actual_lift_pitch, roll_deg=use_roll, keep_grip=holding_pre_lift, abort=abort, timeout_s=5.0,
-            settle_after_s=settle_after_lift_s if holding_pre_lift else max(0.10, settle_after_lift_s),
-            enable_gravity_trim=not holding_pre_lift,
+    # - 抓空且已提供初始扫描位（empty_return_scan_ticks）：通过单次融合轨迹先抬离桌面再高速直飞初始扫描位（开启重力微调保证回位精度），
+    #   省去停留悬停位再折返的多余轮次，下一步直接用最新扫描图继续抓；
+    # - 抓空且未提供扫描位（兼容单测/未标定场景）：退回原悬停高度并开启重力积分微调。
+    returned_to_scan = False
+    blk_lift = False
+    if (not holding_pre_lift) and empty_return_scan_ticks is not None and not abort():
+        scan_tgt = {int(k): int(v) for k, v in empty_return_scan_ticks.items()}
+        scan_tgt[6] = int(empty_return_scan_ticks.get(6, close_tick))
+        _, mr_ret = _cp().motion.safe_move_to_preset(
+            bus,
+            ticks,
+            scan_tgt,
+            abort_fn=abort,
+            enable_gravity_trim=True,
+            settle_after_s=0.10,
+            max_speed_rad_s=2.2,
         )
-    except RuntimeError as exc:
-        return {
-            "ok": False,
-            "unreachable": True,
-            "aborted": False,
-            "blocked": False,
-            "holding": holding_pre_lift,
-            "error": str(exc),
-            "reason": str(exc),
-            "achieved": _cp().kinematics.fk_ticks(ticks),
-            "elapsed_s": round(total_s, 2),
-        }
-    total_s += dt
+        ticks = dict(mr_ret.achieved_ticks)
+        total_s += float(mr_ret.elapsed_s)
+        aborted = bool(mr_ret.aborted)
+        blk_lift = bool(mr_ret.blocked)
+        returned_to_scan = (not aborted) and (not blk_lift)
+    else:
+        empty_return_z = min(
+            lift_z,
+            min(_cp().kinematics.Z_MAX_MM, max(float(curr_pose["z_mm"]), local_z + 85.0, grasp_z + 60.0)),
+        )
+        actual_lift_z = lift_z if holding_pre_lift else empty_return_z
+        actual_lift_pitch = lift_pitch if holding_pre_lift else max(78.0, min(90.0, curr_pitch))
+        try:
+            ticks, dt, aborted, blk_lift, _ = _cp()._move_cartesian_linear(
+                bus, ticks,
+                tx=px, ty=py, tz=actual_lift_z,
+                pitch_deg=actual_lift_pitch, roll_deg=use_roll, keep_grip=holding_pre_lift, abort=abort, timeout_s=5.0,
+                settle_after_s=settle_after_lift_s if holding_pre_lift else max(0.10, settle_after_lift_s),
+                enable_gravity_trim=not holding_pre_lift,
+            )
+        except RuntimeError as exc:
+            return {
+                "ok": False,
+                "unreachable": True,
+                "aborted": False,
+                "blocked": False,
+                "holding": holding_pre_lift,
+                "error": str(exc),
+                "reason": str(exc),
+                "achieved": _cp().kinematics.fk_ticks(ticks),
+                "elapsed_s": round(total_s, 2),
+            }
+        total_s += dt
 
     # 5. 抬起后二次持物复核：连续采样两帧有效 6 号舵机位置+负载（容错单帧通信抖动），并拦截滑落到无负载预紧位的假持物
     slipped_after_lift = False
@@ -807,6 +833,23 @@ def execute_descend_and_pick(
                 latest_pairs,
                 reached_unloaded_goal,
             )
+            if empty_return_scan_ticks is not None and not abort():
+                scan_tgt = {int(k): int(v) for k, v in empty_return_scan_ticks.items()}
+                scan_tgt[6] = int(empty_return_scan_ticks.get(6, close_tick))
+                _, mr_slip_ret = _cp().motion.safe_move_to_preset(
+                    bus,
+                    ticks,
+                    scan_tgt,
+                    abort_fn=abort,
+                    enable_gravity_trim=True,
+                    settle_after_s=0.10,
+                    max_speed_rad_s=2.2,
+                )
+                ticks = dict(mr_slip_ret.achieved_ticks)
+                total_s += float(mr_slip_ret.elapsed_s)
+                aborted = aborted or bool(mr_slip_ret.aborted)
+                blk_lift = blk_lift or bool(mr_slip_ret.blocked)
+                returned_to_scan = (not mr_slip_ret.aborted) and (not mr_slip_ret.blocked)
 
     achieved = _cp().kinematics.fk_ticks(ticks)
     # 若已稳稳夹起且抬升至安全净空（抬起后二次复核通过），下探接触软物时的瞬时载荷告警不再视为失败阻挡
@@ -814,8 +857,12 @@ def execute_descend_and_pick(
     blocked = False if (holding and lifted_clear and not aborted) else bool(blk_descend or blk_lift)
     if holding:
         reason = "已稳稳夹起物体并垂直抬升（抬起后二次复核通过）"
+    elif slipped_after_lift and returned_to_scan:
+        reason = f"抬升过程中物体滑落（tick={post_lift_tick}, holding=false），已迅速回到初始扫描位，请重新识别目标继续抓取"
     elif slipped_after_lift:
         reason = f"闭爪时曾夹住但抬升过程中物体滑落（抬起后二次复核 tick={post_lift_tick}, holding=false），请重新对准抓取"
+    elif returned_to_scan:
+        reason = "闭爪后未检测到夹持物体（holding=false），已迅速回到初始扫描位，请重新识别目标继续抓取"
     else:
         reason = "闭爪后未检测到夹持物体（holding=false），已安全抬回悬停位"
     reported_tick = post_lift_tick if holding_pre_lift else g_close.get("gripper_tick")
@@ -849,6 +896,7 @@ def execute_descend_and_pick(
         "descent_shortfall_mm": descent_shortfall,
         "descent_stop_reason": descent_stop_reason,
         **({"descent_underreach_recovered": True} if underreach_recovered else {}),
+        **({"returned_to_scan": True, "at_scan_pose": True} if returned_to_scan else {}),
         **gap_meta,
         "reason": reason,
         "achieved": achieved,

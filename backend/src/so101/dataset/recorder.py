@@ -1,4 +1,4 @@
-"""智能体动作门控 30Hz 录制器与“仅收成功/干净轨迹”四层质量门禁。"""
+"""智能体动作门控 30Hz 录制器与通用成功/数据完整性门禁。"""
 from __future__ import annotations
 
 import io
@@ -45,20 +45,7 @@ MOTION_TOOLS: frozenset[str] = frozenset(
     }
 )
 
-# 干净轨迹审查中不允许出现的异常标签
-DIRTY_FAILURE_TAGS: frozenset[str] = frozenset(
-    {
-        "empty_grasp",
-        "blocked",
-        "guardrail",
-        "unreachable",
-        "verify_reject",
-        "error",
-    }
-)
-
-MIN_EPISODE_FRAMES = 24  # 至少 0.8s 有效运动
-MAX_EPISODE_FRAMES = 1800  # 最多 60s 有效运动
+MIN_EPISODE_FRAMES = 24  # 至少 0.8s 有效运动；不设最大帧数，长轨迹完整保留
 
 
 def _make_dry_run_jpeg(frame_idx: int) -> bytes:
@@ -80,16 +67,12 @@ class EpisodeAuditResult:
 def audit_agent_episode(
     *,
     final_status: str,
-    steps: list[dict[str, Any]],
     frames: list[RecordedFrame],
-    only_clean_success: bool = True,
-    max_clean_steps: int = 8,
     min_frames: int = MIN_EPISODE_FRAMES,
-    max_frames: int = MAX_EPISODE_FRAMES,
     target_fps: int = DEFAULT_FPS,
     motion_elapsed_s: float = 0.0,
 ) -> EpisodeAuditResult:
-    """四层成功门禁：严格拒绝一切失败、急停、异常、严重掉帧与脏轨迹。"""
+    """通用成功与数据完整性门禁：拒绝失败、急停、异常、严重掉帧与损坏图像，不限制任务步数或轨迹长度。"""
     if final_status != "success":
         return EpisodeAuditResult(
             accepted=False,
@@ -101,12 +84,6 @@ def audit_agent_episode(
             accepted=False,
             reason=f"有效运动帧数过少（{len(frames)} < {min_frames} 帧），疑似未实际执行抓取动作，已丢弃",
         )
-    if len(frames) > max_frames:
-        return EpisodeAuditResult(
-            accepted=False,
-            reason=f"有效运动帧数超限（{len(frames)} > {max_frames} 帧），轨迹冗长已丢弃",
-        )
-
     # 实测采样率门禁：若实际运动超过 2.0s 但采集帧率不足目标帧率的 60%，说明录帧卡顿严重（会导致快进畸变），直接拒绝入库
     if motion_elapsed_s >= 2.0 and target_fps > 0:
         actual_fps = len(frames) / float(motion_elapsed_s)
@@ -127,41 +104,7 @@ def audit_agent_episode(
             reason=f"检测到 {bad_jpegs} 帧无效/损坏图像，已自动丢弃",
         )
 
-    warnings: list[str] = []
-    if only_clean_success:
-        if len(steps) > max_clean_steps:
-            return EpisodeAuditResult(
-                accepted=False,
-                reason=f"干净模式拒绝：总步数 {len(steps)} 超过上限 {max_clean_steps}（存在冗余反复微调），已丢弃",
-            )
-        for st in steps:
-            tool = str(st.get("tool") or "")
-            tag = str(st.get("failure_tag") or "")
-            res = st.get("result") if isinstance(st.get("result"), dict) else {}
-            if tool == "no_tool":
-                return EpisodeAuditResult(accepted=False, reason="干净模式拒绝：中途出现模型空输出，已丢弃")
-            if tag in DIRTY_FAILURE_TAGS:
-                return EpisodeAuditResult(
-                    accepted=False,
-                    reason=f"干净模式拒绝：第 {st.get('step')} 步出现异常标签 `{tag}`，已丢弃",
-                )
-            if bool(st.get("blocked")) or bool(res.get("blocked")):
-                return EpisodeAuditResult(
-                    accepted=False,
-                    reason=f"干净模式拒绝：第 {st.get('step')} 步存在碰撞/阻挡（blocked=true），已丢弃",
-                )
-            if bool(res.get("guardrail_blocked")):
-                return EpisodeAuditResult(
-                    accepted=False,
-                    reason=f"干净模式拒绝：第 {st.get('step')} 步触发安全护栏拦截，已丢弃",
-                )
-            if tool == "done" and res.get("verify_ok") is False:
-                return EpisodeAuditResult(
-                    accepted=False,
-                    reason=f"干净模式拒绝：第 {st.get('step')} 步完成校验未通过，已丢弃",
-                )
-
-    return EpisodeAuditResult(accepted=True, reason="通过全部成功与质量门禁", warnings=warnings)
+    return EpisodeAuditResult(accepted=True, reason="通过成功与数据完整性门禁")
 
 
 class EpisodeRecorderHook:
@@ -174,8 +117,6 @@ class EpisodeRecorderHook:
         session_id: str,
         fps: int = DEFAULT_FPS,
         dry_run: bool = False,
-        only_clean_success: bool = True,
-        max_clean_steps: int = 8,
         auto_return_scan: bool = True,
         store: DatasetStore | None = None,
         read_ticks_fallback: Callable[[], dict[int, int]] | None = None,
@@ -185,8 +126,6 @@ class EpisodeRecorderHook:
         self.session_id = session_id
         self.fps = max(10, min(60, int(fps)))
         self.dry_run = dry_run
-        self.only_clean_success = only_clean_success
-        self.max_clean_steps = max_clean_steps
         self.auto_return_scan = auto_return_scan
         self._store = store or dataset_store
         self._read_ticks_fallback = read_ticks_fallback
@@ -388,10 +327,7 @@ class EpisodeRecorderHook:
         self._set_phase("auditing", f"正在审核轨迹（共 {len(frames)} 帧）...")
         audit = audit_agent_episode(
             final_status=final_status,
-            steps=steps,
             frames=frames,
-            only_clean_success=self.only_clean_success,
-            max_clean_steps=self.max_clean_steps,
             target_fps=self.fps,
             motion_elapsed_s=motion_elapsed_s,
         )
@@ -472,8 +408,6 @@ class DatasetCollector:
         session_id: str,
         fps: int,
         dry_run: bool,
-        only_clean_success: bool,
-        max_clean_steps: int,
         auto_return_scan: bool,
         store: DatasetStore | None = None,
     ) -> EpisodeRecorderHook:
@@ -495,8 +429,6 @@ class DatasetCollector:
                 session_id=session_id,
                 fps=fps,
                 dry_run=dry_run,
-                only_clean_success=only_clean_success,
-                max_clean_steps=max_clean_steps,
                 auto_return_scan=auto_return_scan,
                 store=store,
                 on_phase_change=_on_phase,

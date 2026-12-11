@@ -636,10 +636,9 @@ def compute_graze_margin_mm(jaw_span_mm: float, open_span_mm: float) -> float:
     """按沿张合轴实测跨度与夹爪物理有效全张口动态均衡分配固定爪外侧安全贴边净距（mm）。"""
     span = max(4.0, float(jaw_span_mm))
     free_gap = max(0.0, float(open_span_mm) - span)
-    # 均衡分配可用张口余量：定爪侧分得 ~32%（9.5~12.0mm）避开指身厚度与重复定位偏差，
-    # 同时严格保证动爪侧保留 >=14mm 充裕余量不碰对侧边缘
-    desired = max(9.5, min(12.0, free_gap * 0.32))
-    max_safe = max(5.0, (free_gap - 14.0) * 0.44)
+    # 优先保障定爪侧防顶撞（22.5~26.0mm 充裕间隙），同时确保动爪侧保留 >=8mm 包夹余量
+    desired = max(22.5, min(26.0, free_gap * 0.50))
+    max_safe = max(6.0, (free_gap - 8.0) * 0.62)
     return round(min(desired, max_safe), 1)
 
 
