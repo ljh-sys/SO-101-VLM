@@ -123,6 +123,7 @@ def build_observation_text(
     has_initial_empty_scan: bool = False,
     saved_place_uv: tuple[float, float] | None = None,
     depth_context_note: str = "",
+    hover_edge_confirmed: bool = False,
 ) -> str:
     """组装发给 VLM 的结构化文本观测上下文（可在 Planner 激活子任务后零耗时重建首帧语义）。"""
     curr_joints = kinematics.joints_deg_from_ticks(curr_ticks)
@@ -147,11 +148,25 @@ def build_observation_text(
         else ""
     )
     rotated_dir_note = ""
-    if hover_overhead and (abs(roll_now) > 15.0 or abs(pan_now) > 15.0):
+    hover_left_dir = "left"
+    hover_right_dir = "right"
+    if hover_overhead:
         dirs = kinematics.hover_image_directions(curr_ticks)
-        rotated_dir_note = (
-            f"当前底座偏航 pan={pan_now:.0f}° / 腕翻 roll={roll_now:.0f}°（画面坐标系随腕部同步旋转），"
-            f"如确需微调请严格按实时映射：偏上→{dirs['up']}、偏下→{dirs['down']}、偏左→{dirs['left']}、偏右→{dirs['right']}；"
+        hover_left_dir = dirs["left"]
+        hover_right_dir = dirs["right"]
+        if abs(roll_now) > 15.0 or abs(pan_now) > 15.0:
+            rotated_dir_note = (
+                f"当前底座偏航 pan={pan_now:.0f}° / 腕翻 roll={roll_now:.0f}°（画面坐标系随腕部同步旋转），"
+                f"如确需微调请严格按实时映射：目标在画面偏上→{dirs['up']}、偏下→{dirs['down']}、偏左→{dirs['left']}、偏右→{dirs['right']}；"
+            )
+    if hover_overhead and hover_edge_confirmed:
+        hover_guide_desc = (
+            f"正上方悬停俯拍（后端 3D/视觉已实测锁定固定爪安全外缘与对中退让，宽大物体左缘视觉上贴近中线属正常，**禁止多余 move_relative 微调（左移过头会把物体推出动爪）**，请直接调用 descend_and_pick！{tilt_note}）"
+        )
+    else:
+        hover_guide_desc = (
+            f"正上方悬停俯拍（hover_pixel 已内置 3D 视差、长轴垂直对角与单动爪左侧退让，**物体位于 u≈550..690（红色虚线右侧）属完全居中，严禁右移拉回 u=500**！{tilt_note}{rotated_dir_note}"
+            f"**【固定爪防撞红线】画面中 u=520 红色虚线及其左侧为左侧固定爪下探撞击禁区**：若目标主体中心压在红线附近或红线左侧（u≤540），必须让机械臂向画面左侧退让——调用 move_relative(direction='{hover_left_dir}', distance_mm=15..20)（**严禁调用 '{hover_right_dir}'，机械臂向右移会让固定爪直接撞进物体！**）；若目标已在红线右侧（u≥550）且未偏出绿线前后，直接调用 descend_and_pick 不要多余微调）"
         )
     view_mode_desc = (
         "标定扫描位（已就位，无需重复调用 scan_tabletop；直接读取物体/目的地网格坐标 u,v 调用 hover_pixel / place_pixel）"
@@ -160,8 +175,7 @@ def build_observation_text(
             "持物悬空视角（当前已抓稳物体，严禁再次下抓或调用 scan_tabletop；请对照初始空爪扫描图直接调用 place_pixel，或调用 place_here 轻放）"
             if holding_est
             else (
-                f"正上方悬停俯拍（hover_pixel 已内置 3D 视差、长轴垂直对角与单动爪左侧退让，**物体位于 u≈550..690 属完全居中，严禁右移拉回 u=500**，默认直接调用 descend_and_pick！{tilt_note}{rotated_dir_note}"
-                "普通/宽大/长条物体只要两片黑色爪尖跨在短边两侧且定爪未压顶，直接下抓不要微调；仅圆球等易滚/高精度目标明显偏出两爪前后连线或定爪将砸顶时，才最多微调 1 次后立刻下抓）"
+                hover_guide_desc
                 if hover_overhead
                 else "非扫描位视角（如需重新从全局读取像素坐标，先调用 scan_tabletop）"
             )
@@ -252,6 +266,7 @@ def build_observation(
     saved_place_uv: tuple[float, float] | None = None,
     last_holding: bool = False,
     depth_context_note: str = "",
+    hover_edge_confirmed: bool = False,
 ) -> ObservationFrame:
     """采集新鲜观测帧，叠加参考网格与压缩，并组装发给 VLM 的多模态上下文。"""
     raw_primary = capture_fresh_frame(
@@ -277,6 +292,7 @@ def build_observation(
         raw_primary,
         show_center_cross=False,
         show_horizontal_guide=hover_overhead,
+        show_fixed_jaw_danger_line=(hover_overhead and not hover_edge_confirmed),
     )
     b64_primary = base64.b64encode(img_primary).decode("utf-8")
 
@@ -305,6 +321,7 @@ def build_observation(
         has_initial_empty_scan=has_initial_empty_scan,
         saved_place_uv=saved_place_uv,
         depth_context_note=depth_context_note,
+        hover_edge_confirmed=hover_edge_confirmed,
     )
 
     content: list[dict[str, Any]] = [

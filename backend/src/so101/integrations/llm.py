@@ -556,17 +556,16 @@ def _post_json_with_retry(
     t0 = time.monotonic()
     last_err: Exception | None = None
     data: dict[str, Any] | None = None
-    backoff_delays = (0.8, 1.8, 3.2)[: max(0, int(max_retries))]
+    backoff_delays = (0.4, 1.0, 2.0)[: max(0, int(max_retries))]
     req_timeout = max(5.0, float(timeout_s))
 
     endpoint = validate_llm_endpoint_url(endpoint)
     total_attempts = len(backoff_delays) + 1
     for attempt in range(total_attempts):
         is_stream = bool(payload.get("stream"))
-        # 多模态首帧预填充 + 思考模型首包在云网关高峰期常需 15~30s：
-        # 首轮给足合理首包窗口（非思考 20s / 思考 30s），若发生读超时重试则逐次放宽至 req_timeout，
-        # 避免固定 15s 连续 4 次把正常推理中的请求全部掐断导致 "The read operation timed out"。
-        base_chunk_cap = 20.0 if payload.get("enable_thinking") is False else 30.0
+        # 多模态首帧预填充 + 思考模型首包在云网关高峰期常需 15~26s：
+        # 首轮给足合理首包窗口（非思考 20s / 思考 26s），若发生读超时重试则逐次放宽至 req_timeout。
+        base_chunk_cap = 20.0 if payload.get("enable_thinking") is False else 26.0
         if not is_stream:
             sock_timeout = req_timeout
         elif attempt == 0:
@@ -575,24 +574,28 @@ def _post_json_with_retry(
             sock_timeout = min(req_timeout, base_chunk_cap * 1.5)
         else:
             sock_timeout = req_timeout
-        # 若流式通道连续遇到网关提前断连（RemoteDisconnected / 空 SSE），末次兜底自动降级为非流式请求
+        # 若流式通道遇到网关提前断连（RemoteDisconnected / 空 SSE），第 2 次重试立即降级非流式，
+        # 不再硬扛到末次重试才切通道白耗 30~60s。
         if (
             is_stream
-            and attempt == len(backoff_delays)
+            and attempt >= 1
             and last_err is not None
             and any(k in str(last_err).lower() for k in ("remote end closed", "remotedisconnected", "incompleteread", "sse 响应为空"))
         ):
             payload = {k: v for k, v in payload.items() if k not in ("stream", "stream_options")}
             is_stream = False
             sock_timeout = req_timeout
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            **({"Accept": "text/event-stream"} if is_stream else {}),
+        }
+        if attempt > 0:
+            headers["Connection"] = "close"
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-                **({"Accept": "text/event-stream"} if is_stream else {}),
-            },
+            headers=headers,
         )
         try:
             attempt_deadline = time.monotonic() + max(req_timeout, sock_timeout)

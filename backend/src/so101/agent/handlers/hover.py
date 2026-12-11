@@ -133,11 +133,15 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
         ctx.handeye_calib, raw_tx0, raw_ty0, local_z0, object_center_height_mm=center_h
     )
     off_center_grasp = _is_off_center_grasp(args, ctx.handeye_calib, tx0, ty0, center_h)
-    # 抓空后重定位时，自动用扫描位原图做局部 4x 放大精读，将第二次定位锁定至 ±2mm 内（常规首抓零额外耗时）；
-    # 若为有意偏心重心抓点，禁止几何中心精读把抓点拉回整物几何中点
+    # 局部 4x 放大精读触发条件（全通用，无物体硬编码）：
+    # 1) 抓空后重定位（consecutive_empty_grasps >= 1）；
+    # 2) 首抓但扫描位 3D 深度未检出前景且目标较细小（<=22mm，如透明/细矮件，全图读数易偏 10~18mm 吃掉定爪退让）。
+    # 若为有意偏心重心抓点，禁止几何中心精读把抓点拉回整物几何中点。
+    scan_3d_reliable = isinstance(depth_target_meta, dict) and bool(depth_target_meta.get("reliable"))
+    need_first_pick_zoom = (not scan_3d_reliable) and obj_w <= 22.0
     if (
         not off_center_grasp
-        and ctx.consecutive_empty_grasps >= 1
+        and (ctx.consecutive_empty_grasps >= 1 or need_first_pick_zoom)
         and ctx.dry_arm is None
         and ctx.scan_raw_primary
         and ctx.refine_pick_fn is not None
@@ -351,6 +355,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
     ctx.hover_3d_refinement = None
     ctx.hover_table_z_mm = round(float(local_z), 1)
     ctx.last_pick_obj_xy_mm = (hover_obj_x, hover_obj_y)
+    ctx.hover_obj_center_xy_mm = (hover_obj_x, hover_obj_y)
     if (
         isinstance(scan_jaw_edge_meta, dict)
         and isinstance(scan_jaw_edge_meta.get("fixed_edge_xy_mm"), (list, tuple))
@@ -605,21 +610,28 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                             ref_w = round(max(fp_short, min(ref_w, fp_long)), 1)
                             h3d["width_mm"] = ref_w
                     rec_roll_cand = h3d.get("recommended_roll_deg")
-                    if rec_roll_cand is not None and not has_axis_arg:
-                        # 抑制近距局部月牙遮挡引发的伪细长腕角旋转：无遮挡扫描 3D 呈近等轴（长宽比 <1.35）
-                        # 或悬停实测宽度相对扫描跨度被严重截窄（<72%）时，保持原稳态腕角
-                        scan_is_isotropic = (
-                            isinstance(depth_target_meta, dict)
-                            and bool(depth_target_meta.get("reliable"))
-                            and float(depth_target_meta.get("length_mm", 0.0))
-                            / max(1.0, float(depth_target_meta.get("width_mm", 1.0)))
-                            < 1.35
-                        )
-                        hover_width_clipped = has_scan_3d_width and raw_h3_w < obj_w * 0.72
-                        if scan_is_isotropic or hover_width_clipped:
+                    if rec_roll_cand is not None:
+                        if has_axis_arg or off_center_grasp:
+                            # 扫描位已提供完整长轴（已解出精确垂直腕角）或偏心局部 36mm 切片（PCA 主轴会被裁断扭歪），
+                            # 严禁悬停残缺局部切片改写腕角并连带绕过 jaw_edge_3d 贴边保护！
                             rec_roll_cand = None
                             h3d["recommended_roll_deg"] = None
-                            h3d["roll_suppressed_reason"] = "isotropic_or_clipped_hover"
+                            h3d["roll_suppressed_reason"] = "axis_or_off_center_locked"
+                        else:
+                            # 抑制近距局部月牙遮挡引发的伪细长腕角旋转：无遮挡扫描 3D 呈近等轴（长宽比 <1.35）
+                            # 或悬停实测宽度相对扫描跨度被严重截窄（<72%）时，保持原稳态腕角
+                            scan_is_isotropic = (
+                                isinstance(depth_target_meta, dict)
+                                and bool(depth_target_meta.get("reliable"))
+                                and float(depth_target_meta.get("length_mm", 0.0))
+                                / max(1.0, float(depth_target_meta.get("width_mm", 1.0)))
+                                < 1.35
+                            )
+                            hover_width_clipped = has_scan_3d_width and raw_h3_w < obj_w * 0.72
+                            if scan_is_isotropic or hover_width_clipped:
+                                rec_roll_cand = None
+                                h3d["recommended_roll_deg"] = None
+                                h3d["roll_suppressed_reason"] = "isotropic_or_clipped_hover"
                     ref_roll = float(rec_roll_cand) if rec_roll_cand is not None else roll_val
                     open_span_now = effective_open_span_mm()
                     ref_clear = compute_fixed_jaw_clearance_mm(ref_w, open_span_now)
@@ -683,9 +695,22 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                     if _workspace_reach_error(ref_tx, ref_ty) is None:
                         ctx.last_hover_target_xy = (ref_tx, ref_ty)
                         ctx.last_pick_obj_xy_mm = (ref_cx, ref_cy)
+                        ctx.hover_obj_center_xy_mm = (ref_cx, ref_cy)
                         ctx.held_object_width_mm = ref_w
-                        ctx.held_object_height_mm = ref_h
-                        ctx.depth_measured_height_mm = ref_h
+                        # 远端桌面负偏置/尖刺裁切可能把 30mm+ 粗立体物压矮成 ~11mm，无扫描测高时避免拿严重截矮高度覆盖 VLM 估值
+                        hover_h_truncated = (
+                            depth_measured_h is None
+                            and vlm_h_orig is not None
+                            and float(vlm_h_orig) >= 24.0
+                            and ref_w >= 26.0
+                            and ref_h < float(vlm_h_orig) * 0.55
+                        )
+                        if not hover_h_truncated:
+                            ctx.held_object_height_mm = ref_h
+                            ctx.depth_measured_height_mm = ref_h
+                        else:
+                            h3d["height_suppressed_reason"] = "truncated_hover_height"
+                            ctx.depth_measured_height_mm = None
                         ctx.size_measured_by_homography = True
                         ctx.hover_3d_refinement = {
                             **h3d,

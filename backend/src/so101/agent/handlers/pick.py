@@ -78,9 +78,9 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
     ctx.last_hover_target_xy = None
     hover_table_z = ctx.hover_table_z_mm
     ctx.hover_table_z_mm = None
-    # 物体真实中心与实测外缘（悬停/扫描阶段由单应/3D 贴边伺服写入），下探前用于实测定爪/动爪两侧净隙
-    obj_center_xy = ctx.last_pick_obj_xy_mm
-    ctx.last_pick_obj_xy_mm = None
+    # 物体真实中心与实测外缘（悬停/扫描阶段由单应/3D 贴边伺服写入；move_relative 微调后会清空避免拿旧坐标反拉）
+    obj_center_xy = ctx.hover_obj_center_xy_mm
+    ctx.hover_obj_center_xy_mm = None
     jaw_edges_xy = ctx.hover_jaw_edges_xy_mm
     ctx.hover_jaw_edges_xy_mm = None
     if args.get("place_u") is not None and args.get("place_v") is not None:
@@ -223,7 +223,7 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
             if hover_table_z is not None:
                 ctx.hover_table_z_mm = hover_table_z
             if obj_center_xy is not None:
-                ctx.last_pick_obj_xy_mm = obj_center_xy
+                ctx.hover_obj_center_xy_mm = obj_center_xy
             if jaw_edges_xy is not None:
                 ctx.hover_jaw_edges_xy_mm = jaw_edges_xy
     ctx.ever_held = ctx.ever_held or ctx.last_holding

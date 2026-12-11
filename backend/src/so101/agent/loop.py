@@ -382,6 +382,9 @@ def run_closed_loop(
                     saved_place_uv=ctx.saved_place_uv,
                     last_holding=ctx.last_holding,
                     depth_context_note=hover_depth_note,
+                    hover_edge_confirmed=bool(
+                        ctx.hover_jaw_edges_xy_mm is not None or isinstance(ctx.hover_3d_refinement, dict)
+                    ),
                 )
             finally:
                 if parallel_depth_pool is not None:
@@ -563,6 +566,9 @@ def run_closed_loop(
                                 has_initial_empty_scan=ctx.has_initial_empty_scan,
                                 saved_place_uv=ctx.saved_place_uv,
                                 depth_context_note=combined_depth_note,
+                                hover_edge_confirmed=bool(
+                                    ctx.hover_jaw_edges_xy_mm is not None or isinstance(ctx.hover_3d_refinement, dict)
+                                ),
                             ),
                         }
 
@@ -586,9 +592,30 @@ def run_closed_loop(
             last_motion_alert = ""
             messages.append({"role": "user", "content": obs.content})
 
-            # 仅在持物且待放置时附带第 1 步空爪扫描原图；空爪悬停复核只需最新 1 张图且采用快速思考预算（512）提速响应
-            need_first_scan = bool(active_is_place and ctx.has_initial_empty_scan and obs.holding_est and not ctx.placed_ok)
-            is_quick_hover_check = bool((not ctx.at_scan_pose) and (not obs.holding_est) and (not ctx.placed_ok))
+            # 仅在持物待放置且尚未预记放置坐标时附带第 1 步空爪扫描原图；
+            # 有 3D/RGB 外缘确认的悬停复核、已预记坐标的直接放置以及放置后收尾确认均关闭长思考直出工具调用；
+            # 若悬停既无 3D 也无 RGB 外缘确认（如透明/细矮物），保留轻量思考预算（384）认真核对固定爪红线禁区防秒回误判
+            need_first_scan = bool(
+                active_is_place
+                and ctx.has_initial_empty_scan
+                and obs.holding_est
+                and not ctx.placed_ok
+                and ctx.saved_place_uv is None
+            )
+            is_hover_check = bool((not ctx.at_scan_pose) and (not obs.holding_est) and (not ctx.placed_ok))
+            has_hover_edge_sensor = bool(
+                ctx.hover_jaw_edges_xy_mm is not None or isinstance(ctx.hover_3d_refinement, dict)
+            )
+            is_quick_hover_check = bool(is_hover_check and has_hover_edge_sensor)
+            is_quick_saved_place = bool(
+                active_is_place
+                and obs.holding_est
+                and not ctx.placed_ok
+                and ctx.saved_place_uv is not None
+                and not ctx.last_blocked
+            )
+            is_quick_step = bool(is_quick_hover_check or is_quick_saved_place or ctx.placed_ok)
+            step_thinking_budget = 0 if is_quick_step else (384 if is_hover_check else 768)
             ctx.next_subtask_needs_rescan = subtask_runner.next_needs_rescan()
             llm_res = _call_llm_with_format_retry(
                 cfg,
@@ -596,8 +623,8 @@ def run_closed_loop(
                 surface_z_mm=ctx.surface_z_mm,
                 keep_first_image=need_first_scan,
                 keep_last_images=1,
-                thinking_budget=0 if is_quick_hover_check else 1024,
-                enable_thinking=False if is_quick_hover_check else None,
+                thinking_budget=step_thinking_budget,
+                enable_thinking=False if is_quick_step else None,
                 abort_event=abort_event,
             )
 

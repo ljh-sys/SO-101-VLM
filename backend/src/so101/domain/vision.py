@@ -326,6 +326,7 @@ def draw_vlm_coordinate_grid(
     *,
     show_center_cross: bool = False,
     show_horizontal_guide: bool = False,
+    show_fixed_jaw_danger_line: bool = True,
     max_short_side: int = VLM_DEFAULT_MAX_SHORT_SIDE,
     jpeg_quality: int = VLM_DEFAULT_JPEG_QUALITY,
 ) -> bytes:
@@ -389,6 +390,13 @@ def draw_vlm_coordinate_grid(
         cy = h // 2
         guide_col = (34, 197, 94, 215)
         draw.line([(int(w * 0.12), cy), (int(w * 0.88), cy)], fill=guide_col, width=2)
+        if show_fixed_jaw_danger_line:
+            # 左侧固定爪下探撞击警戒红虚线（u=520）：仅在无 3D/RGB 外缘锁定时显示，避免误导大物体多余微调
+            danger_x = int(round(w * 0.52))
+            danger_col = (239, 68, 68, 225)
+            y_top, y_bot = int(h * 0.12), int(h * 0.88)
+            for seg_y in range(y_top, y_bot, 14):
+                draw.line([(danger_x, seg_y), (danger_x, min(y_bot, seg_y + 8))], fill=danger_col, width=2)
 
     composed = Image.alpha_composite(base, overlay).convert("RGB")
     buf = io.BytesIO()

@@ -1160,3 +1160,421 @@ def test_hover_off_center_grasp_keeps_measured_jaw_span_and_never_pulls_fixed_ja
     # 验证最终目标 XY 相对实测固定爪外缘保持 >= 11mm 安全净隙，绝不被拉近物体内部
     final_gap = (fe_3d[0] - ctx.last_hover_target_xy[0]) * ux + (fe_3d[1] - ctx.last_hover_target_xy[1]) * uy
     assert final_gap >= 11.0
+
+
+def test_llm_stream_remote_disconnect_falls_back_to_non_stream_on_second_attempt(monkeypatch) -> None:
+    """流式遇到 Remote end closed 后，第 2 次尝试必须立刻降级非流式并关闭长连接复用，不再拖到第 4 次。"""
+    import json as _json
+    from so101.integrations import llm as llm_mod
+
+    seen_streams: list[bool] = []
+    seen_conn_headers: list[str | None] = []
+
+    class _FakeResp:
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b'{"choices":[{"message":{"role":"assistant","content":"ok"}}]}'
+
+    def fake_urlopen(req, timeout=None):
+        body = _json.loads(req.data.decode("utf-8"))
+        seen_streams.append(bool(body.get("stream")))
+        seen_conn_headers.append(req.get_header("Connection"))
+        if len(seen_streams) == 1:
+            raise RuntimeError("Remote end closed connection without response")
+        return _FakeResp()
+
+    monkeypatch.setattr(llm_mod.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda _s: None)
+
+    data, _ = llm_mod._post_json_with_retry(
+        "https://example.com/v1/chat/completions",
+        "sk-test",
+        {"model": "qwen3.8-flash", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+        timeout_s=75.0,
+        max_retries=3,
+    )
+    assert data["choices"][0]["message"]["content"] == "ok"
+    assert seen_streams == [True, False]
+    assert seen_conn_headers[1] == "close"
+
+
+def test_format_retry_inherits_enable_thinking_false(monkeypatch) -> None:
+    """快速步（enable_thinking=False）触发格式重试时必须保持非思考模式，不得重新打开 1024 思考预算。"""
+    from so101.agent.llm_caller import _call_llm_with_format_retry
+
+    seen_calls: list[dict] = []
+
+    def fake_abortable(_cfg, _msgs, _ev, **kw):
+        seen_calls.append(kw)
+        if len(seen_calls) == 1:
+            return {"tool_name": "", "tool_args": {}, "thought": "no tool", "latency_ms": 100}
+        return {"tool_name": "place_pixel", "tool_args": {"u": 500, "v": 500, "place_height_mm": 30, "why": "ok"}, "thought": "ok", "latency_ms": 90}
+
+    monkeypatch.setattr("so101.agent.loop._call_llm_abortable", fake_abortable)
+    res = _call_llm_with_format_retry(
+        {"llm_model": "qwen3.8-flash"},
+        [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+        surface_z_mm=-80.0,
+        thinking_budget=0,
+        enable_thinking=False,
+    )
+    assert res["tool_name"] == "place_pixel"
+    assert len(seen_calls) == 2
+    assert seen_calls[1]["enable_thinking"] is False
+    assert seen_calls[1]["thinking_budget"] is None
+
+
+def test_translucent_thin_object_rgb_gradient_edge_and_hover_red_danger_line() -> None:
+    """浅色/透明细物（本体接近桌面色、仅边缘有高光梯度）也能被悬停 RGB 梯度抠出，且悬停图包含 u=520 红虚线。"""
+    import io
+    from PIL import Image
+    from unittest.mock import patch
+    from so101.domain.rgbd_perception import ScanDepthGeometry, measure_hover_rgb_jaw_edges_mm
+    from so101.domain.vision import draw_vlm_coordinate_grid
+
+    img_w, img_h = 320, 240
+    fx = fy = 300.0
+    cx, cy = 160.0, 120.0
+    geom = ScanDepthGeometry(
+        fx=fx, fy=fy, cx=cx, cy=cy, img_w=float(img_w), img_h=float(img_h),
+        r_c2b=np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64),
+        c_base=np.array([275.0, 0.0, 100.0], dtype=np.float64),
+        z_table=0.0, table_plane=None,
+    )
+    arr = np.full((img_h, img_w, 3), [194, 166, 134], dtype=np.uint8)
+    # 透明笔本体几乎与木桌同色（色差 < 12），仅两侧壁有 2px 高光反光边（x∈[274,286] -> u∈[157,195]）
+    arr[45:165, 157:195] = [198, 172, 142]
+    arr[45:165, 157:160] = [235, 228, 218]
+    arr[45:165, 192:195] = [235, 228, 218]
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, format="JPEG", quality=92)
+    rgb_jpg = buf.getvalue()
+
+    with (
+        patch("so101.domain.rgbd_perception.camera_pose_at_ticks", return_value=geom),
+        patch("so101.kinematics.fk.fk_ticks", return_value={"x_mm": 265.0, "y_mm": 0.0, "z_mm": 55.0}),
+        patch("so101.kinematics.fk.jaw_opening_dir_world", return_value=(1.0, 0.0, 0.0)),
+    ):
+        edge = measure_hover_rgb_jaw_edges_mm(
+            rgb_jpg,
+            {1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048, 6: 2200},
+            {"homography": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]},
+            (280.0, 0.0),
+            expected_width_mm=10.0,
+            object_height_mm=10.0,
+        )
+    assert isinstance(edge, dict) and edge["reliable"] is True
+    assert 8.5 <= edge["span_mm"] <= 15.0
+
+    # 验证悬停俯拍图在 u=520 处绘制了红色虚线警示边界
+    overlaid = draw_vlm_coordinate_grid(rgb_jpg, show_horizontal_guide=True, max_short_side=240)
+    ov_arr = np.asarray(Image.open(io.BytesIO(overlaid)).convert("RGB"))
+    danger_col = ov_arr[int(ov_arr.shape[0] * 0.2):int(ov_arr.shape[0] * 0.8), int(round(ov_arr.shape[1] * 0.52)), :]
+    red_pixels = (danger_col[:, 0] > 180) & (danger_col[:, 1] < 130) & (danger_col[:, 2] < 130)
+    assert int(np.count_nonzero(red_pixels)) >= 20
+
+
+def test_hover_pixel_triggers_first_pick_zoom_only_for_thin_no_depth_object() -> None:
+    """扫描位无深度前景且目标较细（<=22mm）时首抓即触发 4x 局部精读；有 3D 前景的大物体跳过精读。"""
+    from unittest.mock import patch
+    from so101.agent.context import SessionContext
+    from so101.agent.handlers.hover import handle_hover_pixel
+    from so101.domain.agent import AgentRunSpec
+
+    calib = {
+        "calibrated": True,
+        "homography": [[0.0, -0.35, 390.0], [-0.35, 0.0, 175.0], [0.0, 0.0, 1.0]],
+        "image_width": 640,
+        "image_height": 480,
+        "surface_z_mm": -84.0,
+        "scan_ticks": dict(kinematics.SAFE_HOME_TICKS),
+    }
+    sol_h, _, _ = kinematics.solve_ik_flexible_pitch(250.0, 100.0, 30.0, preferred_pitch_deg=90.0, roll_deg=0.0)
+    assert sol_h is not None
+    hover_ticks = {**sol_h, 6: kinematics.gripper_open_tick()}
+    tip_h = fk.fk_ticks(hover_ticks)
+
+    zoom_calls: list[tuple[float, float]] = []
+
+    def fake_refine(_raw, u0, v0, _why, object_width_mm=25.0):
+        zoom_calls.append((u0, v0))
+        return {"ok": True, "status": "ok", "u": u0 - 20.0, "v": v0}
+
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="把笔放到文具盒", dry_run=False),
+        bus=object(),
+        dry_arm=None,
+        init_ticks=dict(kinematics.SAFE_HOME_TICKS),
+        handeye_calib=calib,
+        surface_z_mm=-84.0,
+        table_plane=None,
+        scan_ticks_map=dict(kinematics.SAFE_HOME_TICKS),
+        cruise_z=120.0,
+        grasp_z=-60.0,
+        at_scan_pose=True,
+        has_initial_empty_scan=True,
+        scan_raw_primary=b"fake_jpg",
+        scan_depth_frame=object(),
+        refine_pick_fn=fake_refine,
+    )
+
+    with patch("so101.agent.handlers.hover._dp") as dp_mock:
+        dp_inst = dp_mock.return_value
+        dp_inst.measure_scan_target_3d.return_value = {"reliable": False, "reason": "no_foreground_at_target"}
+        dp_inst.execute_hover_xy.return_value = {
+            "ok": True, "aborted": False, "blocked": False,
+            "target_xy_mm": [250.0, 100.0], "hover_z_mm": 30.0, "achieved": tip_h, "elapsed_s": 0.4,
+        }
+        out, _, _, _, _ = handle_hover_pixel(
+            ctx,
+            {"u": 275, "v": 440, "object_width_mm": 10, "object_height_mm": 12, "why": "透明笔"},
+            hover_ticks,
+        )
+    assert out["ok"] is True
+    assert len(zoom_calls) == 1
+    assert out["pixel_uv"] == [255.0, 440.0]
+
+    # 对照：扫描位 3D 已可靠测出时（如网球），首抓不得多花一次精读
+    zoom_calls.clear()
+    ctx.at_scan_pose = True
+    with patch("so101.agent.handlers.hover._dp") as dp_mock:
+        dp_inst = dp_mock.return_value
+        dp_inst.measure_scan_target_3d.return_value = {"reliable": True, "height_mm": 50.0, "width_mm": 62.0, "length_mm": 64.0}
+        dp_inst.execute_hover_xy.return_value = {
+            "ok": True, "aborted": False, "blocked": False,
+            "target_xy_mm": [250.0, 100.0], "hover_z_mm": 30.0, "achieved": tip_h, "elapsed_s": 0.4,
+        }
+        out2, _, _, _, _ = handle_hover_pixel(
+            ctx,
+            {"u": 275, "v": 440, "object_width_mm": 65, "object_height_mm": 65, "why": "网球"},
+            hover_ticks,
+        )
+    assert out2["ok"] is True
+    assert len(zoom_calls) == 0
+
+
+def test_hover_3d_recovers_real_object_beneath_top_depth_spike() -> None:
+    """悬停深度图顶部混入 6x12mm 悬浮尖刺（h≈70mm）时，应裁除尖刺并成功恢复下方 28mm 高真实物体点云。"""
+    from so101.domain.rgbd_perception import DepthFrame, analyze_hover_target_3d, camera_pose_at_ticks
+
+    fx = fy = 400.0
+    cx, cy = 320.0, 240.0
+    h, w = 480, 640
+    h_w2p = np.array(
+        [
+            [0.0, -fx / 215.0, cx],
+            [-fy / 215.0, 0.0, cy + fy * 220.0 / 215.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    calib = {
+        "calibrated": True,
+        "homography": np.linalg.inv(h_w2p).tolist(),
+        "image_width": w,
+        "image_height": h,
+        "surface_z_mm": 0.0,
+    }
+    geom = camera_pose_at_ticks(calib, dict(kinematics.SAFE_HOME_TICKS), require_wrist=False)
+    assert geom is not None
+    cam_z = float(geom.c_base[2])
+    depth_mm = np.full((h, w), cam_z, dtype=np.float64)
+    yy, xx = np.mgrid[0:h, 0:w]
+    wx = float(geom.c_base[0]) + (geom.cy - yy) * (cam_z / geom.fy)
+    wy = float(geom.c_base[1]) + (geom.cx - xx) * (cam_z / geom.fx)
+    # 下方真实 28mm 高物体（约 36mm 宽 × 90mm 长）
+    real_obj = (wx >= 180.0) & (wx <= 270.0) & (np.abs(wy) <= 18.0)
+    depth_mm[real_obj] = cam_z - 28.0
+    # 顶部混入一个 6x10mm、高 72mm 的孤立立体尖刺（贴近物体中心）
+    spike = (wx >= 220.0) & (wx <= 230.0) & (np.abs(wy) <= 3.0)
+    depth_mm[spike] = cam_z - 72.0
+    frame = DepthFrame(
+        depth_u16=np.round(depth_mm * 10.0).astype(np.uint16),
+        depth_scale_mm=0.1,
+        width=w,
+        height=h,
+        timestamp=0.0,
+        seq=1,
+        device="/dev/video0",
+        rotate=0,
+        usb_speed_mbps=5000,
+    )
+    res = analyze_hover_target_3d(
+        frame,
+        dict(kinematics.SAFE_HOME_TICKS),
+        calib,
+        (225.0, 0.0),
+        expected_obj_height_mm=28.0,
+    )
+    assert res["reliable"] is True
+    assert 22.0 <= res["height_mm"] <= 34.0
+    assert res["width_mm"] >= 26.0
+    assert isinstance(res.get("jaw_edge_3d"), dict)
+
+
+def test_hover_observation_gates_red_line_and_clear_hover_state_clears_center() -> None:
+    """3D 已锁定外缘时隐藏红线防大物体误微调；未锁定时明确指出防写反方向；clear_hover_state 清理悬停物体中心。"""
+    import io
+    from PIL import Image
+    from so101.agent.context import SessionContext
+    from so101.agent.observe import build_observation_text
+    from so101.domain.agent import AgentRunSpec
+    from so101.domain.vision import draw_vlm_coordinate_grid
+
+    sol, _, _ = kinematics.solve_ik_flexible_pitch(250.0, 20.0, 20.0, preferred_pitch_deg=88.0, roll_deg=14.0)
+    assert sol is not None
+    ticks = {**sol, 6: kinematics.gripper_open_tick()}
+    pose = fk.fk_ticks(ticks)
+
+    txt_confirmed = build_observation_text(
+        step_idx=2, instruction="抓苹果", curr_ticks=ticks, curr_pose=pose,
+        holding_est=False, at_scan_pose=False, held_object_width_mm=80.0,
+        surface_z_mm=-84.0, table_plane=None, is_place_task=False,
+        placed_ok=False, ever_held=False, wants_home=False, at_home_after_task=False,
+        grasp_z=-74.0, max_motion_s=45.0, motion_used=3.0, recent_steps=[],
+        last_motion_alert="", hover_edge_confirmed=True,
+    )
+    assert "禁止多余 move_relative 微调" in txt_confirmed
+
+    txt_unconfirmed = build_observation_text(
+        step_idx=2, instruction="抓香蕉", curr_ticks=ticks, curr_pose=pose,
+        holding_est=False, at_scan_pose=False, held_object_width_mm=32.0,
+        surface_z_mm=-84.0, table_plane=None, is_place_task=False,
+        placed_ok=False, ever_held=False, wants_home=False, at_home_after_task=False,
+        grasp_z=-74.0, max_motion_s=45.0, motion_used=3.0, recent_steps=[],
+        last_motion_alert="", hover_edge_confirmed=False,
+    )
+    assert "direction='left'" in txt_unconfirmed and "严禁调用 'right'" in txt_unconfirmed
+
+    # show_fixed_jaw_danger_line=False 时 u=520 处不得出现红色虚线
+    buf = io.BytesIO()
+    Image.new("RGB", (320, 240), (190, 165, 135)).save(buf, format="JPEG", quality=92)
+    no_red = draw_vlm_coordinate_grid(buf.getvalue(), show_horizontal_guide=True, show_fixed_jaw_danger_line=False, max_short_side=240)
+    ov = np.asarray(Image.open(io.BytesIO(no_red)).convert("RGB"))
+    col = ov[int(ov.shape[0] * 0.2):int(ov.shape[0] * 0.8), int(round(ov.shape[1] * 0.52)), :]
+    red_px = (col[:, 0] > 180) & (col[:, 1] < 130) & (col[:, 2] < 130)
+    assert int(np.count_nonzero(red_px)) == 0
+
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="抓香蕉", dry_run=True),
+        bus=None, dry_arm=None, init_ticks=ticks, handeye_calib=None,
+        surface_z_mm=-84.0, table_plane=None, scan_ticks_map=None, cruise_z=120.0, grasp_z=-74.0,
+    )
+    ctx.last_pick_obj_xy_mm = (359.0, 31.0)
+    ctx.hover_obj_center_xy_mm = (359.0, 31.0)
+    ctx.clear_hover_state()
+    assert ctx.hover_obj_center_xy_mm is None
+    assert ctx.last_pick_obj_xy_mm == (359.0, 31.0)
+
+
+def test_hover_axis_grasp_blocks_local_pca_roll_override_and_keeps_jaw_edge_clearance() -> None:
+    """复现 0ff0a3c22ff3：扫描位已提供完整长轴时，悬停局部切片伪 PCA roll 不得改写腕角，且必须执行 jaw_edge_3d 避让。"""
+    from unittest.mock import patch
+    from so101.agent.context import SessionContext
+    from so101.agent.handlers.hover import handle_hover_pixel
+    from so101.domain.agent import AgentRunSpec
+
+    calib = {
+        "calibrated": True,
+        "homography": [[0.0, -0.35, 390.0], [-0.35, 0.0, 175.0], [0.0, 0.0, 1.0]],
+        "image_width": 640,
+        "image_height": 480,
+        "surface_z_mm": -78.0,
+        "scan_ticks": dict(kinematics.SAFE_HOME_TICKS),
+    }
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="把香蕉拿起来", dry_run=False),
+        bus=object(),
+        dry_arm=None,
+        init_ticks=dict(kinematics.SAFE_HOME_TICKS),
+        handeye_calib=calib,
+        surface_z_mm=-78.0,
+        table_plane=None,
+        scan_ticks_map=dict(kinematics.SAFE_HOME_TICKS),
+        cruise_z=120.0,
+        grasp_z=-60.0,
+        at_scan_pose=True,
+        has_initial_empty_scan=True,
+        primary_camera="/dev/video4",
+        scan_depth_frame=object(),
+    )
+
+    sol_h, _, _ = kinematics.solve_ik_flexible_pitch(290.0, 88.0, 10.0, preferred_pitch_deg=85.0, roll_deg=-17.0)
+    assert sol_h is not None
+    hover_ticks = {**sol_h, 6: kinematics.gripper_open_tick()}
+    tip_h = fk.fk_ticks(hover_ticks)
+    ex, ey, _ = fk.jaw_opening_dir_world(hover_ticks)
+    h_exy = math.hypot(ex, ey)
+    ux, uy = ex / h_exy, ey / h_exy
+
+    fe_3d = [round(tip_h["x_mm"] + ux * 9.5, 1), round(tip_h["y_mm"] + uy * 9.5, 1)]
+    me_3d = [round(tip_h["x_mm"] + ux * 44.5, 1), round(tip_h["y_mm"] + uy * 44.5, 1)]
+    hover_3d = {
+        "reliable": True,
+        "reason": None,
+        "height_mm": 11.4,
+        "width_mm": 34.7,
+        "length_mm": 44.6,
+        "elongation": 2.03,
+        "delta_xy_mm": [-12.0, 6.0],
+        "delta_norm_mm": 13.4,
+        "table_bias_mm": -16.6,
+        "valid_ratio": 0.93,
+        "fg_points": 3900,
+        "off_center_grasp": True,
+        "is_hollow_container": False,
+        "recommended_roll_deg": 19.5,
+        "jaw_edge_3d": {
+            "s_fixed_mm": 9.5,
+            "s_moving_mm": 44.5,
+            "span_mm": 35.0,
+            "fixed_edge_xy_mm": fe_3d,
+            "moving_edge_xy_mm": me_3d,
+            "jaw_dir_xy": [round(ux, 4), round(uy, 4)],
+            "band_points": 3100,
+        },
+    }
+
+    with (
+        patch("so101.agent.handlers.hover._dp") as dp_mock,
+        patch("so101.hardware.camera_hub.camera_hub.get_camera_params_for_device", return_value=(30, 640, 480, 0)),
+        patch("so101.hardware.depth_cam.depth_hub.capture_for_rgb", return_value=object()),
+        patch.object(ctx, "read_ticks_now", return_value=hover_ticks),
+    ):
+        dp_inst = dp_mock.return_value
+        dp_inst.measure_scan_target_3d.return_value = {"reliable": False, "reason": "no_foreground_at_target"}
+        dp_inst.execute_hover_xy.return_value = {
+            "ok": True, "aborted": False, "blocked": False,
+            "target_xy_mm": [round(tip_h["x_mm"], 1), round(tip_h["y_mm"], 1)],
+            "hover_z_mm": 10.0, "achieved": tip_h, "elapsed_s": 0.5,
+        }
+        dp_inst.analyze_hover_target_3d.return_value = hover_3d
+        out, _, _, _, _ = handle_hover_pixel(
+            ctx,
+            {
+                "u": 350, "v": 250,
+                "axis_u1": 400, "axis_v1": 90, "axis_u2": 390, "axis_v2": 410,
+                "object_width_mm": 45, "object_height_mm": 30,
+                "off_center_grasp": True, "auto_descend": False,
+                "why": "香蕉长轴抓取防扭腕",
+            },
+            hover_ticks,
+        )
+
+    assert out["ok"] is True
+    assert out["hover_3d_servo"]["recommended_roll_deg"] is None
+    assert out["hover_3d_servo"]["roll_suppressed_reason"] == "axis_or_off_center_locked"
+    assert ctx.hover_3d_refinement is not None
+    assert abs(float(ctx.hover_3d_refinement["refined_roll_deg"]) - float(out["roll_deg"])) <= 0.1
+    assert ctx.hover_jaw_edges_xy_mm == ((fe_3d[0], fe_3d[1]), (me_3d[0], me_3d[1]))
+    assert ctx.depth_measured_height_mm is None
+    assert ctx.last_hover_target_xy is not None
+    final_gap = (fe_3d[0] - ctx.last_hover_target_xy[0]) * ux + (fe_3d[1] - ctx.last_hover_target_xy[1]) * uy
+    assert final_gap >= 12.0

@@ -687,6 +687,15 @@ def measure_hover_rgb_jaw_edges_mm(
 
         xy = geom.c_base[:2] + t_ray[valid_ray, None] * dirs_base[valid_ray, :2]
         rgb_flat = sub_rgb.reshape(-1, 3)[valid_ray]
+        # 计算轻量局部亮度梯度（<0.5ms），使透明/浅色细物（如透明笔杆）在高光与轮廓边也能触发前景响应
+        gray = 0.299 * sub_rgb[:, :, 0] + 0.587 * sub_rgb[:, :, 1] + 0.114 * sub_rgb[:, :, 2]
+        gx = np.zeros_like(gray)
+        gy = np.zeros_like(gray)
+        if sw >= 3:
+            gx[:, 1:-1] = np.abs(gray[:, 2:] - gray[:, :-2])
+        if v_max_idx >= 3:
+            gy[1:-1, :] = np.abs(gray[2:, :] - gray[:-2, :])
+        grad_flat = (gx + gy).reshape(-1)[valid_ray]
 
         r_obj = np.hypot(xy[:, 0] - exp_x, xy[:, 1] - exp_y)
         exp_w = max(6.0, min(90.0, float(expected_width_mm)))
@@ -701,6 +710,10 @@ def measure_hover_rgb_jaw_edges_mm(
         bg_mad = float(np.median(bg_dist))
         # 自适应色差门限：随桌面自身纹理/光照噪声平滑放大，避免花纹桌面误检
         color_thresh = max(24.0, min(72.0, bg_mad * 4.2 + 14.0))
+        bg_grad = grad_flat[bg_mask]
+        bg_grad_med = float(np.median(bg_grad))
+        bg_grad_mad = float(np.median(np.abs(bg_grad - bg_grad_med)))
+        grad_thresh = max(26.0, min(90.0, bg_grad_med + bg_grad_mad * 5.0 + 16.0))
 
         tip_now = fk_ticks(curr_ticks)
         jex, jey, _ = jaw_opening_dir_world(curr_ticks)
@@ -721,7 +734,7 @@ def measure_hover_rgb_jaw_edges_mm(
         dy_o = xy[:, 1] - exp_y
         across_o = np.abs(dx_o * tx_p + dy_o * ty_p)
         all_cdist = np.linalg.norm(rgb_flat - bg_med, axis=1)
-        fg_mask = in_disk & (across_o <= band_half) & (all_cdist >= color_thresh)
+        fg_mask = in_disk & (across_o <= band_half) & ((all_cdist >= color_thresh) | (grad_flat >= grad_thresh))
         fg_cnt = int(np.count_nonzero(fg_mask))
         fg_ratio = fg_cnt / float(max(1, int(np.count_nonzero(in_disk & (across_o <= band_half)))))
         # 杂乱背景/过曝反光护栏：前景点数太少或占满整块区域则拒收，绝不瞎偏移
@@ -1093,38 +1106,69 @@ def analyze_hover_target_3d(
     h_rel = h_raw - table_bias
 
     exp_x, exp_y = float(expected_obj_xy_mm[0]), float(expected_obj_xy_mm[1])
-    xy_dist_exp = np.hypot(xyz[:, 0] - exp_x, xyz[:, 1] - exp_y)
-    near_r = 42.0 if off_center_grasp else 78.0
-    near_fg = (h_rel >= 5.0) & (h_rel <= 185.0) & (xy_dist_exp <= near_r)
-    if off_center_grasp and int(np.count_nonzero(near_fg)) < 25:
-        near_fg = (h_rel >= 5.0) & (h_rel <= 185.0) & (xy_dist_exp <= 78.0)
-    if int(np.count_nonzero(near_fg)) < 35:
-        return {
-            "reliable": False,
-            "reason": "inside_min_stereo_range" if top_in_blind_zone else "no_hover_foreground",
-            "valid_ratio": round(valid_ratio, 3),
-        }
+    def _extract_cluster(pts_xyz: np.ndarray, pts_h: np.ndarray) -> tuple[dict[str, Any] | None, np.ndarray | None, np.ndarray | None, float, float, float, float, np.ndarray, np.ndarray]:
+        xy_d = np.hypot(pts_xyz[:, 0] - exp_x, pts_xyz[:, 1] - exp_y)
+        near_r_loc = 42.0 if off_center_grasp else 78.0
+        n_fg = (pts_h >= 5.0) & (pts_h <= 185.0) & (xy_d <= near_r_loc)
+        if off_center_grasp and int(np.count_nonzero(n_fg)) < 25:
+            n_fg = (pts_h >= 5.0) & (pts_h <= 185.0) & (xy_d <= 78.0)
+        if int(np.count_nonzero(n_fg)) < 35:
+            return (
+                {
+                    "reliable": False,
+                    "reason": "inside_min_stereo_range" if top_in_blind_zone else "no_hover_foreground",
+                    "valid_ratio": round(valid_ratio, 3),
+                },
+                None, None, 0.0, 0.0, 0.0, 0.0, np.zeros(2), np.zeros(2),
+            )
+        r_top = float(np.percentile(pts_h[n_fg], 92))
+        h_fl = 4.5 if r_top < 14.0 else max(8.0, min(18.0, r_top * 0.30))
+        if off_center_grasp:
+            ax, ay = exp_x, exp_y
+            c_r = 36.0
+        else:
+            c_mask = n_fg & (pts_h >= max(h_fl, r_top * 0.48))
+            r_xy = np.median(pts_xyz[c_mask if int(np.count_nonzero(c_mask)) >= 20 else n_fg, :2], axis=0)
+            ax, ay = float(r_xy[0]), float(r_xy[1])
+            c_r = max(26.0, min(56.0, r_top * 0.95 + 14.0))
+        f_mask = (pts_h >= h_fl) & (pts_h <= 185.0) & (np.hypot(pts_xyz[:, 0] - ax, pts_xyz[:, 1] - ay) <= c_r)
+        if int(np.count_nonzero(f_mask)) < 30:
+            return {"reliable": False, "reason": "too_few_cluster_points", "fg_points": int(np.count_nonzero(f_mask))}, None, None, 0.0, 0.0, 0.0, 0.0, np.zeros(2), np.zeros(2)
+        f_xyz = pts_xyz[f_mask]
+        f_h = pts_h[f_mask]
+        h_mm = float(max(4.0, min(160.0, np.percentile(f_h, 93))))
+        xy_p = f_xyz[:, :2]
+        cent = xy_p - np.mean(xy_p, axis=0)
+        _, evecs = np.linalg.eigh(np.cov(cent.T))
+        maj_v = evecs[:, 1]
+        min_v = evecs[:, 0]
+        p_maj = cent @ maj_v
+        p_min = cent @ min_v
+        l_mm = float(np.percentile(p_maj, 96) - np.percentile(p_maj, 4))
+        w_mm = float(np.percentile(p_min, 96) - np.percentile(p_min, 4))
+        if w_mm > l_mm:
+            w_mm, l_mm = l_mm, w_mm
+            maj_v, min_v = min_v, maj_v
+        w_mm = float(max(6.0, min(110.0, w_mm)))
+        l_mm = float(max(w_mm, min(220.0, l_mm)))
+        return None, f_xyz, f_h, h_mm, w_mm, l_mm, round(l_mm / max(1.0, w_mm), 2), maj_v, min_v
 
-    # 按近邻前景顶高动态设定切片门限，彻底切净桌面立体噪点；
-    # 偏心重心抓点模式（off_center_grasp）严格围绕指定抓点 (exp_x, exp_y) 局部切片测宽高，避免被拉回整物几何质心
-    rough_top_h = float(np.percentile(h_rel[near_fg], 92))
-    fg_h_floor = 4.5 if rough_top_h < 14.0 else max(8.0, min(18.0, rough_top_h * 0.30))
-    if off_center_grasp:
-        anchor_x, anchor_y = exp_x, exp_y
-        cluster_r = 36.0
-    else:
-        crown_mask = near_fg & (h_rel >= max(fg_h_floor, rough_top_h * 0.48))
-        rough_xy = np.median(xyz[crown_mask if int(np.count_nonzero(crown_mask)) >= 20 else near_fg, :2], axis=0)
-        anchor_x, anchor_y = float(rough_xy[0]), float(rough_xy[1])
-        cluster_r = max(26.0, min(56.0, rough_top_h * 0.95 + 14.0))
-    fg_mask = (h_rel >= fg_h_floor) & (h_rel <= 185.0) & (np.hypot(xyz[:, 0] - anchor_x, xyz[:, 1] - anchor_y) <= cluster_r)
-    fg_cnt = int(np.count_nonzero(fg_mask))
-    if fg_cnt < 30:
-        return {"reliable": False, "reason": "too_few_cluster_points", "fg_points": fg_cnt}
+    err_c, fg_xyz, fg_h, height_mm, width_mm, length_mm, elongation, major_vec, minor_vec = _extract_cluster(xyz, h_rel)
+    if err_c is not None or fg_xyz is None or fg_h is None:
+        return err_c or {"reliable": False, "reason": "no_hover_foreground"}
 
-    fg_xyz = xyz[fg_mask]
-    fg_h = h_rel[fg_mask]
-    height_mm = float(max(4.0, min(160.0, np.percentile(fg_h, 93))))
+    # 若顶部混入孤立立体尖刺/近距爪影（如 6x14mm 却高 70~100mm），先裁掉尖刺高度带并尝试恢复下方真实物体点云
+    if length_mm < 16.0 and height_mm > length_mm * 2.6 + 10.0:
+        spike_ceil = max(12.0, min(height_mm - 14.0, height_mm * 0.62))
+        below_mask = h_rel <= spike_ceil
+        if int(np.count_nonzero(below_mask)) >= 60:
+            err_b, b_xyz, b_h, b_hmm, b_wmm, b_lmm, b_el, b_maj, b_min = _extract_cluster(xyz[below_mask], h_rel[below_mask])
+            if err_b is None and b_xyz is not None and b_h is not None and not (b_lmm < 16.0 and b_hmm > b_lmm * 2.6 + 10.0):
+                fg_xyz, fg_h = b_xyz, b_h
+                height_mm, width_mm, length_mm, elongation = b_hmm, b_wmm, b_lmm, b_el
+                major_vec, minor_vec = b_maj, b_min
+
+    fg_cnt = int(fg_xyz.shape[0])
     # 物理高度一致性护栏：悬停时物体顶部绝不可能高于当前指尖高度
     try:
         from so101.kinematics.fk import fk_ticks
@@ -1141,23 +1185,6 @@ def analyze_hover_target_3d(
         pass
 
     xy_pts = fg_xyz[:, :2]
-    xy_mean = np.mean(xy_pts, axis=0)
-    centered = xy_pts - xy_mean
-    cov = np.cov(centered.T)
-    _, eigvecs = np.linalg.eigh(cov)
-    major_vec = eigvecs[:, 1]
-    minor_vec = eigvecs[:, 0]
-    proj_major = centered @ major_vec
-    proj_minor = centered @ minor_vec
-    length_mm = float(np.percentile(proj_major, 96) - np.percentile(proj_major, 4))
-    width_mm = float(np.percentile(proj_minor, 96) - np.percentile(proj_minor, 4))
-    if width_mm > length_mm:
-        width_mm, length_mm = length_mm, width_mm
-        major_vec, minor_vec = minor_vec, major_vec
-    width_mm = float(max(6.0, min(110.0, width_mm)))
-    length_mm = float(max(width_mm, min(220.0, length_mm)))
-    elongation = round(length_mm / max(1.0, width_mm), 2)
-
     # 物理纵横比护栏：拦截悬停深度图中的孤立悬浮尖刺/爪影噪点（如仅 6x7.8mm 水平小点却报出 51.5mm 高）
     if length_mm < 16.0 and height_mm > length_mm * 2.6 + 10.0:
         return {

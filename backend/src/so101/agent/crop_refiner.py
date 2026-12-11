@@ -121,16 +121,16 @@ def _refine_place_pixel_crop(
                 ],
             },
         ]
-        # 384px + SSE 流式 + 关闭冗长思考（enable_thinking=False）+ timeout=18s + 1次重试：
-        # 实测 1.5s 内即完成局部 25/50 细网格精读，在悬停飞行（~3.5s）结束前即落盘缓存，彻底消除与主循环争抢云端并发！
+        # 384px + SSE 流式 + 关闭冗长思考（enable_thinking=False）+ 10s 快速失败不重试：
+        # 正常 1.5~3s 完成精读并命中缓存；若云节点拥塞立即放弃回退初估坐标，避免在后台重试占死专属实例并发拖慢主循环！
         res = _lp()._call_llm_abortable(
             cfg,
             messages,
             abort_event,
             tools=_REFINE_PLACE_TOOLS,
             max_tokens=512,
-            timeout_s=18.0,
-            max_retries=1,
+            timeout_s=10.0,
+            max_retries=0,
             enable_thinking=False,
             tool_choice={"type": "function", "function": {"name": "confirm_place_pixel"}},
         )
@@ -224,8 +224,8 @@ def _refine_pick_pixel_crop(
             abort_event,
             tools=_REFINE_PLACE_TOOLS,
             max_tokens=512,
-            timeout_s=18.0,
-            max_retries=1,
+            timeout_s=12.0,
+            max_retries=0,
             enable_thinking=False,
             tool_choice={"type": "function", "function": {"name": "confirm_place_pixel"}},
         )

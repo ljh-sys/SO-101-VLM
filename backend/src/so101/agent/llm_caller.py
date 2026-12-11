@@ -194,9 +194,10 @@ def _call_llm_with_format_retry(
             prune_message_images(nudge_msgs, keep_last=keep_last_images, keep_first=keep_first_image),
             ev,
             max_tokens=3072,
-            timeout_s=40.0,
+            timeout_s=30.0 if enable_thinking is False else 45.0,
             max_retries=1,
-            thinking_budget=1024,
+            thinking_budget=None if enable_thinking is False else min(512, max(256, int(thinking_budget))),
+            enable_thinking=enable_thinking,
             tool_choice="auto",
         )
         if ev.is_set():
