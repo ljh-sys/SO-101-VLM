@@ -394,10 +394,14 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                     # 明确长条物抓取（如笔/杆 >=40mm），悬停仅扫到 <15mm 孤立小点说明未完整扫到杆身，拒绝用噪点改写物高/物宽
                     h3d = {**h3d, "reliable": False, "reason": "slender_cluster_too_small"}
                 res_h["hover_3d_servo"] = h3d
-                # 动态实时桌面高度防护：若悬停深度测得当前处真实桌面高于外推标定平面（table_bias_mm > 0），动态抬高下探底板防顶桌
+                # 动态实时桌面高度防护：若悬停深度测得当前处真实桌面高于外推标定平面（table_bias_mm > 0），动态抬高下探底板防顶桌。
+                # 矮物（<=20mm）必须直贴桌面抓取：此时若仍抬高 12mm 会把下探终点架空到物体顶面之上，
+                # 指尖从矮物上方擦过导致反复抓空；矮物档仅允许 1.0mm 微抬，真正的防顶桌由下探负载触停（contact_stop_on_load）兜底。
                 h3_bias = h3d.get("table_bias_mm")
                 if isinstance(h3_bias, (int, float)) and math.isfinite(float(h3_bias)) and float(h3_bias) > 1.0:
-                    ctx.hover_table_z_mm = round(float(local_z) + min(12.0, float(h3_bias)), 1)
+                    is_low_object = obj_h_opt is not None and float(obj_h_opt) <= 20.0
+                    bias_cap = 1.0 if is_low_object else 12.0
+                    ctx.hover_table_z_mm = round(float(local_z) + min(bias_cap, float(h3_bias)), 1)
                 if not h3d.get("reliable"):
                     # 悬停 3D 检出异常/与脚印冲突时同步清空扫描期物高保护，防止错误高度带入下探
                     if h3d.get("reason") in (

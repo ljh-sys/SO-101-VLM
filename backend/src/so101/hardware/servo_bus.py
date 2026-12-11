@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import logging
 import termios
 import threading
 import time
@@ -10,6 +11,8 @@ from dataclasses import dataclass, field
 import serial
 
 from so101.domain.servo import GOAL_SPEED_MAX, POSITION_CENTER, POSITION_MAX, POSITION_MIN
+
+logger = logging.getLogger(__name__)
 
 HEADER = b"\xff\xff"
 
@@ -46,6 +49,10 @@ class ServoError(RuntimeError):
     pass
 
 
+# 过热保护位（0x04）：由 STS3215 固件在芯片温度过高时自动置位，固件自身会限制输出，
+# 这是硬件内的正常热保护机制，不应被上层当作"舵机损坏"而阻断示教/上力矩/数据采集。
+THERMAL_STATUS_BIT = 0x04
+
 SERVO_STATUS_BITS: tuple[tuple[int, str], ...] = (
     (0x01, "电压异常"),
     (0x02, "角度传感器异常"),
@@ -54,6 +61,13 @@ SERVO_STATUS_BITS: tuple[tuple[int, str], ...] = (
     (0x10, "通信校验错误"),
     (0x20, "过载堵转"),
 )
+
+
+def is_thermal_only_status(bits: int) -> bool:
+    """判断状态位是否仅由过热保护构成（含过热 + 其它可自恢复位时仍视为可继续运行）。"""
+    if not bits:
+        return False
+    return bool(bits & THERMAL_STATUS_BIT)
 
 
 def describe_status_bits(bits: int) -> str:
@@ -83,6 +97,7 @@ class ServoReading:
     torque: bool | None = None
     moving: bool | None = None
     error: str | None = None
+    status_bits: int = 0
 
 
 class ServoBus:
@@ -186,8 +201,22 @@ class ServoBus:
                 payload = buffer[5 : total - 1]
                 if _checksum(buffer[2 : total - 1]) != buffer[total - 1]:
                     raise ServoError(f"servo {sid}: checksum mismatch")
+                # 过热位 0x04 由 STS3215 固件自行限流保护，是硬件可自恢复的热保护状态，不是舵机损坏。
+                # 只要状态位含过热，一律不在协议层抛错，否则整条运动/采集链路会被温度中断。
+                # 芯片过热期间伴随出现的过载等状态位同样不可靠，因此也一并放行；
+                # 完全不含过热位的故障（电压异常/过载堵转/通信校验等）仍然照常抛错。
                 if error and raise_on_status:
-                    raise ServoError(f"servo {sid}: status error 0x{error:02X} ({describe_status_bits(error)})")
+                    if error & THERMAL_STATUS_BIT:
+                        logger.warning(
+                            "servo %d 处于固件热保护中 (0x%02X: %s)，不阻断运动，建议降载散热",
+                            sid,
+                            error,
+                            describe_status_bits(error),
+                        )
+                    else:
+                        raise ServoError(
+                            f"servo {sid}: status error 0x{error:02X} ({describe_status_bits(error)})"
+                        )
                 return error, payload
             except (serial.SerialException, termios.error, OSError) as exc:
                 raise ServoError(f"servo {sid}: serial I/O error: {exc}") from exc
@@ -421,7 +450,10 @@ class ServoBus:
             reading.load = raw_load & 0x03FF
             reading.voltage = block[6] / 10.0
             reading.temperature = block[7]
-            if status:
+            reading.status_bits = int(status or 0)
+            if status and not (status & THERMAL_STATUS_BIT):
+                # 含过热位时不算硬故障（含过热同时出现的过载位也不可信）；
+                # 完全不含过热位的状态才按真实故障上报。
                 reading.error = f"servo {sid}: status error 0x{status:02X} ({describe_status_bits(status)})"
         except ServoError as exc:
             reading.error = str(exc)

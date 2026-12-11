@@ -261,7 +261,7 @@ class ACTPolicyRunner:
                     final_summary = "用户主动急停中断"
                     break
 
-                # 硬件健康保护（过温/欠压立即锁停）
+                # 硬件健康保护（严重欠压等 critical 立即锁停；温度只告警不锁停）
                 health = runtime.health_snapshot()
                 if health.get("level") == "critical":
                     alerts = "；".join(health.get("alerts") or ["硬件异常"])

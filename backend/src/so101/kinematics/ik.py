@@ -15,13 +15,14 @@ from so101.domain.servo import (
     Z_MAX_MM,
 )
 from so101.kinematics.fk import (
+    estimate_jaw_opening_mm,
     fk_deg,
     fk_wrist_tf_ticks,
     jaw_opening_dir_world,
     joint_deg_to_tick,
     joint_tick_to_deg,
 )
-from so101.kinematics.gripper import get_tcp_tip_tf, gripper_pct_to_tick
+from so101.kinematics.gripper import get_tcp_tip_tf, gripper_open_tick, gripper_pct_to_tick
 from so101.kinematics.transforms import STATIC_TFS, matmul
 
 # 由 URDF 静态运动学链自动推导三维球形工作空间几何（随当前标定 TCP 长度动态更新）：
@@ -330,8 +331,15 @@ def compensate_single_jaw_xy(
     if w <= 1.0 and up_offset <= 0.1:
         return round(float(target_x_mm), 1), round(float(target_y_mm), 1), (0.0, 0.0)
 
-    # 放宽退让上限至 48mm（实机全张开跨度约 115mm），避免大物体被旧 35mm 上限截死导致定爪压顶砸偏物体
-    shift_dist = max(0.0, min(48.0, w * 0.5 + max(0.0, float(clearance_mm)))) if w > 1.0 else 0.0
+    # 退让位移上限按真实全张口自适应：两爪完全张开时定爪最多可退到 (open_span/2 - 2mm)，
+    # 固定 48mm 上限会在宽物（W>=88mm）时把设定定爪净隙整段吃掉，导致定爪落到物体腹部上沿顶撞。
+    # 采用 58mm 保守上限（实机全张 115mm），仍由后续 clamp_xy_to_spherical_envelope 兜底可达性。
+    try:
+        _open_span = float(estimate_jaw_opening_mm(gripper_open_tick()))
+    except Exception:
+        _open_span = 115.0
+    shift_cap = max(48.0, min(58.0, _open_span * 0.5 - 2.0))
+    shift_dist = max(0.0, min(shift_cap, w * 0.5 + max(0.0, float(clearance_mm)))) if w > 1.0 else 0.0
     cmd_x = float(target_x_mm)
     cmd_y = float(target_y_mm)
     shift_x, shift_y = 0.0, 0.0

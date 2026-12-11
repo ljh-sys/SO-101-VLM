@@ -43,13 +43,47 @@ def test_bus_health_voltage_and_temperature_thresholds():
     )
     assert warn["ok"] is False and warn["level"] == "warn" and len(warn["alerts"]) == 2
 
+    # 严重欠压仍判 critical（机械臂可能卸力砸桌，必须锁停）
     crit = evaluate_bus_health(
         {"1": {"voltage": 9.5, "temperature": 61}},
         nominal_12v=True,
     )
     assert crit["ok"] is False and crit["level"] == "critical"
     assert any("欠压" in a for a in crit["alerts"])
-    assert any("过温" in a for a in crit["alerts"])
+
+    # 过温只告警不升级 critical：温度数值不得让整条运行链路被系统级锁停
+    hot = evaluate_bus_health(
+        {"1": {"voltage": 11.8, "temperature": 61}},
+        nominal_12v=True,
+    )
+    assert hot["level"] == "warn"
+    assert any("过温" in a or "高温" in a or "温度偏高" in a for a in hot["alerts"])
+
+    # 极高温同样只告警，不进入 critical
+    very_hot = evaluate_bus_health(
+        {"1": {"voltage": 11.8, "temperature": 85}},
+        nominal_12v=True,
+    )
+    assert very_hot["level"] == "warn"
+
+
+def test_servo_thermal_status_bit_never_blocks_motion():
+    """固件过热位 0x04 必须只告警不阻断：温度再高也不能让示教/上力矩/数据采集整链停摆。"""
+    from so101.hardware.servo_bus import (
+        THERMAL_STATUS_BIT,
+        describe_status_bits,
+        is_thermal_only_status,
+    )
+
+    # 过热位本身、过热+过载组合位都视为可继续运行
+    assert is_thermal_only_status(THERMAL_STATUS_BIT)
+    assert is_thermal_only_status(THERMAL_STATUS_BIT | 0x20)
+    # 不含过热位的真实故障仍然拦截
+    assert not is_thermal_only_status(0x20)
+    assert not is_thermal_only_status(0x08)
+    assert not is_thermal_only_status(0x00)
+    # 中文描述保持可读，便于日志定位
+    assert "过热保护" in describe_status_bits(THERMAL_STATUS_BIT | 0x20)
 
 
 def test_serial_process_flock_blocks_second_holder(monkeypatch):

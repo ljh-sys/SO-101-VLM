@@ -34,6 +34,11 @@ def test_ws_origin_allows_frp_and_mobile_but_blocks_cswsh() -> None:
     assert is_allowed_ws_origin({"host": "123.57.62.14", "origin": "http://123.57.62.14:80"}) is True
     # 3b. 本地 Vite 开发服务器（localhost:5173 代理到 127.0.0.1:8000）调试放行
     assert is_allowed_ws_origin({"host": "127.0.0.1:8000", "origin": "http://localhost:5173"}) is True
+    from so101.core.auth import _get_local_hostnames
+    local_ips = [ip for ip in _get_local_hostnames() if ip not in ("127.0.0.1", "::1", "localhost")]
+    if local_ips:
+        assert is_allowed_ws_origin({"host": "127.0.0.1:8000", "origin": f"http://{local_ips[0]}:5173"}) is True
+    assert is_allowed_ws_origin({"host": "127.0.0.1:8000", "origin": "http://203.0.113.99:5173"}) is False
     # 4. 非浏览器客户端无 Origin
     assert is_allowed_ws_origin({"host": "127.0.0.1:8000"}) is True
     # 5. 跨站恶意网页发起 CSWSH 劫持必须拦截

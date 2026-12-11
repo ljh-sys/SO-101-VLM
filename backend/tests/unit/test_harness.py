@@ -166,10 +166,15 @@ class TestVerifierAndPrompt(unittest.TestCase):
             patch.object(
                 calibrated_pick.kinematics,
                 "fk_ticks",
-                side_effect=[
-                    {"x_mm": 250.0, "y_mm": 120.0, "z_mm": 85.0, "pitch_deg": 80.0, "roll_deg": -90.0},
-                    {"x_mm": 250.0, "y_mm": 120.0, "z_mm": 78.0, "pitch_deg": 80.0, "roll_deg": -90.0},
-                ],
+                # 按夹爪状态返回位姿：未闭爪为下探末态 (78mm)，闭爪抬升后为持物高度 (85mm)，
+                # 不依赖逆解调用次数，下探遥测新增的 FK 读取不会打乱既有断言
+                side_effect=lambda t: {
+                    "x_mm": 250.0,
+                    "y_mm": 120.0,
+                    "z_mm": 85.0 if int(dict(t).get(6, 0)) == hold_tick else 78.0,
+                    "pitch_deg": 80.0,
+                    "roll_deg": -90.0,
+                },
             ),
             patch.object(calibrated_pick.kinematics, "is_gripper_holding", return_value=True),
         ):
@@ -230,18 +235,23 @@ class TestVerifierAndPrompt(unittest.TestCase):
         self.assertEqual(dirs_p90["up"], "left")
         self.assertEqual(dirs_p90["right"], "forward")
 
-        # 5. 细扁长物（如 8mm 笔）紧贴桌面（+2.4mm 不碰桌），球体（60mm）压低至 22%（13.2mm）确保单铰链动爪尖端落在赤道之下
-        self.assertAlmostEqual(_compute_grasp_z(0.0, 8.0), 2.4, places=1)
-        self.assertAlmostEqual(_compute_grasp_z(0.0, 60.0), 13.2, places=1)
+        # 5. 细扁长物（如 8mm 笔）直贴桌面仅留 0.5mm 防爪垫蹭台，球体（60mm）压低至 18%（10.8mm）确保单铰链动爪尖端落在赤道之下
+        self.assertAlmostEqual(_compute_grasp_z(0.0, 8.0), 0.5, places=1)
+        self.assertAlmostEqual(_compute_grasp_z(0.0, 60.0), 10.8, places=1)
 
     def test_narrow_object_dynamic_fixed_jaw_clearance_and_thin_hold_threshold(self) -> None:
         from so101.kinematics.gripper import _sanitize_calib
         from so101.motion.calibrated_pick import compute_fixed_jaw_clearance_mm
 
-        # 细窄/紧凑小物体（15~25mm）左侧定爪留 12~13.5mm 安全退让；宽球（65mm）按总余量均衡分配 ~11.7mm 净隙防定爪压肩
-        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(15.0, 105.0), 13.3, places=1)
-        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(25.0, 105.0), 12.5, places=1)
-        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(65.0, 105.0), 11.7, places=1)
+        # 全物宽连续退让（无档位跳变）：细件 ~13.7mm，中件 ~13.0mm，宽球 ~10.6mm，均大于指身厚度
+        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(15.0, 105.0), 13.7, places=1)
+        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(25.0, 105.0), 13.0, places=1)
+        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(65.0, 105.0), 10.6, places=1)
+        # 单调性：宽度越大退让越小，且任意宽度都不低于 2.5mm 物理下限
+        widths = [8.0, 15.0, 30.0, 50.0, 70.0, 90.0]
+        clears = [compute_fixed_jaw_clearance_mm(w, 105.0) for w in widths]
+        self.assertEqual(clears, sorted(clears, reverse=True))
+        self.assertGreaterEqual(min(clears), 2.5)
 
         # 2.5% 持物下限（30~40 ticks）既高于旧空闭上限（1614），又能直接识别 1644 tick 的细笔
         san = _sanitize_calib({"open_tick": 3065, "close_tick": 1590})

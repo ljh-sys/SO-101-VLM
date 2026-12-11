@@ -504,14 +504,14 @@ def test_small_object_grasp_depth_clearance_and_empty_lift_accuracy(monkeypatch)
         execute_descend_and_pick,
     )
 
-    # 1. 小番茄(22mm)抓在 +6.6mm，即便被误估成 50mm 也仅 +17mm（远优于旧版 +21mm 擦顶）
-    assert _compute_grasp_z(-7.6, 22.0) <= -0.5
-    assert _compute_grasp_z(-7.6, 50.0) <= 10.0
+    # 1. 小番茄(22mm)抓在离桌 +1.15mm 中线下方，即便被误估成 50mm 也仅 +9.0mm（远优于旧版 +21mm 擦顶）
+    assert -6.5 <= _compute_grasp_z(-7.6, 22.0) <= -6.3
+    assert _compute_grasp_z(-7.6, 50.0) <= 1.4
     # 2. 紧凑小物品(22~30mm)定爪退让控制在 10~14mm，减少动爪横扫推滚
     c_small = compute_fixed_jaw_clearance_mm(25.0, 105.0)
     assert 9.5 <= c_small <= 14.0
     c_pen = compute_fixed_jaw_clearance_mm(10.0, 105.0)
-    assert 14.5 <= c_pen <= 16.0
+    assert 12.5 <= c_pen <= 14.5
 
     # 3. 验证 execute_descend_and_pick：抓空抬回开启 enable_gravity_trim=True，持物抬升关闭 enable_gravity_trim=False
     sol_h, _, _ = kinematics.solve_ik_flexible_pitch(210.0, 50.0, 80.0, 90.0, -90.0)
@@ -544,7 +544,8 @@ def test_small_object_grasp_depth_clearance_and_empty_lift_accuracy(monkeypatch)
     res_empty = execute_descend_and_pick(MagicMock(), hover_ticks, surface_z_mm=-7.0, object_height_mm=24.0)
     assert res_empty["holding"] is False
     assert res_empty["grasp_height_above_table_mm"] <= 8.0
-    assert trim_flags == [True, True]
+    # 下探末端必须关闭重力积分微调（防触桌后积分顶死），抓空抬回则开启重力补偿防承重下垂漂移
+    assert trim_flags == [False, True]
 
     # 抓稳：第 2 段持物抬升 enable_gravity_trim 应为 False 防抽动
     trim_flags.clear()
@@ -568,7 +569,8 @@ def test_small_object_grasp_depth_clearance_and_empty_lift_accuracy(monkeypatch)
     hold_bus.read_status.return_value = SimpleNamespace(position=1820, load=180)
     res_ok = execute_descend_and_pick(hold_bus, hover_ticks, surface_z_mm=-7.0, object_height_mm=24.0)
     assert res_ok["holding"] is True
-    assert trim_flags == [True, False]
+    # 持物抬升同样保持重力微调关闭，杜绝二次抽动晃落物体
+    assert trim_flags == [False, False]
 
 
 def test_no_trim_trajectory_waits_for_gripper_open():
@@ -957,8 +959,8 @@ def test_sphere_grasp_depth_and_empty_grasp_stays_at_hover_height(monkeypatch):
     # 65mm 球体定爪高度 <= 15mm 离桌，保证单铰链动爪尖端落在 32.5mm 赤道之下
     gz = _compute_grasp_z(-8.0, 65.0)
     assert 3.0 <= gz <= 7.0  # -8 + 14.3 = +6.3mm
-    # 65mm 宽球定爪退让紧凑至 5.5~6.5mm，缩短单动爪侧推滚偏距离
-    assert 5.5 <= compute_fixed_jaw_clearance_mm(65.0, 115.0) <= 6.5
+    # 65mm 宽球按全物宽连续退让留 ~10.6mm 净隙，避免定爪擦边推滚
+    assert 9.5 <= compute_fixed_jaw_clearance_mm(65.0, 115.0) <= 11.5
 
     sol_h, _, _ = kinematics.solve_ik_flexible_pitch(200.0, 80.0, 92.0, 85.0, -90.0)
     assert sol_h is not None

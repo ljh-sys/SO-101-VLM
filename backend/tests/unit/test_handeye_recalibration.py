@@ -370,9 +370,9 @@ class HandeyeRecalibrationTests(unittest.TestCase):
         desc = descent_calls[0]
         self.assertFalse(desc.get("enable_gravity_trim", True))
         self.assertTrue(desc.get("contact_stop_on_load", False))
-        # min_table_z_mm=-83.0 高于外推平面，抓取深度应基于 -83.0（+10mm -> -73.0mm）而非低桌面
+        # min_table_z_mm=-83.0 高于外推平面，抓取深度应基于 -83.0（44mm 物体压至下 18% -> 约 -75.1mm）而非低桌面
         self.assertGreaterEqual(float(res["local_table_z_mm"]), -83.0)
-        self.assertGreaterEqual(float(desc["tz"]), -73.1)
+        self.assertGreaterEqual(float(desc["tz"]), -75.2)
 
     def test_measure_jaw_axis_edges_and_dynamic_graze_margin(self) -> None:
         import numpy as np

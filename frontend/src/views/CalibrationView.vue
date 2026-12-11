@@ -218,6 +218,7 @@
                     :src="liveStreamUrl"
                     alt="腕部相机实时画面"
                     class="stage-img"
+                    @error="onLiveStreamError"
                   >
                   <div v-else class="stage-empty">未配置腕部相机</div>
                 </div>
@@ -418,6 +419,7 @@
                     :src="liveStreamUrl"
                     alt="腕部相机实时画面"
                     class="stage-img"
+                    @error="onLiveStreamError"
                   >
                   <div v-else class="stage-empty">
                     未配置腕部相机，请先前往 <RouterLink to="/settings?tab=camera">设置 → 腕部相机</RouterLink> 选择设备
@@ -853,6 +855,7 @@
                     :src="liveStreamUrl"
                     alt="腕部相机实时画面"
                     class="stage-img"
+                    @error="onLiveStreamError"
                   >
                   <div v-else class="stage-empty">未配置腕部相机</div>
                 </div>
@@ -1212,13 +1215,37 @@ const activeIoBusy = computed(() => {
   return null
 })
 
+const liveStreamNonce = ref(Date.now())
+let liveRetryTimer: ReturnType<typeof setTimeout> | null = null
+
+function refreshLiveStream(): void {
+  liveStreamNonce.value = Date.now()
+}
+
+function onLiveStreamError(): void {
+  if (!pageActive.value || activeTab.value !== 'handeye' || !showLive.value) return
+  if (liveRetryTimer) return
+  liveRetryTimer = setTimeout(() => {
+    liveRetryTimer = null
+    if (pageActive.value && activeTab.value === 'handeye' && showLive.value) {
+      liveStreamNonce.value = Date.now()
+    }
+  }, 800)
+}
+
 const liveStreamUrl = computed(() => {
   if (!pageActive.value || activeTab.value !== 'handeye' || !cameraDevice.value) return ''
   const [w, h] = cameraResolution.value.split('x').map(Number)
   const isRemote = !['localhost', '127.0.0.1', '::1'].includes(location.hostname)
     && !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(location.hostname)
   const maxFps = isRemote ? 15 : 30
-  return `/api/camera/stream?device=${encodeURIComponent(cameraDevice.value)}&width=${w || 640}&height=${h || 480}&fps=30&max_fps=${maxFps}&rotate=${cameraRotation.value}`
+  return `/api/camera/stream?device=${encodeURIComponent(cameraDevice.value)}&width=${w || 640}&height=${h || 480}&fps=30&max_fps=${maxFps}&rotate=${cameraRotation.value}&t=${liveStreamNonce.value}`
+})
+
+watch([showLive, activeTab, pageActive], ([live, tab, active]) => {
+  if (live && tab === 'handeye' && active) {
+    refreshLiveStream()
+  }
 })
 
 const snapshotUrl = computed(() => `/api/calibration/snapshot?t=${snapshotTs.value}`)

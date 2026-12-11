@@ -78,6 +78,9 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
     ctx.last_hover_target_xy = None
     hover_table_z = ctx.hover_table_z_mm
     ctx.hover_table_z_mm = None
+    # 物体真实中心（悬停阶段由单应/3D 贴边伺服写入），下探前用于实测定爪/动爪两侧净隙
+    obj_center_xy = ctx.last_pick_obj_xy_mm
+    ctx.last_pick_obj_xy_mm = None
     if args.get("place_u") is not None and args.get("place_v") is not None:
         new_pu = round(float(args["place_u"]), 1)
         new_pv = round(float(args["place_v"]), 1)
@@ -187,6 +190,7 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
         max_target_xy_shift_mm=28.0 if hover_ref_meta is not None else 12.0,
         min_table_z_mm=hover_table_z,
         fast_approach=bool(args.get("_fast_approach") or (depth_h_ref is not None)),
+        object_center_xy_mm=obj_center_xy,
         abort_fn=abort_ev.is_set,
     )
     if auto_lowered_h is not None:
@@ -359,6 +363,12 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
                 total_elapsed = round(total_elapsed + float(res_pl.get("elapsed_s", 0.0)), 2)
                 res_pl["chained_place"] = True
                 res_pl["pick_grasp_z_mm"] = res_dp.get("grasp_z_mm")
+                # 独立键名保存抓取段自身遥测，避免覆盖 place 段的同名字段造成日志串台
+                res_pl["pick_local_table_z_mm"] = res_dp.get("local_table_z_mm")
+                res_pl["pick_descent_start_z_mm"] = res_dp.get("descent_start_z_mm")
+                res_pl["pick_descent_final_z_mm"] = res_dp.get("descent_final_z_mm")
+                res_pl["pick_descent_shortfall_mm"] = res_dp.get("descent_shortfall_mm")
+                res_pl["pick_descent_stop_reason"] = res_dp.get("descent_stop_reason")
                 res_pl["pick_gripper_tick"] = res_dp.get("gripper_tick")
                 res_pl["pixel_uv"] = [round(u_use, 1), round(v_use, 1)]
                 res_pl["place_target_height_mm"] = round(place_target_h, 1)

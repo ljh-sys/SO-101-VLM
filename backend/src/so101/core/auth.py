@@ -10,6 +10,7 @@ import os
 import secrets
 import threading
 import time
+from pathlib import Path
 from collections import deque
 from typing import Any, Callable, TypeVar
 from urllib.parse import urlparse
@@ -228,6 +229,57 @@ def _normalize_host_port(host_port: str, scheme: str = "") -> str:
     return raw
 
 
+
+_LOCAL_HOSTNAMES_CACHE: tuple[float, set[str]] = (0.0, set())
+
+
+def _get_local_hostnames() -> set[str]:
+    """返回本机回环名与本机网卡 IPv4/IPv6 地址集合（带 60s 缓存），用于同机 Vite 局域网代理同源放行。"""
+    global _LOCAL_HOSTNAMES_CACHE
+    now = time.monotonic()
+    cached_ts, cached_set = _LOCAL_HOSTNAMES_CACHE
+    if cached_set and (now - cached_ts) < 60.0:
+        return cached_set
+    hosts: set[str] = {"127.0.0.1", "::1", "localhost"}
+    import socket
+    try:
+        hostname = socket.gethostname()
+        if hostname:
+            hosts.add(hostname.lower())
+            for info in socket.getaddrinfo(hostname, None):
+                ip = str(info[4][0]).split("%")[0].strip().lower()
+                if ip:
+                    hosts.add(ip)
+    except OSError:
+        pass
+    # 通过 UDP 路由探测本机首选出口局域网 IP（不产生实际网络发包）
+    for probe_ip in ("192.0.2.1", "10.255.255.255", "192.168.1.1"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect((probe_ip, 80))
+                local_ip = sock.getsockname()[0].strip().lower()
+                if local_ip:
+                    hosts.add(local_ip)
+        except OSError:
+            pass
+    # 读取 Linux /proc/net/fib_trie 中的 LOCAL 本机 IPv4（覆盖多网卡/VMware 仅主机网段）
+    try:
+        fib = Path("/proc/net/fib_trie").read_text(encoding="utf-8", errors="ignore").splitlines()
+        prev_line = ""
+        for line in fib:
+            if "/32 host LOCAL" in line:
+                parts = prev_line.strip().split()
+                if parts:
+                    cand = parts[-1].strip().lower()
+                    if cand.count(".") == 3:
+                        hosts.add(cand)
+            prev_line = line
+    except OSError:
+        pass
+    _LOCAL_HOSTNAMES_CACHE = (now, hosts)
+    return hosts
+
+
 def is_allowed_ws_origin(headers: Any) -> bool:
     """校验 WebSocket Origin 与当前 Host / X-Forwarded-Host 同源（防 CSWSH 跨站劫持，完全兼容 frp、微信浏览器与本地 Vite 调试）。"""
     origin = (headers.get("origin") or "").strip()
@@ -250,9 +302,10 @@ def is_allowed_ws_origin(headers: Any) -> bool:
                 allowed_hostnames.add(hp.hostname.strip().lower())
     if origin_host and origin_host in allowed:
         return True
-    # 本地前后端分离调试（如 Vite http://localhost:5173 代理到 ws://127.0.0.1:8000）：本机回环互访放行
+    # 本地前后端分离调试（如 Vite http://localhost:5173 或本机局域网 IP http://192.168.x.x:5173 代理到 ws://127.0.0.1:8000）：
+    # 仅放行指向本机回环或本机实际网卡 IP 的 Origin，仍严格拦截所有外部跨站 CSWSH
     loopbacks = {"127.0.0.1", "::1", "localhost"}
-    if origin_hostname in loopbacks and bool(allowed_hostnames & loopbacks):
+    if bool(allowed_hostnames & loopbacks) and origin_hostname in _get_local_hostnames():
         return True
     return False
 

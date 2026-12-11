@@ -198,6 +198,7 @@ const MAX_BUFFER_BYTES = 4 * 1024 * 1024
 let abortCtrl: AbortController | null = null
 let activeWs: WebSocket | null = null
 let wsSupported = true
+let wsFallbackUntil = 0
 let streamSessionId = 0
 let watchdogTimer: ReturnType<typeof setInterval> | null = null
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -335,7 +336,7 @@ async function drawJpegBytes(jpeg: Uint8Array, sessionId: number): Promise<boole
       }
       if (cachedCanvasEl !== canvas) {
         cachedCanvasEl = canvas
-        cachedCtx = canvas.getContext('2d', { alpha: false, desynchronized: true })
+        cachedCtx = canvas.getContext('2d', { alpha: false })
       }
       if (cachedCtx) {
         cachedCtx.imageSmoothingEnabled = true
@@ -418,13 +419,16 @@ function connectWsStream(sessionId: number): void {
     if (!(event.data instanceof ArrayBuffer)) return
     receivedAny = true
     lastFrameAt = performance.now()
-    await drawJpegBytes(new Uint8Array(event.data), sessionId)
-    // 渲染完当前帧后立即回传 1 字节 ACK，通知后端发送“此时此刻”的最新一帧（杜绝陈旧帧堆积）
-    if (activeWs === ws && ws.readyState === WebSocket.OPEN && sessionId === streamSessionId && !unmounted && isActiveView) {
-      try {
-        ws.send('n')
-      } catch {
-        // ignore
+    try {
+      await drawJpegBytes(new Uint8Array(event.data), sessionId)
+    } finally {
+      // 渲染完当前帧后务必回传 1 字节 ACK，避免后端等待超时导致画面停顿 8 秒
+      if (activeWs === ws && ws.readyState === WebSocket.OPEN && sessionId === streamSessionId && !unmounted && isActiveView) {
+        try {
+          ws.send('n')
+        } catch {
+          // ignore
+        }
       }
     }
   }
@@ -433,6 +437,7 @@ function connectWsStream(sessionId: number): void {
     if (!opened && !receivedAny && activeWs === ws) {
       // 旧后端尚未重启或代理未开放 /ws/camera 时，自动无感降级到 MJPEG
       wsSupported = false
+      wsFallbackUntil = performance.now() + 20000
       abortActiveStream()
       void connectMjpegStream(sessionId)
     }
@@ -444,6 +449,7 @@ function connectWsStream(sessionId: number): void {
     if (unmounted || sessionId !== streamSessionId || mode.value !== 'server') return
     if (!receivedAny && !opened && ev.code !== 4401) {
       wsSupported = false
+      wsFallbackUntil = performance.now() + 20000
       void connectMjpegStream(sessionId)
       return
     }
@@ -534,6 +540,9 @@ async function connectMjpegStream(sessionId: number): Promise<void> {
 }
 
 async function connectStream(sessionId: number): Promise<void> {
+  if (!wsSupported && performance.now() >= wsFallbackUntil) {
+    wsSupported = true
+  }
   if (wsSupported && typeof WebSocket !== 'undefined') {
     connectWsStream(sessionId)
     return
@@ -846,6 +855,8 @@ function takeSnapshot(): void {
 }
 
 async function reload(): Promise<void> {
+  wsSupported = true
+  wsFallbackUntil = 0
   await Promise.all([loadSettings(), loadDevices()])
   if (selectedDevice.value && devices.value.some((item) => item.device === selectedDevice.value)) {
     openCamera()
@@ -876,9 +887,45 @@ onMounted(async () => {
   }
 })
 
+async function syncCompactSettingsAndResume(): Promise<void> {
+  if (props.compact) {
+    const prevDev = selectedDevice.value
+    const prevRes = resolution.value
+    const prevRot = rotation.value
+    await loadSettings()
+    if (unmounted || !isActiveView) return
+    const changed = (
+      selectedDevice.value !== prevDev
+      || resolution.value !== prevRes
+      || rotation.value !== prevRot
+    )
+    if (changed || (mode.value === 'idle' && selectedDevice.value)) {
+      await loadDevices()
+      if (unmounted || !isActiveView) return
+      if (selectedDevice.value && devices.value.some((item) => item.device === selectedDevice.value)) {
+        pausedByVisibility = false
+        openCamera()
+        return
+      }
+    }
+  }
+  if (pausedByVisibility) {
+    resumeStreamIfPaused()
+    return
+  }
+  // 切回页面时若处于预览态但底层连接已断开/卡顿，立即重建实时流
+  if (mode.value === 'server' && selectedDevice.value && document.visibilityState !== 'hidden') {
+    if ((!activeWs && !abortCtrl) || (performance.now() - lastFrameAt > STALL_TIMEOUT_MS)) {
+      openCamera()
+    }
+  }
+}
+
 onActivated(() => {
   isActiveView = true
-  resumeStreamIfPaused()
+  cachedCtx = null
+  cachedCanvasEl = null
+  void syncCompactSettingsAndResume()
 })
 
 onDeactivated(() => {

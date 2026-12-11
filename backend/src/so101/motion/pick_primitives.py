@@ -13,6 +13,7 @@ from so101.motion.cartesian_primitives import (
     _compute_grasp_z,
     _move_cart_step,
     _projected_grasp_gaps,
+    _target_on_closing_line,
     compute_fixed_jaw_clearance_mm,
     compute_pre_grasp_tick,
     effective_open_span_mm,
@@ -46,6 +47,22 @@ def execute_hover_xy(
     """安全抬升并垂直悬停于目标 (x, y) 正上方（自动按 SO-101 单动爪结构补偿定爪退让偏置，支持 2.5D 走廊避障）。"""
     abort = abort_fn or (lambda: False)
     obj_x, obj_y = _clamp_xy(target_x_mm, target_y_mm)
+    # 球形包络钳制仅用于吸收毫米级目标抖动；若钳制位移过大说明目标本身已超出臂展，
+    # 必须立刻按不可达返回并拒绝下发任何运动指令，绝不能"悄悄挪到边界"继续盲动。
+    clamp_shift_mm = math.hypot(obj_x - float(target_x_mm), obj_y - float(target_y_mm))
+    if clamp_shift_mm > 12.0:
+        return {
+            "ok": False,
+            "unreachable": True,
+            "aborted": False,
+            "blocked": False,
+            "error": (
+                f"目标 ({float(target_x_mm):.1f}, {float(target_y_mm):.1f})mm 超出臂展可达范围"
+                f"（包络钳制位移 {clamp_shift_mm:.1f}mm），已拒绝运动"
+            ),
+            "achieved": _cp().kinematics.fk_ticks(dict(curr_ticks)),
+            "elapsed_s": 0.0,
+        }
     local_z = eval_table_z(table_plane, obj_x, obj_y, surface_z_mm)
     # 物理防撞护栏：按目标自身外径 object_width_mm 留足顶部悬停净空，杜绝低空横扫撞滚目标；
     # 小物体（<=38mm）允许适度降低悬停高度以放大腕部视角，方便精细复核
@@ -190,6 +207,20 @@ def execute_hover_xy(
     }
 
 
+def _safe_tip_z(ticks: dict[int, int]) -> float | None:
+    """安全读取当前末端 Z（遥测专用）：正运动学异常或测试替身返回非数值时一律返回 None，绝不打断抓取主流程。"""
+    try:
+        pose = _cp().kinematics.fk_ticks(ticks)
+        if not isinstance(pose, dict):
+            return None
+        z_val = pose.get("z_mm")
+        if isinstance(z_val, bool) or not isinstance(z_val, (int, float)):
+            return None
+        return round(float(z_val), 1)
+    except Exception:
+        return None
+
+
 def execute_descend_and_pick(
     bus: ServoBus,
     curr_ticks: dict[int, int],
@@ -205,6 +236,7 @@ def execute_descend_and_pick(
     max_target_xy_shift_mm: float = 12.0,
     min_table_z_mm: float | None = None,
     fast_approach: bool = False,
+    object_center_xy_mm: tuple[float, float] | None = None,
     abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """保持当前悬停 (x, y)（或融合近距 3D 悬停精对准目标点）：张爪 → 悬停对齐 → 纯垂直下探 → 闭爪复核 → 垂直抬升。"""
@@ -236,6 +268,81 @@ def execute_descend_and_pick(
     )
     desired_lift_z = min(_cp().kinematics.Z_MAX_MM, max(curr_pose["z_mm"], local_z + adaptive_lift_clear, grasp_z + 75.0))
     min_lift_z = min(_cp().kinematics.Z_MAX_MM, max(curr_pose["z_mm"], local_z + lift_clearance_mm, grasp_z + 75.0))
+    # 下探前定爪净隙闭环（全物宽/全俯仰泛化）：
+    # 悬停阶段的退让量是"希望值"，真正决定会不会顶到物体腹部的是下探姿态下的实测净隙。
+    # 这里用真实下探俯仰求解 IK 后实算 (定爪侧净隙, 动爪侧净隙)：
+    #   1) 动爪侧不足 -> 加宽开口（只影响动爪侧弧线）；
+    #   2) 定爪侧不足 -> 整个抓取点沿 -e_x 平移补足（定爪相对臂体的位置是刚性的，只能整体让开）。
+    gap_meta: dict[str, Any] = {}
+    if object_center_xy_mm is not None and object_width_mm is not None:
+        try:
+            obj_cx, obj_cy = float(object_center_xy_mm[0]), float(object_center_xy_mm[1])
+            w_gap = max(0.0, float(object_width_mm))
+            open_span_gap = effective_open_span_mm()
+            need_fixed = round(min(14.0, max(3.0, compute_fixed_jaw_clearance_mm(w_gap, open_span_gap) * 0.80)), 1)
+            shoulder_z = local_z + max(12.0, w_gap * 0.65)
+            grip_probe = compute_pre_grasp_tick(
+                w_gap, compute_fixed_jaw_clearance_mm(w_gap, open_span_gap)
+            )
+            for _ in range(4):
+                sol_gap, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
+                    px, py, grasp_z, preferred_pitch_deg=descent_pitch, roll_deg=use_roll, seed_ticks=ticks
+                )
+                if sol_gap is None:
+                    break
+                probe = {**ticks, **sol_gap, 6: grip_probe}
+                gaps = _projected_grasp_gaps(probe, (obj_cx, obj_cy), w_gap, shoulder_z)
+                if gaps is not None:
+                    fixed_gap, moving_gap = float(gaps[0]), float(gaps[1])
+                else:
+                    # 指尖已落入物体投影内部/超出动爪弧线时 _projected_grasp_gaps 会拒答，
+                    # 此处按张合轴投影自行分解，保证任何姿态下都有可用净隙值（泛化关键）。
+                    tip_probe = _cp().kinematics.fk_ticks(probe)
+                    wrist_probe = _cp().kinematics.fk_wrist_tf_ticks(probe)
+                    along_p, across_p = _target_on_closing_line((obj_cx, obj_cy), tip_probe, wrist_probe)
+                    if across_p > w_gap * 0.5 + 8.0:
+                        gap_meta["gap_unknown"] = True
+                        break
+                    fixed_gap = along_p - w_gap * 0.5
+                    moving_gap = max(0.0, (open_span_gap * 0.5) - (along_p + w_gap * 0.5))
+                    gap_meta["gap_fallback_projection"] = [round(along_p, 1), round(across_p, 1)]
+                gap_meta["fixed_gap_mm"] = round(fixed_gap, 1)
+                gap_meta["moving_gap_mm"] = round(moving_gap, 1)
+                need_moving = round(min(10.0, max(3.0, open_span_gap - w_gap - need_fixed - 2.0)), 1)
+                # 动爪侧不足：先加到全张（动爪弧线外扩不影响定爪侧净隙）
+                if moving_gap < need_moving - 0.5 and grip_probe != _cp().kinematics.gripper_open_tick():
+                    grip_probe = _cp().kinematics.gripper_open_tick()
+                    gap_meta["widened_gripper"] = True
+                    continue
+                if fixed_gap >= need_fixed - 0.3:
+                    break
+                # 定爪侧不足：沿 -e_x 整体平移补足，给出 1.0mm 安全余量。
+                # 总位移必须封顶：过度平移会把物体推出两爪包夹区，反而夹不住。
+                total_shift = float(gap_meta.get("fixed_gap_shift_mm", 0.0))
+                shift_cap_total = max(0.0, min(40.0, open_span_gap * 0.35) - total_shift)
+                shift = min(24.0, shift_cap_total, (need_fixed - fixed_gap) + 1.0)
+                if shift <= 0.05:
+                    gap_meta["fixed_gap_clamped"] = True
+                    break
+                # 平移会让物体相对动爪侧更近，若动爪侧剩余净隙将不足则停止（宁可靠近定爪，不夹不住）
+                if moving_gap - shift < need_moving - 0.5:
+                    gap_meta["fixed_gap_clamped"] = True
+                    break
+                ex, ey, _ = _cp().kinematics.jaw_opening_dir_world(sol_gap)
+                exy = math.hypot(ex, ey)
+                if exy < 1e-6:
+                    break
+                nx, ny = _clamp_xy(px - (ex / exy) * shift, py - (ey / exy) * shift)
+                if math.hypot(nx - px, ny - py) < shift * 0.5:
+                    # 被臂展包络钳制，无法再退，保留当前最优解并记录
+                    gap_meta["fixed_gap_clamped"] = True
+                    break
+                px, py = nx, ny
+                gap_meta["fixed_gap_shift_mm"] = round(float(gap_meta.get("fixed_gap_shift_mm", 0.0)) + shift, 1)
+            gap_meta["need_fixed_mm"] = need_fixed
+        except Exception as exc:
+            gap_meta["gap_check_error"] = str(exc)[:120]
+
     lift_z = min_lift_z
     ok_pre, err_pre = False, ""
     lift_candidates = [desired_lift_z]
@@ -266,6 +373,7 @@ def execute_descend_and_pick(
             "reason": err_pre,
             "achieved": curr_pose,
             "elapsed_s": 0.0,
+            **gap_meta,
         }
 
     total_s = 0.0
@@ -338,6 +446,7 @@ def execute_descend_and_pick(
             pass
 
     # 下探末端接近桌面/物体时关闭重力积分微调并开启负载动态触停，杜绝触桌后积分顶死或把底盘顶起
+    descent_start_z = _safe_tip_z(ticks)
     try:
         ticks, dt, aborted, blk_descend, _ = _cp()._move_cartesian_linear(
             bus, ticks,
@@ -359,8 +468,28 @@ def execute_descend_and_pick(
             "elapsed_s": round(total_s, 2),
         }
     total_s += dt
+    # 下探实测落点遥测：descent_shortfall_mm > 0 说明被负载触停/限位提前截停，尚未到达目标抓取深度
+    descent_final_z = _safe_tip_z(ticks)
+    descent_shortfall = (
+        round(max(0.0, float(descent_final_z) - float(grasp_z)), 1) if descent_final_z is not None else None
+    )
+    descent_stop_reason = (
+        "load_contact" if blk_descend
+        else ("reached" if (descent_shortfall is not None and descent_shortfall <= 1.0) else "underreach")
+    )
+    if descent_shortfall is not None and descent_shortfall > 3.0:
+        logger.info(
+            "下探未达目标深度: target=%.1fmm final=%.1fmm shortfall=%.1fmm reason=%s height=%.1fmm",
+            float(grasp_z), float(descent_final_z), descent_shortfall, descent_stop_reason, float(object_height_mm),
+        )
     if aborted:
-        return {"ok": False, "aborted": True, "holding": False, "achieved": _cp().kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
+        return {
+            "ok": False, "aborted": True, "holding": False,
+            "achieved": _cp().kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2),
+            "descent_start_z_mm": descent_start_z, "descent_target_z_mm": round(float(grasp_z), 1),
+            "descent_final_z_mm": descent_final_z, "descent_shortfall_mm": descent_shortfall,
+            "descent_stop_reason": descent_stop_reason,
+        }
 
     # 3. 闭爪并基于末端标定阈值检测是否真实夹住物体
     g_close = _cp().motion.execute_gripper(bus, open_gripper=False, abort_fn=abort)
@@ -519,6 +648,12 @@ def execute_descend_and_pick(
         "grasp_z_mm": grasp_z,
         "grasp_height_above_table_mm": round(grasp_z - local_z, 1),
         "local_table_z_mm": round(local_z, 1),
+        "descent_start_z_mm": descent_start_z,
+        "descent_target_z_mm": round(float(grasp_z), 1),
+        "descent_final_z_mm": descent_final_z,
+        "descent_shortfall_mm": descent_shortfall,
+        "descent_stop_reason": descent_stop_reason,
+        **gap_meta,
         "reason": reason,
         "achieved": achieved,
         "joints_deg": _cp().kinematics.joints_deg_from_ticks(ticks),

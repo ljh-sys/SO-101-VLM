@@ -14,8 +14,10 @@ from so101.hardware.servo_bus import ServoBus, goal_speed_limit
 logger = logging.getLogger(__name__)
 
 # 舵机健康监测阈值（温度 °C / 电压 V）
+# 温度只做观测与告警，不再参与 critical 判定，因此不会触发系统级软停；
+# 真正的过热保护由 STS3215 固件自身的过热位（0x04）承担。
 TEMP_WARN_C = 55
-TEMP_CRIT_C = 60
+TEMP_HOT_C = 70
 HEALTH_CRITICAL_CONSECUTIVE = 3
 VOLT_12V_DETECT_THRESHOLD = 9.0
 VOLT_12V_WARN_V = 10.5
@@ -72,9 +74,13 @@ def evaluate_bus_health(
                 alerts.append(f"舵机 #{sid_str} 电压偏低 {v:.1f}V（<{warn_v:.1f}V）")
 
     for sid_str, t in temps:
-        if t >= TEMP_CRIT_C:
-            _raise_level("critical")
-            alerts.append(f"舵机 #{sid_str} 过温 {t}°C（≥{TEMP_CRIT_C}°C，已触发软停保护）")
+        # 过温仅告警不停机：高温时舵机仍可继续工作，由固件过热度位 0x04 自行兜底，
+        # 避免整条数据采集/策略推理链路因为温度数值被系统级锁定而无法运行。
+        if t >= TEMP_HOT_C:
+            _raise_level("warn")
+            alerts.append(
+                f"舵机 #{sid_str} 高温 {t}°C（≥{TEMP_HOT_C}°C，已接近固件过热保护点，建议降载散热）"
+            )
         elif t >= TEMP_WARN_C:
             _raise_level("warn")
             alerts.append(f"舵机 #{sid_str} 温度偏高 {t}°C（≥{TEMP_WARN_C}°C）")
