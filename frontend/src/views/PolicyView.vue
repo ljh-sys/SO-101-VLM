@@ -1,9 +1,14 @@
 <template>
-  <AppHeader :connected="connected" :status-text="connected ? '串口已连接' : '未连接'" />
+  <AppHeader :has-sidebar="true" :connected="connected" :status-text="connected ? '串口已连接' : '未连接'" />
+  <div class="mobile-drawer-backdrop" :class="{ 'is-open': mobileSidebarOpen }" @click="closeMobileSidebar" />
 
   <main class="policy-workspace">
     <!-- 左侧边栏：腕部实时画面 + 本地模型列表 -->
-    <aside class="sidebar-rail">
+    <aside class="sidebar-rail mobile-drawer-rail" :class="{ 'is-open': mobileSidebarOpen }">
+      <div class="mobile-drawer-head">
+        <span class="mobile-drawer-title">策略模型</span>
+        <button type="button" class="mobile-drawer-close" aria-label="收起侧边栏" @click="closeMobileSidebar">&times;</button>
+      </div>
       <div class="rail-vision">
         <CameraPanel :index="1" title="腕部相机" compact />
       </div>
@@ -34,7 +39,7 @@
             type="button"
             class="model-row"
             :class="{ active: activeModelId === m.id }"
-            @click="activeModelId = m.id"
+            @click="activeModelId = m.id; closeMobileSidebar()"
           >
             <div class="model-row-top">
               <span class="model-name">{{ m.id }}</span>
@@ -356,6 +361,7 @@ import { api, errorMessage } from '../api'
 import AppHeader from '../components/AppHeader.vue'
 import CameraPanel from '../components/CameraPanel.vue'
 import { useRobotStatus } from '../composables/useRobotStatus'
+import { useMobileSidebar } from '../composables/useMobileSidebar'
 import { useSmartPoll } from '../composables/useSmartPoll'
 import type { PolicyModelInfo, PolicyRunnerStatus } from '../types'
 
@@ -364,6 +370,7 @@ const JOINT_LABELS = ['J1 底座', 'J2 大臂', 'J3 小臂', 'J4 腕俯仰', 'J5
 const { message, modal } = AntApp.useApp()
 const router = useRouter()
 const { liveConnected: connected, refreshSharedRobotStatus } = useRobotStatus()
+const { mobileSidebarOpen, closeMobileSidebar } = useMobileSidebar()
 
 const models = ref<PolicyModelInfo[]>([])
 const activeModelId = ref<string | null>(null)
@@ -1335,26 +1342,10 @@ onMounted(async () => {
 
 @media (max-width: 900px) {
   .policy-workspace {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     height: auto;
-    min-height: calc(100dvh - var(--header-height, 96px));
+    min-height: calc(100dvh - 92px);
     overflow: visible;
-  }
-  .sidebar-rail {
-    border-right: none;
-    border-bottom: 1px solid var(--sidebar-rail-border, rgba(15, 23, 42, 0.065));
-    overflow: visible;
-  }
-  .rail-vision {
-    padding: 10px 12px 8px;
-  }
-  .rail-vision :deep(.camera-stage) {
-    aspect-ratio: 16 / 10;
-    max-height: 190px;
-  }
-  .rail-models {
-    overflow: visible;
-    padding: 10px 10px 8px;
   }
   .policy-canvas {
     height: auto;

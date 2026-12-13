@@ -12,6 +12,7 @@ from so101.dataset.recorder import EpisodeRecorderHook, _make_dry_run_jpeg, audi
 from so101.dataset.schema import (
     CAMERA_KEY,
     LEROBOT_CODEBASE_VERSION,
+    RAW_VIDEO_KEY,
     RecordedFrame,
     compute_actions,
     state_vec_to_ticks,
@@ -93,10 +94,16 @@ def test_lerobot_v21_store_commit_delete_reindex_validate_and_export(tmp_path: P
     assert ds["slug"] == "tennis_pick_test"
     assert ds["total_episodes"] == 0
 
-    ep0 = store.commit_episode("tennis_pick_test", _make_sample_frames(30, base_deg=0.0), session_id="s0", steps=3)
-    ep1 = store.commit_episode("tennis_pick_test", _make_sample_frames(36, base_deg=10.0), session_id="s1", steps=4)
+    raw0 = [f.jpeg_bytes for f in _make_sample_frames(60, base_deg=0.0)]
+    raw1 = [f.jpeg_bytes for f in _make_sample_frames(75, base_deg=10.0)]
+    ep0 = store.commit_episode("tennis_pick_test", _make_sample_frames(30, base_deg=0.0), raw_jpegs=raw0, session_id="s0", steps=3)
+    ep1 = store.commit_episode("tennis_pick_test", _make_sample_frames(36, base_deg=10.0), raw_jpegs=raw1, session_id="s1", steps=4)
     assert ep0["episode_index"] == 0
     assert ep1["episode_index"] == 1
+    assert ep0["duration_s"] == 1.0 and ep0["raw_duration_s"] == 2.0
+    assert ep1["duration_s"] == 1.2 and ep1["raw_duration_s"] == 2.5
+    assert store.episode_raw_video_path("tennis_pick_test", 0).is_file()
+    assert store.episode_raw_video_path("tennis_pick_test", 1).is_file()
 
     # 校验标准 LeRobot v2.1 文件树与元数据
     ds_dir = store.dataset_dir("tennis_pick_test")
@@ -105,6 +112,7 @@ def test_lerobot_v21_store_commit_delete_reindex_validate_and_export(tmp_path: P
     assert info["total_episodes"] == 2
     assert info["total_frames"] == 66
     assert CAMERA_KEY in info["features"]
+    assert RAW_VIDEO_KEY not in info["features"]
     assert (ds_dir / "calibration_snapshot.json").is_file()
     assert (ds_dir / "README.md").is_file()
 
@@ -117,6 +125,13 @@ def test_lerobot_v21_store_commit_delete_reindex_validate_and_export(tmp_path: P
     after_del = store.delete_episode("tennis_pick_test", 0)
     assert after_del["total_episodes"] == 1
     assert after_del["total_frames"] == 36
+    assert after_del["total_raw_duration_s"] == 2.5
+    assert after_del["episodes"][0]["raw_duration_s"] == 2.5
+    assert store.episode_raw_video_path("tennis_pick_test", 0).is_file()
+    assert not store.episode_raw_video_path("tennis_pick_test", 1).exists()
+    t_proc = store.get_episode_video_target("tennis_pick_test", 0, track="processed")
+    t_raw = store.get_episode_video_target("tennis_pick_test", 0, track="raw")
+    assert t_proc["path"] != t_raw["path"]
     tbl0 = pq.read_table(store.episode_parquet_path("tennis_pick_test", 0))
     assert tbl0.num_rows == 36
     assert tbl0.column("episode_index").to_pylist() == [0] * 36
@@ -135,6 +150,8 @@ def test_lerobot_v21_store_commit_delete_reindex_validate_and_export(tmp_path: P
     assert any(n.endswith("meta/info.json") for n in names)
     assert any(n.endswith("data/chunk-000/episode_000000.parquet") for n in names)
     assert any(n.endswith(f"videos/chunk-000/{CAMERA_KEY}/episode_000000.mp4") for n in names)
+    # 导出数据包只打包处理后的短训练视频，不得包含原始视频
+    assert not any(f"/{RAW_VIDEO_KEY}/" in f"/{n}" for n in names)
 
 
 def test_motion_gated_recorder_skips_vlm_pauses_and_discards_failures(tmp_path: Path) -> None:
@@ -170,7 +187,9 @@ def test_motion_gated_recorder_skips_vlm_pauses_and_discards_failures(tmp_path: 
         ],
     )
     assert res_ok["outcome"] == "committed"
-    assert store.get_dataset("gate_test")["total_episodes"] == 1
+    ds_gate = store.get_dataset("gate_test")
+    assert ds_gate["total_episodes"] == 1
+    assert ds_gate["episodes"][0]["raw_duration_s"] > ds_gate["episodes"][0]["duration_s"]
 
     # 2. 失败会话：即使录到了帧，也必须自动丢弃不污染数据集
     hook_fail = EpisodeRecorderHook(

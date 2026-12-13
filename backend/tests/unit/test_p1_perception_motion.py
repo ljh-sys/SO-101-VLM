@@ -1210,6 +1210,7 @@ def test_place_prefetch_invalidation_epoch_and_container_regex():
         dispatch_tool_call,
     )
     from so101.agent.loop import _extract_refine_uv_fallback
+    from so101.agent.crop_refiner import _extract_refine_uv
     from so101.agent.dispatch import AgentRunSpec
     from so101.agent.planning.router import is_complex_instruction
 
@@ -1229,6 +1230,12 @@ def test_place_prefetch_invalidation_epoch_and_container_regex():
     fb = _extract_refine_uv_fallback({"thought": '中心位于 {"u": 215, "v": 560}'})
     assert fb is not None and fb["u"] == 215.0 and fb["v"] == 560.0
     assert _extract_refine_uv_fallback({"thought": "无法识别"}) is None
+    # 工具调用参数为空时从 assistant 文本兜底，且不再抛 KeyError 'u'
+    fb_empty = _extract_refine_uv(
+        {"tool_name": "confirm_place_pixel", "tool_args": {}, "assistant_message": {"content": '{"u": 300, "v": 400}'}}
+    )
+    assert fb_empty is not None and fb_empty["u"] == 300.0 and fb_empty["v"] == 400.0
+    assert _extract_refine_uv({"tool_name": "confirm_place_pixel", "tool_args": {}}) is None
 
     # 4. 后台预取线程代次隔离：清空缓存后旧线程结果不回写
     gate = threading.Event()

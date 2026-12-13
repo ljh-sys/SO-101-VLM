@@ -46,6 +46,11 @@ MOTION_TOOLS: frozenset[str] = frozenset(
 )
 
 MIN_EPISODE_FRAMES = 24  # 至少 0.8s 有效运动；不设最大帧数，长轨迹完整保留
+# 静止帧抑制：夹爪/精读等待期间机械臂几乎不动，仅保留约 2 帧收尾，避免视频中间出现长停顿
+STATIONARY_EPS_DEG = 0.2
+STATIONARY_TAIL_S = 0.06
+# 原始视频最大录制时长安全上限（秒）：全程 30Hz 不裁时长，防止异常长会话耗尽内存
+RAW_MAX_SECONDS = 600
 
 
 def _make_dry_run_jpeg(frame_idx: int) -> bytes:
@@ -134,15 +139,21 @@ class EpisodeRecorderHook:
         self._primary_camera = (settings_repo.get("camera_device") or "").strip()
         self._lock = threading.Lock()
         self._frames: list[RecordedFrame] = []
+        self._raw_jpegs: list[bytes] = []
+        self._last_raw_jpeg: bytes | None = None
+        self._raw_capped_logged = False
         self._gate_open = False
         self._gate_close_at = 0.0
-        self._gate_opened_at = 0.0
-        self._total_motion_s = 0.0
+        self._active_motion_s = 0.0
+        self._last_recorded_state: list[float] | None = None
+        self._last_recorded_goal: float | None = None
+        self._last_recorded_ts = 0.0
+        self._last_motion_ts = 0.0
         self._active_tool = ""
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
         self._finished = False
-        self._last_good_jpeg: bytes | None = None
+        self._last_camera_seq = -1
         self._recorded_initial_anchor = False
 
         self.phase: str = "preparing_scan"
@@ -219,17 +230,42 @@ class EpisodeRecorderHook:
         if self.dry_run:
             jpg = _make_dry_run_jpeg(self.frame_count())
         else:
-            _, _, jpg = camera_hub.latest_jpeg(self._primary_camera, ensure_running=False, max_age_s=1.5)
-            if jpg is not None:
-                self._last_good_jpeg = jpg
-            else:
-                jpg = self._last_good_jpeg
+            seq, _, jpg = camera_hub.latest_jpeg(self._primary_camera, ensure_running=False, max_age_s=1.5)
+            # 同一相机帧不重复写入，避免机械臂运动时因抽帧抖动产生视频冻结
+            if jpg is None or seq == self._last_camera_seq:
+                return
+            self._last_camera_seq = seq
 
         if jpg is None:
             return
 
         # 录制阶段仅保存主腕部 RGB 视频轨，不再采集或持久化深度图视频
         with self._lock:
+            if not self.dry_run and self._last_recorded_state is not None:
+                # 仅当关节真实运动或夹爪目标变化时续录；静止等待超过短尾窗口后跳过，消除视频中间长停顿
+                max_delta = max(
+                    abs(float(a) - float(b)) for a, b in zip(state_vec, self._last_recorded_state)
+                )
+                goal_changed = (
+                    (g_goal_pct is None) != (self._last_recorded_goal is None)
+                    or (
+                        g_goal_pct is not None
+                        and self._last_recorded_goal is not None
+                        and abs(float(g_goal_pct) - float(self._last_recorded_goal)) >= 0.5
+                    )
+                )
+                moved = max_delta >= STATIONARY_EPS_DEG or goal_changed
+                if not moved and (now - self._last_motion_ts) > STATIONARY_TAIL_S:
+                    return
+            else:
+                moved = True
+            if moved:
+                self._last_motion_ts = now
+            if moved and self._last_recorded_ts > 0.0:
+                # 只累计连续运动时间；静止跳过的长间隔不计入有效运动时长，避免采样率门禁误判
+                dt = now - self._last_recorded_ts
+                if dt <= 0.25:
+                    self._active_motion_s += dt
             self._frames.append(
                 RecordedFrame(
                     timestamp_s=now,
@@ -238,12 +274,45 @@ class EpisodeRecorderHook:
                     jpeg_bytes=jpg,
                 )
             )
+            self._last_recorded_state = list(state_vec)
+            self._last_recorded_goal = g_goal_pct
+            self._last_recorded_ts = now
+
+    def _capture_raw_frame(self) -> None:
+        """采集单帧原始视频（全程 30Hz 连续不裁时长；相机单拍未出新帧时复用上一帧引用保证 1:1 真实时间轴）。"""
+        max_raw_frames = RAW_MAX_SECONDS * self.fps
+        with self._lock:
+            if len(self._raw_jpegs) >= max_raw_frames:
+                if not self._raw_capped_logged:
+                    self._raw_capped_logged = True
+                    logger.warning("原始视频已达最大时长上限 %ds（%d 帧），后续原始帧跳过", RAW_MAX_SECONDS, max_raw_frames)
+                return
+            raw_idx = len(self._raw_jpegs)
+        jpg: bytes | None = None
+        if self.dry_run:
+            jpg = _make_dry_run_jpeg(raw_idx)
+        elif self._primary_camera:
+            _, _, latest = camera_hub.latest_jpeg(self._primary_camera, ensure_running=False, max_age_s=1.5)
+            if latest is not None:
+                jpg = latest
+        with self._lock:
+            if jpg is not None:
+                self._last_raw_jpeg = jpg
+            frame_ref = self._last_raw_jpeg
+            if frame_ref is not None and len(self._raw_jpegs) < max_raw_frames:
+                self._raw_jpegs.append(frame_ref)
 
     def _sample_loop(self) -> None:
         period = 1.0 / float(self.fps)
         next_tick = time.monotonic()
         while not self._stop_ev.is_set():
             now = time.monotonic()
+            # 1. 原始视频轨：全程 30Hz 连续采样（含 VLM 思考停顿、动作与回扫描位，仅压缩画质不裁时长）
+            try:
+                self._capture_raw_frame()
+            except Exception as exc:
+                logger.warning("30Hz 原始视频采样异常（已跳过本帧）: %s", exc)
+            # 2. 处理后视频轨：维持动作门控 + 静止帧抑制，用于 ACT 训练
             with self._lock:
                 should_record = self._gate_open or (self._gate_close_at > 0.0 and now <= self._gate_close_at)
             if should_record:
@@ -273,7 +342,6 @@ class EpisodeRecorderHook:
         with self._lock:
             self._active_tool = tool_name
             self._gate_open = True
-            self._gate_opened_at = time.monotonic()
             self._gate_close_at = 0.0
         self._set_phase("recording_motion", f"正在录制 `{tool_name}` 运动轨迹")
 
@@ -286,10 +354,8 @@ class EpisodeRecorderHook:
             sim_frames = max(12, min(45, int(round(move_s * self.fps))))
             for _ in range(sim_frames):
                 self._sample_once()
+                self._capture_raw_frame()
         with self._lock:
-            if not self.dry_run and self._gate_opened_at > 0.0:
-                self._total_motion_s += max(0.0, time.monotonic() - self._gate_opened_at)
-                self._gate_opened_at = 0.0
             self._gate_open = False
             self._gate_close_at = time.monotonic() + 0.15
             self._active_tool = ""
@@ -302,7 +368,7 @@ class EpisodeRecorderHook:
         final_summary: str,
         steps: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """会话结束：停止采样线程 → 四层门禁审查 → 成功入库 / 失败自动丢弃。"""
+        """会话结束：停止采样线程 → 成功与数据完整性门禁审查 → 成功入库 / 失败自动丢弃。"""
         if self._finished:
             return {
                 "outcome": self.outcome,
@@ -322,7 +388,9 @@ class EpisodeRecorderHook:
         with self._lock:
             frames = list(self._frames)
             self._frames.clear()
-            motion_elapsed_s = 0.0 if self.dry_run else self._total_motion_s
+            raw_jpegs = list(self._raw_jpegs)
+            self._raw_jpegs.clear()
+            motion_elapsed_s = 0.0 if self.dry_run else max(self._active_motion_s, 0.0)
 
         self._set_phase("auditing", f"正在审核轨迹（共 {len(frames)} 帧）...")
         audit = audit_agent_episode(
@@ -348,13 +416,16 @@ class EpisodeRecorderHook:
             committed = self._store.commit_episode(
                 self.slug,
                 frames,
+                raw_jpegs=raw_jpegs,
                 session_id=self.session_id,
                 steps=len(steps),
                 summary=final_summary,
             )
             self.outcome = "committed"
+            raw_dur = committed.get("raw_duration_s", committed["duration_s"])
             self.outcome_reason = (
-                f"已入库 Episode #{committed['episode_index'] + 1:03d}（{committed['length']} 帧 / {committed['duration_s']}s）"
+                f"已入库 Episode #{committed['episode_index'] + 1:03d}"
+                f"（原始 {raw_dur}s / 处理后 {committed['duration_s']}s）"
             )
             self.committed_episode = committed
             self._set_phase("committed", self.outcome_reason)

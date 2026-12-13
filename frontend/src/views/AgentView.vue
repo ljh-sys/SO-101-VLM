@@ -1,9 +1,14 @@
 <template>
-  <AppHeader :connected="connected" :status-text="connected ? '串口已连接' : '未连接'" />
+  <AppHeader :has-sidebar="true" :connected="connected" :status-text="connected ? '串口已连接' : '未连接'" />
+  <div class="mobile-drawer-backdrop" :class="{ 'is-open': mobileSidebarOpen }" @click="closeMobileSidebar" />
 
   <main class="agent-workspace">
     <!-- 左侧无卡片边栏：腕部视野 + 最近记录 -->
-    <aside class="sidebar-rail">
+    <aside class="sidebar-rail mobile-drawer-rail" :class="{ 'is-open': mobileSidebarOpen }">
+      <div class="mobile-drawer-head">
+        <span class="mobile-drawer-title">智能体</span>
+        <button type="button" class="mobile-drawer-close" aria-label="收起侧边栏" @click="closeMobileSidebar">&times;</button>
+      </div>
       <div class="rail-vision">
         <CameraPanel :index="1" title="腕部相机" compact />
       </div>
@@ -413,6 +418,7 @@ import AppHeader from '../components/AppHeader.vue'
 import AgentPlanBar from '../components/AgentPlanBar.vue'
 import CameraPanel from '../components/CameraPanel.vue'
 import { useRobotStatus } from '../composables/useRobotStatus'
+import { useMobileSidebar } from '../composables/useMobileSidebar'
 import { useSmartPoll } from '../composables/useSmartPoll'
 import { api, errorMessage } from '../api'
 import type {
@@ -451,6 +457,7 @@ const QUICK_PROMPTS = [
 const { message, modal } = AntApp.useApp()
 const router = useRouter()
 const { liveConnected: connected, refreshSharedRobotStatus } = useRobotStatus()
+const { mobileSidebarOpen, closeMobileSidebar } = useMobileSidebar()
 
 const llmModel = ref('')
 const llmReady = ref(false)
@@ -816,6 +823,7 @@ function syncLoopIntoTurn(loopData: AgentRunStatusResponse): void {
 }
 
 async function openHistorySession(sessionId: string): Promise<void> {
+  closeMobileSidebar()
   try {
     const res = await api<AgentSessionDetailResponse>(`/api/agent/sessions/${sessionId}`)
     const s = res.session
@@ -865,6 +873,7 @@ function exitHistoryView(): void {
 }
 
 function startNewChat(): void {
+  closeMobileSidebar()
   if (loopRunning.value) return
   if (runStatus.value.status !== 'idle' && runStatus.value.instruction) {
     clearedRunSignature.value = runSignature(runStatus.value)
@@ -1998,35 +2007,22 @@ onMounted(async () => {
   border-radius: 10px;
 }
 
-@media (max-width: 1024px) {
+@media (max-width: 900px) {
   .agent-workspace {
-    grid-template-columns: 1fr;
-    height: auto;
-    min-height: calc(100dvh - var(--header-height, 96px));
-    overflow: visible;
-  }
-  .sidebar-rail {
-    border-right: none;
-    border-bottom: 1px solid rgba(15, 23, 42, 0.065);
-    overflow: visible;
-  }
-  .rail-vision {
-    padding: 10px 12px 8px;
-  }
-  .rail-vision :deep(.camera-stage) {
-    aspect-ratio: 16 / 10;
-    max-height: 188px;
-  }
-  .rail-sessions {
-    padding: 8px 10px 6px;
-  }
-  .session-list {
-    max-height: 132px;
+    grid-template-columns: minmax(0, 1fr);
+    height: calc(100dvh - 92px);
+    overflow: hidden;
   }
   .chat-canvas {
-    min-height: 480px;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
   }
-  .chat-header,
+  .chat-header {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 12px;
+  }
   .chat-inner,
   .chat-composer-wrap {
     padding-left: 12px;

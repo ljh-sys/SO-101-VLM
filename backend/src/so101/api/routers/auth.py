@@ -1,7 +1,6 @@
-"""账号注册、登录、退出、踢出全部设备、资料与密码修改路由（一账号代表一套设备）。"""
+"""账号登录、退出、踢出全部设备、资料与密码修改及管理员账号管理路由（一账号代表一套设备）。"""
 from __future__ import annotations
 
-import hmac
 import logging
 import time
 from typing import Any
@@ -37,14 +36,6 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 class LoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=64)
     password: str = Field(..., min_length=1, max_length=128)
-
-
-class RegisterRequest(BaseModel):
-    username: str = Field(..., min_length=3, max_length=32)
-    password: str = Field(..., min_length=6, max_length=128)
-    display_name: str = Field(default="", max_length=64)
-    device_label: str = Field(default="", max_length=64)
-    invite_code: str = Field(default="", max_length=128)
 
 
 class UpdateProfileRequest(BaseModel):
@@ -150,7 +141,6 @@ def auth_status(request: Request) -> dict[str, Any]:
         "user": user,
         "db_driver": database.driver_name,
         "token_ttl_days": int(get_app_config().auth.token_ttl_days),
-        "invite_required": bool(get_app_config().auth.register_invite_code.strip()),
     }
 
 
@@ -190,41 +180,9 @@ def login(req: LoginRequest, request: Request, response: Response) -> dict[str, 
 
 
 @router.post("/register")
-def register(req: RegisterRequest, request: Request, response: Response) -> dict[str, Any]:
-    ip = _client_ip(request)
-    allowed, retry_after = login_rate_limiter.check(ip, req.username)
-    if not allowed:
-        raise HTTPException(
-            status_code=429,
-            detail=f"操作过于频繁，请 {retry_after} 秒后再试",
-            headers={"Retry-After": str(retry_after)},
-        )
-
-    required_code = get_app_config().auth.register_invite_code.strip()
-    if required_code and not hmac.compare_digest(req.invite_code.strip(), required_code):
-        login_rate_limiter.record_failure(ip, req.username)
-        raise HTTPException(status_code=403, detail="注册邀请码不正确")
-
-    try:
-        user = user_repo.create_user(
-            username=req.username,
-            password=req.password,
-            display_name=req.display_name,
-            device_label=req.device_label,
-        )
-    except FileExistsError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    token = create_access_token(
-        user["id"],
-        user["username"],
-        token_version=int(user.get("token_version") or 1),
-    )
-    _set_auth_cookie(request, response, token)
-    _activate_account_runtime(user)
-    return {"ok": True, "token": token, "user": user}
+def register() -> dict[str, Any]:
+    """自助注册已关闭，新账号仅可由管理员在账号管理中创建。"""
+    raise HTTPException(status_code=403, detail="已关闭自助注册，请联系管理员创建账号")
 
 
 @router.post("/logout")
@@ -311,10 +269,17 @@ def _require_current_user() -> dict[str, Any]:
     return current
 
 
+def _require_admin_user() -> dict[str, Any]:
+    current = _require_current_user()
+    if not current.get("is_admin"):
+        raise HTTPException(status_code=403, detail="仅管理员可执行账号管理操作")
+    return current
+
+
 @router.get("/users")
 def list_accounts(q: str = "") -> dict[str, Any]:
-    """查看全部设备账号及统计（所有已登录账号均可访问）。"""
-    current = _require_current_user()
+    """查看全部设备账号及统计（仅管理员可访问）。"""
+    current = _require_admin_user()
     items = user_repo.list_users_with_stats(keyword=q)
     for item in items:
         item["is_current"] = item["id"] == current["id"]
@@ -323,8 +288,8 @@ def list_accounts(q: str = "") -> dict[str, Any]:
 
 @router.post("/users")
 def create_account(req: ManageCreateUserRequest) -> dict[str, Any]:
-    """新增设备账号。"""
-    _require_current_user()
+    """新增设备账号（仅管理员可操作）。"""
+    _require_admin_user()
     try:
         created = user_repo.create_user(
             username=req.username,
@@ -346,8 +311,8 @@ def update_account(
     request: Request,
     response: Response,
 ) -> dict[str, Any]:
-    """编辑任意设备账号资料或重置密码。"""
-    current = _require_current_user()
+    """编辑任意设备账号资料或重置密码（仅管理员可操作）。"""
+    current = _require_admin_user()
     try:
         updated = user_repo.update_user_admin(
             user_id,
@@ -378,8 +343,8 @@ def update_account(
 
 @router.post("/users/{user_id}/force-logout")
 def force_logout_account(user_id: str, response: Response) -> dict[str, Any]:
-    """强制下线指定设备账号的全部已登录会话。"""
-    current = _require_current_user()
+    """强制下线指定设备账号的全部已登录会话（仅管理员可操作）。"""
+    current = _require_admin_user()
     try:
         user_repo.bump_token_version(user_id)
     except FileNotFoundError as exc:
@@ -392,8 +357,8 @@ def force_logout_account(user_id: str, response: Response) -> dict[str, Any]:
 
 @router.delete("/users/{user_id}")
 def delete_account(user_id: str, response: Response) -> dict[str, Any]:
-    """彻底删除任意设备账号及其名下全部数据库记录、云端 OSS 对象、本地与内存缓存。"""
-    current = _require_current_user()
+    """彻底删除任意设备账号及其名下全部数据库记录、云端 OSS 对象、本地与内存缓存（仅管理员可操作）。"""
+    current = _require_admin_user()
     from so101.services.account_service import purge_user_account
 
     try:

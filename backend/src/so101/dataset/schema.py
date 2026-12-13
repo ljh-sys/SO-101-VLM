@@ -16,6 +16,9 @@ IMAGE_HEIGHT = 480
 IMAGE_CHANNELS = 3
 CHUNKS_SIZE = 1000
 CAMERA_KEY = "observation.images.wrist"
+RAW_VIDEO_KEY = "raw"
+GLOBAL_VIDEO_DIR = "global"
+GLOBAL_VIDEO_FILENAME = "overview.mp4"
 DEPTH_CAMERA_KEY = "observation.images.wrist_depth"
 JOINT_NAMES: list[str] = [
     "shoulder_pan",

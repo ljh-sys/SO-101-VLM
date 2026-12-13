@@ -1,11 +1,17 @@
 <template>
   <AppHeader
+    :has-sidebar="true"
     :connected="headerConnected"
     :status-text="headerStatusText"
   />
+  <div class="mobile-drawer-backdrop" :class="{ 'is-open': mobileSidebarOpen }" @click="closeMobileSidebar" />
 
   <main class="calib-workspace">
-    <aside class="calib-sidebar">
+    <aside class="calib-sidebar mobile-drawer-rail" :class="{ 'is-open': mobileSidebarOpen }">
+      <div class="mobile-drawer-head">
+        <span class="mobile-drawer-title">标定顺序</span>
+        <button type="button" class="mobile-drawer-close" aria-label="收起侧边栏" @click="closeMobileSidebar">&times;</button>
+      </div>
       <div class="rail-label">标定顺序</div>
       <button
         type="button"
@@ -1075,6 +1081,7 @@ import AppHeader from '../components/AppHeader.vue'
 import type EndEffectorCalibPanelType from '../components/EndEffectorCalibPanel.vue'
 import type PostureCalibPanelType from '../components/PostureCalibPanel.vue'
 import { useTeachMode } from '../composables/useTeachMode'
+import { useMobileSidebar } from '../composables/useMobileSidebar'
 import { useSmartPoll } from '../composables/useSmartPoll'
 import { api, errorMessage } from '../api'
 import type { CalibrationStateResponse, EndEffectorStateResponse, SettingsResponse } from '../types'
@@ -1098,6 +1105,7 @@ const route = useRoute()
 const router = useRouter()
 const { message, modal } = AntApp.useApp()
 const { setTeachModeLocal } = useTeachMode()
+const { mobileSidebarOpen, closeMobileSidebar } = useMobileSidebar()
 
 function resolveTab(raw: unknown): CalibTab {
   if (raw === 'handeye' || raw === 'end-effector' || raw === 'posture') return raw
@@ -1364,6 +1372,7 @@ function onHandeyeStepChange(step: number): void {
 }
 
 function switchTab(tab: CalibTab): void {
+  closeMobileSidebar()
   activeTab.value = tab
   void router.replace({ path: '/calibration', query: tab === 'posture' ? {} : { tab } })
 }
@@ -2678,69 +2687,35 @@ onMounted(async () => {
 }
 
 @media (max-width: 1080px) {
-  .calib-workspace {
-    grid-template-columns: 1fr;
-  }
-  .calib-sidebar {
-    position: static;
-    height: auto;
-    border-right: none;
-    border-bottom: 1px solid rgba(15, 23, 42, 0.065);
-    flex-direction: row;
-    align-items: center;
-    flex-wrap: wrap;
-    padding: 12px 16px;
-  }
-  .sidebar-footer {
-    margin-top: 0;
-    margin-left: auto;
-    padding-top: 0;
-    border-top: none;
-    flex-direction: row;
-    align-items: center;
-  }
-  .sidebar-io-row {
-    display: flex;
-  }
-  .sidebar-action-btn {
-    width: auto;
-  }
-  .rail-label {
-    display: none;
-  }
-  .calib-shell-content {
-    padding: 20px 16px 32px;
-  }
   .calib-layout {
     grid-template-columns: 1fr;
     gap: 24px;
   }
 }
 
-@media (max-width: 768px) {
-  .calib-sidebar {
-    gap: 6px;
-    padding: 10px 12px;
+@media (max-width: 900px) {
+  .calib-workspace {
+    grid-template-columns: minmax(0, 1fr);
   }
-  .sidebar-nav-item {
-    flex: 1 1 auto;
-    padding: 7px 10px;
-  }
-  .sidebar-footer {
-    width: 100%;
-    margin-left: 0;
-    justify-content: flex-end;
-    padding-top: 6px;
-    border-top: 1px solid rgba(15, 23, 42, 0.06);
+  .calib-sidebar .rail-label {
+    display: none;
   }
   .calib-shell-content {
-    padding: 14px 12px 24px;
+    min-width: 0;
+    padding: 16px 12px 28px;
+  }
+}
+
+@media (max-width: 768px) {
+  .calib-shell-content {
+    padding: 12px 10px 24px;
   }
   .calib-layout {
     gap: 14px;
   }
   .wizard-footer {
     gap: 8px;
+    flex-wrap: wrap;
   }
 }
 </style>

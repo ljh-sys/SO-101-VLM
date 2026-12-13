@@ -1,9 +1,14 @@
 <template>
-  <AppHeader :connected="connected" :status-text="headerStatus" />
+  <AppHeader :has-sidebar="true" :connected="connected" :status-text="headerStatus" />
+  <div class="mobile-drawer-backdrop" :class="{ 'is-open': mobileSidebarOpen }" @click="closeMobileSidebar" />
 
   <main class="home-workbench">
     <!-- 左侧固定检查器：末端坐标 + 关节遥测 / 姿态预览 -->
-    <aside class="inspector-col left">
+    <aside class="inspector-col left mobile-drawer-rail" :class="{ 'is-open': mobileSidebarOpen }">
+      <div class="mobile-drawer-head">
+        <span class="mobile-drawer-title">位姿与关节状态</span>
+        <button type="button" class="mobile-drawer-close" aria-label="收起侧边栏" @click="closeMobileSidebar">&times;</button>
+      </div>
       <section class="inspector-section">
         <header class="sec-head">
           <span class="sec-title">末端坐标</span>
@@ -402,6 +407,7 @@ const ManualJogDrawer = defineAsyncComponent(() => import('../components/ManualJ
 const RobotViewer = defineAsyncComponent(() => import('../components/RobotViewer.vue'))
 import { useRobotStatus } from '../composables/useRobotStatus'
 import { useTeachMode } from '../composables/useTeachMode'
+import { useMobileSidebar } from '../composables/useMobileSidebar'
 import { api, errorMessage } from '../api'
 import {
   GRIPPER_OPEN_TICK,
@@ -448,6 +454,7 @@ const FALLBACK_TICKS: Record<string, number> = {
 const { message, modal } = AntApp.useApp()
 const router = useRouter()
 const { teachMode, setTeachModeLocal } = useTeachMode()
+const { mobileSidebarOpen, closeMobileSidebar } = useMobileSidebar()
 
 // ── 3D 视口与姿态校准状态 ────────────────────────────────────────────────────
 const viewerRef = ref<InstanceType<typeof RobotViewerType> | null>(null)
@@ -1878,19 +1885,20 @@ onBeforeUnmount(() => {
   }
 }
 
-@media (max-width: 820px) {
+@media (max-width: 900px) {
   .home-workbench {
     display: flex;
     flex-direction: column;
     height: auto;
-    min-height: calc(100dvh - var(--header-height, 96px));
+    min-height: calc(100dvh - 92px);
     overflow: visible;
+    background: #ffffff;
   }
   .viewport-col {
     order: 1;
-    height: 46vh;
+    height: 50dvh;
     min-height: 270px;
-    max-height: 420px;
+    max-height: 440px;
     flex-shrink: 0;
   }
   .hud-dock {
@@ -1903,14 +1911,19 @@ onBeforeUnmount(() => {
   }
   .hud-dock::-webkit-scrollbar { display: none; }
   .dock-check-axes { display: none; }
-  .inspector-col {
+  .inspector-col.right {
+    order: 2;
+    flex: 1 1 auto;
     display: flex;
+    flex-direction: column;
+    background: #ffffff;
     border-right: none;
     border-left: none;
     border-top: 1px solid rgba(15, 23, 42, 0.085);
   }
-  .inspector-col.left { order: 2; }
-  .inspector-col.right { order: 3; }
+  .inspector-col.right .teach-panel {
+    flex: 1 1 auto;
+  }
   .scroll-area {
     overflow-y: visible;
   }

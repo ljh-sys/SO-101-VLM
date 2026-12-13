@@ -198,3 +198,80 @@ def test_multi_account_complete_device_isolation() -> None:
         assert users.count() == 0
     finally:
         db.drop_schema()
+
+
+
+def test_register_disabled_and_admin_only_user_management() -> None:
+    """自助注册应被禁止；仅 is_admin=True 账号可执行账号列表、新增、修改与删除（无硬编码）。"""
+    from unittest.mock import patch
+    from fastapi import HTTPException, Response
+    from so101.api.routers import auth as auth_router
+
+    db = Database(schema=f"test_admin_rbac_{uuid.uuid4().hex[:8]}")
+    try:
+        users = UserRepository(db)
+        admin_u = users.create_user(username="boss_01", password="pass123456", display_name="boss", device_label="管理端", is_admin=True)
+        normal_u = users.create_user(username="worker_01", password="pass123456", display_name="worker", device_label="设备A", is_admin=False)
+
+        with patch.object(auth_router, "user_repo", users):
+            # 1. 自助注册接口固定返回 403
+            try:
+                auth_router.register()
+                raise AssertionError("register should raise HTTPException 403")
+            except HTTPException as exc_reg:
+                assert exc_reg.status_code == 403
+
+            # 2. 普通用户无法查看/新增/修改/删除/强制下线账号
+            t_norm = set_request_user(normal_u["id"], normal_u["username"])
+            try:
+                for fn in (
+                    lambda: auth_router.list_accounts(),
+                    lambda: auth_router.create_account(
+                        auth_router.ManageCreateUserRequest(username="new_dev", password="password123")
+                    ),
+                    lambda: auth_router.update_account(
+                        normal_u["id"],
+                        auth_router.ManageUpdateUserRequest(device_label="越权修改"),
+                        request=None,  # type: ignore[arg-type]
+                        response=Response(),
+                    ),
+                    lambda: auth_router.force_logout_account(normal_u["id"], response=Response()),
+                    lambda: auth_router.delete_account(normal_u["id"], response=Response()),
+                ):
+                    try:
+                        fn()
+                        raise AssertionError("Non-admin call should raise HTTPException 403")
+                    except HTTPException as exc:
+                        assert exc.status_code == 403
+            finally:
+                reset_request_user(t_norm)
+
+            # 3. 管理员可以查看、新增、修改任意账号
+            t_adm = set_request_user(admin_u["id"], admin_u["username"])
+            try:
+                res_list = auth_router.list_accounts()
+                assert res_list["ok"] is True
+                assert res_list["total"] == 2
+
+                res_create = auth_router.create_account(
+                    auth_router.ManageCreateUserRequest(
+                        username="device_02",
+                        password="password123",
+                        device_label="设备B",
+                    )
+                )
+                assert res_create["ok"] is True
+                created_id = res_create["user"]["id"]
+                assert res_create["user"]["is_admin"] is False
+
+                res_upd = auth_router.update_account(
+                    created_id,
+                    auth_router.ManageUpdateUserRequest(device_label="设备B-已修改"),
+                    request=None,  # type: ignore[arg-type]
+                    response=Response(),
+                )
+                assert res_upd["user"]["device_label"] == "设备B-已修改"
+            finally:
+                reset_request_user(t_adm)
+    finally:
+        db.drop_schema()

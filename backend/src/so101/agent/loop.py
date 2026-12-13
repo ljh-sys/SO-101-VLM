@@ -852,21 +852,30 @@ def run_closed_loop(
                             cur_t = ctx.read_ticks_now()
                             rescan_tgt = dict(ctx.scan_ticks_map)
                             rescan_tgt[6] = cur_t.get(6, kinematics.gripper_open_tick())
-                            if bus is not None:
-                                _, mr_rs = safe_move_to_preset(
-                                    bus,
-                                    cur_t,
-                                    rescan_tgt,
-                                    abort_fn=abort_event.is_set,
-                                    enable_gravity_trim=True,
-                                    settle_after_s=0.14,
-                                )
-                                ctx.at_scan_pose = not mr_rs.aborted
-                                with state.lock:
-                                    state.data["motion_s"] = round(float(state.data["motion_s"]) + mr_rs.elapsed_s, 2)
-                            elif dry_arm is not None:
-                                dry_arm.move_to_ticks(rescan_tgt)
-                                ctx.at_scan_pose = True
+                            rescan_move_s = 0.0
+                            # 自动回扫是子任务之间的真实中间运动，必须纳入数采门控，避免视频中间阶段缺失
+                            if recorder_hook is not None:
+                                recorder_hook.on_tool_start("scan_tabletop")
+                            try:
+                                if bus is not None:
+                                    _, mr_rs = safe_move_to_preset(
+                                        bus,
+                                        cur_t,
+                                        rescan_tgt,
+                                        abort_fn=abort_event.is_set,
+                                        enable_gravity_trim=True,
+                                        settle_after_s=0.14,
+                                    )
+                                    ctx.at_scan_pose = not mr_rs.aborted
+                                    rescan_move_s = float(mr_rs.elapsed_s)
+                                    with state.lock:
+                                        state.data["motion_s"] = round(float(state.data["motion_s"]) + mr_rs.elapsed_s, 2)
+                                elif dry_arm is not None:
+                                    dry_arm.move_to_ticks(rescan_tgt)
+                                    ctx.at_scan_pose = True
+                            finally:
+                                if recorder_hook is not None:
+                                    recorder_hook.on_tool_end("scan_tabletop", rescan_move_s)
                         ctx.has_initial_empty_scan = bool(ctx.at_scan_pose and not holding_now)
                     ctx.active_instruction = subtask_runner.current_instruction()
                     ctx.next_subtask_needs_rescan = subtask_runner.next_needs_rescan()
@@ -996,6 +1005,30 @@ def run_closed_loop(
             state.set_plan(subtask_runner.ui_plan())
         if recorder_hook is not None:
             try:
+                from so101.dataset.recorder import dataset_collector
+
+                can_return_scan = (
+                    getattr(recorder_hook, "auto_return_scan", True)
+                    and not spec.dry_run
+                    and not abort_event.is_set()
+                    and bus is not None
+                    and scan_ticks_map is not None
+                )
+                # 任务成功时将「回到扫描位」纳入本条数采视频与关节轨迹，形成 扫描位 -> 抓取/投放 -> 回到扫描位 的完整闭环
+                if final_status == "success" and can_return_scan:
+                    try:
+                        dataset_collector.set_returning_scan()
+                        recorder_hook.on_tool_start("scan_tabletop")
+                        try:
+                            cur_t = get_ticks()
+                            ret_target = dict(scan_ticks_map)
+                            ret_target[6] = cur_t.get(6, kinematics.gripper_open_tick())
+                            safe_move_to_preset(bus, cur_t, ret_target, abort_fn=abort_event.is_set)
+                        finally:
+                            recorder_hook.on_tool_end("scan_tabletop", 0.0)
+                    except Exception as ret_exc:
+                        logger.warning("数采闭环自动回扫描位失败（已忽略）: %s", ret_exc)
+
                 with state.lock:
                     recorded_steps = list(state.data.get("steps") or [])
                 rec_res = recorder_hook.finish(
@@ -1003,17 +1036,10 @@ def run_closed_loop(
                     final_summary=final_summary,
                     steps=recorded_steps,
                 )
-                # 采完后自动安全回扫描位（不打开夹爪防高空掉物），方便用户直接放下一个物体
-                if (
-                    getattr(recorder_hook, "auto_return_scan", False)
-                    and not spec.dry_run
-                    and not abort_event.is_set()
-                    and bus is not None
-                    and scan_ticks_map is not None
-                ):
-                    try:
-                        from so101.dataset.recorder import dataset_collector
 
+                # 任务失败/未完成但未急停时，仍于丢弃后自动安全回扫描位方便直接重采
+                if final_status != "success" and can_return_scan:
+                    try:
                         dataset_collector.set_returning_scan()
                         cur_t = get_ticks()
                         ret_target = dict(scan_ticks_map)
@@ -1021,7 +1047,6 @@ def run_closed_loop(
                         safe_move_to_preset(bus, cur_t, ret_target, abort_fn=abort_event.is_set)
                     except Exception as ret_exc:
                         logger.warning("数采后自动回扫描位失败（已忽略）: %s", ret_exc)
-                from so101.dataset.recorder import dataset_collector
 
                 dataset_collector.finish_session(rec_res)
             except Exception as rec_exc:

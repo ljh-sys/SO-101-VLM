@@ -1,11 +1,16 @@
 <template>
-  <AppHeader :connected="connected" :status-text="statusText" />
+  <AppHeader :has-sidebar="true" :connected="connected" :status-text="statusText" />
+  <div class="mobile-drawer-backdrop" :class="{ 'is-open': mobileSidebarOpen }" @click="closeMobileSidebar" />
 
   <main class="settings-workspace">
-    <aside class="settings-sidebar">
+    <aside class="settings-sidebar mobile-drawer-rail" :class="{ 'is-open': mobileSidebarOpen }">
+      <div class="mobile-drawer-head">
+        <span class="mobile-drawer-title">系统设置</span>
+        <button type="button" class="mobile-drawer-close" aria-label="收起侧边栏" @click="closeMobileSidebar">&times;</button>
+      </div>
       <div class="rail-label">系统设置</div>
       <button
-        v-for="item in SECTION_ITEMS"
+        v-for="item in visibleSections"
         :key="item.key"
         type="button"
         class="rail-nav-item"
@@ -93,7 +98,7 @@
           <CloudStoragePanel />
         </template>
 
-        <template v-else-if="activeSection === 'accounts'">
+        <template v-else-if="activeSection === 'accounts' && isAdmin">
           <AccountManagePanel />
         </template>
 
@@ -331,6 +336,8 @@ import CameraPanel from '../components/CameraPanel.vue'
 import CloudStoragePanel from '../components/CloudStoragePanel.vue'
 import { api, errorMessage } from '../api'
 import { useRobotStatus } from '../composables/useRobotStatus'
+import { useAuth } from '../composables/useAuth'
+import { useMobileSidebar } from '../composables/useMobileSidebar'
 import type {
   ConnectResponse,
   LlmProfile,
@@ -386,6 +393,10 @@ const PROVIDERS: ProviderPreset[] = [
 const { message, modal } = AntApp.useApp()
 const route = useRoute()
 const router = useRouter()
+const { user: authUser } = useAuth()
+const { mobileSidebarOpen, closeMobileSidebar } = useMobileSidebar()
+
+const isAdmin = computed(() => Boolean(authUser.value?.is_admin))
 
 const SECTION_ITEMS = [
   { key: 'serial', label: '机械臂串口' },
@@ -397,21 +408,28 @@ const SECTION_ITEMS = [
 
 type SectionKey = (typeof SECTION_ITEMS)[number]['key']
 
+const visibleSections = computed(() =>
+  isAdmin.value ? SECTION_ITEMS : SECTION_ITEMS.filter((item) => item.key !== 'accounts'),
+)
+
 function normalizeSection(tab: unknown): SectionKey {
-  if (tab === 'camera' || tab === 'llm' || tab === 'serial' || tab === 'storage' || tab === 'accounts') return tab
+  if (tab === 'camera' || tab === 'llm' || tab === 'serial' || tab === 'storage') return tab
+  if (tab === 'accounts' && isAdmin.value) return 'accounts'
   return 'serial'
 }
 
 const activeSection = ref<SectionKey>(normalizeSection(route.query.tab))
 
 watch(
-  () => route.query.tab,
-  (tab) => {
+  [() => route.query.tab, isAdmin],
+  ([tab]) => {
     activeSection.value = normalizeSection(tab)
   },
 )
 
 function selectSection(key: SectionKey): void {
+  closeMobileSidebar()
+  if (key === 'accounts' && !isAdmin.value) return
   activeSection.value = key
   void router.replace({ query: { ...route.query, tab: key } })
 }
@@ -1191,38 +1209,14 @@ onMounted(async () => {
 
 @media (max-width: 900px) {
   .settings-workspace {
-    grid-template-columns: 1fr;
-    grid-template-rows: auto 1fr;
-    align-content: start;
-    min-height: calc(100dvh - var(--header-height, 96px));
+    grid-template-columns: minmax(0, 1fr);
+    min-height: calc(100dvh - 92px);
   }
-  .settings-sidebar {
-    position: static;
-    height: auto;
-    border-right: none;
-    border-bottom: 1px solid rgba(15, 23, 42, 0.065);
-    flex-direction: row;
-    overflow-x: auto;
-    overflow-y: hidden;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-    gap: 4px;
-    padding: 8px 12px;
-  }
-  .settings-sidebar::-webkit-scrollbar {
-    display: none;
-  }
-  .rail-nav-item {
-    width: auto;
-    flex: 0 0 auto;
-    white-space: nowrap;
-    padding: 7px 12px;
-    font-size: 13px;
-  }
-  .rail-label {
+  .settings-sidebar .rail-label {
     display: none;
   }
   .settings-canvas {
+    min-width: 0;
     padding: 16px 14px 28px;
   }
   .section-header {
@@ -1235,10 +1229,13 @@ onMounted(async () => {
     gap: 10px;
   }
   .setting-row-control {
+    width: 100%;
+    min-width: 0;
     justify-content: flex-start;
   }
   .setting-select {
     width: 100%;
+    min-width: 0;
     flex: 1;
   }
 }

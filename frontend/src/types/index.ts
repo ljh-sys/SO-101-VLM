@@ -400,11 +400,14 @@ export interface DatasetEpisodeItem {
   episode_index: number
   length: number
   duration_s: number
+  raw_duration_s: number
   session_id: string
   steps: number
   summary: string
   created_at: string
   video_url: string
+  raw_video_url?: string
+  has_raw_video?: boolean
 }
 
 export interface DatasetSummary {
@@ -417,10 +420,13 @@ export interface DatasetSummary {
   total_episodes: number
   total_frames: number
   total_duration_s: number
+  total_raw_duration_s: number
   created_at: string
   updated_at: string
   path: string
   codebase_version: string
+  has_global_video?: boolean
+  global_video_url?: string
 }
 
 export interface DatasetDetail extends DatasetSummary {
@@ -451,7 +457,9 @@ export interface DatasetCollectorStatus {
     episode_index: number
     length: number
     duration_s: number
+    raw_duration_s?: number
     video_url: string
+    raw_video_url?: string
   } | null
   replaying: boolean
   replay_info: {

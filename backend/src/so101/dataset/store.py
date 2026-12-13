@@ -21,6 +21,7 @@ import pyarrow.parquet as pq
 
 from so101.core.auth import DEFAULT_PRIMARY_USER_ID, get_current_user_id
 from so101.dataset.media import (
+    normalize_uploaded_video_to_mp4,
     DATASET_VIDEO_CRF,
     DATASET_VIDEO_PRESET,
     _SLUG_RE,
@@ -51,6 +52,9 @@ from so101.dataset.schema import (
     IMAGE_WIDTH,
     JOINT_NAMES,
     LEROBOT_CODEBASE_VERSION,
+    GLOBAL_VIDEO_DIR,
+    GLOBAL_VIDEO_FILENAME,
+    RAW_VIDEO_KEY,
     ROBOT_TYPE,
     RecordedFrame,
     build_lerobot_info,
@@ -159,6 +163,26 @@ class DatasetStore:
             / f"episode_{episode_index:06d}.mp4"
         )
 
+    def episode_raw_video_path(self, slug: str, episode_index: int) -> Path:
+        chunk = self._episode_chunk(episode_index)
+        return (
+            self.dataset_dir(slug)
+            / "videos"
+            / f"chunk-{chunk:03d}"
+            / RAW_VIDEO_KEY
+            / f"episode_{episode_index:06d}.mp4"
+        )
+
+    def episode_raw_video_rel(self, slug: str, episode_index: int) -> str:
+        chunk = self._episode_chunk(episode_index)
+        return f"{self.dataset_prefix(slug)}/videos/chunk-{chunk:03d}/{RAW_VIDEO_KEY}/episode_{episode_index:06d}.mp4"
+
+
+    def global_video_rel(self, slug: str) -> str:
+        return f"{self.dataset_prefix(slug)}/videos/{GLOBAL_VIDEO_DIR}/{GLOBAL_VIDEO_FILENAME}"
+
+    def global_video_path(self, slug: str) -> Path:
+        return self.dataset_dir(slug) / "videos" / GLOBAL_VIDEO_DIR / GLOBAL_VIDEO_FILENAME
     def episode_depth_video_rel(self, slug: str, episode_index: int) -> str:
         chunk = self._episode_chunk(episode_index)
         return f"{self.dataset_prefix(slug)}/videos/chunk-{chunk:03d}/{DEPTH_CAMERA_KEY}/episode_{episode_index:06d}.mp4"
@@ -211,10 +235,18 @@ class DatasetStore:
             return f"oss://{bucket}/{prefix}"
         return str(self.dataset_dir(reg["slug"]))
 
+    @staticmethod
+    def _episode_raw_duration_s(e: dict[str, Any], fps: int) -> float:
+        raw_d = float(e.get("raw_duration_s") or 0.0)
+        if raw_d > 0.0:
+            return round(raw_d, 2)
+        return round(int(e.get("length", 0)) / max(fps, 1), 2)
+
     def _public_summary(self, reg: dict[str, Any], *, include_episodes: bool = False) -> dict[str, Any]:
         eps = reg.get("episodes", [])
         fps = int(reg.get("fps", DEFAULT_FPS))
         total_frames = sum(int(e.get("length", 0)) for e in eps)
+        total_raw_duration_s = round(sum(self._episode_raw_duration_s(e, fps) for e in eps), 1)
         out: dict[str, Any] = {
             "slug": reg["slug"],
             "name": reg["name"],
@@ -225,8 +257,11 @@ class DatasetStore:
             "total_episodes": len(eps),
             "total_frames": total_frames,
             "total_duration_s": round(total_frames / max(fps, 1), 1),
+            "total_raw_duration_s": total_raw_duration_s,
             "created_at": reg.get("created_at", ""),
             "updated_at": reg.get("updated_at", ""),
+            "has_global_video": bool(reg.get("global_video_key")),
+            "global_video_url": f"/api/datasets/{reg['slug']}/global-video",
             "path": self._display_path(reg),
             "storage_backend": "oss" if self._use_db() else "local",
             "codebase_version": LEROBOT_CODEBASE_VERSION,
@@ -237,11 +272,14 @@ class DatasetStore:
                     "episode_index": int(e["episode_index"]),
                     "length": int(e["length"]),
                     "duration_s": round(int(e["length"]) / max(fps, 1), 2),
+                    "raw_duration_s": self._episode_raw_duration_s(e, fps),
                     "session_id": e.get("session_id", ""),
                     "steps": int(e.get("steps", 0)),
                     "summary": e.get("summary", ""),
                     "created_at": e.get("created_at", ""),
-                    "video_url": f"/api/datasets/{reg['slug']}/episodes/{int(e['episode_index'])}/video",
+                    "video_url": f"/api/datasets/{reg['slug']}/episodes/{int(e['episode_index'])}/video?track=processed",
+                    "raw_video_url": f"/api/datasets/{reg['slug']}/episodes/{int(e['episode_index'])}/video?track=raw",
+                    "has_raw_video": bool(e.get("raw_video_key")),
                 }
                 for e in eps
             ]
@@ -373,6 +411,7 @@ class DatasetStore:
         slug: str,
         frames: list[RecordedFrame],
         *,
+        raw_jpegs: list[bytes] | None = None,
         session_id: str = "",
         steps: int = 0,
         summary: str = "",
@@ -420,6 +459,12 @@ class DatasetStore:
 
             pq_rel = self.episode_parquet_rel(slug, ep_idx)
             vid_rel = self.episode_video_rel(slug, ep_idx)
+            raw_vid_rel = self.episode_raw_video_rel(slug, ep_idx)
+            valid_raw_jpegs = [b for b in (raw_jpegs or []) if b]
+            clean_duration_s = round(n / max(fps, 1), 2)
+            raw_duration_s = (
+                round(len(valid_raw_jpegs) / max(fps, 1), 2) if valid_raw_jpegs else clean_duration_s
+            )
 
             if self._use_db():
                 cli = self._require_cloud()
@@ -433,6 +478,24 @@ class DatasetStore:
                         height=IMAGE_HEIGHT,
                     )
                     cli.put_file(vid_rel, tmp_mp4, content_type="video/mp4")
+
+                    if valid_raw_jpegs:
+                        try:
+                            tmp_raw_mp4 = Path(tmp_dir) / f"episode_{ep_idx:06d}_raw.mp4"
+                            _encode_mp4_from_jpegs(
+                                valid_raw_jpegs,
+                                tmp_raw_mp4,
+                                fps=fps,
+                                width=IMAGE_WIDTH,
+                                height=IMAGE_HEIGHT,
+                            )
+                            cli.put_file(raw_vid_rel, tmp_raw_mp4, content_type="video/mp4")
+                        except Exception as raw_exc:
+                            logger.warning("原始视频编码/上传失败，回退拷贝处理后视频: %s", raw_exc)
+                            cli.copy_object(vid_rel, raw_vid_rel)
+                            raw_duration_s = clean_duration_s
+                    else:
+                        cli.copy_object(vid_rel, raw_vid_rel)
                 cli.put_bytes(pq_rel, _table_to_parquet_bytes(table), content_type="application/octet-stream")
             else:
                 video_path = self.episode_video_path(slug, ep_idx)
@@ -443,6 +506,24 @@ class DatasetStore:
                     width=IMAGE_WIDTH,
                     height=IMAGE_HEIGHT,
                 )
+                raw_video_path = self.episode_raw_video_path(slug, ep_idx)
+                raw_video_path.parent.mkdir(parents=True, exist_ok=True)
+                if valid_raw_jpegs:
+                    try:
+                        _encode_mp4_from_jpegs(
+                            valid_raw_jpegs,
+                            raw_video_path,
+                            fps=fps,
+                            width=IMAGE_WIDTH,
+                            height=IMAGE_HEIGHT,
+                        )
+                    except Exception as raw_exc:
+                        logger.warning("原始视频本地编码失败，回退拷贝处理后视频: %s", raw_exc)
+                        shutil.copy2(video_path, raw_video_path)
+                        raw_duration_s = clean_duration_s
+                else:
+                    shutil.copy2(video_path, raw_video_path)
+
                 parquet_path = self.episode_parquet_path(slug, ep_idx)
                 parquet_path.parent.mkdir(parents=True, exist_ok=True)
                 tmp_pq = parquet_path.with_suffix(".tmp.parquet")
@@ -470,6 +551,8 @@ class DatasetStore:
                 "summary": summary,
                 "parquet_key": pq_rel,
                 "video_key": vid_rel,
+                "raw_video_key": raw_vid_rel,
+                "raw_duration_s": raw_duration_s,
                 "created_at": _utc_now_iso(),
                 "stats": ep_stats,
             }
@@ -482,8 +565,11 @@ class DatasetStore:
             return {
                 "episode_index": ep_idx,
                 "length": n,
-                "duration_s": round(n / max(fps, 1), 2),
-                "video_url": f"/api/datasets/{slug}/episodes/{ep_idx}/video",
+                "duration_s": clean_duration_s,
+                "raw_duration_s": raw_duration_s,
+                "video_url": f"/api/datasets/{slug}/episodes/{ep_idx}/video?track=processed",
+                "raw_video_url": f"/api/datasets/{slug}/episodes/{ep_idx}/video?track=raw",
+                "has_raw_video": True,
                 "has_depth": False,
             }
 
@@ -501,12 +587,16 @@ class DatasetStore:
             if use_db:
                 cli.delete(self.episode_parquet_rel(slug, episode_index))
                 cli.delete(self.episode_video_rel(slug, episode_index))
+                old_raw_rel = self.episode_raw_video_rel(slug, episode_index)
+                if cli.exists(old_raw_rel):
+                    cli.delete(old_raw_rel)
                 old_d_rel = self.episode_depth_video_rel(slug, episode_index)
                 if cli.exists(old_d_rel):
                     cli.delete(old_d_rel)
             else:
                 self.episode_parquet_path(slug, episode_index).unlink(missing_ok=True)
                 self.episode_video_path(slug, episode_index).unlink(missing_ok=True)
+                self.episode_raw_video_path(slug, episode_index).unlink(missing_ok=True)
                 self.episode_depth_video_path(slug, episode_index).unlink(missing_ok=True)
 
             running_index = sum(int(e["length"]) for e in eps[:episode_index])
@@ -535,6 +625,14 @@ class DatasetStore:
                     if old_vid_rel != new_vid_rel and cli.exists(old_vid_rel):
                         cli.copy_object(old_vid_rel, new_vid_rel)
                         cli.delete(old_vid_rel)
+
+                    old_raw_rel = self.episode_raw_video_rel(slug, old_idx)
+                    new_raw_rel = self.episode_raw_video_rel(slug, new_idx)
+                    if old_raw_rel != new_raw_rel and cli.exists(old_raw_rel):
+                        cli.copy_object(old_raw_rel, new_raw_rel)
+                        cli.delete(old_raw_rel)
+                    if entry.get("raw_video_key"):
+                        entry["raw_video_key"] = new_raw_rel
 
                     old_d_rel = self.episode_depth_video_rel(slug, old_idx)
                     new_d_rel = self.episode_depth_video_rel(slug, new_idx)
@@ -566,6 +664,14 @@ class DatasetStore:
                     if old_vid.is_file() and old_vid != new_vid:
                         old_vid.replace(new_vid)
 
+                    old_rvid = self.episode_raw_video_path(slug, old_idx)
+                    new_rvid = self.episode_raw_video_path(slug, new_idx)
+                    new_rvid.parent.mkdir(parents=True, exist_ok=True)
+                    if old_rvid.is_file() and old_rvid != new_rvid:
+                        old_rvid.replace(new_rvid)
+                    if entry.get("raw_video_key"):
+                        entry["raw_video_key"] = self.episode_raw_video_rel(slug, new_idx)
+
                     old_dvid = self.episode_depth_video_path(slug, old_idx)
                     new_dvid = self.episode_depth_video_path(slug, new_idx)
                     new_dvid.parent.mkdir(parents=True, exist_ok=True)
@@ -590,23 +696,105 @@ class DatasetStore:
             self._write_registry(slug, reg)
             return self._public_summary(reg, include_episodes=True)
 
-    def get_episode_video_target(self, slug: str, episode_index: int) -> dict[str, Any]:
-        """返回视频播放目标：云端模式返回签名直链 URL，本地测试模式返回文件路径。"""
+    def get_episode_video_target(
+        self,
+        slug: str,
+        episode_index: int,
+        *,
+        track: str = "processed",
+    ) -> dict[str, Any]:
+        """返回视频播放目标：支持 track='processed'（处理后）与 track='raw'（原始视频）。"""
         clean = self._validate_slug(slug)
+        norm_track = (track or "processed").strip().lower()
+        if norm_track not in ("processed", "raw"):
+            raise ValueError(f"不支持的视频轨类型: {track}（仅支持 processed 或 raw）")
         if self._use_db():
             reg = self._read_registry(clean)
             eps = reg.get("episodes", [])
             if episode_index < 0 or episode_index >= len(eps):
                 raise FileNotFoundError(f"Episode #{episode_index} 视频不存在")
             cli = self._require_cloud()
-            vid_rel = self.episode_video_rel(clean, episode_index)
-            if not cli.exists(vid_rel):
-                raise FileNotFoundError(f"云端未找到 Episode #{episode_index} 视频文件")
+            if norm_track == "raw":
+                vid_rel = self.episode_raw_video_rel(clean, episode_index)
+                if not cli.exists(vid_rel):
+                    # 兜底：若极少数旧记录尚未迁移，平滑回退到处理后视频
+                    fallback_rel = self.episode_video_rel(clean, episode_index)
+                    if not cli.exists(fallback_rel):
+                        raise FileNotFoundError(f"云端未找到 Episode #{episode_index} 原始视频文件")
+                    vid_rel = fallback_rel
+            else:
+                vid_rel = self.episode_video_rel(clean, episode_index)
+                if not cli.exists(vid_rel):
+                    raise FileNotFoundError(f"云端未找到 Episode #{episode_index} 视频文件")
             url = cli.presign_get_url(vid_rel)
             return {"mode": "url", "url": url}
-        vid_path = self.episode_video_path(clean, episode_index)
+        if norm_track == "raw":
+            vid_path = self.episode_raw_video_path(clean, episode_index)
+            if not vid_path.is_file():
+                fallback_path = self.episode_video_path(clean, episode_index)
+                if not fallback_path.is_file():
+                    raise FileNotFoundError(f"Episode #{episode_index} 原始视频不存在")
+                vid_path = fallback_path
+        else:
+            vid_path = self.episode_video_path(clean, episode_index)
+            if not vid_path.is_file():
+                raise FileNotFoundError(f"Episode #{episode_index} 视频不存在")
+        return {"mode": "file", "path": vid_path}
+
+    def upload_global_video(self, slug: str, src_path: Path) -> dict[str, Any]:
+        """上传并规范化数据集的全局视角视频（仅用于展示，绝不进入 ACT 训练集）。"""
+        clean = self._validate_slug(slug)
+        with self._lock:
+            reg = self._read_registry(clean)
+            with tempfile.TemporaryDirectory(prefix=f"so101_global_{clean}_") as tmp_dir_str:
+                out_mp4 = Path(tmp_dir_str) / GLOBAL_VIDEO_FILENAME
+                normalize_uploaded_video_to_mp4(src_path, out_mp4)
+                if self._use_db():
+                    cli = self._require_cloud()
+                    rel = self.global_video_rel(clean)
+                    cli.put_file(rel, out_mp4, content_type="video/mp4")
+                    reg["global_video_key"] = rel
+                else:
+                    dst = self.global_video_path(clean)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(out_mp4, dst)
+                    reg["global_video_key"] = f"videos/{GLOBAL_VIDEO_DIR}/{GLOBAL_VIDEO_FILENAME}"
+            reg["updated_at"] = _utc_now_iso()
+            self._write_registry(clean, reg)
+            return self._public_summary(reg, include_episodes=True)
+
+    def delete_global_video(self, slug: str) -> dict[str, Any]:
+        """删除数据集的全局视角视频。"""
+        clean = self._validate_slug(slug)
+        with self._lock:
+            reg = self._read_registry(clean)
+            if self._use_db():
+                cli = self._require_cloud()
+                rel = str(reg.get("global_video_key") or "") or self.global_video_rel(clean)
+                try:
+                    cli.delete(rel)
+                except Exception:
+                    pass
+            else:
+                self.global_video_path(clean).unlink(missing_ok=True)
+            reg["global_video_key"] = ""
+            reg["updated_at"] = _utc_now_iso()
+            self._write_registry(clean, reg)
+            return self._public_summary(reg, include_episodes=True)
+
+    def get_global_video_target(self, slug: str) -> dict[str, Any]:
+        """返回全局视角视频播放目标（OSS 临时签名链接或本地文件）。"""
+        clean = self._validate_slug(slug)
+        reg = self._read_registry(clean)
+        if self._use_db():
+            cli = self._require_cloud()
+            rel = str(reg.get("global_video_key") or "") or self.global_video_rel(clean)
+            if not cli.exists(rel):
+                raise FileNotFoundError("该数据集尚未上传全局视角视频")
+            return {"mode": "url", "url": cli.presign_get_url(rel)}
+        vid_path = self.global_video_path(clean)
         if not vid_path.is_file():
-            raise FileNotFoundError(f"Episode #{episode_index} 视频不存在")
+            raise FileNotFoundError("该数据集尚未上传全局视角视频")
         return {"mode": "file", "path": vid_path}
 
     def read_episode_trajectory(self, slug: str, episode_index: int) -> dict[str, Any]:

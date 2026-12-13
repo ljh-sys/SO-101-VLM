@@ -18,7 +18,6 @@ interface AuthStatusResp {
   user: AuthUser | null
   db_driver?: string
   token_ttl_days?: number
-  invite_required?: boolean
 }
 
 interface AuthLoginResp {
@@ -32,7 +31,6 @@ const authenticated = ref(false)
 const checked = ref(false)
 const dbDriver = ref('postgresql')
 const tokenTtlDays = ref(30)
-const inviteRequired = ref(false)
 
 let inflightCheck: Promise<boolean> | null = null
 
@@ -59,7 +57,6 @@ export async function ensureAuthChecked(force = false): Promise<boolean> {
       user.value = res.user || null
       if (res.db_driver) dbDriver.value = res.db_driver
       if (typeof res.token_ttl_days === 'number') tokenTtlDays.value = res.token_ttl_days
-      if (typeof res.invite_required === 'boolean') inviteRequired.value = res.invite_required
     } catch {
       authenticated.value = false
       user.value = null
@@ -80,26 +77,6 @@ export function clearAuthState(): void {
 
 export async function loginAccount(username: string, password: string): Promise<AuthUser> {
   const res = await api<AuthLoginResp>('/api/auth/login', 'POST', { username, password })
-  user.value = res.user
-  authenticated.value = true
-  checked.value = true
-  return res.user
-}
-
-export async function registerAccount(
-  username: string,
-  password: string,
-  displayName = '',
-  deviceLabel = '',
-  inviteCode = '',
-): Promise<AuthUser> {
-  const res = await api<AuthLoginResp>('/api/auth/register', 'POST', {
-    username,
-    password,
-    display_name: displayName,
-    device_label: deviceLabel,
-    invite_code: inviteCode,
-  })
   user.value = res.user
   authenticated.value = true
   checked.value = true
@@ -127,10 +104,8 @@ export function useAuth() {
     checked,
     dbDriver,
     tokenTtlDays,
-    inviteRequired,
     ensureAuthChecked,
     loginAccount,
-    registerAccount,
     logoutAccount,
     logoutAllDevices,
     clearAuthState,

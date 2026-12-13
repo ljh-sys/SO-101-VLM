@@ -1,9 +1,14 @@
 <template>
-  <AppHeader :connected="connected" :status-text="connected ? '串口已连接' : '未连接'" />
+  <AppHeader :has-sidebar="true" :connected="connected" :status-text="connected ? '串口已连接' : '未连接'" />
+  <div class="mobile-drawer-backdrop" :class="{ 'is-open': mobileSidebarOpen }" @click="closeMobileSidebar" />
 
   <main class="dataset-workspace">
     <!-- 左侧极简边栏：腕部视野 + 数据集切换 + 质检导出 -->
-    <aside class="sidebar-rail">
+    <aside class="sidebar-rail mobile-drawer-rail" :class="{ 'is-open': mobileSidebarOpen }">
+      <div class="mobile-drawer-head">
+        <span class="mobile-drawer-title">数据集</span>
+        <button type="button" class="mobile-drawer-close" aria-label="收起侧边栏" @click="closeMobileSidebar">&times;</button>
+      </div>
       <div class="rail-vision">
         <CameraPanel :index="1" title="腕部相机" compact />
       </div>
@@ -124,7 +129,7 @@
     <!-- 右侧纯净无卡片数采流水线 -->
     <section class="dataset-canvas">
       <div v-if="activeDataset" class="canvas-inner">
-        <!-- 顶部信息栏 -->
+        <!-- 顶部信息栏（精简紧凑布局） -->
         <header class="canvas-header">
           <div class="header-identity">
             <div class="title-line">
@@ -135,14 +140,6 @@
               >
                 已达标
               </span>
-            </div>
-            <div class="meta-line">
-              <span>LeRobot {{ activeDataset.codebase_version }}</span>
-              <span class="meta-sep">·</span>
-              <span>{{ activeDataset.fps }} Hz</span>
-              <span class="meta-sep">·</span>
-              <span>单腕部相机</span>
-              <span class="meta-sep">·</span>
               <a-tooltip
                 :title="
                   cameraLock.enabled
@@ -160,9 +157,49 @@
                 </RouterLink>
               </a-tooltip>
             </div>
+            <div class="task-pill-row">
+              <span class="task-tag">指令</span>
+              <p class="task-text">{{ activeDataset.task }}</p>
+            </div>
           </div>
 
           <div class="header-actions">
+            <input
+              ref="globalVideoInput"
+              type="file"
+              accept="video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-msvideo,video/*"
+              style="display: none"
+              @change="onGlobalVideoFileChange"
+            />
+            <button
+              v-if="activeDataset.has_global_video"
+              type="button"
+              class="ghost-btn global-ready"
+              :disabled="uploadingGlobalVideo || isCollecting"
+              title="查看、替换或删除该数据集的全局视角视频"
+              @click="openGlobalVideoModal"
+            >
+              <span class="global-dot" />
+              <VideoCameraOutlined />
+              <span>{{ uploadingGlobalVideo ? '上传中...' : '全局视角' }}</span>
+            </button>
+            <button
+              v-else
+              type="button"
+              class="ghost-btn"
+              :disabled="uploadingGlobalVideo || isCollecting"
+              title="上传一段全局视角展示视频（不影响 ACT 训练集导出）"
+              @click="triggerGlobalVideoUpload"
+            >
+              <UploadOutlined />
+              <span>{{ uploadingGlobalVideo ? '上传中...' : '上传全局视角' }}</span>
+            </button>
+            <a-tooltip :title="activeDataset.path">
+              <button type="button" class="ghost-btn" @click="copyDatasetPath">
+                <CopyOutlined />
+                <span>{{ activeDataset.path.startsWith('oss://') ? '复制路径' : '复制目录' }}</span>
+              </button>
+            </a-tooltip>
             <button
               type="button"
               class="ghost-btn"
@@ -172,51 +209,39 @@
               <EditOutlined />
               <span>配置</span>
             </button>
-            <a-popconfirm
-              title="确定彻底删除该数据集及全部视频与轨迹文件？"
-              ok-text="确认删除"
-              cancel-text="取消"
-              ok-type="danger"
-              @confirm="removeDataset"
+            <button
+              type="button"
+              class="ghost-btn danger"
+              :disabled="isCollecting"
+              @click="openDeleteDatasetModal"
             >
-              <button
-                type="button"
-                class="ghost-btn danger"
-                :disabled="isCollecting"
-              >
-                <DeleteOutlined />
-                <span>删除</span>
-              </button>
-            </a-popconfirm>
+              <DeleteOutlined />
+              <span>删除</span>
+            </button>
           </div>
         </header>
 
-        <!-- 指令与核心操作区 -->
+        <!-- 核心统计与采集按钮 -->
         <section class="hero-strip">
-          <div class="hero-left">
-            <div class="task-pill-row">
-              <span class="task-tag">采集指令</span>
-              <p class="task-text">{{ activeDataset.task }}</p>
+          <div class="kpi-row">
+            <div class="kpi-item">
+              <span class="kpi-value">
+                {{ activeDataset.total_episodes }}
+                <span class="kpi-sub">/ {{ activeDataset.target_episodes }}</span>
+              </span>
+              <span class="kpi-label">已收录条数</span>
             </div>
-
-            <div class="kpi-row">
-              <div class="kpi-item">
-                <span class="kpi-value">
-                  {{ activeDataset.total_episodes }}
-                  <span class="kpi-sub">/ {{ activeDataset.target_episodes }}</span>
-                </span>
-                <span class="kpi-label">已收录条数</span>
-              </div>
-              <div class="kpi-sep" />
-              <div class="kpi-item">
-                <span class="kpi-value">{{ activeDataset.total_frames.toLocaleString() }}</span>
-                <span class="kpi-label">总有效帧</span>
-              </div>
-              <div class="kpi-sep" />
-              <div class="kpi-item">
-                <span class="kpi-value">{{ activeDataset.total_duration_s }}<span class="kpi-sub">s</span></span>
-                <span class="kpi-label">有效运动时长</span>
-              </div>
+            <div class="kpi-sep" />
+            <div class="kpi-item">
+              <span class="kpi-value">
+                {{ (activeDataset.total_raw_duration_s ?? activeDataset.total_duration_s).toFixed(1) }}<span class="kpi-sub">s</span>
+              </span>
+              <span class="kpi-label">总原始时长</span>
+            </div>
+            <div class="kpi-sep" />
+            <div class="kpi-item">
+              <span class="kpi-value">{{ activeDataset.total_duration_s.toFixed(1) }}<span class="kpi-sub">s</span></span>
+              <span class="kpi-label">总处理后时长</span>
             </div>
           </div>
 
@@ -243,30 +268,6 @@
               </button>
             </a-tooltip>
           </div>
-        </section>
-
-        <!-- 极简规则控制条（与策略页统一轻底面控件条） -->
-        <section class="control-surface">
-          <div class="control-toggles">
-            <a-tooltip title="每条结束后自动回到扫描高位，方便直接摆放下一个物体">
-              <label class="opt-toggle">
-                <a-switch
-                  size="small"
-                  :checked="activeDataset.auto_return_scan"
-                  :disabled="isCollecting"
-                  @change="onToggleOption('auto_return_scan', Boolean($event))"
-                />
-                <span>采完自动回扫描位</span>
-              </label>
-            </a-tooltip>
-          </div>
-
-          <a-tooltip :title="activeDataset.path">
-            <button type="button" class="path-copy-btn" @click="copyDatasetPath">
-              <CopyOutlined />
-              <span>{{ activeDataset.path.startsWith('oss://') ? '复制 OSS 路径' : '复制目录' }}</span>
-            </button>
-          </a-tooltip>
         </section>
 
         <!-- 实时录制 / 门禁反馈 -->
@@ -351,10 +352,9 @@
           <div v-if="activeDataset.episodes.length" class="episodes-table">
             <div class="ep-row ep-header">
               <span>编号</span>
-              <span>有效帧 / 时长</span>
-              <span>步数</span>
+              <span>原始时长</span>
+              <span>处理后时长</span>
               <span>时间</span>
-              <span>摘要</span>
               <span class="ep-col-actions">操作</span>
             </div>
 
@@ -366,60 +366,47 @@
               <button
                 type="button"
                 class="ep-idx-btn"
-                title="点击回看视频"
-                @click="openVideoPreview(ep.episode_index)"
+                title="点击回看处理后视频"
+                @click="openVideoPreview(ep.episode_index, 'processed')"
               >
                 {{ formatEpisodeNo(ep.episode_index) }}
               </button>
               <span class="ep-mono">
-                <strong>{{ ep.length }}</strong>
-                <span class="ep-unit">帧 · {{ ep.duration_s.toFixed(1) }}s</span>
+                <strong>{{ (ep.raw_duration_s ?? ep.duration_s).toFixed(1) }}s</strong>
               </span>
-              <span>
-                <span class="step-chip">{{ ep.steps }} 步</span>
+              <span class="ep-mono">
+                <strong>{{ ep.duration_s.toFixed(1) }}s</strong>
               </span>
               <span class="ep-time" :title="ep.created_at">{{ formatShortTime(ep.created_at) }}</span>
-              <span class="ep-summary" :title="ep.summary">{{ ep.summary || '成功收录' }}</span>
               <span class="ep-actions">
                 <button
                   type="button"
                   class="row-action"
-                  @click="openVideoPreview(ep.episode_index)"
+                  title="回看未裁剪时长的原始视频"
+                  @click="openVideoPreview(ep.episode_index, 'raw')"
                 >
                   <VideoCameraOutlined />
-                  <span>回看</span>
+                  <span>回看原始</span>
                 </button>
-                <a-popconfirm
-                  title="确认在真机上以 30Hz 开环回放此条动作？请确认桌面与物体位置安全。"
-                  ok-text="开始回放"
-                  cancel-text="取消"
-                  @confirm="runOpenLoopReplay(ep.episode_index)"
+                <button
+                  type="button"
+                  class="row-action"
+                  title="回看去除思考停顿的处理后视频"
+                  @click="openVideoPreview(ep.episode_index, 'processed')"
                 >
-                  <button
-                    type="button"
-                    class="row-action"
-                    :disabled="isCollecting || collector.replaying || !connected"
-                  >
-                    <PlaySquareOutlined />
-                    <span>回放</span>
-                  </button>
-                </a-popconfirm>
-                <a-popconfirm
-                  title="删除后剩余编号将自动重排保持连续，确认删除？"
-                  ok-text="删除"
-                  cancel-text="取消"
-                  ok-type="danger"
-                  @confirm="removeEpisode(ep.episode_index)"
+                  <VideoCameraOutlined />
+                  <span>回看处理</span>
+                </button>
+                <button
+                  type="button"
+                  class="row-action danger icon-only"
+                  aria-label="删除"
+                  title="删除此条"
+                  :disabled="isCollecting || collector.replaying"
+                  @click="openDeleteEpisodeModal(ep.episode_index)"
                 >
-                  <button
-                    type="button"
-                    class="row-action danger icon-only"
-                    aria-label="删除"
-                    :disabled="isCollecting || collector.replaying"
-                  >
-                    <DeleteOutlined />
-                  </button>
-                </a-popconfirm>
+                  <DeleteOutlined />
+                </button>
               </span>
             </div>
           </div>
@@ -470,13 +457,57 @@
       <a-form-item label="目标条数">
         <a-input-number v-model:value="form.target_episodes" :min="1" :max="10000" style="width: 100%" />
       </a-form-item>
-      <div class="modal-switches">
-        <label class="opt-toggle">
-          <a-switch size="small" v-model:checked="form.auto_return_scan" />
-          <span>采完自动回扫描位</span>
-        </label>
-      </div>
+
     </a-form>
+  </a-modal>
+
+  <!-- 删除数据集二次确认弹窗 -->
+  <a-modal
+    v-model:open="deleteDatasetModalOpen"
+    title="确认删除数据集"
+    :confirm-loading="deleteDatasetLoading"
+    ok-text="确认彻底删除"
+    cancel-text="取消"
+    :ok-button-props="{ danger: true, disabled: !canConfirmDeleteDataset }"
+    destroy-on-close
+    @ok="confirmRemoveDataset"
+  >
+    <div v-if="activeDataset" class="delete-confirm-body">
+      <div class="delete-confirm-alert">
+        即将彻底删除数据集「<strong>{{ activeDataset.name }}</strong>」及其全部
+        <strong>{{ activeDataset.total_episodes }}</strong> 条轨迹、原始视频、处理后视频与云端存储文件，删除后不可恢复。
+      </div>
+      <div class="delete-confirm-field">
+        <label class="delete-confirm-label">
+          请输入数据集名称 <code>{{ activeDataset.name }}</code> 以确认删除：
+        </label>
+        <a-input
+          v-model:value="deleteDatasetInput"
+          :placeholder="activeDataset.name"
+          autocomplete="off"
+          @press-enter="canConfirmDeleteDataset && confirmRemoveDataset()"
+        />
+      </div>
+    </div>
+  </a-modal>
+
+  <!-- 删除单条轨迹二次确认弹窗 -->
+  <a-modal
+    v-model:open="deleteEpisodeModalOpen"
+    title="确认删除该条轨迹"
+    :confirm-loading="deleteEpisodeLoading"
+    ok-text="确认删除"
+    cancel-text="取消"
+    :ok-button-props="{ danger: true }"
+    destroy-on-close
+    @ok="confirmRemoveEpisode"
+  >
+    <div class="delete-confirm-body">
+      <div class="delete-confirm-alert">
+        确认删除 <strong>Episode {{ formatEpisodeNo(deleteEpisodeTargetIndex) }}</strong>
+        及其原始视频、处理后视频与关节轨迹文件？删除后剩余轨迹编号将自动重排，操作不可恢复。
+      </div>
+    </div>
   </a-modal>
 
   <!-- MP4 连续快速回看弹窗 -->
@@ -489,8 +520,26 @@
     <template #title>
       <div class="video-modal-title">
         <span>Episode {{ formatEpisodeNo(videoPreviewIndex) }}</span>
+        <div class="video-track-switch">
+          <button
+            type="button"
+            class="track-pill"
+            :class="{ active: videoPreviewTrack === 'raw' }"
+            @click="switchVideoTrack('raw')"
+          >
+            原始视频
+          </button>
+          <button
+            type="button"
+            class="track-pill"
+            :class="{ active: videoPreviewTrack === 'processed' }"
+            @click="switchVideoTrack('processed')"
+          >
+            处理后视频
+          </button>
+        </div>
         <span v-if="previewEpisodeMeta" class="video-modal-meta">
-          {{ previewEpisodeMeta.length }} 帧 · {{ previewEpisodeMeta.duration_s.toFixed(1) }}s · {{ previewEpisodeMeta.steps }} 步
+          原始 {{ (previewEpisodeMeta.raw_duration_s ?? previewEpisodeMeta.duration_s).toFixed(1) }}s · 处理后 {{ previewEpisodeMeta.duration_s.toFixed(1) }}s
         </span>
       </div>
     </template>
@@ -530,6 +579,53 @@
       </div>
     </div>
   </a-modal>
+
+  <a-modal
+    v-model:open="globalVideoModalOpen"
+    :footer="null"
+    :destroy-on-close="true"
+    width="760px"
+  >
+    <template #title>
+      <div class="video-modal-title">
+        <span>全局视角视频</span>
+        <span v-if="activeDataset" class="video-modal-meta">{{ activeDataset.name }}</span>
+      </div>
+    </template>
+    <div v-if="activeDataset" class="video-review-wrap">
+      <video
+        :key="globalVideoSrc"
+        :src="globalVideoSrc"
+        class="review-video"
+        controls
+        autoplay
+        playsinline
+      />
+      <div class="video-review-footer">
+        <span class="video-review-tip">仅用于展示与查看全局视角，不会混入 ACT 训练集</span>
+        <div class="video-nav-btns">
+          <button
+            type="button"
+            class="nav-step-btn"
+            :disabled="uploadingGlobalVideo"
+            @click="triggerGlobalVideoUpload"
+          >
+            <UploadOutlined />
+            <span>{{ uploadingGlobalVideo ? '上传中...' : '重新上传' }}</span>
+          </button>
+          <button
+            type="button"
+            class="nav-step-btn danger"
+            :disabled="deletingGlobalVideo || uploadingGlobalVideo"
+            @click="onDeleteGlobalVideo"
+          >
+            <DeleteOutlined />
+            <span>{{ deletingGlobalVideo ? '删除中...' : '删除' }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </a-modal>
 </template>
 
 <script setup lang="ts">
@@ -542,8 +638,6 @@ import {
   Input as AInput,
   InputNumber as AInputNumber,
   Modal as AModal,
-  Popconfirm as APopconfirm,
-  Switch as ASwitch,
   Textarea as ATextarea,
   Tooltip as ATooltip,
 } from 'ant-design-vue'
@@ -554,18 +648,19 @@ import {
   EditOutlined,
   LeftOutlined,
   PlayCircleOutlined,
-  PlaySquareOutlined,
   PlusOutlined,
   ReloadOutlined,
   RightOutlined,
   SafetyCertificateOutlined,
   StopOutlined,
+  UploadOutlined,
   VideoCameraOutlined,
 } from '@ant-design/icons-vue'
 import { api, errorMessage } from '../api'
 import AppHeader from '../components/AppHeader.vue'
 import CameraPanel from '../components/CameraPanel.vue'
 import { useRobotStatus } from '../composables/useRobotStatus'
+import { useMobileSidebar } from '../composables/useMobileSidebar'
 import { useSmartPoll } from '../composables/useSmartPoll'
 import type {
   AgentRunStatusResponse,
@@ -576,8 +671,9 @@ import type {
   DatasetValidateReport,
 } from '../types'
 
-const { message } = AntApp.useApp()
+const { message, modal } = AntApp.useApp()
 const { liveConnected: connected, refreshSharedRobotStatus } = useRobotStatus()
+const { mobileSidebarOpen, closeMobileSidebar } = useMobileSidebar()
 
 const datasets = ref<DatasetSummary[]>([])
 const activeSlug = ref<string | null>(null)
@@ -614,14 +710,27 @@ const form = reactive({
   auto_return_scan: true,
 })
 
+const deleteDatasetModalOpen = ref(false)
+const deleteDatasetLoading = ref(false)
+const deleteDatasetInput = ref('')
+
+const deleteEpisodeModalOpen = ref(false)
+const deleteEpisodeLoading = ref(false)
+const deleteEpisodeTargetIndex = ref(0)
+
 const videoModalOpen = ref(false)
 const videoPreviewIndex = ref(0)
+const videoPreviewTrack = ref<'raw' | 'processed'>('processed')
 const videoPreviewUrl = ref('')
 
 let prevCollectorActive = false
 let prevReplaying = false
 
 const isCollecting = computed(() => Boolean(collector.value.active))
+const canConfirmDeleteDataset = computed(() => {
+  if (!activeDataset.value) return false
+  return deleteDatasetInput.value.trim() === activeDataset.value.name.trim()
+})
 
 const reversedEpisodes = computed(() => {
   const eps = activeDataset.value?.episodes || []
@@ -735,6 +844,7 @@ async function loadDatasetDetail(slug: string) {
 }
 
 async function selectDataset(slug: string) {
+  closeMobileSidebar()
   activeSlug.value = slug
   validateReport.value = null
   await loadDatasetDetail(slug)
@@ -755,7 +865,7 @@ function openEditModal() {
   form.name = activeDataset.value.name
   form.task = activeDataset.value.task
   form.target_episodes = activeDataset.value.target_episodes
-  form.auto_return_scan = activeDataset.value.auto_return_scan
+  form.auto_return_scan = true
   modalOpen.value = true
 }
 
@@ -800,31 +910,28 @@ async function submitModal() {
   }
 }
 
-async function onToggleOption(key: 'auto_return_scan', val: boolean) {
-  if (!activeSlug.value) return
-  try {
-    const res = await api<{ ok: boolean; dataset: DatasetDetail }>(
-      `/api/datasets/${encodeURIComponent(activeSlug.value)}`,
-      'PATCH',
-      { [key]: val }
-    )
-    activeDataset.value = res.dataset
-  } catch (err) {
-    message.error(errorMessage(err))
-  }
+function openDeleteDatasetModal() {
+  if (!activeDataset.value || isCollecting.value) return
+  deleteDatasetInput.value = ''
+  deleteDatasetModalOpen.value = true
 }
 
-async function removeDataset() {
-  if (!activeSlug.value) return
+async function confirmRemoveDataset() {
+  if (!activeSlug.value || !canConfirmDeleteDataset.value) return
+  deleteDatasetLoading.value = true
   try {
     await api(`/api/datasets/${encodeURIComponent(activeSlug.value)}`, 'DELETE')
-    message.success('数据集已删除')
+    deleteDatasetModalOpen.value = false
+    deleteDatasetInput.value = ''
+    message.success('数据集已彻底删除')
     activeSlug.value = null
     activeDataset.value = null
     validateReport.value = null
     await loadDatasets()
   } catch (err) {
     message.error(errorMessage(err))
+  } finally {
+    deleteDatasetLoading.value = false
   }
 }
 
@@ -891,17 +998,23 @@ async function pollCollectStatus() {
   }
 }
 
-function openVideoPreview(episodeIndex: number) {
+function openVideoPreview(episodeIndex: number, track: 'raw' | 'processed' = 'processed') {
   if (!activeSlug.value) return
   videoPreviewIndex.value = episodeIndex
-  videoPreviewUrl.value = `/api/datasets/${encodeURIComponent(activeSlug.value)}/episodes/${episodeIndex}/video?t=${Date.now()}`
+  videoPreviewTrack.value = track
+  videoPreviewUrl.value = `/api/datasets/${encodeURIComponent(activeSlug.value)}/episodes/${episodeIndex}/video?track=${track}&t=${Date.now()}`
   videoModalOpen.value = true
+}
+
+function switchVideoTrack(track: 'raw' | 'processed') {
+  if (videoPreviewTrack.value === track) return
+  openVideoPreview(videoPreviewIndex.value, track)
 }
 
 function stepVideo(delta: number) {
   const next = videoPreviewIndex.value + delta
   if (activeDataset.value?.episodes.some((e) => e.episode_index === next)) {
-    openVideoPreview(next)
+    openVideoPreview(next, videoPreviewTrack.value)
   }
 }
 
@@ -909,34 +1022,29 @@ function formatEpisodeNo(episodeIndex: number): string {
   return `#${String(episodeIndex + 1).padStart(3, '0')}`
 }
 
-async function removeEpisode(episodeIndex: number) {
+function openDeleteEpisodeModal(episodeIndex: number) {
+  if (!activeSlug.value || isCollecting.value) return
+  deleteEpisodeTargetIndex.value = episodeIndex
+  deleteEpisodeModalOpen.value = true
+}
+
+async function confirmRemoveEpisode() {
   if (!activeSlug.value) return
+  const episodeIndex = deleteEpisodeTargetIndex.value
+  deleteEpisodeLoading.value = true
   try {
     const res = await api<{ ok: boolean; dataset: DatasetDetail }>(
       `/api/datasets/${encodeURIComponent(activeSlug.value)}/episodes/${episodeIndex}`,
       'DELETE'
     )
+    deleteEpisodeModalOpen.value = false
     activeDataset.value = res.dataset
     message.success(`已删除 ${formatEpisodeNo(episodeIndex)} 并完成重排`)
     await loadDatasets()
   } catch (err) {
     message.error(errorMessage(err))
-  }
-}
-
-async function runOpenLoopReplay(episodeIndex: number) {
-  if (!activeSlug.value) return
-  try {
-    const res = await api<{ ok: boolean; message: string }>(
-      `/api/datasets/${encodeURIComponent(activeSlug.value)}/episodes/${episodeIndex}/replay`,
-      'POST'
-    )
-    prevReplaying = true
-    message.info(res.message)
-    await pollCollectStatus()
-    collectPoller.kick(false)
-  } catch (err) {
-    message.error(errorMessage(err))
+  } finally {
+    deleteEpisodeLoading.value = false
   }
 }
 
@@ -979,6 +1087,117 @@ function downloadExport(version: 'v2.1' | 'v3.0' = 'v3.0') {
 const collectPoller = useSmartPoll(pollCollectStatus, {
   getIntervalMs: () => (collector.value.active || collector.value.replaying || starting.value ? 700 : 2500),
 })
+
+const globalVideoInput = ref<HTMLInputElement | null>(null)
+const uploadingGlobalVideo = ref(false)
+const deletingGlobalVideo = ref(false)
+const globalVideoModalOpen = ref(false)
+const globalVideoRev = ref(0)
+
+const globalVideoSrc = computed(() => {
+  if (!activeDataset.value?.has_global_video) return ''
+  const base = activeDataset.value.global_video_url || `/api/datasets/${activeDataset.value.slug}/global-video`
+  return `${base}?v=${globalVideoRev.value}`
+})
+
+function triggerGlobalVideoUpload(): void {
+  if (!activeDataset.value || uploadingGlobalVideo.value) return
+  if (globalVideoInput.value) {
+    globalVideoInput.value.value = ''
+    globalVideoInput.value.click()
+  }
+}
+
+function openGlobalVideoModal(): void {
+  if (!activeDataset.value?.has_global_video) return
+  globalVideoRev.value = Date.now()
+  globalVideoModalOpen.value = true
+}
+
+async function onGlobalVideoFileChange(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  const ds = activeDataset.value
+  if (!file || !ds) return
+  if (file.size > 500 * 1024 * 1024) {
+    message.error('全局视角视频不能超过 500 MB')
+    return
+  }
+  uploadingGlobalVideo.value = true
+  const hide = message.loading('正在上传并转码全局视角视频，请稍候...', 0)
+  try {
+    const fd = new FormData()
+    fd.append('file', file)
+    const resp = await fetch(`/api/datasets/${encodeURIComponent(ds.slug)}/global-video`, {
+      method: 'POST',
+      body: fd,
+      credentials: 'same-origin',
+    })
+    const payload = await resp.json().catch(() => ({}))
+    if (!resp.ok) {
+      if (resp.status === 401) {
+        throw new Error('登录状态已过期，请刷新页面重新登录后再试')
+      }
+      throw new Error(payload?.detail || payload?.error || `HTTP ${resp.status}`)
+    }
+    if (payload?.dataset) {
+      if (activeDataset.value?.slug === payload.dataset.slug) {
+        activeDataset.value = payload.dataset
+      }
+      datasets.value = datasets.value.map((item) =>
+        item.slug === payload.dataset.slug ? { ...item, ...payload.dataset } : item,
+      )
+    } else {
+      await loadDatasets()
+    }
+    globalVideoRev.value = Date.now()
+    message.success('全局视角视频上传成功')
+  } catch (err) {
+    message.error(`上传失败：${errorMessage(err)}`)
+  } finally {
+    hide()
+    uploadingGlobalVideo.value = false
+    input.value = ''
+  }
+}
+
+function onDeleteGlobalVideo(): void {
+  const ds = activeDataset.value
+  if (!ds || !ds.has_global_video) return
+  modal.confirm({
+    title: '删除全局视角视频',
+    content: `确定删除「${ds.name}」的全局视角视频吗？删除后展示页将无法播放。`,
+    okText: '确认删除',
+    okType: 'danger',
+    cancelText: '取消',
+    centered: true,
+    async onOk() {
+      deletingGlobalVideo.value = true
+      try {
+        const res = await api<{ ok: boolean; dataset?: DatasetDetail }>(
+          `/api/datasets/${encodeURIComponent(ds.slug)}/global-video`,
+          'DELETE',
+        )
+        if (res?.dataset) {
+          if (activeDataset.value?.slug === res.dataset.slug) {
+            activeDataset.value = res.dataset
+          }
+          datasets.value = datasets.value.map((item) =>
+            item.slug === res.dataset!.slug ? { ...item, ...res.dataset! } : item,
+          )
+        } else {
+          await loadDatasets()
+        }
+        globalVideoModalOpen.value = false
+        message.success('已删除全局视角视频')
+      } catch (err) {
+        message.error(`删除失败：${errorMessage(err)}`)
+      } finally {
+        deletingGlobalVideo.value = false
+      }
+    },
+  })
+}
 
 onMounted(async () => {
   await Promise.all([refreshSharedRobotStatus(false), loadDatasets()])
@@ -1350,6 +1569,24 @@ onMounted(async () => {
   color: #0f172a;
 }
 
+.global-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #10b981;
+  flex-shrink: 0;
+}
+
+.nav-step-btn.danger {
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.25);
+}
+
+.nav-step-btn.danger:hover:not(:disabled) {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.4);
+}
+
 .ghost-btn.danger:hover:not(:disabled) {
   background: #fef2f2;
   border-color: rgba(220, 38, 38, 0.3);
@@ -1504,6 +1741,11 @@ onMounted(async () => {
   border-radius: 11px;
   background: #f8fafc;
   border: 1px solid rgba(15, 23, 42, 0.065);
+}
+
+.control-hint {
+  font-size: 12.5px;
+  color: #64748b;
 }
 
 .control-toggles {
@@ -1744,7 +1986,7 @@ onMounted(async () => {
 
 .ep-row {
   display: grid;
-  grid-template-columns: 68px 132px 60px 100px minmax(140px, 1fr) 160px;
+  grid-template-columns: minmax(76px, 0.8fr) minmax(100px, 1fr) minmax(110px, 1fr) minmax(130px, 1.2fr) minmax(210px, 1.3fr);
   align-items: center;
   gap: 12px;
   padding: 10px 14px;
@@ -1916,10 +2158,74 @@ onMounted(async () => {
   margin-top: 4px;
 }
 
+.delete-confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-top: 4px;
+}
+
+.delete-confirm-alert {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.delete-confirm-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.delete-confirm-label {
+  font-size: 13px;
+  color: #334155;
+}
+
+.delete-confirm-label code {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  color: #0f172a;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 .video-modal-title {
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
+}
+
+.video-track-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  background: #f1f5f9;
+  gap: 2px;
+}
+
+.track-pill {
+  border: none;
+  background: transparent;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 3px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.track-pill.active {
+  background: #ffffff;
+  color: #0f172a;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
 .video-modal-meta {
@@ -1946,17 +2252,24 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
 }
 
 .video-review-tip {
   font-size: 12px;
   color: #64748b;
+  flex: 1 1 180px;
+  min-width: 0;
+  line-height: 1.5;
 }
 
 .video-nav-btns {
   display: flex;
+  align-items: center;
   gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
 .nav-step-btn {
@@ -1971,6 +2284,8 @@ onMounted(async () => {
   color: #0f172a;
   font-size: 12.5px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -1985,30 +2300,10 @@ onMounted(async () => {
 
 @media (max-width: 900px) {
   .dataset-workspace {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     height: auto;
-    min-height: calc(100dvh - var(--header-height, 96px));
+    min-height: calc(100dvh - 92px);
     overflow: visible;
-  }
-  .sidebar-rail {
-    border-right: none;
-    border-bottom: 1px solid var(--sidebar-rail-border, rgba(15, 23, 42, 0.065));
-    overflow: visible;
-  }
-  .rail-vision {
-    padding: 10px 12px 8px;
-  }
-  .rail-vision :deep(.camera-stage) {
-    aspect-ratio: 16 / 10;
-    max-height: 190px;
-  }
-  .rail-datasets {
-    overflow: visible;
-    padding: 10px 10px 6px;
-  }
-  .dataset-list {
-    max-height: 180px;
-    overflow-y: auto;
   }
   .dataset-canvas {
     height: auto;

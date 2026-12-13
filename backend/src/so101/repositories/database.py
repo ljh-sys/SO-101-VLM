@@ -135,6 +135,7 @@ PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         auto_return_scan   BOOLEAN NOT NULL DEFAULT TRUE,
         storage_backend    TEXT NOT NULL DEFAULT 'oss',
         storage_prefix     TEXT NOT NULL DEFAULT '',
+        global_video_key   TEXT NOT NULL DEFAULT '',
         created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         PRIMARY KEY (user_id, slug)
@@ -150,9 +151,11 @@ PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         session_id    TEXT NOT NULL DEFAULT '',
         steps         INTEGER NOT NULL DEFAULT 0 CHECK (steps >= 0),
         summary       TEXT NOT NULL DEFAULT '',
-        parquet_key   TEXT NOT NULL DEFAULT '',
-        video_key     TEXT NOT NULL DEFAULT '',
-        stats         JSONB NOT NULL DEFAULT '{}'::jsonb,
+        parquet_key    TEXT NOT NULL DEFAULT '',
+        video_key      TEXT NOT NULL DEFAULT '',
+        raw_video_key  TEXT NOT NULL DEFAULT '',
+        raw_duration_s DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        stats          JSONB NOT NULL DEFAULT '{}'::jsonb,
         created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         PRIMARY KEY (user_id, slug, episode_index),
         FOREIGN KEY (user_id, slug) REFERENCES datasets(user_id, slug) ON DELETE CASCADE
@@ -237,6 +240,30 @@ _MIGRATION_003_STATEMENTS: tuple[str, ...] = (
             WHERE conname = 'chk_users_username_nonempty' AND conrelid = 'users'::regclass
         ) THEN
             ALTER TABLE users ADD CONSTRAINT chk_users_username_nonempty CHECK (BTRIM(username) <> '');
+        END IF;
+    
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'datasets'
+              AND column_name = 'global_video_key'
+        ) THEN
+            ALTER TABLE datasets ADD COLUMN global_video_key TEXT NOT NULL DEFAULT '';
+        END IF;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'dataset_episodes'
+              AND column_name = 'raw_video_key'
+        ) THEN
+            ALTER TABLE dataset_episodes ADD COLUMN raw_video_key TEXT NOT NULL DEFAULT '';
+        END IF;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = 'dataset_episodes'
+              AND column_name = 'raw_duration_s'
+        ) THEN
+            ALTER TABLE dataset_episodes ADD COLUMN raw_duration_s DOUBLE PRECISION NOT NULL DEFAULT 0.0;
         END IF;
     END $$;
     """,

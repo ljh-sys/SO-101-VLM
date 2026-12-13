@@ -26,6 +26,7 @@ class DatasetRepository:
             "auto_return_scan": bool(row["auto_return_scan"]),
             "storage_backend": str(row["storage_backend"] or "oss"),
             "storage_prefix": str(row["storage_prefix"] or f"datasets/{row['slug']}"),
+            "global_video_key": str(row.get("global_video_key") or ""),
             "created_at": format_ts(row["created_at"]),
             "updated_at": format_ts(row["updated_at"]),
             "episodes": episodes,
@@ -50,6 +51,8 @@ class DatasetRepository:
             "summary": str(row["summary"] or ""),
             "parquet_key": str(row["parquet_key"] or ""),
             "video_key": str(row["video_key"] or ""),
+            "raw_video_key": str(row.get("raw_video_key") or ""),
+            "raw_duration_s": round(float(row.get("raw_duration_s") or 0.0), 2),
             "stats": stats,
             "created_at": format_ts(row["created_at"]),
         }
@@ -103,8 +106,8 @@ class DatasetRepository:
                 """
                 INSERT INTO datasets (
                     user_id, slug, name, task, target_episodes, fps,
-                    auto_return_scan, storage_backend, storage_prefix, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, '')::timestamptz, NOW()), COALESCE(NULLIF(?, '')::timestamptz, NOW()))
+                    auto_return_scan, storage_backend, storage_prefix, global_video_key, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, '')::timestamptz, NOW()), COALESCE(NULLIF(?, '')::timestamptz, NOW()))
                 ON CONFLICT(user_id, slug) DO UPDATE SET
                     name = excluded.name,
                     task = excluded.task,
@@ -113,6 +116,7 @@ class DatasetRepository:
                     auto_return_scan = excluded.auto_return_scan,
                     storage_backend = excluded.storage_backend,
                     storage_prefix = excluded.storage_prefix,
+                    global_video_key = excluded.global_video_key,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -125,6 +129,7 @@ class DatasetRepository:
                     bool(reg.get("auto_return_scan", True)),
                     str(reg.get("storage_backend") or "oss"),
                     str(reg.get("storage_prefix") or f"datasets/{slug}"),
+                    str(reg.get("global_video_key") or ""),
                     str(reg.get("created_at") or ""),
                     str(reg.get("updated_at") or ""),
                 ),
@@ -135,8 +140,8 @@ class DatasetRepository:
                     """
                     INSERT INTO dataset_episodes (
                         user_id, slug, episode_index, length, session_id, steps,
-                        summary, parquet_key, video_key, stats, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, '')::timestamptz, NOW()))
+                        summary, parquet_key, video_key, raw_video_key, raw_duration_s, stats, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, '')::timestamptz, NOW()))
                     """,
                     [
                         (
@@ -149,6 +154,8 @@ class DatasetRepository:
                             str(ep.get("summary") or ""),
                             str(ep.get("parquet_key") or ""),
                             str(ep.get("video_key") or ""),
+                            str(ep.get("raw_video_key") or ""),
+                            round(float(ep.get("raw_duration_s") or 0.0), 2),
                             Jsonb(ep.get("stats") or {}),
                             str(ep.get("created_at") or ""),
                         )

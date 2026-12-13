@@ -49,6 +49,9 @@ def _extract_refine_uv_fallback(res: dict[str, Any]) -> dict[str, Any] | None:
         str(res.get("content") or ""),
         str(res.get("text") or ""),
     ]
+    assistant = res.get("assistant_message")
+    if isinstance(assistant, dict):
+        text_candidates.append(str(assistant.get("content") or ""))
     raw_txt = "\n".join(t for t in text_candidates if t).strip()
     if not raw_txt:
         return None
@@ -60,6 +63,63 @@ def _extract_refine_uv_fallback(res: dict[str, Any]) -> dict[str, Any] | None:
     if m_kv:
         return {"u": float(m_kv.group(1)), "v": float(m_kv.group(2)), "why": "text_kv_fallback"}
     return None
+
+
+def _extract_refine_uv(res: dict[str, Any]) -> dict[str, Any] | None:
+    """优先读取工具调用参数；个别网关返回空参数时再从文本/assistant 内容兜底解析，避免 KeyError `'u'`。"""
+    targs = res.get("tool_args")
+    if isinstance(targs, dict) and "u" in targs and "v" in targs:
+        return targs
+    return _extract_refine_uv_fallback(res)
+
+
+def _call_refine_with_uv(
+    cfg: dict[str, str],
+    messages: list[dict[str, Any]],
+    abort_event: threading.Event,
+    *,
+    timeout_s: float,
+    max_tokens: int,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """强制工具调用精读 (u, v)；个别网关返回空参数时追加一次明确数值要求的重试。"""
+    res = _lp()._call_llm_abortable(
+        cfg,
+        messages,
+        abort_event,
+        tools=_REFINE_PLACE_TOOLS,
+        max_tokens=max_tokens,
+        timeout_s=timeout_s,
+        max_retries=0,
+        enable_thinking=False,
+        tool_choice={"type": "function", "function": {"name": "confirm_place_pixel"}},
+    )
+    if res.get("aborted"):
+        return res, None
+    targs = _extract_refine_uv(res)
+    if targs is not None or res.get("tool_name") != "confirm_place_pixel":
+        return res, targs
+
+    retry_msgs = messages + [
+        {
+            "role": "user",
+            "content": "上一轮未返回有效 u/v 数值。请立即调用 confirm_place_pixel，u 和 v 必须是 0..1000 的数字，禁止空参数。",
+        }
+    ]
+    retry_res = _lp()._call_llm_abortable(
+        cfg,
+        retry_msgs,
+        abort_event,
+        tools=_REFINE_PLACE_TOOLS,
+        max_tokens=max_tokens,
+        timeout_s=timeout_s,
+        max_retries=0,
+        enable_thinking=False,
+        tool_choice={"type": "function", "function": {"name": "confirm_place_pixel"}},
+    )
+    if retry_res.get("aborted"):
+        return retry_res, None
+    retry_res["latency_ms"] = int(res.get("latency_ms", 0)) + int(retry_res.get("latency_ms", 0))
+    return retry_res, _extract_refine_uv(retry_res)
 
 
 def _refine_place_pixel_crop(
@@ -123,30 +183,18 @@ def _refine_place_pixel_crop(
         ]
         # 384px + SSE 流式 + 关闭冗长思考（enable_thinking=False）+ 10s 快速失败不重试：
         # 正常 1.5~3s 完成精读并命中缓存；若云节点拥塞立即放弃回退初估坐标，避免在后台重试占死专属实例并发拖慢主循环！
-        res = _lp()._call_llm_abortable(
-            cfg,
-            messages,
-            abort_event,
-            tools=_REFINE_PLACE_TOOLS,
-            max_tokens=512,
-            timeout_s=10.0,
-            max_retries=0,
-            enable_thinking=False,
-            tool_choice={"type": "function", "function": {"name": "confirm_place_pixel"}},
-        )
+        res, targs = _call_refine_with_uv(cfg, messages, abort_event, timeout_s=10.0, max_tokens=512)
         if abort_event.is_set() or res.get("aborted"):
             return {"ok": False, "status": "aborted", "latency_ms": int(res.get("latency_ms", 0))}
-        if res.get("tool_name") != "confirm_place_pixel":
-            targs = _extract_refine_uv_fallback(res) or {}
-            if "u" not in targs or "v" not in targs:
-                logger.warning(
-                    "place_pixel 局部放大精读未返回 confirm_place_pixel（tool=%r, latency=%sms），回退初估坐标",
-                    res.get("tool_name"),
-                    res.get("latency_ms"),
-                )
-                return {"ok": False, "status": "no_tool_call", "latency_ms": int(res.get("latency_ms", 0))}
-        else:
-            targs = res.get("tool_args") or {}
+        if targs is None:
+            status = "no_tool_call" if res.get("tool_name") != "confirm_place_pixel" else "invalid_args"
+            logger.warning(
+                "place_pixel 局部放大精读未返回有效 (u, v)（tool=%r, status=%s, latency=%sms），回退初估坐标",
+                res.get("tool_name"),
+                status,
+                res.get("latency_ms"),
+            )
+            return {"ok": False, "status": status, "latency_ms": int(res.get("latency_ms", 0))}
         u_ref = float(targs["u"])
         v_ref = float(targs["v"])
         if not (math.isfinite(u_ref) and math.isfinite(v_ref)):
@@ -218,25 +266,12 @@ def _refine_pick_pixel_crop(
                 ],
             },
         ]
-        res = _lp()._call_llm_abortable(
-            cfg,
-            messages,
-            abort_event,
-            tools=_REFINE_PLACE_TOOLS,
-            max_tokens=512,
-            timeout_s=12.0,
-            max_retries=0,
-            enable_thinking=False,
-            tool_choice={"type": "function", "function": {"name": "confirm_place_pixel"}},
-        )
+        res, targs = _call_refine_with_uv(cfg, messages, abort_event, timeout_s=12.0, max_tokens=512)
         if abort_event.is_set() or res.get("aborted"):
             return {"ok": False, "status": "aborted", "latency_ms": int(res.get("latency_ms", 0))}
-        if res.get("tool_name") != "confirm_place_pixel":
-            targs = _extract_refine_uv_fallback(res) or {}
-            if "u" not in targs or "v" not in targs:
-                return {"ok": False, "status": "no_tool_call", "latency_ms": int(res.get("latency_ms", 0))}
-        else:
-            targs = res.get("tool_args") or {}
+        if targs is None:
+            status = "no_tool_call" if res.get("tool_name") != "confirm_place_pixel" else "invalid_args"
+            return {"ok": False, "status": status, "latency_ms": int(res.get("latency_ms", 0))}
         u_ref = float(targs["u"])
         v_ref = float(targs["v"])
         if not (math.isfinite(u_ref) and math.isfinite(v_ref)):

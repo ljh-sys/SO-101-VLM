@@ -5,10 +5,15 @@ import threading
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from pathlib import Path
+import shutil
+import tempfile
+
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 
 from so101.agent.state import state as agent_state
 from so101.core.auth import get_current_user_id, get_current_username, run_in_user_context
@@ -152,7 +157,7 @@ def create_router(agent_service: AgentService) -> APIRouter:
                 session_id=session_id,
                 fps=int(ds["fps"]),
                 dry_run=req.dry_run,
-                auto_return_scan=bool(ds["auto_return_scan"]),
+                auto_return_scan=True,
                 store=dataset_store,
             )
         except RuntimeError as exc:
@@ -174,9 +179,13 @@ def create_router(agent_service: AgentService) -> APIRouter:
         return {"ok": True, "session_id": res["session_id"], "slug": slug}
 
     @router.get("/{slug}/episodes/{episode_index}/video")
-    def stream_episode_video(slug: str, episode_index: int) -> Response:
+    def stream_episode_video(
+        slug: str,
+        episode_index: int,
+        track: str = Query(default="processed", pattern="^(processed|raw)$"),
+    ) -> Response:
         try:
-            target = dataset_store.get_episode_video_target(slug, episode_index)
+            target = dataset_store.get_episode_video_target(slug, episode_index, track=track)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -190,10 +199,11 @@ def create_router(agent_service: AgentService) -> APIRouter:
                 status_code=307,
                 headers={"Cache-Control": "no-store"},
             )
+        suffix = "_raw" if track == "raw" else ""
         return FileResponse(
             target["path"],
             media_type="video/mp4",
-            filename=f"{slug}_episode_{episode_index:06d}.mp4",
+            filename=f"{slug}_episode_{episode_index:06d}{suffix}.mp4",
             headers={"Cache-Control": "no-store"},
         )
 
@@ -277,6 +287,84 @@ def create_router(agent_service: AgentService) -> APIRouter:
     def validate_dataset(slug: str) -> dict[str, Any]:
         try:
             return dataset_store.validate_dataset(slug)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ObjectStorageError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @router.post("/{slug}/global-video")
+    async def upload_global_video(slug: str, file: UploadFile = File(...)) -> dict[str, Any]:
+        orig_name = (file.filename or "overview.mp4").strip()
+        suffix = Path(orig_name).suffix.lower() or ".mp4"
+        allowed_ext = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
+        if suffix not in allowed_ext:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的视频格式 {suffix}（支持 mp4/mov/webm/mkv/avi）",
+            )
+        max_bytes = 500 * 1024 * 1024
+        tmp_dir = Path(tempfile.mkdtemp(prefix="so101_upload_global_"))
+        tmp_src = tmp_dir / f"upload{suffix}"
+        total = 0
+        try:
+            with open(tmp_src, "wb") as out_fh:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise HTTPException(status_code=413, detail="全局视角视频不能超过 500 MB")
+                    out_fh.write(chunk)
+            if total == 0:
+                raise HTTPException(status_code=400, detail="上传的视频文件为空")
+            ds = await run_in_threadpool(dataset_store.upload_global_video, slug, tmp_src)
+            return {"ok": True, "dataset": ds}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ObjectStorageError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"全局视角视频处理失败: {exc}") from exc
+        finally:
+            await file.close()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    @router.get("/{slug}/global-video")
+    def stream_global_video(slug: str) -> Response:
+        try:
+            target = dataset_store.get_global_video_target(slug)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ObjectStorageError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        if target["mode"] == "url":
+            return RedirectResponse(
+                url=str(target["url"]),
+                status_code=307,
+                headers={"Cache-Control": "no-store"},
+            )
+        return FileResponse(
+            target["path"],
+            media_type="video/mp4",
+            filename=f"{slug}_global.mp4",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @router.delete("/{slug}/global-video")
+    def delete_global_video(slug: str) -> dict[str, Any]:
+        try:
+            ds = dataset_store.delete_global_video(slug)
+            return {"ok": True, "dataset": ds}
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

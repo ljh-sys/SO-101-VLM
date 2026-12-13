@@ -310,3 +310,79 @@ def _render_lerobot_meta_files(slug: str, reg: dict[str, Any]) -> dict[str, str]
         "calibration_snapshot.json": json.dumps(_export_calibration_snapshot(), ensure_ascii=False, indent=2),
         "README.md": _render_dataset_readme(slug, reg),
     }
+
+
+def normalize_uploaded_video_to_mp4(src_path: Path, dst_path: Path) -> None:
+    """将用户上传的全局视角视频规范化为全浏览器兼容的 H.264 MP4（faststart）。"""
+    ffmpeg = _get_ffmpeg_exe()
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 探测是否已是标准 MP4 + H.264（yuv420p），若是则无损 remux 秒级完成
+    is_h264_mp4 = False
+    if src_path.suffix.lower() == ".mp4":
+        try:
+            probe = subprocess.run(
+                [ffmpeg, "-i", str(src_path)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            info = (probe.stderr or "").lower()
+            has_audio = "audio:" in info
+            audio_ok = (not has_audio) or ("audio: aac" in info)
+            if "video: h264" in info and "yuv420p" in info and audio_ok:
+                is_h264_mp4 = True
+        except Exception:
+            pass
+
+    if is_h264_mp4:
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src_path),
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(dst_path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if res.returncode == 0 and dst_path.is_file() and dst_path.stat().st_size > 0:
+            return
+
+    # 通用转码：保证 iPhone MOV/HEVC、WebM、MKV 等在所有浏览器均能直接播放
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-vf",
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "24",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        str(dst_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    if res.returncode != 0 or not dst_path.is_file() or dst_path.stat().st_size == 0:
+        raise RuntimeError(f"视频转码失败 (code={res.returncode}): {res.stderr or '未知错误'}")

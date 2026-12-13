@@ -1,8 +1,24 @@
 <template>
   <header class="app-header">
-    <RouterLink to="/" class="brand" title="SO-101-VLM 具身视觉控制台" aria-label="SO-101-VLM 具身视觉控制台">
-      <RobotLogo :size="34" />
-    </RouterLink>
+    <div class="brand-wrap">
+      <button
+        v-if="props.hasSidebar"
+        type="button"
+        class="rail-toggle-btn"
+        :aria-expanded="mobileSidebarOpen ? 'true' : 'false'"
+        aria-label="展开或收起侧边栏"
+        title="展开/收起侧边栏"
+        @click="toggleMobileSidebar"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2.5" />
+          <line x1="9" y1="4" x2="9" y2="20" />
+        </svg>
+      </button>
+      <RouterLink to="/" class="brand" title="SO-101-VLM 具身视觉控制台" aria-label="SO-101-VLM 具身视觉控制台">
+        <RobotLogo :size="34" />
+      </RouterLink>
+    </div>
 
     <nav class="app-tabs" aria-label="主导航">
       <RouterLink
@@ -163,7 +179,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   App as AntApp,
   Dropdown as ADropdown,
@@ -176,6 +192,7 @@ import { api, errorMessage } from '../api'
 import { useAuth } from '../composables/useAuth'
 import { useRobotStatus } from '../composables/useRobotStatus'
 import { useTeachMode } from '../composables/useTeachMode'
+import { useMobileSidebar } from '../composables/useMobileSidebar'
 import RobotLogo from './RobotLogo.vue'
 
 interface NavTab {
@@ -196,6 +213,7 @@ const NAV_TABS: NavTab[] = [
 const route = useRoute()
 const { message } = AntApp.useApp()
 const { user: authUser, logoutAccount } = useAuth()
+const { mobileSidebarOpen, toggleMobileSidebar, closeMobileSidebar } = useMobileSidebar()
 const { teachMode, armConnected, togglingTeachMode, syncTeachModeState, toggleTeachMode } = useTeachMode()
 const {
   liveConnected,
@@ -261,9 +279,15 @@ async function onLogout(): Promise<void> {
 const props = withDefaults(defineProps<{
   connected?: boolean
   statusText?: string
+  hasSidebar?: boolean
 }>(), {
   connected: false,
   statusText: '',
+  hasSidebar: false,
+})
+
+watch(() => route.fullPath, () => {
+  closeMobileSidebar()
 })
 
 const stopping = ref(false)
@@ -343,6 +367,41 @@ onUnmounted(() => {
   backdrop-filter: blur(16px) saturate(1.5);
   -webkit-backdrop-filter: blur(16px) saturate(1.5);
   border-bottom: 1px solid rgba(15, 23, 42, 0.065);
+}
+
+.brand-wrap {
+  justify-self: start;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rail-toggle-btn {
+  display: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.04);
+  color: #334155;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.rail-toggle-btn:hover {
+  background: #ffffff;
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.16);
+}
+
+.rail-toggle-btn svg {
+  width: 16px;
+  height: 16px;
 }
 
 .brand {
@@ -832,33 +891,50 @@ onUnmounted(() => {
   .account-btn { height: 36px; border-radius: 10px; padding: 0 9px 0 10px; }
 }
 
+@media (max-width: 900px) {
+  .rail-toggle-btn {
+    display: inline-flex;
+  }
+}
+
 @media (max-width: 768px) {
   .app-header {
+    width: 100%;
+    max-width: 100%;
     height: auto;
-    min-height: var(--header-height, 96px);
-    grid-template-columns: auto 1fr;
-    grid-template-rows: 46px 42px;
+    min-height: 92px;
+    grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+    grid-template-rows: 44px 40px;
     row-gap: 4px;
-    column-gap: 8px;
+    column-gap: 6px;
     padding: 4px 10px 6px;
   }
-  .brand {
+  .brand-wrap {
     grid-column: 1;
     grid-row: 1;
+    gap: 6px;
   }
-  .brand :deep(.robot-logo) { height: 24px !important; }
+  .rail-toggle-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+  }
+  .brand :deep(.robot-logo) { height: 21px !important; }
   .header-right {
     grid-column: 2;
     grid-row: 1;
     justify-content: flex-end;
-    gap: 6px;
+    gap: 5px;
+    min-width: 0;
   }
   .app-tabs {
     grid-column: 1 / -1;
     grid-row: 2;
     width: 100%;
-    height: 36px;
-    justify-content: flex-start;
+    height: 34px;
+    padding: 2px;
+    gap: 2px;
+    justify-content: space-between;
     overflow-x: auto;
     overflow-y: hidden;
     -webkit-overflow-scrolling: touch;
@@ -866,18 +942,26 @@ onUnmounted(() => {
   }
   .app-tabs::-webkit-scrollbar { display: none; }
   .app-tab {
-    flex: 1 0 auto;
+    flex: 1 1 0;
+    min-width: 0;
+    height: 28px;
     justify-content: center;
-    padding: 0 10px;
-    font-size: 13px;
+    padding: 0 6px;
+    font-size: 12.5px;
   }
   .tab-icon, .btn-icon, .account-chevron { display: none; }
   .status-pill-text { display: none; }
-  .status-pill { padding: 0 7px; }
-  .ctrl-dock { height: 34px; gap: 3px; }
-  .dock-btn { height: 28px; padding: 0 9px; font-size: 12px; }
+  .status-pill { padding: 0 6px; height: 26px; }
+  .ctrl-dock { height: 32px; gap: 2px; padding: 2px; border-radius: 9px; }
+  .dock-btn { height: 26px; padding: 0 7px; font-size: 11.5px; border-radius: 7px; }
   .account-name { display: none; }
-  .account-btn { height: 34px; padding: 0 8px; }
+  .account-btn { height: 32px; padding: 0 7px; border-radius: 9px; }
+}
+
+@media (max-width: 400px) {
+  .brand :deep(.robot-logo) { height: 18px !important; }
+  .app-tab { padding: 0 4px; font-size: 12px; }
+  .dock-btn { padding: 0 6px; font-size: 11px; }
 }
 </style>
 

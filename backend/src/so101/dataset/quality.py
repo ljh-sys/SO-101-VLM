@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from so101.dataset.media import _get_ffmpeg_exe, _utc_now_iso
-from so101.dataset.schema import LEROBOT_CODEBASE_VERSION
+from so101.dataset.schema import GLOBAL_VIDEO_DIR, LEROBOT_CODEBASE_VERSION, RAW_VIDEO_KEY
 
 if TYPE_CHECKING:
     from so101.dataset.store import DatasetStore
@@ -259,6 +259,8 @@ def build_export_tar_gz_store(store: DatasetStore, slug: str, *, version: str = 
             tmp_archive.replace(archive_path)
             return archive_path
 
+        raw_marker = f"/{RAW_VIDEO_KEY}/"
+        global_marker = f"/{GLOBAL_VIDEO_DIR}/"
         if store._use_db():
             cli = store._require_cloud()
             prefix = store.dataset_prefix(slug)
@@ -269,6 +271,9 @@ def build_export_tar_gz_store(store: DatasetStore, slug: str, *, version: str = 
                 for obj in objs:
                     rel_path = str(obj["rel_path"])
                     inner = rel_path[len(prefix) + 1 :] if rel_path.startswith(prefix + "/") else rel_path
+                    # 导出数据包仅打包处理后的短训练视频，跳过展示用原始视频目录
+                    if inner.startswith("videos/") and (raw_marker in f"/{inner}" or global_marker in f"/{inner}"):
+                        continue
                     data = cli.get_bytes(rel_path)
                     ti = tarfile.TarInfo(name=f"{slug}/{inner}")
                     ti.size = len(data)
@@ -278,8 +283,20 @@ def build_export_tar_gz_store(store: DatasetStore, slug: str, *, version: str = 
             ds_dir = store.dataset_dir(slug)
             if not ds_dir.is_dir():
                 raise FileNotFoundError(f"数据集目录不存在: {ds_dir}")
+
+            def _exclude_raw_videos(ti: tarfile.TarInfo) -> tarfile.TarInfo | None:
+                norm_name = ti.name.replace("\\", "/")
+                if (
+                    norm_name.endswith(f"/{RAW_VIDEO_KEY}")
+                    or raw_marker in f"/{norm_name}"
+                    or norm_name.endswith(f"/{GLOBAL_VIDEO_DIR}")
+                    or global_marker in f"/{norm_name}"
+                ):
+                    return None
+                return ti
+
             with tarfile.open(tmp_archive, "w:gz") as tar:
-                tar.add(ds_dir, arcname=slug)
+                tar.add(ds_dir, arcname=slug, filter=_exclude_raw_videos)
 
         tmp_archive.replace(archive_path)
         return archive_path

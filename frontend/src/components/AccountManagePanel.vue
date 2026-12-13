@@ -45,6 +45,7 @@
         <div class="account-info">
           <div class="account-title-row">
             <span class="account-username">{{ item.username }}</span>
+            <span v-if="item.is_admin" class="admin-tag">管理员</span>
             <span v-if="item.device_label" class="device-chip">{{ item.device_label }}</span>
             <span v-if="item.is_current" class="current-tag">
               <span class="current-dot" />
@@ -203,6 +204,7 @@ interface ManagedAccount {
   username: string
   display_name: string
   device_label: string
+  is_admin?: boolean
   is_current?: boolean
   created_at: string
   updated_at: string
@@ -539,6 +541,18 @@ onMounted(() => {
   font-size: 13px;
   font-weight: 500;
   color: #475569;
+}
+
+.admin-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: #0f172a;
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 500;
 }
 
 .device-chip {
