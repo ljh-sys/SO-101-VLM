@@ -56,14 +56,14 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
     ):
         eff_obj_h = round(ctx.held_object_height_mm, 1)
         auto_lowered_h = eff_obj_h
-    # 小物品抓空自动降深兜底：若上次未触桌抓空且本步仍重复过高估算高度，自动温和降深 38%，防指尖反复擦过小果/小块顶部
+    # 抓空自动降深兜底：若上次未触桌抓空且本步仍重复偏高估算高度，自动降深（最低可降至 6mm 触发贴桌抓取），防指尖反复擦顶
     if (
         ctx.consecutive_empty_grasps >= 1
         and not ctx.last_descent_contact
         and ctx.last_grasp_height_mm is not None
-        and obj_h >= max(24.0, ctx.last_grasp_height_mm - 3.0)
+        and eff_obj_h >= max(16.0, ctx.last_grasp_height_mm - 3.0)
     ):
-        eff_obj_h = max(12.0, round(min(eff_obj_h, ctx.last_grasp_height_mm) * 0.62, 1))
+        eff_obj_h = max(6.0, round(min(eff_obj_h, ctx.last_grasp_height_mm) * 0.62, 1))
         auto_lowered_h = eff_obj_h
     hover_ref_meta = ctx.hover_3d_refinement
     ctx.hover_3d_refinement = None

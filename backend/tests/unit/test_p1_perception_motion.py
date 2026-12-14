@@ -1278,3 +1278,85 @@ def test_place_prefetch_invalidation_epoch_and_container_regex():
         ctx, "hover_pixel", {"u": 500, "v": 500}, dict(kinematics.SAFE_HOME_TICKS)
     )
     assert out_blk["ok"] is False and out_blk.get("guardrail_blocked") is True
+
+
+def test_thin_flat_object_flush_table_grasp(monkeypatch):
+    """扁平/矮薄物体（<=18mm，无任何物体名硬编码）应贴桌抓取：不被倾斜桌面退让高侧架空、不反抬悬空且未触桌时轻柔贴桌探底。"""
+    from so101.motion.calibrated_pick import _compute_grasp_z, execute_descend_and_pick
+
+    # 1. 连续抓深曲线：<=15mm 零留隙直贴桌面，15~20mm 线性过渡到 +0.5mm，>20mm 保持原曲线
+    assert _compute_grasp_z(-89.0, 8.0) == -89.0
+    assert _compute_grasp_z(-89.0, 12.0) == -89.0
+    assert _compute_grasp_z(-89.0, 15.0) == -89.0
+    assert _compute_grasp_z(-89.0, 17.5) == -88.8
+    assert _compute_grasp_z(-89.0, 20.0) == -88.5
+
+    # 2. 倾斜桌面 + 矮薄物体（10mm）：物体中心桌面 -89.2mm，退让后爪尖处桌面 -85.1mm（高 4.1mm）
+    #    不应按高侧 -85.1mm 把物体架空，且下探未触桌时必须执行一次轻柔贴桌探底（contact_stop_on_load=True），绝不反抬悬空
+    table_plane = [0.1394, 0.0207, -120.393]
+    obj_center = (219.0, 31.6)
+    tip_xy = (247.0, 43.8)
+    sol_h, _, _ = kinematics.solve_ik_flexible_pitch(tip_xy[0], tip_xy[1], -25.0, 90.0, 0.0)
+    assert sol_h is not None
+    hover_ticks = {**sol_h, 6: kinematics.gripper_open_tick()}
+
+    calls: list[dict] = []
+
+    def fake_linear(bus, ticks, **kw):
+        calls.append({
+            "tx": kw.get("tx"),
+            "ty": kw.get("ty"),
+            "tz": kw.get("tz"),
+            "trim": kw.get("enable_gravity_trim", True),
+            "contact": kw.get("contact_stop_on_load", False),
+            "speed": kw.get("max_speed_rad_s"),
+        })
+        tz = float(kw.get("tz"))
+        sol_t, _, _ = kinematics.solve_ik_flexible_pitch(float(kw.get("tx")), float(kw.get("ty")), tz, 90.0, 0.0, seed_ticks=ticks)
+        out_ticks = {**ticks, **(sol_t or {})}
+        # 模拟第二次轻柔贴桌探底时触到真实物理桌面并软停
+        blocked = bool(kw.get("contact_stop_on_load")) and len(calls) >= 2 and tz < -89.5
+        return out_ticks, 0.2, False, blocked, 0.1
+
+    held_tick = kinematics.gripper_close_tick() + 180
+    grip_state = {"tick": kinematics.gripper_open_tick()}
+
+    def fake_gripper(bus, open_gripper, **kw):
+        grip_state["tick"] = kinematics.gripper_open_tick() if open_gripper else held_tick
+        return {
+            "open": open_gripper,
+            "elapsed_s": 0.1,
+            "aborted": False,
+            "holding": not open_gripper,
+            "gripper_tick": grip_state["tick"],
+            "gripper_pct": 12.0,
+            "load": 180,
+        }
+
+    fake_bus = MagicMock()
+    fake_bus.read_status.side_effect = lambda sid: SimpleNamespace(position=grip_state["tick"], load=180, error=None)
+    monkeypatch.setattr("so101.motion.calibrated_pick._move_cartesian_linear", fake_linear)
+    monkeypatch.setattr("so101.motion.calibrated_pick.motion.read_arm_ticks", lambda bus, fb: {**fb, 6: grip_state["tick"]})
+    monkeypatch.setattr("so101.motion.calibrated_pick.time.sleep", lambda _s: None)
+    monkeypatch.setattr("so101.motion.calibrated_pick.motion.execute_gripper", fake_gripper)
+
+    res = execute_descend_and_pick(
+        fake_bus,
+        hover_ticks,
+        surface_z_mm=-78.9,
+        table_plane=table_plane,
+        object_height_mm=10.0,
+        object_width_mm=9.0,
+        roll_deg=0.0,
+        target_xy_mm=tip_xy,
+        min_table_z_mm=-89.2,
+        object_center_xy_mm=obj_center,
+    )
+    assert res["holding"] is True
+    # 桌面基准必须贴近物体所在处 -89.2mm（而不是退让高侧 -85.1mm）
+    assert res["local_table_z_mm"] <= -88.5, res["local_table_z_mm"]
+    assert res["grasp_z_mm"] == res["local_table_z_mm"]
+    # 必须出现轻柔贴桌探底调用（tz < local_z - 1.0 且开启 contact_stop_on_load=True、关闭 gravity_trim）
+    flush_calls = [c for c in calls if c["contact"] and c["trim"] is False and float(c["tz"]) < res["local_table_z_mm"] - 1.0]
+    assert len(flush_calls) >= 1, calls
+    assert flush_calls[0]["speed"] <= 0.75
