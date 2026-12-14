@@ -5,6 +5,7 @@ import logging
 import time
 from typing import Any, Callable
 
+from so101.domain.servo import GOAL_SPEED_MAX
 from so101.hardware.servo_bus import ServoBus, ServoError
 from so101.kinematics.gripper import (
     gripper_close_tick,
@@ -22,6 +23,9 @@ GRIPPER_CLOSE_TOL_TICKS = 8
 GRIPPER_SAFE_ACCEL = 24
 GRIPPER_OPEN_SPEED = 900
 GRIPPER_CLOSE_SPEED = 550
+# 智能体放物松爪专用全速参数：最大速度全速弹开，同时保留高响应非零加减速（严禁 Accel=0 冲击 J6 限位）
+GRIPPER_RELEASE_SPEED = GOAL_SPEED_MAX
+GRIPPER_RELEASE_ACCEL = 160
 
 # J6 闭环稳力夹持目标区（STS3215 J6 EEPROM Overload_Torque=25%=250）：
 # 保持在 150~225 之间：既能牢牢夹紧细小/光滑物体不掉落，又严格低于 250 过载阈值，永不触发 2s 过载卸力也不伤齿轮
@@ -124,14 +128,18 @@ def execute_gripper(
     open_gripper: bool,
     timeout_s: float = 4.0,
     abort_fn: Callable[[], bool] | None = None,
+    *,
+    fast_release: bool = False,
 ) -> dict[str, Any]:
-    """柔顺开合夹爪、细小物体闭环稳力夹紧与过载泄压；严禁超额定力矩(500)或 Accel=0 冲击 J6 齿轮。"""
+    """柔顺开合夹爪、细小物体闭环稳力夹紧与过载泄压；支持放物全速松爪，严禁超额定力矩(500)或 Accel=0 冲击 J6 齿轮。"""
     open_tick = gripper_open_tick()
     close_tick = gripper_close_tick()
     safe_close_bound = _clamp_gripper_target_to_hw(close_tick, open_tick, close_tick)
     raw_target = open_tick if open_gripper else close_tick
     target_tick = _clamp_gripper_target_to_hw(raw_target, open_tick, close_tick)
-    cmd_speed = GRIPPER_OPEN_SPEED if open_gripper else GRIPPER_CLOSE_SPEED
+    use_fast_release = bool(open_gripper and fast_release)
+    cmd_speed = GRIPPER_RELEASE_SPEED if use_fast_release else (GRIPPER_OPEN_SPEED if open_gripper else GRIPPER_CLOSE_SPEED)
+    cmd_accel = GRIPPER_RELEASE_ACCEL if use_fast_release else GRIPPER_SAFE_ACCEL
     open_dir = 1 if open_tick >= close_tick else -1
 
     start_pos = safe_close_bound if open_gripper else open_tick
@@ -154,7 +162,7 @@ def execute_gripper(
     # 始终保持柔顺加减速，绝不使用 Accel=0 猛击机械限位
     if hasattr(bus, "sync_set_acceleration"):
         try:
-            bus.sync_set_acceleration([6], GRIPPER_SAFE_ACCEL)
+            bus.sync_set_acceleration([6], cmd_accel)
         except ServoError:
             pass
 
@@ -272,7 +280,7 @@ def execute_gripper(
             if len(hist) >= stall_window and max(abs(hist[-1] - x) for x in hist[-stall_window:]) <= 6:
                 converged = True
                 break
-        time.sleep(0.030)
+        time.sleep(0.020 if use_fast_release else 0.030)
 
     settled_load = (
         int(round(sum(load_hist[-3:]) / len(load_hist[-3:])))

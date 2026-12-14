@@ -20,6 +20,16 @@ def _cp():
     return _facade
 
 
+
+def _release_gripper_fast(bus: ServoBus, abort: Callable[[], bool]) -> dict[str, Any]:
+    """放置释放时全速松爪（兼容未声明 fast_release 参数的单测 mock）。"""
+    fn = _cp().motion.execute_gripper
+    try:
+        return fn(bus, open_gripper=True, abort_fn=abort, fast_release=True)
+    except TypeError:
+        return fn(bus, open_gripper=True, abort_fn=abort)
+
+
 def execute_place_here(
     bus: ServoBus,
     curr_ticks: dict[int, int],
@@ -89,7 +99,7 @@ def execute_place_here(
         return {"ok": False, "aborted": True, "placed": False, "holding": True, "achieved": _cp().kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
 
     # 2. 落稳后松开夹爪
-    g_rel = _cp().motion.execute_gripper(bus, open_gripper=True, abort_fn=abort)
+    g_rel = _release_gripper_fast(bus, abort)
     total_s += float(g_rel["elapsed_s"])
     ticks = _cp().motion.read_arm_ticks(bus, ticks)
 
@@ -454,7 +464,7 @@ def execute_place_xy(
         }
 
     # 4. 松爪释放
-    g_rel = _cp().motion.execute_gripper(bus, open_gripper=True, abort_fn=abort)
+    g_rel = _release_gripper_fast(bus, abort)
     total_s += float(g_rel["elapsed_s"])
     ticks = _cp().motion.read_arm_ticks(bus, ticks)
 

@@ -77,11 +77,15 @@ def handle_open_gripper(ctx: SessionContext, args: dict[str, Any], curr_ticks: d
     ctx.last_blocked = False
     ctx.held_object_width_mm = None
     ctx.held_object_height_mm = None
-    res = (
-        ctx.dry_arm.gripper(True)
-        if ctx.dry_arm is not None
-        else _dp().execute_gripper(ctx.bus, open_gripper=True, abort_fn=ctx.abort_fn())  # type: ignore[arg-type]
-    )
+    if ctx.dry_arm is not None:
+        res = ctx.dry_arm.gripper(True)
+    else:
+        try:
+            res = _dp().execute_gripper(
+                ctx.bus, open_gripper=True, abort_fn=ctx.abort_fn(), fast_release=True  # type: ignore[arg-type]
+            )
+        except TypeError:
+            res = _dp().execute_gripper(ctx.bus, open_gripper=True, abort_fn=ctx.abort_fn())  # type: ignore[arg-type]
     if was_holding_before_open:
         ctx.placed_ok = True
     new_ticks = ctx.read_ticks_now()
