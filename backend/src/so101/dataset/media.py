@@ -39,7 +39,8 @@ logger = logging.getLogger(__name__)
 # - 保持 640x480 + libx264 + yuv420p + 1s GOP（兼容现有 ACT ResNet-18 输入、训练随机抽帧与浏览器直播）；
 # - 由原先 veryfast + crf=20 调优为 medium + crf=27（高于 LeRobot 默认 crf=30），体积缩减约 60%~75%，
 #   滤除无意义的摄像头传感高频噪点，边缘/颜色几何信息无损，不影响 ACT 策略训练精度。
-DATASET_VIDEO_PRESET = "medium"
+DATASET_VIDEO_PRESET = "veryfast"
+RAW_VIDEO_PRESET = "superfast"
 DATASET_VIDEO_CRF = 27
 
 _SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
@@ -84,8 +85,9 @@ def _encode_mp4_from_jpegs(
     height: int = IMAGE_HEIGHT,
     crf: int = DATASET_VIDEO_CRF,
     preset: str = DATASET_VIDEO_PRESET,
+    compute_stats: bool = True,
 ) -> dict[str, Any]:
-    """将 JPEG 序列编码为标准 H.264 yuv420p MP4，并顺带计算 LeRobot 图像统计量 (3,1,1)。"""
+    """通过 ffmpeg MJPEG 管道高速编码标准 H.264 yuv420p MP4，并按需抽样计算 LeRobot 图像统计量。"""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg_exe = _get_ffmpeg_exe()
     tmp_out = out_path.with_suffix(".tmp.mp4")
@@ -96,18 +98,16 @@ def _encode_mp4_from_jpegs(
         "-loglevel",
         "error",
         "-f",
-        "rawvideo",
+        "image2pipe",
         "-vcodec",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        f"{width}x{height}",
+        "mjpeg",
         "-r",
         str(int(fps)),
         "-i",
         "-",
         "-an",
+        "-vf",
+        f"scale={int(width)}:{int(height)}:flags=fast_bilinear:out_range=tv,format=yuv420p",
         "-c:v",
         "libx264",
         "-pix_fmt",
@@ -124,9 +124,6 @@ def _encode_mp4_from_jpegs(
     ]
 
     n = len(jpeg_frames)
-    stat_step = max(1, n // 64)
-    sampled_pixels: list[np.ndarray] = []
-
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -136,14 +133,11 @@ def _encode_mp4_from_jpegs(
     stderr_out = b""
     try:
         assert proc.stdin is not None
-        for idx, jpg in enumerate(jpeg_frames):
-            arr = _decode_rgb_frame(jpg, width, height)
-            proc.stdin.write(arr.tobytes())
-            if idx % stat_step == 0 or idx == n - 1:
-                sampled_pixels.append(arr[::4, ::4, :].astype(np.float32) / 255.0)
+        for jpg in jpeg_frames:
+            proc.stdin.write(jpg)
         proc.stdin.close()
         stderr_out = proc.stderr.read() if proc.stderr is not None else b""
-        rc = proc.wait(timeout=60)
+        rc = proc.wait(timeout=120)
         if rc != 0:
             raise RuntimeError(f"ffmpeg 编码 MP4 失败 (code={rc}): {stderr_out.decode('utf-8', 'replace')}")
         tmp_out.replace(out_path)
@@ -155,6 +149,18 @@ def _encode_mp4_from_jpegs(
         if tmp_out.exists():
             tmp_out.unlink(missing_ok=True)
         raise
+
+    if not compute_stats or n == 0:
+        return {}
+
+    stat_step = max(1, n // 64)
+    sampled_pixels: list[np.ndarray] = []
+    for idx in range(0, n, stat_step):
+        arr = _decode_rgb_frame(jpeg_frames[idx], width, height)
+        sampled_pixels.append(arr[::4, ::4, :].astype(np.float32) / 255.0)
+    if (n - 1) % stat_step != 0:
+        arr = _decode_rgb_frame(jpeg_frames[-1], width, height)
+        sampled_pixels.append(arr[::4, ::4, :].astype(np.float32) / 255.0)
 
     stack = np.stack(sampled_pixels, axis=0)
     c_min = stack.min(axis=(0, 1, 2))
@@ -172,7 +178,6 @@ def _encode_mp4_from_jpegs(
         "std": _to_311(c_std),
         "count": [len(sampled_pixels)],
     }
-
 
 def _vector_stats(arr: np.ndarray) -> dict[str, Any]:
     if arr.ndim == 1:

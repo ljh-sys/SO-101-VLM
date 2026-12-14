@@ -442,7 +442,7 @@ export interface DatasetCollectorStatus {
     | 'preparing_scan'
     | 'waiting_vlm'
     | 'recording_motion'
-    | 'auditing'
+    | 'saving'
     | 'returning_scan'
     | 'committed'
     | 'discarded'

@@ -759,7 +759,7 @@ const showStatusStrip = computed(() => {
 
 const statusStripClass = computed(() => {
   const p = collector.value.phase
-  if (p === 'recording_motion' || p === 'preparing_scan' || p === 'waiting_vlm' || p === 'auditing' || p === 'returning_scan') {
+  if (p === 'recording_motion' || p === 'preparing_scan' || p === 'waiting_vlm' || p === 'saving' || p === 'returning_scan') {
     return 'recording'
   }
   if (p === 'committed') return 'committed'
@@ -773,7 +773,7 @@ const phaseLabel = computed(() => {
     preparing_scan: '归扫描位',
     waiting_vlm: '规划中 · 暂停录帧',
     recording_motion: '30Hz 录制中',
-    auditing: '质量审核',
+    saving: '保存入库',
     returning_scan: '回扫描位',
     committed: '已收录',
     discarded: '已丢弃',

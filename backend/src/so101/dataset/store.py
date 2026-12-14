@@ -10,6 +10,7 @@ import json
 import logging
 import shutil
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 from pathlib import Path
@@ -24,6 +25,7 @@ from so101.dataset.media import (
     normalize_uploaded_video_to_mp4,
     DATASET_VIDEO_CRF,
     DATASET_VIDEO_PRESET,
+    RAW_VIDEO_PRESET,
     _SLUG_RE,
     _decode_rgb_frame,
     _encode_mp4_from_jpegs,
@@ -215,8 +217,15 @@ class DatasetStore:
         if self._use_db():
             cli = self._require_cloud()
             prefix = self.dataset_prefix(slug)
-            for rel, content in files.items():
-                cli.put_text(f"{prefix}/{rel}", content)
+            items = list(files.items())
+            if len(items) > 1:
+                with ThreadPoolExecutor(max_workers=min(6, len(items))) as pool:
+                    futs = [pool.submit(cli.put_text, f"{prefix}/{rel}", content) for rel, content in items]
+                    for fut in futs:
+                        fut.result()
+            else:
+                for rel, content in items:
+                    cli.put_text(f"{prefix}/{rel}", content)
             return
         ds_dir = self.dataset_dir(slug)
         for rel, content in files.items():
@@ -466,69 +475,105 @@ class DatasetStore:
                 round(len(valid_raw_jpegs) / max(fps, 1), 2) if valid_raw_jpegs else clean_duration_s
             )
 
+            proc_jpegs = [f.jpeg_bytes for f in frames]
             if self._use_db():
                 cli = self._require_cloud()
+                pq_bytes = _table_to_parquet_bytes(table)
                 with tempfile.TemporaryDirectory(prefix="so101_ep_") as tmp_dir:
                     tmp_mp4 = Path(tmp_dir) / f"episode_{ep_idx:06d}.mp4"
-                    img_stats = _encode_mp4_from_jpegs(
-                        [f.jpeg_bytes for f in frames],
-                        tmp_mp4,
-                        fps=fps,
-                        width=IMAGE_WIDTH,
-                        height=IMAGE_HEIGHT,
-                    )
-                    cli.put_file(vid_rel, tmp_mp4, content_type="video/mp4")
+                    tmp_raw_mp4 = Path(tmp_dir) / f"episode_{ep_idx:06d}_raw.mp4"
 
-                    if valid_raw_jpegs:
-                        try:
-                            tmp_raw_mp4 = Path(tmp_dir) / f"episode_{ep_idx:06d}_raw.mp4"
-                            _encode_mp4_from_jpegs(
-                                valid_raw_jpegs,
-                                tmp_raw_mp4,
-                                fps=fps,
-                                width=IMAGE_WIDTH,
-                                height=IMAGE_HEIGHT,
-                            )
-                            cli.put_file(raw_vid_rel, tmp_raw_mp4, content_type="video/mp4")
-                        except Exception as raw_exc:
-                            logger.warning("原始视频编码/上传失败，回退拷贝处理后视频: %s", raw_exc)
-                            cli.copy_object(vid_rel, raw_vid_rel)
-                            raw_duration_s = clean_duration_s
-                    else:
-                        cli.copy_object(vid_rel, raw_vid_rel)
-                cli.put_bytes(pq_rel, _table_to_parquet_bytes(table), content_type="application/octet-stream")
-            else:
-                video_path = self.episode_video_path(slug, ep_idx)
-                img_stats = _encode_mp4_from_jpegs(
-                    [f.jpeg_bytes for f in frames],
-                    video_path,
-                    fps=fps,
-                    width=IMAGE_WIDTH,
-                    height=IMAGE_HEIGHT,
-                )
-                raw_video_path = self.episode_raw_video_path(slug, ep_idx)
-                raw_video_path.parent.mkdir(parents=True, exist_ok=True)
-                if valid_raw_jpegs:
-                    try:
-                        _encode_mp4_from_jpegs(
-                            valid_raw_jpegs,
-                            raw_video_path,
+                    def _do_proc() -> dict[str, Any]:
+                        stats = _encode_mp4_from_jpegs(
+                            proc_jpegs,
+                            tmp_mp4,
                             fps=fps,
                             width=IMAGE_WIDTH,
                             height=IMAGE_HEIGHT,
+                            preset=DATASET_VIDEO_PRESET,
+                            compute_stats=True,
                         )
-                    except Exception as raw_exc:
-                        logger.warning("原始视频本地编码失败，回退拷贝处理后视频: %s", raw_exc)
-                        shutil.copy2(video_path, raw_video_path)
-                        raw_duration_s = clean_duration_s
-                else:
-                    shutil.copy2(video_path, raw_video_path)
+                        cli.put_file(vid_rel, tmp_mp4, content_type="video/mp4")
+                        return stats
 
+                    def _do_raw() -> bool:
+                        _encode_mp4_from_jpegs(
+                            valid_raw_jpegs,
+                            tmp_raw_mp4,
+                            fps=fps,
+                            width=IMAGE_WIDTH,
+                            height=IMAGE_HEIGHT,
+                            preset=RAW_VIDEO_PRESET,
+                            compute_stats=False,
+                        )
+                        cli.put_file(raw_vid_rel, tmp_raw_mp4, content_type="video/mp4")
+                        return True
+
+                    with ThreadPoolExecutor(max_workers=3) as pool:
+                        fut_pq = pool.submit(
+                            cli.put_bytes, pq_rel, pq_bytes, content_type="application/octet-stream"
+                        )
+                        fut_proc = pool.submit(_do_proc)
+                        fut_raw = pool.submit(_do_raw) if valid_raw_jpegs else None
+
+                        img_stats = fut_proc.result()
+                        fut_pq.result()
+                        if fut_raw is not None:
+                            try:
+                                fut_raw.result()
+                            except Exception as raw_exc:
+                                logger.warning("原始视频编码/上传失败，回退拷贝处理后视频: %s", raw_exc)
+                                cli.copy_object(vid_rel, raw_vid_rel)
+                                raw_duration_s = clean_duration_s
+                        else:
+                            cli.copy_object(vid_rel, raw_vid_rel)
+            else:
+                video_path = self.episode_video_path(slug, ep_idx)
+                raw_video_path = self.episode_raw_video_path(slug, ep_idx)
+                raw_video_path.parent.mkdir(parents=True, exist_ok=True)
                 parquet_path = self.episode_parquet_path(slug, ep_idx)
                 parquet_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_pq = parquet_path.with_suffix(".tmp.parquet")
-                pq.write_table(table, tmp_pq)
-                tmp_pq.replace(parquet_path)
+
+                def _do_proc_local() -> dict[str, Any]:
+                    return _encode_mp4_from_jpegs(
+                        proc_jpegs,
+                        video_path,
+                        fps=fps,
+                        width=IMAGE_WIDTH,
+                        height=IMAGE_HEIGHT,
+                        preset=DATASET_VIDEO_PRESET,
+                        compute_stats=True,
+                    )
+
+                def _do_raw_local() -> bool:
+                    _encode_mp4_from_jpegs(
+                        valid_raw_jpegs,
+                        raw_video_path,
+                        fps=fps,
+                        width=IMAGE_WIDTH,
+                        height=IMAGE_HEIGHT,
+                        preset=RAW_VIDEO_PRESET,
+                        compute_stats=False,
+                    )
+                    return True
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_proc = pool.submit(_do_proc_local)
+                    fut_raw = pool.submit(_do_raw_local) if valid_raw_jpegs else None
+                    tmp_pq = parquet_path.with_suffix(".tmp.parquet")
+                    pq.write_table(table, tmp_pq)
+                    tmp_pq.replace(parquet_path)
+
+                    img_stats = fut_proc.result()
+                    if fut_raw is not None:
+                        try:
+                            fut_raw.result()
+                        except Exception as raw_exc:
+                            logger.warning("原始视频本地编码失败，回退拷贝处理后视频: %s", raw_exc)
+                            shutil.copy2(video_path, raw_video_path)
+                            raw_duration_s = clean_duration_s
+                    else:
+                        shutil.copy2(video_path, raw_video_path)
 
             states_np = np.asarray(states, dtype=np.float32)
             actions_np = np.asarray(actions, dtype=np.float32)

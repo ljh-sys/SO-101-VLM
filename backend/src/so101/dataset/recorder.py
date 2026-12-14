@@ -368,7 +368,7 @@ class EpisodeRecorderHook:
         final_summary: str,
         steps: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """会话结束：停止采样线程 → 成功与数据完整性门禁审查 → 成功入库 / 失败自动丢弃。"""
+        """会话结束：停止采样线程 → 直接编码保存入库（仅在任务失败或无有效帧时丢弃）。"""
         if self._finished:
             return {
                 "outcome": self.outcome,
@@ -392,25 +392,34 @@ class EpisodeRecorderHook:
             self._raw_jpegs.clear()
             motion_elapsed_s = 0.0 if self.dry_run else max(self._active_motion_s, 0.0)
 
-        self._set_phase("auditing", f"正在审核轨迹（共 {len(frames)} 帧）...")
-        audit = audit_agent_episode(
-            final_status=final_status,
-            frames=frames,
-            target_fps=self.fps,
-            motion_elapsed_s=motion_elapsed_s,
-        )
-
-        if not audit.accepted:
+        if final_status != "success":
+            reason = f"任务未成功（status={final_status}），已自动丢弃，不录入数据集"
             self.outcome = "discarded"
-            self.outcome_reason = audit.reason
-            self._set_phase("discarded", audit.reason)
-            logger.info("数采 Episode 自动丢弃 [%s/%s]: %s", self.slug, self.session_id, audit.reason)
+            self.outcome_reason = reason
+            self._set_phase("discarded", reason)
+            logger.info("数采 Episode 自动丢弃 [%s/%s]: %s", self.slug, self.session_id, reason)
             return {
                 "outcome": "discarded",
-                "reason": audit.reason,
+                "reason": reason,
                 "frame_count": len(frames),
                 "episode": None,
             }
+
+        frames = [f for f in frames if f.jpeg_bytes and len(f.jpeg_bytes) >= 128]
+        if not frames:
+            reason = "未录制到有效运动帧，已自动丢弃"
+            self.outcome = "discarded"
+            self.outcome_reason = reason
+            self._set_phase("discarded", reason)
+            logger.info("数采 Episode 自动丢弃 [%s/%s]: %s", self.slug, self.session_id, reason)
+            return {
+                "outcome": "discarded",
+                "reason": reason,
+                "frame_count": 0,
+                "episode": None,
+            }
+
+        self._set_phase("saving", f"正在保存轨迹与视频（共 {len(frames)} 帧）...")
 
         try:
             committed = self._store.commit_episode(
@@ -459,7 +468,7 @@ class DatasetCollector:
             "active": False,
             "slug": None,
             "session_id": None,
-            "phase": "idle",  # idle | preparing_scan | waiting_vlm | recording_motion | auditing | returning_scan | committed | discarded | error
+            "phase": "idle",  # idle | preparing_scan | waiting_vlm | recording_motion | saving | returning_scan | committed | discarded | error
             "detail": "",
             "frame_count": 0,
             "fps": DEFAULT_FPS,
