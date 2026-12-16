@@ -36,7 +36,7 @@ _MAX_CACHE_ENTRIES = 16
 
 @dataclass(frozen=True)
 class ScanDepthGeometry:
-    """扫描位相机针孔内参与基坐标系位姿（从手眼单应矩阵实时反解）。"""
+    """扫描位相机针孔内参与基坐标系位姿（6-DoF 标定直读真实 K/D/T_wc；旧版由单应矩阵反解）。"""
 
     fx: float
     fy: float
@@ -48,11 +48,69 @@ class ScanDepthGeometry:
     c_base: np.ndarray  # (3,) 相机光心在机器人基坐标系的位置 (mm)
     z_table: float
     table_plane: list[float] | None
+    dist_coeffs: tuple[float, ...] | None = None
+    depth_z_bias_mm: float = 0.0
+    physical_table_plane: list[float] | None = None
 
 
 def build_scan_depth_geometry(calib: dict[str, Any] | None) -> ScanDepthGeometry | None:
-    """结合手眼单应矩阵与 URDF 扫描位相机高度先验，反解扫描位 3D 反投影几何参数。"""
-    if not isinstance(calib, dict) or not calib.get("homography"):
+    """构建扫描位 3D 反投影几何参数：6-DoF 标定优先直读真实内参/外参，旧 5 点标定保持原反解路径。"""
+    if not isinstance(calib, dict):
+        return None
+    # 6-DoF 标定直通路径：直接使用标定得到的真实 K、D、T_wrist_cam 与 D405 Z 偏置，零焦距猜测误差
+    if (
+        calib.get("version") == "v2_6dof"
+        and isinstance(calib.get("camera_matrix"), list)
+        and isinstance(calib.get("cam_in_ee_tf"), list)
+    ):
+        try:
+            K = np.asarray(calib["camera_matrix"], dtype=np.float64).reshape(3, 3)
+            t_w_c = np.asarray(calib["cam_in_ee_tf"], dtype=np.float64).reshape(4, 4)
+            img_w = float(calib.get("image_width") or 640.0)
+            img_h = float(calib.get("image_height") or 480.0)
+            raw_st = calib.get("scan_ticks")
+            if (
+                np.all(np.isfinite(K))
+                and np.all(np.isfinite(t_w_c))
+                and isinstance(raw_st, dict)
+                and len(raw_st) >= 5
+            ):
+                scan_ticks = {int(k): int(v) for k, v in raw_st.items()}
+                t_b_w = _wrist_tf_mm(scan_ticks)
+                t_b_c = t_b_w @ t_w_c
+                table_plane = calib.get("table_plane") if isinstance(calib.get("table_plane"), list) else None
+                phys_plane = (
+                    calib.get("physical_table_plane")
+                    if isinstance(calib.get("physical_table_plane"), list)
+                    else (calib.get("board_plane_base") if isinstance(calib.get("board_plane_base"), list) else table_plane)
+                )
+                z_table = float(calib.get("surface_z_mm") or 0.0)
+                if phys_plane is not None and len(phys_plane) == 3:
+                    z_phys_center = float(phys_plane[0]) * 225.0 + float(phys_plane[2])
+                else:
+                    z_phys_center = z_table
+                raw_d = calib.get("dist_coeffs")
+                dist_t = tuple(float(v) for v in raw_d[:5]) if isinstance(raw_d, list) and raw_d else None
+                depth_bias = float(calib.get("depth_z_bias_mm") or 0.0)
+                return ScanDepthGeometry(
+                    fx=float(K[0, 0]),
+                    fy=float(K[1, 1]),
+                    cx=float(K[0, 2]),
+                    cy=float(K[1, 2]),
+                    img_w=img_w,
+                    img_h=img_h,
+                    r_c2b=t_b_c[:3, :3].copy(),
+                    c_base=t_b_c[:3, 3].copy(),
+                    z_table=z_phys_center,
+                    table_plane=table_plane,
+                    dist_coeffs=dist_t,
+                    depth_z_bias_mm=depth_bias,
+                    physical_table_plane=phys_plane,
+                )
+        except Exception:
+            pass
+
+    if not calib.get("homography"):
         return None
     try:
         h_p2w = np.asarray(calib["homography"], dtype=np.float64).reshape(3, 3)
@@ -257,9 +315,24 @@ def _project_roi_to_base(
     sy = geom.img_h / float(dh)
     u_cal = (us.astype(np.float64) + x0) * sx
     v_cal = (vs.astype(np.float64) + y0) * sy
-    z_c = d_mm[mask]
-    x_c = (u_cal - geom.cx) * z_c / geom.fx
-    y_c = (v_cal - geom.cy) * z_c / geom.fy
+    z_c = d_mm[mask] + float(geom.depth_z_bias_mm or 0.0)
+    if geom.dist_coeffs is not None and any(abs(c) > 1e-7 for c in geom.dist_coeffs):
+        from so101.domain.handeye_6dof import get_undistorted_ray_lut
+
+        iw = max(1, int(round(geom.img_w)))
+        ih = max(1, int(round(geom.img_h)))
+        k_mat = np.array(
+            [[geom.fx, 0.0, geom.cx], [0.0, geom.fy, geom.cy], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        xn_lut, yn_lut = get_undistorted_ray_lut(k_mat, geom.dist_coeffs, iw, ih)
+        ui = np.clip(np.round(u_cal).astype(np.int32), 0, iw - 1)
+        vi = np.clip(np.round(v_cal).astype(np.int32), 0, ih - 1)
+        x_c = xn_lut[vi, ui] * z_c
+        y_c = yn_lut[vi, ui] * z_c
+    else:
+        x_c = (u_cal - geom.cx) * z_c / geom.fx
+        y_c = (v_cal - geom.cy) * z_c / geom.fy
     p_cam = np.column_stack([x_c, y_c, z_c])
     xyz_base = (p_cam @ geom.r_c2b.T) + geom.c_base
     return xyz_base, u_cal, v_cal, valid_ratio
@@ -330,11 +403,12 @@ def filter_robot_self_points(
 
 
 def _relative_heights_mm(xyz_base: np.ndarray, geom: ScanDepthGeometry) -> np.ndarray:
-    """计算基坐标系点云相对拟合桌面平面的高度 h_mm。"""
+    """计算基坐标系点云相对真实物理桌面平面的高度 h_mm（6-DoF 下排除机械臂重力下垂干扰）。"""
     if xyz_base.shape[0] == 0:
         return np.empty(0, dtype=np.float64)
-    if geom.table_plane is not None and len(geom.table_plane) == 3:
-        a, b, c = float(geom.table_plane[0]), float(geom.table_plane[1]), float(geom.table_plane[2])
+    plane = geom.physical_table_plane if (geom.physical_table_plane is not None and len(geom.physical_table_plane) == 3) else geom.table_plane
+    if plane is not None and len(plane) == 3:
+        a, b, c = float(plane[0]), float(plane[1]), float(plane[2])
         table_z = a * xyz_base[:, 0] + b * xyz_base[:, 1] + c
     else:
         table_z = np.full(xyz_base.shape[0], geom.z_table, dtype=np.float64)
@@ -1048,6 +1122,9 @@ def camera_pose_at_ticks(
             c_base=t_b_c[:3, 3].copy(),
             z_table=base_geom.z_table,
             table_plane=base_geom.table_plane,
+            dist_coeffs=base_geom.dist_coeffs,
+            depth_z_bias_mm=base_geom.depth_z_bias_mm,
+            physical_table_plane=base_geom.physical_table_plane,
         )
     except Exception:
         return None if require_wrist else base_geom

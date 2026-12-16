@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import threading
 import time
@@ -9,7 +10,8 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from so101 import kinematics
+from so101 import kinematics, motion
+from so101.core.auth import get_current_username, run_in_user_context
 from so101.domain.handeye import (
     compute_homography,
     eval_table_z,
@@ -18,21 +20,49 @@ from so101.domain.handeye import (
     fit_table_plane,
     pixel_to_robot_xy,
 )
+from so101.domain.handeye_6dof import (
+    CharucoBoardSpec,
+    capture_jaw_watchdog_template,
+    combine_physical_plane_with_sag,
+    default_sag_model,
+    detect_charuco_corners,
+    fit_live_table_plane_ransac,
+    fit_sag_model_from_touches,
+    generate_charuco_capture_poses,
+    is_6dof_calib,
+    refresh_6dof_calib_for_pose,
+    render_charuco_overlay_jpeg,
+    solve_handeye_6dof,
+)
+from so101.hardware.camera_hub import camera_hub
+from so101.hardware.depth_cam import depth_hub
 from so101.hardware.runtime import runtime
 from so101.repositories import settings_repo
 
+logger = logging.getLogger(__name__)
+
 CALIB_SETTING_KEY = "handeye_calibration_json"
+CALIB_BACKUP_SETTING_KEY = "handeye_calibration_backup_json"
 POINT_IDS = ("P1", "P2", "P3", "P4", "P0")
 
 _lock = threading.RLock()
-# 按账号隔离内存中的标定快照与通电点动指令坐标，防止多账号并发串图/串坐标
+# 按账号隔离内存中的标定快照、通电点动指令、ChArUco 预览与 6-DoF 自动采集任务状态
 _captured_by_user: dict[str, tuple[bytes, tuple[int, int], float]] = {}
 # uid -> (cmd_x_mm, cmd_y_mm, cmd_z_mm, cmd_roll_deg, timestamp)
 _last_servo_cmd_by_user: dict[str, tuple[float, float, float, float, float]] = {}
+# uid -> (overlay_jpeg_bytes, timestamp)
+_charuco_preview_by_user: dict[str, tuple[bytes, float]] = {}
+# uid -> auto 6-DoF job dict
+_auto6dof_jobs_by_user: dict[str, dict[str, Any]] = {}
+# uid -> abort Event
+_auto6dof_abort_by_user: dict[str, threading.Event] = {}
+# uid -> worker Thread handle（用于检测异常退出，防止状态永久卡死）
+_auto6dof_threads_by_user: dict[str, threading.Thread] = {}
 
 
 def _default_calib() -> dict[str, Any]:
     return {
+        "version": "v1_homography",
         "calibrated": False,
         "finalized": False,
         "scan_ticks": None,
@@ -40,6 +70,7 @@ def _default_calib() -> dict[str, Any]:
         "image_height": 480,
         "surface_z_mm": None,
         "table_plane": None,
+        "physical_table_plane": None,
         "record_roll_deg": None,
         "offset_dx_mm": 0.0,
         "offset_dy_mm": 0.0,
@@ -50,6 +81,20 @@ def _default_calib() -> dict[str, Any]:
         "mean_error_mm": None,
         "check_error_mm": None,
         "diagnostics": None,
+        # 6-DoF ChArUco 标定扩展字段（旧 5 点标定时全部保持默认/None）
+        "board_spec": None,
+        "camera_matrix": None,
+        "dist_coeffs": None,
+        "cam_in_ee_tf": None,
+        "board_in_base_tf": None,
+        "board_plane_base": None,
+        "board_center_base_mm": None,
+        "depth_z_bias_mm": 0.0,
+        "depth_consistency_mae_mm": None,
+        "metrics": None,
+        "sag_model": default_sag_model(),
+        "sag_samples": {"near": None, "far": None},
+        "jaw_watchdog": None,
         "updated_at": None,
     }
 
@@ -168,6 +213,15 @@ def _load_calib() -> dict[str, Any]:
                     for pid in POINT_IDS:
                         if isinstance(pts.get(pid), dict):
                             data["points"][pid].update(pts[pid])
+                if not isinstance(data.get("sag_model"), dict):
+                    data["sag_model"] = default_sag_model()
+                if not isinstance(data.get("sag_samples"), dict):
+                    data["sag_samples"] = {"near": None, "far": None}
+                else:
+                    data["sag_samples"] = {
+                        "near": data["sag_samples"].get("near"),
+                        "far": data["sag_samples"].get("far"),
+                    }
                 # 兼容历史库数据：旧数据已有 calibrated=True 但无 finalized 字段时视为已完成锁定
                 if "finalized" not in parsed and data["calibrated"]:
                     data["finalized"] = True
@@ -175,6 +229,66 @@ def _load_calib() -> dict[str, Any]:
         except Exception:
             pass
     return data
+
+
+def _backup_current_calib(calib: dict[str, Any]) -> None:
+    """在写入新 6-DoF 标定前自动备份旧版已生效标定（含当前姿态零位快照）；若已有旧版 5 点备份，不因重复跑 6-DoF 将其覆盖。"""
+    if isinstance(calib, dict) and calib.get("calibrated"):
+        try:
+            existing_raw = settings_repo.get(CALIB_BACKUP_SETTING_KEY)
+            if existing_raw and calib.get("version") == "v2_6dof":
+                existing = json.loads(existing_raw)
+                if isinstance(existing, dict) and existing.get("calibrated") and existing.get("version") != "v2_6dof":
+                    return
+            payload = dict(calib)
+            arm_raw = settings_repo.get("arm_view_calibration")
+            if arm_raw:
+                payload["_arm_view_calib_backup"] = arm_raw
+            settings_repo.set(CALIB_BACKUP_SETTING_KEY, json.dumps(payload, ensure_ascii=False))
+        except Exception:
+            pass
+
+
+def _has_calib_backup() -> bool:
+    raw = settings_repo.get(CALIB_BACKUP_SETTING_KEY)
+    if not raw:
+        return False
+    try:
+        parsed = json.loads(raw)
+        return isinstance(parsed, dict) and bool(parsed.get("calibrated"))
+    except Exception:
+        return False
+
+
+def rollback_calib() -> dict[str, Any]:
+    """一键恢复最近一次自动备份的手眼标定与对应关节姿态零位。"""
+    with _lock:
+        raw = settings_repo.get(CALIB_BACKUP_SETTING_KEY)
+        if not raw:
+            raise HTTPException(status_code=404, detail="当前没有可回退的历史标定备份")
+        try:
+            backup = json.loads(raw)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"备份数据损坏: {exc}") from exc
+        if not isinstance(backup, dict) or not backup.get("calibrated"):
+            raise HTTPException(status_code=400, detail="备份数据无效，无法回退")
+        cur = _load_calib()
+        arm_bak = backup.pop("_arm_view_calib_backup", None)
+        cur_arm_raw = settings_repo.get("arm_view_calibration")
+        if isinstance(arm_bak, str) and arm_bak.strip():
+            settings_repo.set("arm_view_calibration", arm_bak)
+            kinematics.refresh_arm_calib()
+        _save_calib(backup, preserve_updated_at=True)
+        # 将被替换的当前标定反向存入备份，支持二次切换对比
+        if cur.get("calibrated"):
+            cur_copy = dict(cur)
+            if cur_arm_raw:
+                cur_copy["_arm_view_calib_backup"] = cur_arm_raw
+            try:
+                settings_repo.set(CALIB_BACKUP_SETTING_KEY, json.dumps(cur_copy, ensure_ascii=False))
+            except Exception:
+                pass
+        return _load_calib()
 
 
 def _require_handeye_unlocked(calib: dict[str, Any]) -> None:
@@ -301,6 +415,29 @@ def sync_calibrations_after_posture_change(
                             pt = (calib.get("points") or {}).get(pid)
                             if isinstance(pt, dict) and isinstance(pt.get("roll_deg"), (int, float)):
                                 pt["roll_deg"] = _wrap_roll_deg(float(pt["roll_deg"]) + j5_delta, 1)
+                        # 6-DoF 标定下仅 J5 零位平移 Δθ：解析旋转 T_wrist_cam，零精度损失
+                        if is_6dof_calib(calib):
+                            import numpy as _np
+
+                            rad = math.radians(-j5_delta)
+                            c_r, s_r = math.cos(rad), math.sin(rad)
+                            rz = _np.array(
+                                [
+                                    [c_r, -s_r, 0.0, 0.0],
+                                    [s_r, c_r, 0.0, 0.0],
+                                    [0.0, 0.0, 1.0, 0.0],
+                                    [0.0, 0.0, 0.0, 1.0],
+                                ],
+                                dtype=_np.float64,
+                            )
+                            t_wc = _np.asarray(calib["cam_in_ee_tf"], dtype=_np.float64).reshape(4, 4)
+                            t_wc_new = rz @ t_wc
+                            calib["cam_in_ee_tf"] = [[round(float(x), 6) for x in row] for row in t_wc_new.tolist()]
+                            raw_st = calib.get("scan_ticks")
+                            if isinstance(raw_st, dict) and len(raw_st) >= 5:
+                                calib = refresh_6dof_calib_for_pose(
+                                    calib, scan_ticks={int(k): int(v) for k, v in raw_st.items()}
+                                )
                         _save_calib(calib, preserve_updated_at=True)
                         synced["handeye"] = True
                     elif j14_changed or j5_sign_changed:
@@ -539,13 +676,35 @@ def _sanitize_imported_handeye(payload: Any) -> dict[str, Any]:
     rr = _finite_float_or_none(src.get("record_roll_deg"), -180.0, 180.0)
     calib["record_roll_deg"] = round(rr, 1) if rr is not None else None
 
+    if src.get("version") == "v2_6dof" and isinstance(src.get("camera_matrix"), list) and isinstance(src.get("cam_in_ee_tf"), list):
+        calib["version"] = "v2_6dof"
+        for k6 in (
+            "board_spec",
+            "camera_matrix",
+            "dist_coeffs",
+            "cam_in_ee_tf",
+            "board_in_base_tf",
+            "board_plane_base",
+            "board_center_base_mm",
+            "physical_table_plane",
+            "depth_z_bias_mm",
+            "depth_consistency_mae_mm",
+            "metrics",
+            "sag_model",
+            "sag_samples",
+            "jaw_watchdog",
+        ):
+            if k6 in src:
+                calib[k6] = src[k6]
+
     wants_calibrated = bool(src.get("calibrated", valid_h is not None))
     if wants_calibrated and valid_h is None:
         raise HTTPException(status_code=400, detail="导入的手眼标定缺少有效的单应性矩阵 (homography) 或 P1~P4 对应点")
     calib["calibrated"] = bool(wants_calibrated and valid_h is not None)
     if calib["calibrated"]:
         calib["finalized"] = bool(src.get("finalized", True))
-        calib["diagnostics"] = _compute_handeye_diagnostics(calib)
+        if calib.get("version") != "v2_6dof":
+            calib["diagnostics"] = _compute_handeye_diagnostics(calib)
     else:
         calib["finalized"] = False
     return calib
@@ -568,4 +727,717 @@ def _live_ee_robot_info() -> dict[str, Any]:
         "gripper_load": g_info.get("load") or 0,
         "gripper_holding": kinematics.is_gripper_holding(g_tick) if g_tick is not None else False,
     }
+
+
+# ==============================================================================
+# 6-DoF ChArUco 一键自动标定后台采集与解算任务（按账号隔离）
+# ==============================================================================
+
+
+def get_auto_6dof_status(uid: str) -> dict[str, Any]:
+    with _lock:
+        job = _auto6dof_jobs_by_user.get(uid)
+        prev = _charuco_preview_by_user.get(uid)
+        preview_ts = prev[1] if prev is not None else 0.0
+        if job is None:
+            return {
+                "status": "idle",
+                "current_idx": 0,
+                "total_poses": 0,
+                "valid_views": 0,
+                "current_label": "",
+                "last_corner_count": 0,
+                "preview_ts": preview_ts,
+                "message": "",
+                "error": "",
+                "gate_reasons": [],
+                "metrics": None,
+            }
+        # 兜底检测：若后台线程已意外退出但状态仍停在 running/solving，自动释放状态防止界面卡死
+        if job.get("status") in ("running", "solving"):
+            th = _auto6dof_threads_by_user.get(uid)
+            if th is not None and not th.is_alive():
+                ev = _auto6dof_abort_by_user.get(uid)
+                if ev is not None and ev.is_set():
+                    job["status"] = "aborted"
+                    job["message"] = "已中止自动标定，原标定未改动"
+                else:
+                    job["status"] = "failed"
+                    job["error"] = job.get("error") or "自动标定后台线程异常退出，请重试"
+        out = dict(job)
+        out["preview_ts"] = preview_ts
+        return out
+
+
+def abort_auto_6dof_calib(uid: str) -> dict[str, Any]:
+    with _lock:
+        ev = _auto6dof_abort_by_user.get(uid)
+        if ev is not None:
+            ev.set()
+        job = _auto6dof_jobs_by_user.get(uid)
+        th = _auto6dof_threads_by_user.get(uid)
+        if isinstance(job, dict) and job.get("status") in ("running", "solving"):
+            if th is None or not th.is_alive():
+                job["status"] = "aborted"
+                job["message"] = "已中止自动标定，原标定未改动"
+            else:
+                job["message"] = "正在安全停止自动标定..."
+    return get_auto_6dof_status(uid)
+
+
+def _set_job(uid: str, **updates: Any) -> None:
+    with _lock:
+        job = _auto6dof_jobs_by_user.setdefault(uid, {})
+        job.update(updates)
+
+
+def _wait_servo_settled(abort_ev: threading.Event) -> dict[int, int]:
+    """等待舵机完全静止（连续两次读数最大跳动 <= 2 tick），消除运动模糊与回差。"""
+    prev = runtime.get_servo_ticks()
+    for _ in range(5):
+        if abort_ev.is_set():
+            break
+        time.sleep(0.05)
+        curr = runtime.get_servo_ticks()
+        if len(curr) >= 5 and len(prev) >= 5:
+            diff = max(abs(int(curr[sid]) - int(prev[sid])) for sid in range(1, 6))
+            if diff <= 2:
+                return curr
+        prev = curr
+    return runtime.get_servo_ticks() or prev
+
+
+def start_auto_6dof_calib(uid: str) -> dict[str, Any]:
+    """启动按账号隔离的一键 12~14 位姿 ChArUco 自动标定后台线程。"""
+    if runtime.teach_mode():
+        raise HTTPException(status_code=409, detail="请先关闭「示教模式」（通电锁紧机械臂）再启动一键自动标定")
+    init_ticks = runtime.get_servo_ticks()
+    if len(init_ticks) < 5:
+        raise HTTPException(status_code=409, detail="未读取到完整机械臂位置，请先连接串口")
+    dev = (settings_repo.get("camera_device") or "").strip()
+    if not dev:
+        raise HTTPException(status_code=400, detail="尚未配置腕部相机，请先在「设置 -> 腕部相机」中选择设备")
+
+    poses = generate_charuco_capture_poses(init_ticks)
+    if len(poses) < 8:
+        raise HTTPException(status_code=400, detail="当前姿态校准下可达采集位姿不足，请先检查第 1 步姿态校准")
+
+    with _lock:
+        existing = _auto6dof_jobs_by_user.get(uid)
+        if isinstance(existing, dict) and existing.get("status") in ("running", "solving"):
+            raise HTTPException(status_code=409, detail="一键自动标定正在进行中，请稍候或先中止")
+        abort_ev = threading.Event()
+        _auto6dof_abort_by_user[uid] = abort_ev
+        _auto6dof_jobs_by_user[uid] = {
+            "status": "running",
+            "current_idx": 0,
+            "total_poses": len(poses),
+            "valid_views": 0,
+            "current_label": "准备启动",
+            "last_corner_count": 0,
+            "message": f"即将自动采集 {len(poses)} 个视角，请保持标定板平放不动",
+            "error": "",
+            "gate_reasons": [],
+            "metrics": None,
+            "started_at": time.time(),
+        }
+
+    def _worker() -> None:
+        import numpy as np
+
+        depth_token: str | None = None
+        try:
+            bus = runtime.bus()
+            spec = CharucoBoardSpec()
+            try:
+                depth_token = depth_hub.acquire_keepalive(dev)
+            except Exception:
+                depth_token = None
+            depth_avail = False
+            try:
+                depth_avail = bool(depth_hub.status_for_rgb(dev).get("available"))
+            except Exception:
+                depth_avail = False
+            _, cam_w, cam_h, cam_rot = camera_hub.get_camera_params_for_device(dev)
+
+            observations: list[dict[str, Any]] = []
+            img_size: tuple[int, int] = (cam_w, cam_h)
+            step_ticks = dict(runtime.get_servo_ticks() or init_ticks)
+
+            for idx, p in enumerate(poses):
+                if abort_ev.is_set() or runtime.teach_mode():
+                    _set_job(uid, status="aborted", message="已中止自动标定，原标定未改动")
+                    return
+                health = runtime.health_snapshot()
+                if health.get("level") == "critical":
+                    _set_job(uid, status="aborted", error="检测到硬件安全告警，已自动中止标定")
+                    return
+
+                label = str(p["label"])
+                _set_job(
+                    uid,
+                    current_idx=idx + 1,
+                    current_label=label,
+                    message=f"正在采集视角 {idx + 1}/{len(poses)}（{label}）",
+                )
+                # 标定采集只依赖停稳后实测的编码器刻度，关闭重力积分微调以彻底消除每到位抽动两下、防底盘晃动
+                mr = motion.execute_cartesian_path(
+                    bus,
+                    step_ticks,
+                    [p["ticks"]],
+                    timeout_s=4.5,
+                    keep_vertical=False,
+                    settle_after_s=0.22,
+                    max_speed_rad_s=0.80,
+                    enable_gravity_trim=False,
+                    abort_fn=abort_ev.is_set,
+                )
+                if mr.aborted or abort_ev.is_set():
+                    _set_job(uid, status="aborted", message="已中止自动标定，原标定未改动")
+                    return
+
+                settled_ticks = _wait_servo_settled(abort_ev)
+                step_ticks = dict(settled_ticks)
+                if abort_ev.is_set():
+                    _set_job(uid, status="aborted", message="已中止自动标定，原标定未改动")
+                    return
+
+                # 抓拍当前静止后的全新 RGB 帧 + 配对深度帧，并在拍后复核编码器无漂移
+                after_seq = camera_hub.current_seq(dev)
+                try:
+                    jpg = camera_hub.capture_fresh_jpeg(device=dev, after_seq=after_seq, timeout_s=2.5)
+                except Exception as exc:
+                    logger.warning("6-DoF 采集视角 %d 抓图失败: %s", idx + 1, exc)
+                    continue
+                post_ticks = runtime.get_servo_ticks()
+                if len(post_ticks) >= 5 and len(settled_ticks) >= 5:
+                    if max(abs(int(post_ticks[sid]) - int(settled_ticks[sid])) for sid in range(1, 6)) > 2:
+                        settled_ticks = _wait_servo_settled(abort_ev)
+                        step_ticks = dict(settled_ticks)
+                        try:
+                            jpg = camera_hub.capture_fresh_jpeg(
+                                device=dev, after_seq=camera_hub.current_seq(dev), timeout_s=2.0
+                            )
+                        except Exception:
+                            pass
+
+                d_u16 = None
+                d_scale = 0.1
+                if depth_avail:
+                    try:
+                        d_frame = depth_hub.capture_for_rgb(
+                            dev,
+                            width=cam_w,
+                            height=cam_h,
+                            rotate=cam_rot,
+                            min_timestamp=time.monotonic() - 0.05,
+                            timeout_s=0.65,
+                            temporal_frames=2,
+                        )
+                        if d_frame is not None:
+                            d_u16 = d_frame.depth_u16
+                            d_scale = float(d_frame.depth_scale_mm or 0.1)
+                    except Exception:
+                        pass
+
+                det = detect_charuco_corners(jpg, spec=spec, min_corners=8)
+                img_size = (int(det["image_width"]), int(det["image_height"]))
+                try:
+                    overlay = render_charuco_overlay_jpeg(
+                        jpg,
+                        det,
+                        caption=f"Pose {idx + 1}/{len(poses)}",
+                    )
+                    with _lock:
+                        _charuco_preview_by_user[uid] = (overlay, time.time())
+                except Exception:
+                    pass
+
+                if det["found"] and len(settled_ticks) >= 5:
+                    q_deg_now = [kinematics.joint_tick_to_deg(sid, settled_ticks[sid]) for sid in range(1, 6)]
+                    wtf = np.asarray(kinematics.fk_wrist_tf_deg(q_deg_now), dtype=np.float64).reshape(4, 4)
+                    wtf[:3, 3] *= 1000.0
+                    observations.append(
+                        {
+                            "corners": det["corners"],
+                            "corner_ids": det["corner_ids"],
+                            "obj_points": det["obj_points"],
+                            "wrist_tf_mm": wtf,
+                            "q_deg": q_deg_now,
+                            "depth_u16": d_u16,
+                            "depth_scale_mm": d_scale,
+                        }
+                    )
+                _set_job(
+                    uid,
+                    valid_views=len(observations),
+                    last_corner_count=int(det["corner_count"]),
+                )
+
+            if abort_ev.is_set():
+                _set_job(uid, status="aborted", message="已中止自动标定，原标定未改动")
+                return
+
+            if len(observations) < 6:
+                _set_job(
+                    uid,
+                    status="failed",
+                    error=(
+                        f"仅采集到 {len(observations)} 帧有效标定板画面（至少需要 6 帧）。"
+                        "请将 A4 ChArUco 标定板平放在机械臂正前方 16~32cm 区域并确保光线均匀后重试"
+                    ),
+                )
+                return
+
+            _set_job(uid, status="solving", current_label="联合优化解算", message="正在执行多算法手眼解算与 2D 重投影精修...")
+            sol = solve_handeye_6dof(observations, image_size=img_size, spec=spec)
+            _m = sol.get("metrics") or {}
+            _twc_t = [round(float(sol["cam_in_ee_tf"][r][3]), 1) for r in range(3)]
+            _bp = sol.get("board_plane_base") or [0.0, 0.0, 0.0]
+            _btilt = round(math.degrees(math.atan(math.hypot(float(_bp[0]), float(_bp[1])))), 2)
+            _dq_map = sol.get("joint_offset_delta_deg") or {"2": 0.0, "3": 0.0, "4": 0.0}
+            logger.info(
+                "6-DoF 自动标定解算结果: ok=%s seed=%s views=%d/%d intrinsic_rms=%.2fpx reproj=%.2fpx(p95=%.2fpx) "
+                "board_std=%.2fmm board_tilt=%.2f° scale=%.4f(sq=%.2fmm) depth_bias=%.2fmm t_wc=%s center=%s dq=%s per_view=%s",
+                sol.get("gate_passed"),
+                sol.get("seed_method"),
+                sol.get("views_used"),
+                sol.get("views_total"),
+                float(_m.get("intrinsic_rms_px") or 0.0),
+                float(_m.get("reproj_mean_px") or 0.0),
+                float(_m.get("reproj_p95_px") or 0.0),
+                float(_m.get("board_pos_std_mm") or 0.0),
+                _btilt,
+                float(sol.get("board_scale") or 1.0),
+                float(sol.get("effective_square_mm") or 30.0),
+                float(sol.get("depth_z_bias_mm") or 0.0),
+                _twc_t,
+                sol.get("board_center_base_mm"),
+                _dq_map,
+                _m.get("per_view_reproj_px"),
+            )
+
+            # 回到居中扫描位：优先复用已保存的居中扫描位；若未保存或旧扫描位严重偏斜（早期默认误取左斜位），自动切回正中俯拍位
+            with _lock:
+                prev_calib = _load_calib()
+            center_pose = min(
+                poses,
+                key=lambda p: abs(float(p["target"]["y_mm"])) + 1.5 * abs(float(p["target"]["roll_deg"])),
+            )
+            scan_target = dict(center_pose["ticks"])
+            raw_scan = prev_calib.get("scan_ticks")
+            if isinstance(raw_scan, dict) and len(raw_scan) >= 5:
+                cand_scan = {int(k): int(v) for k, v in raw_scan.items()}
+                try:
+                    cand_fk = kinematics.fk_ticks(cand_scan)
+                    if not (abs(float(cand_fk["y_mm"])) > 28.0 and abs(float(cand_fk["roll_deg"])) > 15.0):
+                        scan_target = cand_scan
+                except Exception:
+                    pass
+            try:
+                _, mr_back = motion.safe_move_to_preset(
+                    bus,
+                    step_ticks,
+                    scan_target,
+                    abort_fn=abort_ev.is_set,
+                    enable_gravity_trim=True,
+                    settle_after_s=0.14,
+                )
+                final_scan_ticks = dict(mr_back.achieved_ticks) if len(mr_back.achieved_ticks) >= 5 else scan_target
+            except Exception:
+                final_scan_ticks = scan_target
+
+            if not sol.get("gate_passed"):
+                reasons = sol.get("gate_reasons") or ["未通过精度门禁"]
+                _set_job(
+                    uid,
+                    status="failed",
+                    gate_reasons=reasons,
+                    metrics=sol.get("metrics"),
+                    error="标定结果未通过精度门禁，已保留原有标定：" + "；".join(reasons),
+                )
+                return
+
+            # 在扫描位抓取固定爪 Watchdog 基准模板；标定瞬间直接使用多视角 ChArUco 联合平差平面，避免单帧深度噪声引入侧倾
+            jaw_wd = None
+            phys_plane = list(sol["board_plane_base"])
+            try:
+                scan_jpg = camera_hub.capture_fresh_jpeg(
+                    device=dev, after_seq=camera_hub.current_seq(dev), timeout_s=2.0
+                )
+                jaw_wd = capture_jaw_watchdog_template(scan_jpg)
+                scan_det = detect_charuco_corners(scan_jpg, spec=spec, min_corners=6)
+                scan_overlay = render_charuco_overlay_jpeg(scan_jpg, scan_det, caption="Scan Pose OK")
+                with _lock:
+                    _charuco_preview_by_user[uid] = (scan_overlay, time.time())
+            except Exception:
+                pass
+
+            # 自动备份旧标定 + 若 16-DoF 联校收敛出显著 J2/J3/J4 零位修正，自动同步至姿态校准 arm_view_calibration
+            with _lock:
+                old_cal = _load_calib()
+                if old_cal.get("calibrated"):
+                    _backup_current_calib(old_cal)
+
+                dq_applied = False
+                dq_max = max(abs(float(_dq_map.get(str(s), 0.0) or 0.0)) for s in (2, 3, 4))
+                if dq_max >= 0.4:
+                    try:
+                        arm_raw = settings_repo.get("arm_view_calibration")
+                        arm_obj = json.loads(arm_raw) if arm_raw else {}
+                        if not isinstance(arm_obj, dict):
+                            arm_obj = {}
+                        j_map = arm_obj.get("joints") if isinstance(arm_obj.get("joints"), dict) else {}
+                        for sid in range(1, 6):
+                            k_s = str(sid)
+                            ent = dict(j_map.get(k_s)) if isinstance(j_map.get(k_s), dict) else {"sign": 1, "offset_deg": 0.0}
+                            if sid in (2, 3, 4):
+                                cur_off = float(ent.get("offset_deg", 0.0) or 0.0)
+                                ent["offset_deg"] = round(max(-180.0, min(180.0, cur_off + float(_dq_map.get(k_s, 0.0) or 0.0))), 2)
+                            j_map[k_s] = ent
+                        arm_obj["joints"] = j_map
+                        arm_obj["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                        settings_repo.set("arm_view_calibration", json.dumps(arm_obj, ensure_ascii=False))
+                        kinematics.refresh_arm_calib()
+                        dq_applied = True
+                        logger.info(
+                            "6-DoF 已自动同步关节零位偏置 (arm_view_calibration): ΔJ2=%+.2f° ΔJ3=%+.2f° ΔJ4=%+.2f°",
+                            float(_dq_map.get("2", 0.0) or 0.0),
+                            float(_dq_map.get("3", 0.0) or 0.0),
+                            float(_dq_map.get("4", 0.0) or 0.0),
+                        )
+                    except Exception:
+                        logger.warning("同步关节零位偏置失败，保留原有姿态校准", exc_info=True)
+
+                # 若关节零位发生 >= 1° 修正，旧下垂曲线对应修正前倾角，需重置等待第 2 步自动三点重测
+                keep_sag = (
+                    (not dq_applied or dq_max < 1.0)
+                    and isinstance(old_cal.get("sag_model"), dict)
+                    and bool(old_cal["sag_model"].get("calibrated"))
+                )
+                carried_sag = old_cal.get("sag_model") if keep_sag else default_sag_model()
+                carried_sag_samples = (
+                    old_cal.get("sag_samples")
+                    if keep_sag and isinstance(old_cal.get("sag_samples"), dict)
+                    else {"near": None, "far": None}
+                )
+
+                new_cal = _default_calib()
+                new_cal["version"] = "v2_6dof"
+                new_cal["calibrated"] = True
+                new_cal["finalized"] = True
+                new_cal["image_width"] = img_size[0]
+                new_cal["image_height"] = img_size[1]
+                new_cal["board_spec"] = sol["board_spec"]
+                new_cal["camera_matrix"] = sol["camera_matrix"]
+                new_cal["dist_coeffs"] = sol["dist_coeffs"]
+                new_cal["cam_in_ee_tf"] = sol["cam_in_ee_tf"]
+                new_cal["board_in_base_tf"] = sol["board_in_base_tf"]
+                new_cal["board_plane_base"] = sol["board_plane_base"]
+                new_cal["board_center_base_mm"] = sol["board_center_base_mm"]
+                new_cal["joint_offset_delta_deg"] = _dq_map
+                new_cal["physical_table_plane"] = phys_plane
+                new_cal["depth_z_bias_mm"] = sol["depth_z_bias_mm"]
+                new_cal["depth_consistency_mae_mm"] = sol["depth_consistency_mae_mm"]
+                new_cal["metrics"] = sol["metrics"]
+                new_cal["sag_model"] = carried_sag
+                new_cal["sag_samples"] = carried_sag_samples
+                new_cal["jaw_watchdog"] = jaw_wd
+                new_cal["record_roll_deg"] = 0.0
+                new_cal["mean_error_mm"] = sol["metrics"]["board_pos_std_mm"]
+                new_cal["check_error_mm"] = sol["metrics"]["reproj_mean_px"]
+
+                new_cal = refresh_6dof_calib_for_pose(
+                    new_cal,
+                    scan_ticks=final_scan_ticks,
+                    physical_table_plane=phys_plane,
+                )
+                _save_calib(new_cal)
+
+            elapsed_s = round(time.time() - float(_auto6dof_jobs_by_user[uid].get("started_at") or time.time()), 1)
+            _set_job(
+                uid,
+                status="done",
+                current_label="已完成",
+                metrics=sol["metrics"],
+                message=(
+                    f"6-DoF 自动标定完成（用时 {elapsed_s}s，重投影 {sol['metrics']['reproj_mean_px']:.2f} px，"
+                    f"3D 一致性 {sol['metrics']['board_pos_std_mm']:.2f} mm）"
+                ),
+            )
+        except Exception as exc:
+            logger.exception("6-DoF 自动标定失败")
+            _set_job(uid, status="failed", error=f"自动标定异常: {exc}")
+        finally:
+            if depth_token is not None:
+                try:
+                    depth_hub.release_keepalive(depth_token)
+                except Exception:
+                    pass
+
+    username = get_current_username()
+    t = threading.Thread(
+        target=run_in_user_context,
+        args=(uid, username, _worker),
+        daemon=True,
+        name=f"auto-6dof-{uid[:8]}",
+    )
+    with _lock:
+        _auto6dof_threads_by_user[uid] = t
+    t.start()
+    return get_auto_6dof_status(uid)
+
+
+def auto_probe_sag_2points() -> dict[str, Any]:
+    """全自动三点温和触板消零（约 10 秒）：闭合夹爪依次在近左 / 近右 / 远中慢速垂直下探，消除 X/Y 双向倾角偏置与远伸重力下垂。"""
+    from so101.motion.trajectory import read_arm_state
+
+    if runtime.teach_mode():
+        raise HTTPException(status_code=409, detail="请先关闭「示教模式」（通电锁紧机械臂）再运行自动触板消零")
+    init_ticks = runtime.get_servo_ticks()
+    if len(init_ticks) < 5:
+        raise HTTPException(status_code=409, detail="未读取到完整机械臂位置，请先连接串口")
+
+    with _lock:
+        calib = _load_calib()
+    if not is_6dof_calib(calib):
+        raise HTTPException(status_code=400, detail="请先完成一键 6-DoF 自动标定")
+    phys_plane = calib.get("physical_table_plane") or calib.get("board_plane_base")
+    if not isinstance(phys_plane, list) or len(phys_plane) != 3:
+        raise HTTPException(status_code=400, detail="缺少物理标定板平面参数，请重跑一键自动标定")
+
+    # 选取机械臂正前方三角形三点（近左 / 近右 / 远中），同步消掉前后与左右倾角偏置
+    center = calib.get("board_center_base_mm")
+    y_ref = 0.0
+    if isinstance(center, list) and len(center) >= 2:
+        y_ref = max(-35.0, min(35.0, float(center[1])))
+
+    def _pick_reachable_xy(candidates: list[tuple[float, float]]) -> tuple[float, float, float] | None:
+        for cx, cy in candidates:
+            zp = eval_table_z(phys_plane, cx, cy, -90.0)
+            ok_hi, _ = kinematics.check_spherical_reach(cx, cy, zp + 28.0)
+            ok_lo, _ = kinematics.check_spherical_reach(cx, cy, max(kinematics.Z_FLOOR_MM, zp - 30.0))
+            if not (ok_hi and ok_lo):
+                continue
+            sol_hi, _, _ = kinematics.solve_ik_flexible_pitch(cx, cy, zp + 28.0, preferred_pitch_deg=90.0, roll_deg=0.0, seed_ticks=init_ticks)
+            sol_lo, _, _ = kinematics.solve_ik_flexible_pitch(cx, cy, max(kinematics.Z_FLOOR_MM, zp - 30.0), preferred_pitch_deg=90.0, roll_deg=0.0, seed_ticks=init_ticks)
+            if sol_hi is not None and sol_lo is not None:
+                return cx, cy, zp
+        return None
+
+    near_left_pick = _pick_reachable_xy([(182.0, y_ref + 55.0), (186.0, y_ref + 45.0), (180.0, y_ref)])
+    near_right_pick = _pick_reachable_xy([(182.0, y_ref - 55.0), (186.0, y_ref - 45.0)])
+    far_pick = _pick_reachable_xy([(290.0, y_ref), (278.0, y_ref), (266.0, y_ref), (254.0, y_ref)])
+    if near_left_pick is None or far_pick is None:
+        raise HTTPException(status_code=400, detail="当前桌面高度下自动触板探点超出可达区，请先复核 6-DoF 标定或改用手动触板")
+
+    bus = runtime.bus()
+    # 先温和闭合夹爪（全行程约 1450 ticks / 550 ticks/s ≈ 2.8s，给足 4.5s 避免中途超时半开）
+    motion.execute_gripper(bus, open_gripper=False, timeout_s=4.5)
+    step_ticks = dict(runtime.get_servo_ticks() or init_ticks)
+    close_j6 = int(step_ticks.get(6, kinematics.gripper_close_tick()))
+    zero_j5 = kinematics.joint_deg_to_tick(5, 0.0)
+
+    def _probe_one(
+        slot: str,
+        x_p: float,
+        y_p: float,
+        z_phys: float,
+        *,
+        hint_touch_z: float | None = None,
+    ) -> dict[str, Any]:
+        nonlocal step_ticks
+        z_transit = min(kinematics.Z_MAX_MM, max(z_phys + 58.0, float(kinematics.fk_ticks(step_ticks)["z_mm"]) + 18.0))
+        if hint_touch_z is not None:
+            # 后续探点直接以首点实测桌面高度 +22mm 起探、-18mm 兜底，避免远端高空慢爬与过早触底未碰到桌面
+            z_start = min(kinematics.Z_MAX_MM, min(z_phys + 26.0, hint_touch_z + 22.0))
+            z_floor = max(kinematics.Z_FLOOR_MM, min(z_phys - 38.0, hint_touch_z - 18.0))
+        else:
+            z_start = min(kinematics.Z_MAX_MM, z_phys + 24.0)
+            z_floor = max(kinematics.Z_FLOOR_MM, z_phys - 38.0)
+
+        # 1. 安全高位平移至探点正上方并降到悬停起探位 (+28mm)
+        wps: list[dict[int, int]] = []
+        seed_t = dict(step_ticks)
+        cur_p = kinematics.fk_ticks(step_ticks)
+        if float(cur_p["z_mm"]) < z_transit - 8.0:
+            sol_up, _, _ = kinematics.solve_ik_flexible_pitch(
+                float(cur_p["x_mm"]), float(cur_p["y_mm"]), z_transit, preferred_pitch_deg=90.0, roll_deg=0.0, seed_ticks=seed_t
+            )
+            if sol_up is not None:
+                sol_up[5], sol_up[6] = zero_j5, close_j6
+                wps.append(sol_up)
+                seed_t = sol_up
+        for tz in (z_transit, z_start):
+            sol_t, _, _ = kinematics.solve_ik_flexible_pitch(
+                x_p, y_p, tz, preferred_pitch_deg=90.0, roll_deg=0.0, seed_ticks=seed_t
+            )
+            if sol_t is not None:
+                sol_t[5], sol_t[6] = zero_j5, close_j6
+                wps.append(sol_t)
+                seed_t = sol_t
+        if wps:
+            mr_pre = motion.execute_cartesian_path(
+                bus, step_ticks, wps, timeout_s=5.5, keep_vertical=False, settle_after_s=0.12, max_speed_rad_s=0.85, enable_gravity_trim=False
+            )
+            step_ticks = dict(mr_pre.achieved_ticks)
+
+        # 2. 读取自由悬空态基准静差与 J2/J3/J4 有符号负载（触桌瞬间重力卸载会使负载骤降而非仅绝对值增大）
+        present, base_loads = read_arm_state(bus, step_ticks)
+        prev_ach_z = float(kinematics.fk_ticks(present)["z_mm"])
+        baseline_lag = prev_ach_z - z_start
+        base_signed = {sid: int(base_loads.get(sid, 0)) for sid in (2, 3, 4)}
+        prev_signed = dict(base_signed)
+
+        # 3. 分段温和垂直下探（近桌 10mm 内自动切 1.5mm 细步），一检测到轻触/重力卸载即刻抬离防顶桌
+        prev_cmd_z = z_start
+        cmd_z = z_start
+        touch_z: float | None = None
+        stall_streak = 0
+        z_est = hint_touch_z if hint_touch_z is not None else z_phys
+        step_idx = 0
+
+        while True:
+            step_mm = 1.5 if cmd_z <= z_est + 10.0 else 2.5
+            if cmd_z - step_mm < z_floor:
+                break
+            if runtime.teach_mode() or runtime.health_snapshot().get("level") == "critical":
+                raise HTTPException(status_code=409, detail="检测到示教模式切换或硬件保护，已安全中止自动触板")
+            cmd_z = round(cmd_z - step_mm, 2)
+            sol_d, _, _ = kinematics.solve_ik_flexible_pitch(
+                x_p, y_p, cmd_z, preferred_pitch_deg=90.0, roll_deg=0.0, seed_ticks=step_ticks
+            )
+            if sol_d is None:
+                break
+            sol_d[5], sol_d[6] = zero_j5, close_j6
+            mr_d = motion.execute_cartesian_path(
+                bus,
+                step_ticks,
+                [sol_d],
+                timeout_s=1.2,
+                keep_vertical=False,
+                settle_after_s=0.04,
+                max_speed_rad_s=0.50,
+                enable_gravity_trim=False,
+                contact_stop_on_load=True,
+            )
+            step_ticks = dict(mr_d.achieved_ticks)
+            present, cur_loads = read_arm_state(bus, step_ticks)
+            ach_z = float(kinematics.fk_ticks(present)["z_mm"])
+            step_drop = prev_ach_z - ach_z
+            delta_lag = (ach_z - cmd_z) - baseline_lag
+            cur_signed = {sid: int(cur_loads.get(sid, 0)) for sid in (2, 3, 4)}
+            load_delta_base = max(abs(cur_signed[sid] - base_signed[sid]) for sid in (2, 3, 4))
+            load_delta_step = max(abs(cur_signed[sid] - prev_signed[sid]) for sid in (2, 3, 4))
+
+            if step_drop <= step_mm * 0.45:
+                stall_streak += 1
+            else:
+                stall_streak = 0
+
+            contacted = (
+                mr_d.blocked
+                or (delta_lag >= 1.4 and step_drop <= step_mm * 0.65)
+                or (stall_streak >= 2 and delta_lag >= 0.8)
+                or (step_idx >= 1 and load_delta_step >= 55 and (delta_lag >= 0.35 or step_drop <= step_mm * 0.72))
+                or (step_idx >= 1 and load_delta_base >= 95 and (delta_lag >= 0.45 or step_drop <= step_mm * 0.78))
+                or (step_idx >= 1 and load_delta_base >= 150)
+            )
+            if contacted:
+                # 由刚体接触几何反推精确初触指令高度 cmd_z + delta_lag（与 prev_cmd_z 取较高值，彻底消除步进下压偏低）
+                est_contact_z = cmd_z + max(0.0, delta_lag)
+                touch_z = round(max(prev_cmd_z, min(z_start, est_contact_z)), 2)
+                logger.info(
+                    "自动触板检测到桌面 [%s]: x=%.1f y=%.1f touch_z=%.2f (phys_z=%.2f base_lag=%.2f delta_lag=%.2f dload_base=%d dload_step=%d blocked=%s)",
+                    slot, x_p, y_p, touch_z, z_phys, baseline_lag, delta_lag, load_delta_base, load_delta_step, mr_d.blocked,
+                )
+                break
+            prev_ach_z = ach_z
+            prev_cmd_z = cmd_z
+            prev_signed = cur_signed
+            step_idx += 1
+
+        # 4. 触板后立即安全抬升离开桌面
+        sol_lift, _, _ = kinematics.solve_ik_flexible_pitch(
+            x_p, y_p, z_transit, preferred_pitch_deg=90.0, roll_deg=0.0, seed_ticks=step_ticks
+        )
+        if sol_lift is not None:
+            sol_lift[5], sol_lift[6] = zero_j5, close_j6
+            mr_up = motion.execute_cartesian_path(
+                bus, step_ticks, [sol_lift], timeout_s=3.5, keep_vertical=False, settle_after_s=0.04, max_speed_rad_s=0.90, enable_gravity_trim=False
+            )
+            step_ticks = dict(mr_up.achieved_ticks)
+
+        if touch_z is None:
+            slot_names = {"near_left": "近左", "near_right": "近右", "near": "近端", "far": "远端"}
+            raise HTTPException(
+                status_code=400,
+                detail=f"{slot_names.get(slot, slot)}探点下探至 {z_floor:.1f}mm 仍未检测到桌面轻触，请确认标定板平稳放置且重跑 6-DoF 标定",
+            )
+
+        return {
+            "slot": slot,
+            "x_mm": round(x_p, 2),
+            "y_mm": round(y_p, 2),
+            "z_mm": touch_z,
+            "radius_mm": round(math.hypot(x_p, y_p), 1),
+            "pitch_deg": 90.0,
+            "mode": "auto_probe",
+        }
+
+    probe_samples: list[dict[str, Any]] = []
+    near_left_sample = _probe_one("near_left", near_left_pick[0], near_left_pick[1], near_left_pick[2])
+    probe_samples.append(near_left_sample)
+    hint_z = float(near_left_sample["z_mm"])
+    near_right_sample: dict[str, Any] | None = None
+    if near_right_pick is not None and abs(near_right_pick[1] - near_left_pick[1]) >= 45.0:
+        near_right_sample = _probe_one(
+            "near_right", near_right_pick[0], near_right_pick[1], near_right_pick[2], hint_touch_z=hint_z
+        )
+        probe_samples.append(near_right_sample)
+        hint_z = 0.5 * (hint_z + float(near_right_sample["z_mm"]))
+    far_sample = _probe_one("far", far_pick[0], far_pick[1], far_pick[2], hint_touch_z=hint_z)
+    probe_samples.append(far_sample)
+
+    # 自动返回扫描位
+    raw_st = calib.get("scan_ticks")
+    if isinstance(raw_st, dict) and len(raw_st) >= 5:
+        try:
+            scan_target = {int(k): int(v) for k, v in raw_st.items()}
+            motion.safe_move_to_preset(bus, step_ticks, scan_target, enable_gravity_trim=True, settle_after_s=0.12)
+        except Exception:
+            pass
+
+    try:
+        sag_model = fit_sag_model_from_touches(probe_samples, physical_table_plane=phys_plane)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    with _lock:
+        calib = _load_calib()
+        calib["sag_samples"] = {
+            "near": near_left_sample,
+            "near_right": near_right_sample,
+            "far": far_sample,
+        }
+        calib["sag_model"] = sag_model
+        eff_plane, surf_z = combine_physical_plane_with_sag(phys_plane, sag_model)
+        calib["table_plane"] = eff_plane
+        calib["surface_z_mm"] = surf_z
+        st_saved = calib.get("scan_ticks")
+        if isinstance(st_saved, dict) and len(st_saved) >= 5:
+            calib = refresh_6dof_calib_for_pose(
+                calib,
+                scan_ticks={int(k): int(v) for k, v in st_saved.items()},
+                physical_table_plane=phys_plane,
+            )
+        _save_calib(calib)
+
+    return {
+        "ok": True,
+        "sag_model": sag_model,
+        "samples": {"near": near_left_sample, "near_right": near_right_sample, "far": far_sample},
+        "calibration": calib,
+        "robot": _live_robot_info(),
+    }
+
 

@@ -36,7 +36,7 @@
       >
         <span class="nav-item-main">
           <span class="nav-step-num" :class="isEeStale ? 'warn' : (eeStatus.finalized ? 'ok' : (eeStatus.calibrated ? 'warn' : 'idle'))">2</span>
-          <span class="nav-item-title">末端标定</span>
+          <span class="nav-item-title">夹爪标定</span>
         </span>
         <span class="status-text" :class="isEeStale ? 'warn' : (eeStatus.finalized ? 'ok' : (eeStatus.calibrated ? 'warn' : 'idle'))">
           {{ isEeStale ? '需重标' : (eeStatus.finalized ? '已完成' : (eeStatus.calibrated ? '进行中' : '未标定')) }}
@@ -98,7 +98,7 @@
 
         <a-popconfirm
           v-else-if="activeTab === 'end-effector'"
-          title="确认将末端标定恢复为出厂默认值？"
+          title="确认将夹爪标定恢复为出厂默认值？"
           ok-text="确认恢复"
           cancel-text="取消"
           ok-type="danger"
@@ -158,13 +158,8 @@
           @go-end-effector="switchToEndEffector"
         />
 
-        <!-- 第 2 步：末端标定（3 步分步向导） -->
+        <!-- 第 2 步：夹爪标定（单屏全开/空闭行程标定） -->
         <div v-else-if="activeTab === 'end-effector'" class="ee-tab-wrap">
-          <div v-if="isEeStale" class="order-alert warn">
-            <span class="order-alert-text">
-              检测到「姿态校准」更新时间（{{ postureStatus.updated_at }}）晚于「末端标定」（{{ eeStatus.updated_at }}），关节零位已变化，建议恢复默认后重新标定末端 TCP。
-            </span>
-          </div>
           <EndEffectorCalibPanel
             ref="eePanelRef"
             @status-change="onEndEffectorStatusChange"
@@ -172,7 +167,7 @@
           />
         </div>
 
-        <!-- 第 3 步：手眼标定（未锁定时展示 4 步引导，结束后锁定完成页） -->
+        <!-- 第 3 步：手眼标定（默认 6-DoF ChArUco 一键自动标定，旧版 5 点按需展开） -->
         <div v-else class="calib-page">
           <div v-if="isHandeyeStale" class="order-alert warn">
             <span class="order-alert-text">
@@ -181,10 +176,34 @@
           </div>
           <div v-else-if="!eeStatus.calibrated" class="order-alert">
             <span class="order-alert-text">
-              建议先按顺序完成「1 姿态校准 → 2 末端标定」确定关节零位与指尖 TCP，再进行手眼标定以保证全桌面抓取精度。
+              建议先按顺序完成「1 姿态校准 → 2 夹爪标定」，再运行 18 秒一键手眼标定。
             </span>
-            <a-button size="small" type="link" @click="switchTab('end-effector')">前往末端标定</a-button>
+            <a-button size="small" type="link" @click="switchTab('end-effector')">前往夹爪标定</a-button>
           </div>
+
+          <!-- 默认主视图：极简 6-DoF ChArUco 全自动标定面板 -->
+          <Handeye6DoFPanel
+            v-if="!useLegacyHandeye"
+            :calib="calib"
+            :robot="robot"
+            :camera-device="cameraDevice"
+            :camera-resolution="cameraResolution"
+            :camera-rotation="cameraRotation"
+            :has-backup="hasCalibBackup"
+            :initial-auto6dof="auto6dofState"
+            :active="pageActive && activeTab === 'handeye' && !useLegacyHandeye"
+            @refresh="fetchState"
+            @switch-legacy="useLegacyHandeye = true"
+          />
+
+          <!-- 高级回退：旧版 5 点手动单应标定（默认折叠隐藏） -->
+          <template v-else>
+            <div class="order-alert">
+              <span class="order-alert-text">
+                当前处于「旧版 5 点手动标定」兼容模式；推荐切回 6-DoF 自动标定以支持换桌与倾斜桌面自适应。
+              </span>
+              <a-button size="small" type="primary" ghost @click="useLegacyHandeye = false">返回 6-DoF 自动标定</a-button>
+            </div>
 
           <a-card v-if="!isHandeyeLocked" :bordered="false" size="small" class="step-card">
             <a-steps
@@ -1044,6 +1063,7 @@
               </a-card>
             </aside>
           </div>
+          </template>
         </div>
     </div>
   </main>
@@ -1084,10 +1104,11 @@ import { useTeachMode } from '../composables/useTeachMode'
 import { useMobileSidebar } from '../composables/useMobileSidebar'
 import { useSmartPoll } from '../composables/useSmartPoll'
 import { api, errorMessage } from '../api'
-import type { CalibrationStateResponse, EndEffectorStateResponse, SettingsResponse } from '../types'
+import type { Auto6DoFStatus, CalibrationStateResponse, EndEffectorStateResponse, SettingsResponse } from '../types'
 
 const EndEffectorCalibPanel = defineAsyncComponent(() => import('../components/EndEffectorCalibPanel.vue'))
 const PostureCalibPanel = defineAsyncComponent(() => import('../components/PostureCalibPanel.vue'))
+const Handeye6DoFPanel = defineAsyncComponent(() => import('../components/Handeye6DoFPanel.vue'))
 
 type CalibTab = 'posture' | 'end-effector' | 'handeye'
 type PointId = 'P1' | 'P2' | 'P3' | 'P4' | 'P0'
@@ -1132,6 +1153,9 @@ const eeStatus = reactive({
 })
 
 const handeyeStep = ref(0)
+const useLegacyHandeye = ref(false)
+const hasCalibBackup = ref(false)
+const auto6dofState = ref<Auto6DoFStatus | undefined>(undefined)
 const showLive = ref(true)
 const pickingPoint = ref<PointId | null>('P1')
 const hasSnapshot = ref(false)
@@ -1210,7 +1234,7 @@ const headerStatusText = computed(() => {
     return headerConnected.value ? '串口已连接' : '未连接'
   }
   if (activeTab.value === 'end-effector') {
-    if (eeStatus.calibrated) return '已完成末端标定'
+    if (eeStatus.calibrated) return '已完成夹爪标定'
     return eeStatus.connected ? '串口已连接' : '未连接'
   }
   if (calib.calibrated) return '已完成手眼标定'
@@ -1242,7 +1266,7 @@ function onLiveStreamError(): void {
 }
 
 const liveStreamUrl = computed(() => {
-  if (!pageActive.value || activeTab.value !== 'handeye' || !cameraDevice.value) return ''
+  if (!pageActive.value || activeTab.value !== 'handeye' || !useLegacyHandeye.value || !cameraDevice.value) return ''
   const [w, h] = cameraResolution.value.split('x').map(Number)
   const isRemote = !['localhost', '127.0.0.1', '::1'].includes(location.hostname)
     && !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(location.hostname)
@@ -1301,7 +1325,7 @@ function parseCalibStamp(ts: string | null | undefined): number | null {
 const isEeStale = computed(() => false)
 
 const isHandeyeStale = computed(() => {
-  if (!calib.calibrated) return false
+  if (!calib.calibrated || calib.version === 'v2_6dof') return false
   const heMs = parseCalibStamp(calib.updated_at)
   if (heMs === null) return false
   const eeMs = eeStatus.calibrated ? parseCalibStamp(eeStatus.updated_at) : null
@@ -1587,6 +1611,8 @@ async function fetchState(): Promise<void> {
     setTeachModeLocal(res.robot.teach_mode, res.robot.connected)
     hasSnapshot.value = res.has_snapshot
     if (res.snapshot_ts) snapshotTs.value = res.snapshot_ts
+    hasCalibBackup.value = Boolean(res.has_backup)
+    if (res.auto6dof) auto6dofState.value = res.auto6dof
   } catch {
     // 轮询静默忽略瞬时网络抖动
   }

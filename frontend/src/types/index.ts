@@ -309,9 +309,59 @@ export interface CalibrationPointData {
   mode?: 'teach' | 'servo'
 }
 
+export interface SagSampleData {
+  slot: 'near' | 'far'
+  x_mm: number
+  y_mm: number
+  z_mm: number
+  radius_mm: number
+  pitch_deg?: number
+  mode?: 'teach' | 'servo'
+}
+
+export interface SagModelData {
+  calibrated: boolean
+  r0_mm: number
+  c0_mm: number
+  k_sag: number
+  radius_span_mm?: number
+  xy_offset_mm?: number[]
+  samples?: Array<{
+    slot: string
+    x_mm: number
+    y_mm: number
+    z_mm: number
+    radius_mm: number
+    phys_z_mm: number
+    sag_dz_mm: number
+  }>
+}
+
+export interface Auto6DoFStatus {
+  status: 'idle' | 'running' | 'solving' | 'done' | 'failed' | 'aborted'
+  current_idx: number
+  total_poses: number
+  valid_views: number
+  current_label: string
+  last_corner_count: number
+  preview_ts: number
+  message: string
+  error: string
+  gate_reasons: string[]
+  metrics: {
+    intrinsic_rms_px?: number
+    reproj_mean_px?: number
+    reproj_rmse_px?: number
+    reproj_p95_px?: number
+    board_pos_std_mm?: number
+    board_rot_std_deg?: number
+  } | null
+}
+
 export interface CalibrationStateResponse {
   ok: boolean
   calibration: {
+    version?: 'v1_homography' | 'v2_6dof'
     calibrated: boolean
     finalized?: boolean
     scan_ticks: Record<string, number> | null
@@ -319,6 +369,7 @@ export interface CalibrationStateResponse {
     image_height: number
     surface_z_mm: number | null
     table_plane?: number[] | null
+    physical_table_plane?: number[] | null
     record_roll_deg?: number | null
     offset_dx_mm?: number
     offset_dy_mm?: number
@@ -340,10 +391,42 @@ export interface CalibrationStateResponse {
       p0_delta_mm?: { dx_mm: number; dy_mm: number } | null
       warnings?: string[]
     } | null
+    board_spec?: {
+      cols: number
+      rows: number
+      square_mm: number
+      marker_mm: number
+      dict_name: string
+      total_corners: number
+      board_width_mm: number
+      board_height_mm: number
+    } | null
+    camera_matrix?: number[][] | null
+    dist_coeffs?: number[] | null
+    cam_in_ee_tf?: number[][] | null
+    board_plane_base?: number[] | null
+    board_center_base_mm?: number[] | null
+    depth_z_bias_mm?: number
+    depth_consistency_mae_mm?: number | null
+    metrics?: Auto6DoFStatus['metrics']
+    sag_model?: SagModelData | null
+    sag_samples?: { near: SagSampleData | null; far: SagSampleData | null } | null
     updated_at: string | null
   }
   has_snapshot: boolean
   snapshot_ts: number
+  has_backup?: boolean
+  auto6dof?: Auto6DoFStatus
+  charuco_board_spec?: {
+    cols: number
+    rows: number
+    square_mm: number
+    marker_mm: number
+    dict_name: string
+    total_corners: number
+    board_width_mm: number
+    board_height_mm: number
+  }
   robot: {
     connected: boolean
     teach_mode: boolean

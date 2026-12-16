@@ -45,6 +45,12 @@ from so101.domain.vision import (
     load_handeye_calibration,
 )
 from so101.hardware.camera_hub import camera_hub
+from so101.domain.handeye_6dof import (
+    check_jaw_watchdog_drift,
+    fit_live_table_plane_ransac,
+    is_6dof_calib,
+    refresh_6dof_calib_for_pose,
+)
 from so101.domain.rgbd_perception import build_elevation_map, verify_depth_region_delta
 from so101.hardware.depth_cam import depth_hub
 from so101.hardware.runtime import runtime
@@ -294,6 +300,7 @@ def run_closed_loop(
         no_tool_strikes = 0
         done_rejects = 0
         last_motion_alert = handeye_reproj_alert
+        watchdog_checked_session = False
         if init_holding and is_pick_only:
             init_hold_note = (
                 f"【开机探爪提示】启动闭合自检确认夹爪内确实仍夹有物体（tick={init_g_tick}）。"
@@ -412,6 +419,19 @@ def run_closed_loop(
                     need_scan_depth = True
                     if first_empty_scan_b64 is None and obs.img_primary:
                         first_empty_scan_b64 = base64.b64encode(obs.img_primary).decode("ascii")
+                    # 首次空爪扫描位执行 <5ms 腕部相机防碰撞漂移自检（仅温和提示，不打断任务）
+                    if not watchdog_checked_session and is_6dof_calib(ctx.handeye_calib):
+                        watchdog_checked_session = True
+                        try:
+                            wd_chk = check_jaw_watchdog_drift(
+                                obs.raw_primary,
+                                ctx.handeye_calib.get("jaw_watchdog"),
+                            )
+                            if wd_chk.get("drifted") and wd_chk.get("warning"):
+                                logger.warning("腕部相机防碰撞自检预警: %s", wd_chk["warning"])
+                                last_motion_alert = f"{last_motion_alert}\n{wd_chk['warning']}".strip()
+                        except Exception:
+                            pass
                 elif ctx.scan_raw_primary is None:
                     ctx.scan_raw_primary = obs.raw_primary
                     need_scan_depth = ctx.scan_depth_frame is None
@@ -431,6 +451,67 @@ def run_closed_loop(
                                 temporal_frames=2,
                             )
                         if d_frame is not None:
+                            # 6-DoF 标定运行期自适应：用当前扫描位 D405 点云实时 RANSAC 拟合桌面平面（<15ms），
+                            # 叠加机身固有下垂曲线并动态合成实时单应，换桌/倾斜桌面/微调扫描位均 0 标定自适应
+                            if is_6dof_calib(ctx.handeye_calib):
+                                try:
+                                    import numpy as _np
+                                    from so101.kinematics.fk import fk_wrist_tf_ticks as _fk_w_tf
+
+                                    _scan_t = ctx.read_ticks_now()
+                                    if len(_scan_t) >= 5:
+                                        _tbw = _np.asarray(_fk_w_tf(_scan_t), dtype=_np.float64).reshape(4, 4)
+                                        _tbw[:3, 3] *= 1000.0
+                                        _twc = _np.asarray(ctx.handeye_calib["cam_in_ee_tf"], dtype=_np.float64).reshape(4, 4)
+                                        _tbc = _tbw @ _twc
+                                        _prev_phys = (
+                                            ctx.handeye_calib.get("physical_table_plane")
+                                            if isinstance(ctx.handeye_calib.get("physical_table_plane"), list)
+                                            else None
+                                        )
+                                        _r_res = fit_live_table_plane_ransac(
+                                            d_frame.depth_u16,
+                                            float(d_frame.depth_scale_mm or 0.1),
+                                            ctx.handeye_calib["camera_matrix"],
+                                            ctx.handeye_calib.get("dist_coeffs"),
+                                            _tbc,
+                                            calib_image_size=(
+                                                int(ctx.handeye_calib.get("image_width") or 640),
+                                                int(ctx.handeye_calib.get("image_height") or 480),
+                                            ),
+                                            depth_z_bias_mm=float(ctx.handeye_calib.get("depth_z_bias_mm") or 0.0),
+                                            curr_ticks=_scan_t,
+                                            prev_physical_plane=_prev_phys,
+                                        )
+                                        if _r_res.get("ok"):
+                                            _updated_cal = refresh_6dof_calib_for_pose(
+                                                ctx.handeye_calib,
+                                                scan_ticks=_scan_t,
+                                                physical_table_plane=_r_res["physical_table_plane"],
+                                            )
+                                            ctx.handeye_calib = _updated_cal
+                                            ctx.table_plane = _updated_cal.get("table_plane")
+                                            if _updated_cal.get("surface_z_mm") is not None:
+                                                ctx.surface_z_mm = float(_updated_cal["surface_z_mm"])
+                                                ctx.grasp_z = ctx.surface_z_mm + 18.0
+                                                ctx.cruise_z = min(
+                                                    kinematics.Z_MAX_MM,
+                                                    max(ctx.cruise_z, ctx.surface_z_mm + 95.0),
+                                                )
+                                            logger.info(
+                                                "6-DoF 扫描位实时桌面自适应成功: phys_z=%.1fmm tilt=%.2f° inliers=%d (%.0f%%) mad=%.2fmm -> eff_z=%.1fmm",
+                                                float(_r_res["physical_z_center_mm"]),
+                                                float(_r_res["tilt_deg"]),
+                                                int(_r_res["inlier_count"]),
+                                                float(_r_res["inlier_ratio"]) * 100.0,
+                                                float(_r_res["mad_mm"]),
+                                                float(ctx.surface_z_mm or 0.0),
+                                            )
+                                        else:
+                                            logger.debug("6-DoF 实时桌面 RANSAC 跳过（回退上次平面）: %s", _r_res.get("reason"))
+                                except Exception as _exc:
+                                    logger.debug("6-DoF 实时桌面自适应异常（回退上次平面）: %s", _exc)
+
                             prev_d = ctx.scan_depth_frame
                             ctx.scan_depth_frame = d_frame
                             ctx.elevation_map = build_elevation_map(d_frame, ctx.handeye_calib)

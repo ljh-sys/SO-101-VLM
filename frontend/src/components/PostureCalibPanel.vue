@@ -16,7 +16,7 @@
               查看并修改
             </a-button>
             <a-button size="small" @click="goNextEndEffector">
-              下一步：末端标定
+              下一步：夹爪标定
             </a-button>
           </a-space>
         </template>
@@ -233,7 +233,7 @@
               </a-button>
             </a-space>
             <a-button @click="goNextEndEffector">
-              下一步：末端标定
+              下一步：夹爪标定
             </a-button>
           </div>
         </a-card>
@@ -618,7 +618,7 @@ function goNextEndEffector(): void {
   if (dirty.value) {
     modal.confirm({
       title: '当前姿态校准尚未保存',
-      content: '是否先保存当前关节零位偏移，再进入第 2 步「末端标定」？',
+      content: '是否先保存当前关节零位偏移，再进入第 2 步「夹爪标定」？',
       okText: '保存并继续',
       cancelText: '暂不保存',
       onOk: async () => {

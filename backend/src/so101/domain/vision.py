@@ -37,8 +37,47 @@ def check_handeye_reprojection(
     max_err_mm: float = HANDEYE_MAX_ERR_MM,
     mean_err_mm: float = HANDEYE_MEAN_ERR_MM,
 ) -> dict[str, Any]:
-    """手眼标定回投自检：用已知标定点计算单应矩阵回投误差，超阈值时触发降级告警。"""
-    if not isinstance(calib, dict) or not calib.get("homography"):
+    """手眼标定回投自检：6-DoF 标定校验内参/外参/重投影门禁，旧 5 点标定校验单应回投误差。"""
+    if not isinstance(calib, dict):
+        return {
+            "ok": False,
+            "checked": False,
+            "mean_error_mm": None,
+            "max_error_mm": None,
+            "warning": "未找到有效手眼标定数据",
+        }
+    if calib.get("version") == "v2_6dof":
+        has_6dof = (
+            isinstance(calib.get("camera_matrix"), list)
+            and isinstance(calib.get("cam_in_ee_tf"), list)
+            and bool(calib.get("homography"))
+        )
+        if not has_6dof:
+            return {
+                "ok": False,
+                "checked": True,
+                "mean_error_mm": None,
+                "max_error_mm": None,
+                "warning": "6-DoF 手眼标定参数不完整，已降级为 move_relative，请前往标定页重标",
+            }
+        metrics = calib.get("metrics") if isinstance(calib.get("metrics"), dict) else {}
+        reproj_px = metrics.get("reproj_mean_px")
+        if isinstance(reproj_px, (int, float)) and float(reproj_px) > 4.0:
+            return {
+                "ok": False,
+                "checked": True,
+                "mean_error_mm": None,
+                "max_error_mm": None,
+                "warning": f"6-DoF 标定重投影误差过大（{float(reproj_px):.2f} px > 4.0 px），请前往标定页重标",
+            }
+        return {
+            "ok": True,
+            "checked": True,
+            "mean_error_mm": calib.get("mean_error_mm"),
+            "max_error_mm": calib.get("check_error_mm"),
+            "warning": "",
+        }
+    if not calib.get("homography"):
         return {
             "ok": False,
             "checked": False,
@@ -208,11 +247,27 @@ def estimate_scan_camera_pos_mm(
     calib: dict[str, Any],
     fallback_xyz: tuple[float, float, float],
 ) -> tuple[float, float, float]:
-    """用已标定单应矩阵 H 结合 URDF 相机高度先验反解当前物理相机真实光心 (xc, yc, zc)。
+    """返回扫描位腕部相机真实光心 (xc, yc, zc)：6-DoF 标定直算精确 FK @ T_wc，旧版由单应反解。"""
+    if (
+        isinstance(calib, dict)
+        and calib.get("version") == "v2_6dof"
+        and isinstance(calib.get("cam_in_ee_tf"), list)
+        and isinstance(calib.get("scan_ticks"), dict)
+        and len(calib["scan_ticks"]) >= 5
+    ):
+        try:
+            import numpy as np
+            from so101.kinematics.fk import fk_wrist_tf_ticks
 
-    适配任意腕部相机与支架（如原装 PCB 相机或 RealSense D405），避免固定 URDF 相机偏置导致
-    立体物体/高容器 3D 视差校正出现系统性前偏 (+X) 或侧偏；若单应矩阵退化或异常则自动回退 URDF 先验。
-    """
+            scan_ticks = {int(k): int(v) for k, v in calib["scan_ticks"].items()}
+            t_b_w = np.asarray(fk_wrist_tf_ticks(scan_ticks), dtype=np.float64).reshape(4, 4)
+            t_b_w[:3, 3] *= 1000.0
+            t_w_c = np.asarray(calib["cam_in_ee_tf"], dtype=np.float64).reshape(4, 4)
+            t_b_c = t_b_w @ t_w_c
+            if np.all(np.isfinite(t_b_c)):
+                return (round(float(t_b_c[0, 3]), 1), round(float(t_b_c[1, 3]), 1), round(float(t_b_c[2, 3]), 1))
+        except Exception:
+            pass
     homography = calib.get("homography")
     if not homography:
         return fallback_xyz
