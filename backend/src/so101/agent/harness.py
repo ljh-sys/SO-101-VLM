@@ -65,7 +65,9 @@ def classify_failure_tag(tool_name: str, result: dict[str, Any]) -> str:
     if result.get("unreachable"):
         return "unreachable"
     if result.get("blocked"):
-        return "blocked"
+        # 若动作已明确成功（ok=True 且无报错，如已顺利放置或已稳稳夹起），前期瞬时微阻不归类为失败
+        if not (result.get("ok") is True and not result.get("error") and (result.get("placed") or result.get("holding"))):
+            return "blocked"
     if result.get("guardrail_blocked"):
         return "guardrail"
     if tool_name == "done" and result.get("verify_ok") is False:

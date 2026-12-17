@@ -189,10 +189,20 @@ class DatasetStore:
         chunk = self._episode_chunk(episode_index)
         return f"{self.dataset_prefix(slug)}/videos/chunk-{chunk:03d}/{DEPTH_CAMERA_KEY}/episode_{episode_index:06d}.mp4"
 
-    def _read_registry(self, slug: str) -> dict[str, Any]:
+    def _read_registry(
+        self,
+        slug: str,
+        *,
+        include_episodes: bool = True,
+        include_stats: bool = True,
+    ) -> dict[str, Any]:
         clean = self._validate_slug(slug)
         if self._use_db():
-            reg = self._db_repo().get(clean)
+            repo = self._db_repo()
+            try:
+                reg = repo.get(clean, include_episodes=include_episodes, include_stats=include_stats)
+            except TypeError:
+                reg = repo.get(clean)
             if reg is None:
                 raise FileNotFoundError(f"数据集 {clean} 不存在")
             return reg
@@ -233,10 +243,10 @@ class DatasetStore:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
 
-    def _display_path(self, reg: dict[str, Any]) -> str:
+    def _display_path(self, reg: dict[str, Any], *, cloud_cli: Any | None = None, cloud_resolved: bool = False) -> str:
         if self._use_db():
             prefix = str(reg.get("storage_prefix") or self.dataset_prefix(reg["slug"]))
-            cli = self._cloud()
+            cli = cloud_cli if cloud_resolved else self._cloud()
             if cli is not None:
                 return f"oss://{cli.bucket}/{cli.full_key(prefix)}"
             cfg = load_storage_config()
@@ -251,11 +261,25 @@ class DatasetStore:
             return round(raw_d, 2)
         return round(int(e.get("length", 0)) / max(fps, 1), 2)
 
-    def _public_summary(self, reg: dict[str, Any], *, include_episodes: bool = False) -> dict[str, Any]:
+    def _public_summary(
+        self,
+        reg: dict[str, Any],
+        *,
+        include_episodes: bool = False,
+        cloud_cli: Any | None = None,
+        cloud_resolved: bool = False,
+    ) -> dict[str, Any]:
         eps = reg.get("episodes", [])
         fps = int(reg.get("fps", DEFAULT_FPS))
-        total_frames = sum(int(e.get("length", 0)) for e in eps)
-        total_raw_duration_s = round(sum(self._episode_raw_duration_s(e, fps) for e in eps), 1)
+        agg = reg.get("_agg")
+        if isinstance(agg, dict) and not include_episodes:
+            total_episodes = int(agg.get("total_episodes", 0))
+            total_frames = int(agg.get("total_frames", 0))
+            total_raw_duration_s = round(float(agg.get("total_raw_duration_s", 0.0)), 1)
+        else:
+            total_episodes = len(eps)
+            total_frames = sum(int(e.get("length", 0)) for e in eps)
+            total_raw_duration_s = round(sum(self._episode_raw_duration_s(e, fps) for e in eps), 1)
         out: dict[str, Any] = {
             "slug": reg["slug"],
             "name": reg["name"],
@@ -263,7 +287,7 @@ class DatasetStore:
             "fps": fps,
             "target_episodes": int(reg.get("target_episodes", 50)),
             "auto_return_scan": bool(reg.get("auto_return_scan", True)),
-            "total_episodes": len(eps),
+            "total_episodes": total_episodes,
             "total_frames": total_frames,
             "total_duration_s": round(total_frames / max(fps, 1), 1),
             "total_raw_duration_s": total_raw_duration_s,
@@ -271,7 +295,7 @@ class DatasetStore:
             "updated_at": reg.get("updated_at", ""),
             "has_global_video": bool(reg.get("global_video_key")),
             "global_video_url": f"/api/datasets/{reg['slug']}/global-video",
-            "path": self._display_path(reg),
+            "path": self._display_path(reg, cloud_cli=cloud_cli, cloud_resolved=cloud_resolved),
             "storage_backend": "oss" if self._use_db() else "local",
             "codebase_version": LEROBOT_CODEBASE_VERSION,
         }
@@ -295,12 +319,15 @@ class DatasetStore:
         return out
 
     def list_datasets(self) -> list[dict[str, Any]]:
+        if self._use_db():
+            repo = self._db_repo()
+            regs = repo.list_summaries() if hasattr(repo, "list_summaries") else repo.list_all()
+            cli = self._cloud()
+            return [
+                self._public_summary(reg, include_episodes=False, cloud_cli=cli, cloud_resolved=True)
+                for reg in regs
+            ]
         with self._lock:
-            if self._use_db():
-                return [
-                    self._public_summary(reg, include_episodes=False)
-                    for reg in self._db_repo().list_all()
-                ]
             self._ensure_local_roots()
             items: list[dict[str, Any]] = []
             for p in sorted(self._registry_root.glob("*.json")):
@@ -312,9 +339,21 @@ class DatasetStore:
             items.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
             return items
 
-    def get_dataset(self, slug: str) -> dict[str, Any]:
+    def get_dataset_meta(self, slug: str) -> dict[str, Any]:
+        """仅读取数据集基础元信息（不拉取 Episode 列表），用于启动采集等毫秒级场景。"""
+        if self._use_db():
+            reg = self._read_registry(slug, include_episodes=False, include_stats=False)
+            return self._public_summary(reg, include_episodes=False)
         with self._lock:
-            reg = self._read_registry(slug)
+            reg = self._read_registry(slug, include_episodes=False, include_stats=False)
+            return self._public_summary(reg, include_episodes=False)
+
+    def get_dataset(self, slug: str) -> dict[str, Any]:
+        if self._use_db():
+            reg = self._read_registry(slug, include_episodes=True, include_stats=False)
+            return self._public_summary(reg, include_episodes=True)
+        with self._lock:
+            reg = self._read_registry(slug, include_episodes=True, include_stats=False)
             return self._public_summary(reg, include_episodes=True)
 
     def create_dataset(
@@ -754,10 +793,18 @@ class DatasetStore:
         if norm_track not in ("processed", "raw"):
             raise ValueError(f"不支持的视频轨类型: {track}（仅支持 processed 或 raw）")
         if self._use_db():
-            reg = self._read_registry(clean)
-            eps = reg.get("episodes", [])
-            if episode_index < 0 or episode_index >= len(eps):
+            if episode_index < 0:
                 raise FileNotFoundError(f"Episode #{episode_index} 视频不存在")
+            repo = self._db_repo()
+            if hasattr(repo, "get_episode"):
+                ep = repo.get_episode(clean, episode_index)
+                if ep is None:
+                    raise FileNotFoundError(f"Episode #{episode_index} 视频不存在")
+            else:
+                reg = self._read_registry(clean, include_episodes=True, include_stats=False)
+                eps = reg.get("episodes", [])
+                if episode_index >= len(eps):
+                    raise FileNotFoundError(f"Episode #{episode_index} 视频不存在")
             cli = self._require_cloud()
             if norm_track == "raw":
                 vid_rel = self.episode_raw_video_rel(clean, episode_index)

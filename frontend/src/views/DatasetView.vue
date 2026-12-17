@@ -34,9 +34,10 @@
                 type="button"
                 class="rail-icon-btn"
                 aria-label="刷新列表"
+                :disabled="refreshing"
                 @click="loadDatasets"
               >
-                <ReloadOutlined />
+                <ReloadOutlined :spin="refreshing" />
               </button>
             </a-tooltip>
           </div>
@@ -234,13 +235,21 @@
             <div class="kpi-sep" />
             <div class="kpi-item">
               <span class="kpi-value">
-                {{ (activeDataset.total_raw_duration_s ?? activeDataset.total_duration_s).toFixed(1) }}<span class="kpi-sub">s</span>
+                <template v-if="rawDurationParts.mins > 0">
+                  {{ rawDurationParts.mins }}<span class="kpi-sub kpi-unit">m</span>
+                </template>
+                {{ rawDurationParts.secs }}<span class="kpi-sub">s</span>
               </span>
               <span class="kpi-label">总原始时长</span>
             </div>
             <div class="kpi-sep" />
             <div class="kpi-item">
-              <span class="kpi-value">{{ activeDataset.total_duration_s.toFixed(1) }}<span class="kpi-sub">s</span></span>
+              <span class="kpi-value">
+                <template v-if="procDurationParts.mins > 0">
+                  {{ procDurationParts.mins }}<span class="kpi-sub kpi-unit">m</span>
+                </template>
+                {{ procDurationParts.secs }}<span class="kpi-sub">s</span>
+              </span>
               <span class="kpi-label">总处理后时长</span>
             </div>
           </div>
@@ -279,7 +288,7 @@
           </div>
           <div class="status-strip-metrics">
             <span v-if="collector.active || collector.frame_count > 0" class="metric-mono">
-              {{ collector.frame_count }} 帧 · {{ collector.duration_s.toFixed(1) }}s
+              {{ collector.frame_count }} 帧 · {{ formatDurationMs(collector.duration_s) }}
             </span>
             <span v-if="collector.active && agentStatus?.step_count" class="metric-mono">
               第 {{ agentStatus.step_count }} 步
@@ -359,7 +368,7 @@
             </div>
 
             <div
-              v-for="ep in reversedEpisodes"
+              v-for="ep in visibleEpisodes"
               :key="ep.episode_index"
               class="ep-row ep-body-row"
             >
@@ -372,10 +381,10 @@
                 {{ formatEpisodeNo(ep.episode_index) }}
               </button>
               <span class="ep-mono">
-                <strong>{{ (ep.raw_duration_s ?? ep.duration_s).toFixed(1) }}s</strong>
+                <strong>{{ formatDurationMs(ep.raw_duration_s ?? ep.duration_s) }}</strong>
               </span>
               <span class="ep-mono">
-                <strong>{{ ep.duration_s.toFixed(1) }}s</strong>
+                <strong>{{ formatDurationMs(ep.duration_s) }}</strong>
               </span>
               <span class="ep-time" :title="ep.created_at">{{ formatShortTime(ep.created_at) }}</span>
               <span class="ep-actions">
@@ -408,6 +417,15 @@
                   <DeleteOutlined />
                 </button>
               </span>
+            </div>
+
+            <div v-if="remainingEpisodeCount > 0" class="episodes-more-bar">
+              <button type="button" class="episodes-more-btn" @click="loadMoreEpisodes">
+                加载更多（剩余 {{ remainingEpisodeCount }} 条）
+              </button>
+              <button type="button" class="episodes-more-link" @click="showAllEpisodes">
+                展开全部
+              </button>
             </div>
           </div>
 
@@ -677,8 +695,11 @@ const { mobileSidebarOpen, closeMobileSidebar } = useMobileSidebar()
 
 const datasets = ref<DatasetSummary[]>([])
 const datasetsLoaded = ref(false)
+const refreshing = ref(false)
 const activeSlug = ref<string | null>(null)
 const activeDataset = ref<DatasetDetail | null>(null)
+const EPISODE_PAGE_SIZE = 60
+const visibleEpisodeCount = ref(EPISODE_PAGE_SIZE)
 const cameraLock = ref<CameraLockInfo>({ enabled: false, lock_awb: true, lock_ae: true, lock_af: true })
 const starting = ref(false)
 const validating = ref(false)
@@ -738,6 +759,20 @@ const reversedEpisodes = computed(() => {
   return [...eps].reverse()
 })
 
+const visibleEpisodes = computed(() => reversedEpisodes.value.slice(0, visibleEpisodeCount.value))
+
+const remainingEpisodeCount = computed(() =>
+  Math.max(0, reversedEpisodes.value.length - visibleEpisodeCount.value)
+)
+
+function loadMoreEpisodes() {
+  visibleEpisodeCount.value += EPISODE_PAGE_SIZE
+}
+
+function showAllEpisodes() {
+  visibleEpisodeCount.value = reversedEpisodes.value.length
+}
+
 const previewEpisodeMeta = computed(() => {
   return activeDataset.value?.episodes.find((e) => e.episode_index === videoPreviewIndex.value) || null
 })
@@ -790,6 +825,27 @@ const statusMessage = computed(() => {
   return collector.value.last_reason || collector.value.detail || ''
 })
 
+function splitDurationMs(totalSeconds: number): { mins: number; secs: string } {
+  const safe = Number.isFinite(totalSeconds) && totalSeconds > 0 ? totalSeconds : 0
+  const rounded = Math.round(safe * 10) / 10
+  const mins = Math.floor(rounded / 60)
+  const rem = Math.round((rounded - mins * 60) * 10) / 10
+  return { mins, secs: rem.toFixed(1) }
+}
+
+function formatDurationMs(totalSeconds: number): string {
+  const { mins, secs } = splitDurationMs(totalSeconds)
+  return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`
+}
+
+const rawDurationParts = computed(() =>
+  splitDurationMs(activeDataset.value?.total_raw_duration_s ?? activeDataset.value?.total_duration_s ?? 0)
+)
+
+const procDurationParts = computed(() =>
+  splitDurationMs(activeDataset.value?.total_duration_s ?? 0)
+)
+
 function formatShortTime(ts: string): string {
   if (!ts) return '—'
   // "2026-12-01 15:28:33" -> "12-01 15:28"
@@ -808,18 +864,33 @@ async function copyDatasetPath() {
 }
 
 async function loadDatasets() {
+  if (refreshing.value) return
+  refreshing.value = true
   try {
+    const qs = new URLSearchParams({ include_detail: '1' })
+    if (activeSlug.value) qs.set('active_slug', activeSlug.value)
     const res = await api<{
       ok: boolean
       datasets: DatasetSummary[]
+      active_dataset?: DatasetDetail | null
       collector: DatasetCollectorStatus
       camera_lock: CameraLockInfo
-    }>('/api/datasets')
+    }>(`/api/datasets?${qs.toString()}`)
     datasets.value = res.datasets || []
     collector.value = res.collector
     if (res.camera_lock) cameraLock.value = res.camera_lock
 
-    if (activeSlug.value && datasets.value.some((d) => d.slug === activeSlug.value)) {
+    if (res.active_dataset !== undefined) {
+      if (res.active_dataset) {
+        const switched = activeSlug.value !== res.active_dataset.slug
+        activeSlug.value = res.active_dataset.slug
+        activeDataset.value = res.active_dataset
+        if (switched) visibleEpisodeCount.value = EPISODE_PAGE_SIZE
+      } else {
+        activeSlug.value = null
+        activeDataset.value = null
+      }
+    } else if (activeSlug.value && datasets.value.some((d) => d.slug === activeSlug.value)) {
       await loadDatasetDetail(activeSlug.value)
     } else if (datasets.value.length > 0) {
       await selectDataset(datasets.value[0].slug)
@@ -830,6 +901,7 @@ async function loadDatasets() {
   } catch (err) {
     message.error(errorMessage(err))
   } finally {
+    refreshing.value = false
     datasetsLoaded.value = true
   }
 }
@@ -848,6 +920,9 @@ async function loadDatasetDetail(slug: string) {
 
 async function selectDataset(slug: string) {
   closeMobileSidebar()
+  if (activeSlug.value !== slug) {
+    visibleEpisodeCount.value = EPISODE_PAGE_SIZE
+  }
   activeSlug.value = slug
   validateReport.value = null
   await loadDatasetDetail(slug)
@@ -1685,6 +1760,10 @@ onMounted(async () => {
   background: rgba(15, 23, 42, 0.08);
 }
 
+.kpi-unit {
+  margin-right: 4px;
+}
+
 .hero-right {
   flex-shrink: 0;
 }
@@ -2019,6 +2098,46 @@ onMounted(async () => {
 
 .ep-body-row:hover {
   background: #f8fafc;
+}
+
+.episodes-more-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 11px 14px;
+  background: #fafafa;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.episodes-more-btn {
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 5px 14px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.episodes-more-btn:hover {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.24);
+}
+
+.episodes-more-link {
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 4px 6px;
+}
+
+.episodes-more-link:hover {
+  color: #0f172a;
 }
 
 .ep-idx-btn {

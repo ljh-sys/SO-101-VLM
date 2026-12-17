@@ -53,13 +53,31 @@ def create_router(agent_service: AgentService) -> APIRouter:
     router = APIRouter(prefix="/api/datasets", tags=["datasets"])
 
     @router.get("")
-    def list_datasets() -> dict[str, Any]:
-        return {
+    def list_datasets(
+        include_detail: bool = Query(default=False),
+        active_slug: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        datasets = dataset_store.list_datasets()
+        payload: dict[str, Any] = {
             "ok": True,
-            "datasets": dataset_store.list_datasets(),
+            "datasets": datasets,
             "collector": dataset_collector.snapshot(),
             "camera_lock": load_camera_lock_config(),
         }
+        if include_detail:
+            target_slug: str | None = None
+            if active_slug and any(d["slug"] == active_slug for d in datasets):
+                target_slug = active_slug
+            elif datasets:
+                target_slug = str(datasets[0]["slug"])
+            if target_slug:
+                try:
+                    payload["active_dataset"] = dataset_store.get_dataset(target_slug)
+                except (FileNotFoundError, ValueError):
+                    payload["active_dataset"] = None
+            else:
+                payload["active_dataset"] = None
+        return payload
 
     @router.post("")
     def create_dataset(req: DatasetCreateRequest) -> dict[str, Any]:
@@ -140,7 +158,7 @@ def create_router(agent_service: AgentService) -> APIRouter:
     @router.post("/{slug}/collect/start")
     def start_collect_episode(slug: str, req: CollectStartRequest) -> dict[str, Any]:
         try:
-            ds = dataset_store.get_dataset(slug)
+            ds = dataset_store.get_dataset_meta(slug)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

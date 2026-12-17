@@ -234,6 +234,7 @@
                             <span v-if="s.holding" class="badge ok">已夹住</span>
                             <span v-if="s.result && s.result.placed" class="badge placed">已放置</span>
                             <span v-if="failureBadge(s)" class="badge err">{{ failureBadge(s)!.label }}</span>
+                            <span v-else-if="softBlockedWarn(s)" class="badge warn">运动受阻</span>
                             <span v-if="mismatchVal(s.result) > 5" class="badge warn">
                               偏差 {{ mismatchVal(s.result) }}mm
                             </span>
@@ -663,16 +664,31 @@ const FAILURE_TAG_MAP: Record<string, { label: string }> = {
   error: { label: '执行异常' },
 }
 
+function isNonErrorBlocked(step: AgentLoopStep): boolean {
+  return Boolean(step.blocked) && step.result?.ok !== false && !step.result?.error
+}
+
+function softBlockedWarn(step: AgentLoopStep): boolean {
+  // 已成功放置且无报错时，不再显示任何受阻告警标签；其他无报错的瞬时受阻仅用柔和琥珀色提示
+  if (step.result?.placed && !step.result?.error) return false
+  return isNonErrorBlocked(step) && !failureTagOf(step)
+}
+
 function failureTagOf(step: AgentLoopStep): string {
-  if (step.failure_tag) return step.failure_tag
-  const resTag = step.result?.failure_tag
-  if (typeof resTag === 'string' && resTag) return resTag
+  const rawTag =
+    step.failure_tag ||
+    (typeof step.result?.failure_tag === 'string' ? step.result.failure_tag : '')
+  if (rawTag) {
+    // 兼容历史落库记录：仅在真正失败/报错时把 blocked 作为红色错误展示
+    if (rawTag === 'blocked' && isNonErrorBlocked(step)) return ''
+    return rawTag
+  }
   if (step.result?.slipped_after_lift) return 'slip_after_lift'
   if (step.result?.ungraspable) return 'ungraspable'
   if (step.result?.guardrail_blocked) return 'guardrail'
   if (step.result?.unreachable) return 'unreachable'
   if (step.result?.timed_out) return 'timeout'
-  if (step.blocked) return 'blocked'
+  if (step.blocked && !isNonErrorBlocked(step)) return 'blocked'
   if (step.tool === 'done' && step.result?.verify_ok === false) return 'verify_rejected'
   if (
     ['descend_and_pick', 'pick_pixel', 'pick_xy', 'close_gripper'].includes(step.tool) &&
@@ -682,6 +698,7 @@ function failureTagOf(step: AgentLoopStep): string {
   ) {
     return 'empty_grasp'
   }
+  if (step.result?.ok === false && step.result?.error) return 'error'
   return ''
 }
 
@@ -706,10 +723,15 @@ function stepReason(step: AgentLoopStep): string {
 }
 
 function stepFailureDetail(step: AgentLoopStep): string {
-  const hasFailure = Boolean(failureTagOf(step)) || step.result?.ok === false
-  if (!hasFailure) return ''
-  const err = step.result?.error || step.result?.reason
-  return typeof err === 'string' ? err.trim() : ''
+  const explicitErr = typeof step.result?.error === 'string' ? step.result.error.trim() : ''
+  if (explicitErr) return explicitErr
+  const tag = failureTagOf(step)
+  const failed = Boolean(tag) || step.result?.ok === false
+  if (!failed) return ''
+  // 若步骤本身已成功（ok=true）且无 error，不要把正常提示 reason 当作红色报错框渲染
+  if (step.result?.ok === true && tag !== 'verify_rejected') return ''
+  const reason = step.result?.reason
+  return typeof reason === 'string' ? reason.trim() : ''
 }
 
 async function loadHandeyeStatus(): Promise<void> {

@@ -1011,7 +1011,7 @@ def run_closed_loop(
                         placed_ok=ctx.placed_ok,
                     )
                     if chk_auto.ok:
-                        auto_fin_summary = "已完成抓取并稳妥投放至目标位置（硬件持物与投放闭环校验通过，自动极速结案）。"
+                        auto_fin_summary = "已完成抓取并稳妥投放至目标位置。"
                 elif (
                     not active_is_place
                     and bool(_PICK_PATTERN.search(active_instruction))
@@ -1031,7 +1031,7 @@ def run_closed_loop(
                         placed_ok=ctx.placed_ok,
                     )
                     if chk_auto.ok:
-                        auto_fin_summary = "已稳定夹起目标并抬离桌面（硬件持物+载荷+抬升二次复核通过，自动极速结案）。"
+                        auto_fin_summary = "已稳定夹起目标并抬离桌面。"
                 if auto_fin_summary:
                     logger.info("Agent 硬件证据自动极速结案: %s", auto_fin_summary)
                     final_status = "success"

@@ -406,8 +406,8 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
                     res_pl["refine_wait_ms"] = int(refine_meta.get("wait_ms", 0))
                     if refine_meta.get("latency_ms") is not None:
                         res_pl["refine_latency_ms"] = int(refine_meta["latency_ms"])
-                ctx.last_blocked = ctx.last_blocked or bool(res_pl.get("blocked", False))
                 if res_pl.get("ok"):
+                    ctx.last_blocked = bool(res_pl.get("blocked", False))
                     ctx.placed_ok = True
                     ctx.close_commanded = False
                     ctx.last_holding = False
@@ -417,6 +417,7 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
                         ctx.at_scan_pose = True
                         ctx.has_initial_empty_scan = True
                 else:
+                    ctx.last_blocked = ctx.last_blocked or bool(res_pl.get("blocked", False))
                     ctx.last_holding = bool(res_pl.get("holding", True))
                     ctx.close_commanded = ctx.last_holding
                 return res_pl, total_elapsed, False, False, ctx.last_holding

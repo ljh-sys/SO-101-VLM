@@ -33,16 +33,18 @@ class DatasetRepository:
         }
 
     @staticmethod
-    def _row_to_episode(row: Any) -> dict[str, Any]:
-        raw_stats = row.get("stats")
-        if isinstance(raw_stats, dict):
-            stats = raw_stats
-        else:
-            try:
-                parsed = json.loads(str(raw_stats or "{}"))
-                stats = parsed if isinstance(parsed, dict) else {}
-            except Exception:
-                stats = {}
+    def _row_to_episode(row: Any, *, include_stats: bool = True) -> dict[str, Any]:
+        stats: dict[str, Any] = {}
+        if include_stats:
+            raw_stats = row.get("stats")
+            if isinstance(raw_stats, dict):
+                stats = raw_stats
+            else:
+                try:
+                    parsed = json.loads(str(raw_stats or "{}"))
+                    stats = parsed if isinstance(parsed, dict) else {}
+                except Exception:
+                    stats = {}
         return {
             "episode_index": int(row["episode_index"]),
             "length": int(row["length"]),
@@ -56,6 +58,51 @@ class DatasetRepository:
             "stats": stats,
             "created_at": format_ts(row["created_at"]),
         }
+
+    def list_summaries(self, *, user_id: str | None = None) -> list[dict[str, Any]]:
+        """轻量列表查询：数据库端聚合统计条数与时长，不传输全量 Episode 与 stats JSONB。"""
+        uid = user_id or get_current_user_id()
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    d.user_id, d.slug, d.name, d.task, d.target_episodes, d.fps,
+                    d.auto_return_scan, d.storage_backend, d.storage_prefix,
+                    d.global_video_key, d.created_at, d.updated_at,
+                    COALESCE(a.total_episodes, 0) AS total_episodes,
+                    COALESCE(a.total_frames, 0) AS total_frames,
+                    COALESCE(a.raw_duration_sum, 0.0) AS raw_duration_sum,
+                    COALESCE(a.fallback_frames, 0) AS fallback_frames
+                FROM datasets d
+                LEFT JOIN (
+                    SELECT
+                        slug,
+                        COUNT(*) AS total_episodes,
+                        COALESCE(SUM(length), 0) AS total_frames,
+                        COALESCE(SUM(CASE WHEN raw_duration_s > 0 THEN raw_duration_s ELSE 0 END), 0.0) AS raw_duration_sum,
+                        COALESCE(SUM(CASE WHEN raw_duration_s > 0 THEN 0 ELSE length END), 0) AS fallback_frames
+                    FROM dataset_episodes
+                    WHERE user_id = ?
+                    GROUP BY slug
+                ) a ON a.slug = d.slug
+                WHERE d.user_id = ?
+                ORDER BY d.updated_at DESC, d.created_at DESC
+                """,
+                (uid, uid),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for dr in rows:
+            fps = max(int(dr["fps"]), 1)
+            raw_sum = float(dr["raw_duration_sum"] or 0.0)
+            fallback_frames = int(dr["fallback_frames"] or 0)
+            item = self._row_to_dataset(dr, [])
+            item["_agg"] = {
+                "total_episodes": int(dr["total_episodes"] or 0),
+                "total_frames": int(dr["total_frames"] or 0),
+                "total_raw_duration_s": round(raw_sum + fallback_frames / float(fps), 1),
+            }
+            out.append(item)
+        return out
 
     def list_all(self, *, user_id: str | None = None) -> list[dict[str, Any]]:
         uid = user_id or get_current_user_id()
@@ -73,7 +120,14 @@ class DatasetRepository:
             ep_map.setdefault(str(er["slug"]), []).append(self._row_to_episode(er))
         return [self._row_to_dataset(dr, ep_map.get(str(dr["slug"]), [])) for dr in ds_rows]
 
-    def get(self, slug: str, *, user_id: str | None = None) -> dict[str, Any] | None:
+    def get(
+        self,
+        slug: str,
+        *,
+        user_id: str | None = None,
+        include_episodes: bool = True,
+        include_stats: bool = True,
+    ) -> dict[str, Any] | None:
         uid = user_id or get_current_user_id()
         with self._db.connection() as conn:
             dr = conn.execute(
@@ -82,11 +136,51 @@ class DatasetRepository:
             ).fetchone()
             if dr is None:
                 return None
-            ep_rows = conn.execute(
-                "SELECT * FROM dataset_episodes WHERE user_id = ? AND slug = ? ORDER BY episode_index ASC",
-                (uid, slug),
-            ).fetchall()
-        return self._row_to_dataset(dr, [self._row_to_episode(er) for er in ep_rows])
+            if not include_episodes:
+                return self._row_to_dataset(dr, [])
+            if include_stats:
+                ep_rows = conn.execute(
+                    "SELECT * FROM dataset_episodes WHERE user_id = ? AND slug = ? ORDER BY episode_index ASC",
+                    (uid, slug),
+                ).fetchall()
+            else:
+                ep_rows = conn.execute(
+                    """
+                    SELECT episode_index, length, session_id, steps, summary,
+                           parquet_key, video_key, raw_video_key, raw_duration_s, created_at
+                    FROM dataset_episodes
+                    WHERE user_id = ? AND slug = ?
+                    ORDER BY episode_index ASC
+                    """,
+                    (uid, slug),
+                ).fetchall()
+        return self._row_to_dataset(
+            dr,
+            [self._row_to_episode(er, include_stats=include_stats) for er in ep_rows],
+        )
+
+    def get_episode(
+        self,
+        slug: str,
+        episode_index: int,
+        *,
+        user_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """按主键精确查询单条 Episode 元数据（不含 stats JSONB），供视频回看等高频点查使用。"""
+        uid = user_id or get_current_user_id()
+        with self._db.connection() as conn:
+            er = conn.execute(
+                """
+                SELECT episode_index, length, session_id, steps, summary,
+                       parquet_key, video_key, raw_video_key, raw_duration_s, created_at
+                FROM dataset_episodes
+                WHERE user_id = ? AND slug = ? AND episode_index = ?
+                """,
+                (uid, slug, int(episode_index)),
+            ).fetchone()
+        if er is None:
+            return None
+        return self._row_to_episode(er, include_stats=False)
 
     def exists(self, slug: str, *, user_id: str | None = None) -> bool:
         uid = user_id or get_current_user_id()

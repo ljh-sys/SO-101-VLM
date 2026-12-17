@@ -517,10 +517,11 @@ def execute_place_xy(
             logger.warning("place_xy 松爪后垂直回撤逆解失败（物体已释放）: %s", exc)
             aborted = False
     achieved = _cp().kinematics.fk_ticks(ticks)
+    # 越障平移与垂直下探均已校验到位并完成松爪释放，前期垂直爬升阶段若有瞬时微阻（blk_up）不视为放置受阻
     out_pl: dict[str, Any] = {
         "ok": not aborted,
         "aborted": aborted,
-        "blocked": blocked,
+        "blocked": False,
         "placed": not aborted,
         "holding": False,
         "at_scan_pose": returned_to_scan,
@@ -535,6 +536,8 @@ def execute_place_xy(
         "joints_deg": _cp().kinematics.joints_deg_from_ticks(ticks),
         "elapsed_s": round(total_s, 2),
     }
+    if blocked:
+        out_pl["climb_blocked"] = True
     if late_refine_meta is not None:
         out_pl["_late_refine_meta"] = late_refine_meta
     return out_pl
