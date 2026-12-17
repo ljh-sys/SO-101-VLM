@@ -55,7 +55,7 @@
           </button>
         </div>
 
-        <div v-else class="rail-empty">
+        <div v-else-if="policiesLoaded" class="rail-empty">
           暂无策略模型，点右上角「+」上传
         </div>
       </div>
@@ -284,7 +284,7 @@
         </section>
       </div>
 
-      <div v-else class="empty-workspace">
+      <div v-else-if="policiesLoaded" class="empty-workspace">
         <h2>ACT 策略部署</h2>
         <p>上传训练好的 LeRobot ACT 压缩包 (.zip)，系统将自动存入云端 OSS 并注册。</p>
         <button type="button" class="cta-btn start empty-upload-btn" @click="openUploadModal">
@@ -373,6 +373,7 @@ const { liveConnected: connected, refreshSharedRobotStatus } = useRobotStatus()
 const { mobileSidebarOpen, closeMobileSidebar } = useMobileSidebar()
 
 const models = ref<PolicyModelInfo[]>([])
+const policiesLoaded = ref(false)
 const activeModelId = ref<string | null>(null)
 const starting = ref(false)
 const resetting = ref(false)
@@ -454,6 +455,8 @@ async function loadPolicies() {
     }
   } catch (err) {
     message.error(errorMessage(err))
+  } finally {
+    policiesLoaded.value = true
   }
 }
 

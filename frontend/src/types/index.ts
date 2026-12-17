@@ -416,6 +416,7 @@ export interface CalibrationStateResponse {
   has_snapshot: boolean
   snapshot_ts: number
   has_backup?: boolean
+  has_home_pose?: boolean
   auto6dof?: Auto6DoFStatus
   charuco_board_spec?: {
     cols: number

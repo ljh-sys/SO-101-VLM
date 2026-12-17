@@ -59,7 +59,7 @@
           </button>
         </div>
 
-        <div v-else class="history-empty">
+        <div v-else-if="sessionsLoaded" class="history-empty">
           暂无历史记录
         </div>
       </div>
@@ -77,12 +77,12 @@
             <button
               type="button"
               class="model-link"
-              :class="{ warn: !llmReady, disabled: loopRunning || switchingModel }"
+              :class="{ warn: metaLoaded && !llmReady, disabled: loopRunning || switchingModel }"
               :disabled="loopRunning || switchingModel"
             >
-              <span v-if="!llmReady" class="warn-dot" />
+              <span v-if="metaLoaded && !llmReady" class="warn-dot" />
               <span class="model-link-label">
-                {{ switchingModel ? '切换中...' : (llmReady ? (llmModel || '视觉模型') : '未配置模型') }}
+                {{ switchingModel ? '切换中...' : (!metaLoaded ? '视觉模型' : (llmReady ? (llmModel || '视觉模型') : '未配置模型')) }}
               </span>
               <DownOutlined class="model-caret" />
             </button>
@@ -456,11 +456,13 @@ const QUICK_PROMPTS = [
 
 const { message, modal } = AntApp.useApp()
 const router = useRouter()
-const { liveConnected: connected, refreshSharedRobotStatus } = useRobotStatus()
+const { liveConnected: connected, statusLoaded, refreshSharedRobotStatus } = useRobotStatus()
 const { mobileSidebarOpen, closeMobileSidebar } = useMobileSidebar()
 
 const llmModel = ref('')
 const llmReady = ref(false)
+const metaLoaded = ref(false)
+const sessionsLoaded = ref(false)
 const llmProfiles = ref<LlmProfile[]>([])
 const activeProfileId = ref('')
 const switchingModel = ref(false)
@@ -536,8 +538,8 @@ const canSend = computed(() =>
 )
 
 const composerWarn = computed(() => {
-  if (!llmReady.value) return '请先在设置页配置视觉模型'
-  if (!connected.value) return '机械臂未连接，连接串口后即可发送指令'
+  if (metaLoaded.value && !llmReady.value) return '请先在设置页配置视觉模型'
+  if (statusLoaded.value && !connected.value) return '机械臂未连接，连接串口后即可发送指令'
   return ''
 })
 
@@ -745,6 +747,7 @@ async function loadMeta(): Promise<void> {
   if (profRes.status === 'fulfilled') {
     applyProfilesState(profRes.value)
   }
+  metaLoaded.value = true
 }
 
 async function onModelMenuClick(info: { key: string | number }): Promise<void> {
@@ -774,6 +777,8 @@ async function loadSessions(): Promise<void> {
     sessions.value = res.sessions || []
   } catch {
     // 静默处理
+  } finally {
+    sessionsLoaded.value = true
   }
 }
 

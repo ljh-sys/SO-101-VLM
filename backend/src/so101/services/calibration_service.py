@@ -37,7 +37,7 @@ from so101.domain.handeye_6dof import (
 from so101.hardware.camera_hub import camera_hub
 from so101.hardware.depth_cam import depth_hub
 from so101.hardware.runtime import runtime
-from so101.repositories import settings_repo
+from so101.repositories import settings_repo, teach_repo
 
 logger = logging.getLogger(__name__)
 
@@ -258,6 +258,49 @@ def _has_calib_backup() -> bool:
         return isinstance(parsed, dict) and bool(parsed.get("calibrated"))
     except Exception:
         return False
+
+
+def get_home_pose_ticks(user_id: str | None = None) -> dict[int, int] | None:
+    """读取主页已保存的「初始位姿」舵机刻度（作为默认扫描位）；未设置时返回 None。"""
+    try:
+        home = teach_repo.get_home_action(user_id=user_id)
+    except Exception:
+        return None
+    if not isinstance(home, dict):
+        return None
+    pos = home.get("positions")
+    if not isinstance(pos, dict) or len(pos) < 5:
+        return None
+    ticks: dict[int, int] = {}
+    for k, v in pos.items():
+        try:
+            ticks[int(k)] = int(v)
+        except (TypeError, ValueError):
+            continue
+    return ticks if len(ticks) >= 5 else None
+
+
+def sync_scan_pose_from_home(positions: dict[str, int] | dict[int, int]) -> bool:
+    """主页保存或更新「初始位姿」后，自动同步为 6-DoF 默认扫描位并刷新实时单应。"""
+    ticks: dict[int, int] = {}
+    for k, v in (positions or {}).items():
+        try:
+            ticks[int(k)] = int(v)
+        except (TypeError, ValueError):
+            continue
+    if len(ticks) < 5:
+        return False
+    with _lock:
+        calib = _load_calib()
+        if is_6dof_calib(calib):
+            calib = refresh_6dof_calib_for_pose(calib, scan_ticks=ticks)
+            _save_calib(calib, preserve_updated_at=True)
+            return True
+        if not calib.get("calibrated"):
+            calib["scan_ticks"] = {str(k): int(v) for k, v in ticks.items()}
+            _save_calib(calib, preserve_updated_at=True)
+            return True
+    return False
 
 
 def rollback_calib() -> dict[str, Any]:
@@ -1017,23 +1060,16 @@ def start_auto_6dof_calib(uid: str) -> dict[str, Any]:
                 _m.get("per_view_reproj_px"),
             )
 
-            # 回到居中扫描位：优先复用已保存的居中扫描位；若未保存或旧扫描位严重偏斜（早期默认误取左斜位），自动切回正中俯拍位
-            with _lock:
-                prev_calib = _load_calib()
+            # 默认回到主页「初始位姿」作为扫描位；若主页未设置初始位置，则回退居中俯拍位并在完成消息中提示
+            home_ticks = get_home_pose_ticks(uid)
             center_pose = min(
                 poses,
                 key=lambda p: abs(float(p["target"]["y_mm"])) + 1.5 * abs(float(p["target"]["roll_deg"])),
             )
-            scan_target = dict(center_pose["ticks"])
-            raw_scan = prev_calib.get("scan_ticks")
-            if isinstance(raw_scan, dict) and len(raw_scan) >= 5:
-                cand_scan = {int(k): int(v) for k, v in raw_scan.items()}
-                try:
-                    cand_fk = kinematics.fk_ticks(cand_scan)
-                    if not (abs(float(cand_fk["y_mm"])) > 28.0 and abs(float(cand_fk["roll_deg"])) > 15.0):
-                        scan_target = cand_scan
-                except Exception:
-                    pass
+            if home_ticks is not None:
+                scan_target = dict(home_ticks)
+            else:
+                scan_target = dict(center_pose["ticks"])
             try:
                 _, mr_back = motion.safe_move_to_preset(
                     bus,
@@ -1043,7 +1079,9 @@ def start_auto_6dof_calib(uid: str) -> dict[str, Any]:
                     enable_gravity_trim=True,
                     settle_after_s=0.14,
                 )
-                final_scan_ticks = dict(mr_back.achieved_ticks) if len(mr_back.achieved_ticks) >= 5 else scan_target
+                final_scan_ticks = dict(home_ticks) if home_ticks is not None else (
+                    dict(mr_back.achieved_ticks) if len(mr_back.achieved_ticks) >= 5 else scan_target
+                )
             except Exception:
                 final_scan_ticks = scan_target
 
@@ -1155,6 +1193,7 @@ def start_auto_6dof_calib(uid: str) -> dict[str, Any]:
                 _save_calib(new_cal)
 
             elapsed_s = round(time.time() - float(_auto6dof_jobs_by_user[uid].get("started_at") or time.time()), 1)
+            home_tip = "；主页尚未设置初始位置，建议前往主页记录初始位姿作为默认扫描位" if home_ticks is None else ""
             _set_job(
                 uid,
                 status="done",
@@ -1162,7 +1201,7 @@ def start_auto_6dof_calib(uid: str) -> dict[str, Any]:
                 metrics=sol["metrics"],
                 message=(
                     f"6-DoF 自动标定完成（用时 {elapsed_s}s，重投影 {sol['metrics']['reproj_mean_px']:.2f} px，"
-                    f"3D 一致性 {sol['metrics']['board_pos_std_mm']:.2f} mm）"
+                    f"3D 一致性 {sol['metrics']['board_pos_std_mm']:.2f} mm{home_tip}）"
                 ),
             )
         except Exception as exc:
@@ -1399,11 +1438,14 @@ def auto_probe_sag_2points() -> dict[str, Any]:
     far_sample = _probe_one("far", far_pick[0], far_pick[1], far_pick[2], hint_touch_z=hint_z)
     probe_samples.append(far_sample)
 
-    # 自动返回扫描位
+    # 自动返回默认扫描位（优先主页初始位姿）
+    home_st = get_home_pose_ticks()
     raw_st = calib.get("scan_ticks")
-    if isinstance(raw_st, dict) and len(raw_st) >= 5:
+    scan_target = home_st or (
+        {int(k): int(v) for k, v in raw_st.items()} if isinstance(raw_st, dict) and len(raw_st) >= 5 else None
+    )
+    if scan_target is not None:
         try:
-            scan_target = {int(k): int(v) for k, v in raw_st.items()}
             motion.safe_move_to_preset(bus, step_ticks, scan_target, enable_gravity_trim=True, settle_after_s=0.12)
         except Exception:
             pass

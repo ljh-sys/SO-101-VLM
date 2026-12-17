@@ -1,7 +1,7 @@
 <template>
   <div class="grip-root">
     <!-- 主卡片：单屏极简夹爪行程标定（已完成锁定时展示精简状态卡） -->
-    <section class="grip-card">
+    <section v-if="initialLoaded" class="grip-card">
       <div class="grip-head">
         <div class="grip-head-left">
           <span class="grip-title">{{ isEeLocked ? '夹爪标定已完成' : '夹爪行程标定' }}</span>
@@ -217,6 +217,7 @@ const { message, modal } = AntApp.useApp()
 const { setTeachModeLocal } = useTeachMode()
 
 const busy = ref<string | null>(null)
+const initialLoaded = ref(false)
 const showAdvanced = ref(false)
 const formDirty = ref(false)
 const strokeWarning = ref('')
@@ -310,6 +311,8 @@ async function fetchState(): Promise<void> {
     emitStatus()
   } catch {
     // 轮询静默忽略瞬时抖动
+  } finally {
+    initialLoaded.value = true
   }
 }
 
@@ -527,17 +530,17 @@ defineExpose({ resetAll, exportEndEffector, triggerImport, handleImportFileChang
 .grip-root {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
 }
 
 .grip-card {
-  background: #ffffff;
-  border: 1px solid #e5e7eb;
-  border-radius: 12px;
-  padding: 18px 20px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 18px;
 }
 
 .grip-head {
@@ -546,6 +549,8 @@ defineExpose({ resetAll, exportEndEffector, triggerImport, handleImportFileChang
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+  padding-bottom: 14px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.065);
 }
 
 .grip-head-left {
@@ -556,9 +561,10 @@ defineExpose({ resetAll, exportEndEffector, triggerImport, handleImportFileChang
 }
 
 .grip-title {
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
   color: #0f172a;
+  letter-spacing: -0.01em;
 }
 
 .grip-badge {
@@ -766,8 +772,8 @@ defineExpose({ resetAll, exportEndEffector, triggerImport, handleImportFileChang
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  padding-top: 6px;
-  border-top: 1px solid #f1f5f9;
+  padding-top: 14px;
+  border-top: 1px solid rgba(15, 23, 42, 0.065);
 }
 
 .grip-foot-left {
@@ -839,10 +845,6 @@ defineExpose({ resetAll, exportEndEffector, triggerImport, handleImportFileChang
 }
 
 @media (max-width: 768px) {
-  .grip-card {
-    padding: 14px;
-  }
-
   .capture-grid,
   .grip-kpi-row {
     grid-template-columns: 1fr;

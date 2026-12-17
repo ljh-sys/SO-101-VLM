@@ -20,10 +20,10 @@
         @click="switchTab('posture')"
       >
         <span class="nav-item-main">
-          <span class="nav-step-num" :class="postureStatus.configured ? 'ok' : 'idle'">1</span>
+          <span class="nav-step-num" :class="postureLoaded && postureStatus.configured ? 'ok' : 'idle'">1</span>
           <span class="nav-item-title">姿态校准</span>
         </span>
-        <span class="status-text" :class="postureStatus.configured ? 'ok' : 'idle'">
+        <span v-if="postureLoaded" class="status-text" :class="postureStatus.configured ? 'ok' : 'idle'">
           {{ postureStatus.configured ? '已配置' : '默认' }}
         </span>
       </button>
@@ -35,10 +35,10 @@
         @click="switchTab('end-effector')"
       >
         <span class="nav-item-main">
-          <span class="nav-step-num" :class="isEeStale ? 'warn' : (eeStatus.finalized ? 'ok' : (eeStatus.calibrated ? 'warn' : 'idle'))">2</span>
+          <span class="nav-step-num" :class="!eeLoaded ? 'idle' : (isEeStale ? 'warn' : (eeStatus.finalized ? 'ok' : (eeStatus.calibrated ? 'warn' : 'idle')))">2</span>
           <span class="nav-item-title">夹爪标定</span>
         </span>
-        <span class="status-text" :class="isEeStale ? 'warn' : (eeStatus.finalized ? 'ok' : (eeStatus.calibrated ? 'warn' : 'idle'))">
+        <span v-if="eeLoaded" class="status-text" :class="isEeStale ? 'warn' : (eeStatus.finalized ? 'ok' : (eeStatus.calibrated ? 'warn' : 'idle'))">
           {{ isEeStale ? '需重标' : (eeStatus.finalized ? '已完成' : (eeStatus.calibrated ? '进行中' : '未标定')) }}
         </span>
       </button>
@@ -50,10 +50,10 @@
         @click="switchTab('handeye')"
       >
         <span class="nav-item-main">
-          <span class="nav-step-num" :class="isHandeyeStale ? 'warn' : (isHandeyeLocked ? 'ok' : (calib.calibrated ? 'warn' : 'idle'))">3</span>
+          <span class="nav-step-num" :class="!calibLoaded ? 'idle' : (isHandeyeStale ? 'warn' : (isHandeyeLocked ? 'ok' : (calib.calibrated ? 'warn' : 'idle')))">3</span>
           <span class="nav-item-title">手眼标定</span>
         </span>
-        <span class="status-text" :class="isHandeyeStale ? 'warn' : (isHandeyeLocked ? 'ok' : (calib.calibrated ? 'warn' : 'idle'))">
+        <span v-if="calibLoaded" class="status-text" :class="isHandeyeStale ? 'warn' : (isHandeyeLocked ? 'ok' : (calib.calibrated ? 'warn' : 'idle'))">
           {{ isHandeyeStale ? '需重标' : (isHandeyeLocked ? '已完成' : (calib.calibrated ? '待确认' : '未标定')) }}
         </span>
       </button>
@@ -174,7 +174,7 @@
               {{ handeyeStaleMessage }}
             </span>
           </div>
-          <div v-else-if="!eeStatus.calibrated" class="order-alert">
+          <div v-else-if="eeLoaded && !eeStatus.calibrated" class="order-alert">
             <span class="order-alert-text">
               建议先按顺序完成「1 姿态校准 → 2 夹爪标定」，再运行 18 秒一键手眼标定。
             </span>
@@ -190,6 +190,8 @@
             :camera-resolution="cameraResolution"
             :camera-rotation="cameraRotation"
             :has-backup="hasCalibBackup"
+            :has-home-pose="hasHomePose"
+            :loaded="calibLoaded"
             :initial-auto6dof="auto6dofState"
             :active="pageActive && activeTab === 'handeye' && !useLegacyHandeye"
             @refresh="fetchState"
@@ -200,9 +202,9 @@
           <template v-else>
             <div class="order-alert">
               <span class="order-alert-text">
-                当前处于「旧版 5 点手动标定」兼容模式；推荐切回 6-DoF 自动标定以支持换桌与倾斜桌面自适应。
+                当前处于「旧版 5 点手动标定」兼容模式；推荐切回自动标定以支持换桌与倾斜桌面自适应。
               </span>
-              <a-button size="small" type="primary" ghost @click="useLegacyHandeye = false">返回 6-DoF 自动标定</a-button>
+              <a-button size="small" type="primary" ghost @click="useLegacyHandeye = false">返回自动标定</a-button>
             </div>
 
           <a-card v-if="!isHandeyeLocked" :bordered="false" size="small" class="step-card">
@@ -1070,7 +1072,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onActivated, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   App as AntApp,
@@ -1098,17 +1100,14 @@ import {
   UploadOutlined,
 } from '@ant-design/icons-vue'
 import AppHeader from '../components/AppHeader.vue'
-import type EndEffectorCalibPanelType from '../components/EndEffectorCalibPanel.vue'
-import type PostureCalibPanelType from '../components/PostureCalibPanel.vue'
+import EndEffectorCalibPanel from '../components/EndEffectorCalibPanel.vue'
+import PostureCalibPanel from '../components/PostureCalibPanel.vue'
+import Handeye6DoFPanel from '../components/Handeye6DoFPanel.vue'
 import { useTeachMode } from '../composables/useTeachMode'
 import { useMobileSidebar } from '../composables/useMobileSidebar'
 import { useSmartPoll } from '../composables/useSmartPoll'
 import { api, errorMessage } from '../api'
 import type { Auto6DoFStatus, CalibrationStateResponse, EndEffectorStateResponse, SettingsResponse } from '../types'
-
-const EndEffectorCalibPanel = defineAsyncComponent(() => import('../components/EndEffectorCalibPanel.vue'))
-const PostureCalibPanel = defineAsyncComponent(() => import('../components/PostureCalibPanel.vue'))
-const Handeye6DoFPanel = defineAsyncComponent(() => import('../components/Handeye6DoFPanel.vue'))
 
 type CalibTab = 'posture' | 'end-effector' | 'handeye'
 type PointId = 'P1' | 'P2' | 'P3' | 'P4' | 'P0'
@@ -1134,8 +1133,11 @@ function resolveTab(raw: unknown): CalibTab {
 }
 
 const activeTab = ref<CalibTab>(resolveTab(route.query.tab))
-const posturePanelRef = ref<InstanceType<typeof PostureCalibPanelType> | null>(null)
-const eePanelRef = ref<InstanceType<typeof EndEffectorCalibPanelType> | null>(null)
+const posturePanelRef = ref<InstanceType<typeof PostureCalibPanel> | null>(null)
+const eePanelRef = ref<InstanceType<typeof EndEffectorCalibPanel> | null>(null)
+const postureLoaded = ref(false)
+const eeLoaded = ref(false)
+const calibLoaded = ref(false)
 const postureImportInput = ref<HTMLInputElement | null>(null)
 const handeyeImportInput = ref<HTMLInputElement | null>(null)
 const eeHeaderImportInput = ref<HTMLInputElement | null>(null)
@@ -1155,6 +1157,7 @@ const eeStatus = reactive({
 const handeyeStep = ref(0)
 const useLegacyHandeye = ref(false)
 const hasCalibBackup = ref(false)
+const hasHomePose = ref(true)
 const auto6dofState = ref<Auto6DoFStatus | undefined>(undefined)
 const showLive = ref(true)
 const pickingPoint = ref<PointId | null>('P1')
@@ -1592,9 +1595,12 @@ function resetEndEffector(): void {
 }
 
 watch(
-  () => route.query.tab,
-  (tab) => {
-    activeTab.value = resolveTab(tab)
+  [() => route.path, () => route.query.tab],
+  ([path, tab]) => {
+    if (path !== '/calibration') return
+    if (tab !== undefined && tab !== null && tab !== '') {
+      activeTab.value = resolveTab(tab)
+    }
   },
 )
 
@@ -1612,9 +1618,12 @@ async function fetchState(): Promise<void> {
     hasSnapshot.value = res.has_snapshot
     if (res.snapshot_ts) snapshotTs.value = res.snapshot_ts
     hasCalibBackup.value = Boolean(res.has_backup)
+    if (typeof res.has_home_pose === 'boolean') hasHomePose.value = res.has_home_pose
     if (res.auto6dof) auto6dofState.value = res.auto6dof
   } catch {
     // 轮询静默忽略瞬时网络抖动
+  } finally {
+    calibLoaded.value = true
   }
 }
 
@@ -1976,6 +1985,12 @@ watch(activeTab, (tab) => {
 
 onActivated(() => {
   pageActive.value = true
+  const qTab = route.query.tab
+  if (qTab !== undefined && qTab !== null && qTab !== '') {
+    activeTab.value = resolveTab(qTab)
+  } else if (activeTab.value !== 'posture') {
+    void router.replace({ path: '/calibration', query: { tab: activeTab.value } })
+  }
 })
 
 onDeactivated(() => {
@@ -1994,6 +2009,9 @@ onMounted(async () => {
     .catch(() => {
       // ignore initial posture badge fetch error
     })
+    .finally(() => {
+      postureLoaded.value = true
+    })
   void api<EndEffectorStateResponse>('/api/calibration/end-effector/state')
     .then((res) => {
       if (res?.calibration) {
@@ -2007,6 +2025,9 @@ onMounted(async () => {
     })
     .catch(() => {
       // ignore initial sidebar badge fetch error
+    })
+    .finally(() => {
+      eeLoaded.value = true
     })
   await Promise.all([loadCameraSettings(), fetchState()])
   if (calib.calibrated) {

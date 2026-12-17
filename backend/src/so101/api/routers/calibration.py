@@ -82,6 +82,7 @@ from so101.services.calibration_service import (
     abort_auto_6dof_calib,
     auto_probe_sag_2points,
     get_auto_6dof_status,
+    get_home_pose_ticks,
     rollback_calib,
     start_auto_6dof_calib,
 )
@@ -139,8 +140,11 @@ class VerifyBoardCenterRequest(BaseModel):
 @router.get("/state")
 def get_calibration_state() -> dict[str, Any]:
     uid = get_current_user_id()
+    home_ticks = get_home_pose_ticks(uid)
     with _lock:
         calib = _load_calib()
+        if home_ticks is not None and not calib.get("scan_ticks"):
+            calib["scan_ticks"] = {str(k): int(v) for k, v in home_ticks.items()}
         if calib.get("calibrated") and calib.get("version") != "v2_6dof" and calib.get("diagnostics") is None:
             calib["diagnostics"] = _compute_handeye_diagnostics(calib)
         snap = _captured_by_user.get(uid)
@@ -153,6 +157,7 @@ def get_calibration_state() -> dict[str, Any]:
         "has_snapshot": has_snapshot,
         "snapshot_ts": snap_ts,
         "has_backup": has_backup,
+        "has_home_pose": home_ticks is not None,
         "auto6dof": get_auto_6dof_status(uid),
         "charuco_board_spec": CharucoBoardSpec().to_dict(),
         "robot": _live_robot_info(),
@@ -204,18 +209,24 @@ def save_scan_pose() -> dict[str, Any]:
 
 @router.post("/scan-pose/goto")
 def goto_scan_pose() -> dict[str, Any]:
+    home_ticks = get_home_pose_ticks()
     with _lock:
         calib = _load_calib()
         scan_ticks_raw = calib.get("scan_ticks")
-    if not isinstance(scan_ticks_raw, dict) or len(scan_ticks_raw) < 5:
-        raise HTTPException(status_code=400, detail="尚未保存高位扫描位，请先保存扫描位")
+    if is_6dof_calib(calib) and home_ticks is not None:
+        target = dict(home_ticks)
+    elif isinstance(scan_ticks_raw, dict) and len(scan_ticks_raw) >= 5:
+        target = {int(k): int(v) for k, v in scan_ticks_raw.items()}
+    elif home_ticks is not None:
+        target = dict(home_ticks)
+    else:
+        raise HTTPException(status_code=400, detail="主页尚未设置初始位置，请先前往「主页」记录初始位姿")
     if runtime.teach_mode():
         raise HTTPException(status_code=409, detail="请先关闭卸力示教模式再移动机械臂")
     bus = runtime.bus()
     curr = runtime.get_servo_ticks()
     if not curr:
         raise HTTPException(status_code=409, detail="未读取到机械臂实时位置")
-    target = {int(k): int(v) for k, v in scan_ticks_raw.items()}
     _, mr = motion.safe_move_to_preset(bus, curr, target, enable_gravity_trim=True, settle_after_s=0.14)
     uid = get_current_user_id()
     with _lock:

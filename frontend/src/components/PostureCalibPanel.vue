@@ -1,7 +1,7 @@
 <template>
   <div class="posture-page">
     <!-- 已完成态：仅展示精简参数卡片，不加载 3D 与 WebSocket -->
-    <div v-if="isSummaryMode" class="posture-summary-wrap">
+    <div v-if="initialLoaded && isSummaryMode" class="posture-summary-wrap">
       <a-card :bordered="false" size="small" class="panel-card summary-card">
         <template #title>
           <div class="head-row">
@@ -49,7 +49,7 @@
     </div>
 
     <!-- 编辑态（未配置或主动点击「查看并修改」时才挂载 3D 与 25Hz WebSocket） -->
-    <div v-else class="posture-layout">
+    <div v-else-if="initialLoaded" class="posture-layout">
       <!-- 左侧：实时 3D 机械臂对照视口 -->
       <section class="viewer-col">
         <a-card :bordered="false" size="small" class="panel-card">
@@ -303,6 +303,7 @@ const viewerRef = ref<InstanceType<typeof RobotViewerType> | null>(null)
 const viewMode = ref<ViewMode>('iso')
 const calibration = ref<ArmViewCalibration>(defaultArmViewCalibration())
 const configured = ref(false)
+const initialLoaded = ref(false)
 const editing = ref(false)
 const updatedAt = ref<string | null>(null)
 const dirty = ref(false)
@@ -580,6 +581,7 @@ async function loadCalibration(silent = false): Promise<void> {
     if (!silent) message.error(`读取姿态校准失败: ${errorMessage(err)}`)
   } finally {
     loading.value = false
+    initialLoaded.value = true
   }
 }
 

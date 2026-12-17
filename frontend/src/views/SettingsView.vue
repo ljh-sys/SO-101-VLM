@@ -27,7 +27,7 @@
           <header class="section-header">
             <div class="section-title-group">
               <h1 class="section-title">机械臂串口</h1>
-              <span class="conn-indicator" :class="{ on: connected }">
+              <span v-if="statusLoaded" class="conn-indicator" :class="{ on: connected }">
                 <span class="conn-dot" />
                 {{ connected ? '已连接' : '未连接' }}
               </span>
@@ -113,7 +113,7 @@
             </button>
           </header>
 
-          <div v-if="loadingProfiles && !profiles.length" class="empty-state">加载中...</div>
+          <div v-if="!profilesLoaded" class="empty-state" style="visibility: hidden" aria-hidden="true" />
 
           <div v-else-if="!profiles.length" class="empty-state">
             <p>暂未配置视觉大模型</p>
@@ -304,7 +304,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onActivated, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Alert as AAlert,
@@ -421,11 +421,26 @@ function normalizeSection(tab: unknown): SectionKey {
 const activeSection = ref<SectionKey>(normalizeSection(route.query.tab))
 
 watch(
-  [() => route.query.tab, isAdmin],
-  ([tab]) => {
-    activeSection.value = normalizeSection(tab)
+  [() => route.path, () => route.query.tab, isAdmin],
+  ([path, tab, admin]) => {
+    if (!admin && activeSection.value === 'accounts') {
+      activeSection.value = 'serial'
+    }
+    if (path !== '/settings') return
+    if (tab !== undefined && tab !== null && tab !== '') {
+      activeSection.value = normalizeSection(tab)
+    }
   },
 )
+
+onActivated(() => {
+  const qTab = route.query.tab
+  if (qTab !== undefined && qTab !== null && qTab !== '') {
+    activeSection.value = normalizeSection(qTab)
+  } else if (activeSection.value !== 'serial') {
+    void router.replace({ path: '/settings', query: { tab: activeSection.value } })
+  }
+})
 
 function selectSection(key: SectionKey): void {
   closeMobileSidebar()
@@ -435,15 +450,16 @@ function selectSection(key: SectionKey): void {
 }
 
 // 串口配置
-const serialPort = ref<string | undefined>(undefined)
-const serialBaud = ref(1_000_000)
+const { snapshot: sharedStatus, statusLoaded: sharedStatusLoaded, refreshSharedRobotStatus } = useRobotStatus()
+const serialPort = ref<string | undefined>(sharedStatus.value?.port || undefined)
+const serialBaud = ref(sharedStatus.value?.baud || 1_000_000)
 const ports = ref<string[]>([])
 const loadingPorts = ref(false)
 const connecting = ref(false)
-const connected = ref(false)
-const activePort = ref<string | null>(null)
-const servoIds = ref<number[]>([])
-const { snapshot: sharedStatus, refreshSharedRobotStatus } = useRobotStatus()
+const connected = ref(Boolean(sharedStatus.value?.connected))
+const statusLoaded = ref(Boolean(sharedStatusLoaded.value || sharedStatus.value))
+const activePort = ref<string | null>(sharedStatus.value?.port ?? null)
+const servoIds = ref<number[]>(sharedStatus.value?.ids || [])
 
 const portOptions = computed(() => {
   const options = ports.value.map((port) => ({ label: port, value: port }))
@@ -482,6 +498,7 @@ async function loadSerialSettings(): Promise<void> {
 }
 
 function applySharedStatus(status: { connected: boolean; port?: string; ids?: number[] }): void {
+  statusLoaded.value = true
   if (connecting.value) return
   connected.value = status.connected
   activePort.value = status.port ?? null
@@ -493,8 +510,12 @@ watch(sharedStatus, (st) => {
 })
 
 async function refreshStatus(): Promise<void> {
-  const st = await refreshSharedRobotStatus(true)
-  if (st) applySharedStatus(st)
+  try {
+    const st = await refreshSharedRobotStatus(true)
+    if (st) applySharedStatus(st)
+  } finally {
+    statusLoaded.value = true
+  }
 }
 
 async function connectSerial(): Promise<void> {
@@ -543,6 +564,7 @@ interface LlmTestResult {
 }
 
 const profiles = ref<LlmProfile[]>([])
+const profilesLoaded = ref(false)
 const loadingProfiles = ref(false)
 const activatingId = ref<string | null>(null)
 const testingProfileId = ref<string | null>(null)
@@ -597,6 +619,7 @@ async function loadProfiles(): Promise<void> {
     console.warn('读取大模型列表失败', err)
   } finally {
     loadingProfiles.value = false
+    profilesLoaded.value = true
   }
 }
 

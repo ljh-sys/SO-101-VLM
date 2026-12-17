@@ -71,7 +71,7 @@
           </button>
         </div>
 
-        <div v-else class="rail-empty">
+        <div v-else-if="datasetsLoaded" class="rail-empty">
           暂无数据集，点击「+」新建
         </div>
       </div>
@@ -421,7 +421,7 @@
       </div>
 
       <!-- 无数据集空态 -->
-      <div v-else class="empty-workspace">
+      <div v-else-if="datasetsLoaded" class="empty-workspace">
         <h2>ACT 数据采集</h2>
         <p>
           利用智能体自动采集 30Hz 单腕部相机轨迹，自动过滤失败与停顿帧，直接产出标准 LeRobot v2.1 数据集。
@@ -676,6 +676,7 @@ const { liveConnected: connected, refreshSharedRobotStatus } = useRobotStatus()
 const { mobileSidebarOpen, closeMobileSidebar } = useMobileSidebar()
 
 const datasets = ref<DatasetSummary[]>([])
+const datasetsLoaded = ref(false)
 const activeSlug = ref<string | null>(null)
 const activeDataset = ref<DatasetDetail | null>(null)
 const cameraLock = ref<CameraLockInfo>({ enabled: false, lock_awb: true, lock_ae: true, lock_af: true })
@@ -828,6 +829,8 @@ async function loadDatasets() {
     }
   } catch (err) {
     message.error(errorMessage(err))
+  } finally {
+    datasetsLoaded.value = true
   }
 }
 

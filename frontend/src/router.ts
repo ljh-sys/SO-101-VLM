@@ -3,40 +3,61 @@ import type { RouteRecordRaw } from 'vue-router'
 import { setUnauthorizedHandler } from './api'
 import { clearAuthState, ensureAuthChecked } from './composables/useAuth'
 
+const routeLoaders: Record<string, () => Promise<unknown>> = {
+  '/': () => import('./views/HomeView.vue'),
+  '/agent': () => import('./views/AgentView.vue'),
+  '/dataset': () => import('./views/DatasetView.vue'),
+  '/policy': () => import('./views/PolicyView.vue'),
+  '/calibration': () => import('./views/CalibrationView.vue'),
+  '/settings': () => import('./views/SettingsView.vue'),
+}
+
+const prefetchedRoutes = new Set<string>()
+
+export function prefetchRoute(path: string): void {
+  if (prefetchedRoutes.has(path)) return
+  const loader = routeLoaders[path]
+  if (!loader) return
+  prefetchedRoutes.add(path)
+  void loader().catch(() => {
+    prefetchedRoutes.delete(path)
+  })
+}
+
 const routes: RouteRecordRaw[] = [
   {
     path: '/login',
     component: () => import('./views/LoginView.vue'),
     meta: { title: '登录 · SO-101-VLM', public: true },
   },
-  { path: '/', component: () => import('./views/HomeView.vue'), meta: { title: '主页 · SO-101-VLM' } },
+  { path: '/', component: routeLoaders['/'], meta: { title: '主页 · SO-101-VLM' } },
   { path: '/teach', redirect: '/' },
   { path: '/arm', redirect: '/' },
   {
     path: '/agent',
-    component: () => import('./views/AgentView.vue'),
+    component: routeLoaders['/agent'],
     meta: { title: '智能体 · SO-101-VLM' },
   },
   {
     path: '/dataset',
-    component: () => import('./views/DatasetView.vue'),
+    component: routeLoaders['/dataset'],
     meta: { title: '数采 · SO-101-VLM' },
   },
   {
     path: '/policy',
-    component: () => import('./views/PolicyView.vue'),
+    component: routeLoaders['/policy'],
     meta: { title: '策略 · SO-101-VLM' },
   },
   { path: '/camera', redirect: { path: '/settings', query: { tab: 'camera' } } },
   {
     path: '/calibration',
-    component: () => import('./views/CalibrationView.vue'),
+    component: routeLoaders['/calibration'],
     meta: { title: '标定 · SO-101-VLM' },
   },
   { path: '/grasp-calib', redirect: '/calibration' },
   {
     path: '/settings',
-    component: () => import('./views/SettingsView.vue'),
+    component: routeLoaders['/settings'],
     meta: { title: '设置 · SO-101-VLM' },
   },
   { path: '/:pathMatch(.*)*', redirect: '/' },

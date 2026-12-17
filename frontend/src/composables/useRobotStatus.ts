@@ -27,6 +27,7 @@ interface AgentRunStatusResp {
 }
 
 const snapshot = ref<SharedStatusSnapshot | null>(null)
+const statusLoaded = ref(false)
 const liveConnected = ref(false)
 const busOffline = ref(false)
 const agentRunning = ref(false)
@@ -42,6 +43,7 @@ let lastPollAt = 0
 
 function applyStatus(st: SharedStatusSnapshot): void {
   snapshot.value = st
+  statusLoaded.value = true
   liveConnected.value = Boolean(st.connected)
   const servoEntries = Object.values(st.servos || {})
   const allLost =
@@ -83,6 +85,7 @@ export async function refreshSharedRobotStatus(force = false): Promise<SharedSta
     } catch {
       return snapshot.value
     } finally {
+      statusLoaded.value = true
       inflight = null
     }
   })()
@@ -111,6 +114,7 @@ export function releaseRobotStatusPolling(): void {
 export function useRobotStatus() {
   return {
     snapshot: computed(() => snapshot.value),
+    statusLoaded,
     liveConnected,
     busOffline,
     agentRunning,

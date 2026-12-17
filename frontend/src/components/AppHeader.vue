@@ -28,6 +28,8 @@
         class="app-tab"
         :class="{ active: isTabActive(tab.to) }"
         :aria-current="isTabActive(tab.to) ? 'page' : undefined"
+        @mouseenter="prefetchRoute(tab.to)"
+        @focus="prefetchRoute(tab.to)"
       >
         <svg class="tab-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <path
@@ -189,6 +191,7 @@ import {
 } from 'ant-design-vue'
 import { useRoute } from 'vue-router'
 import { api, errorMessage } from '../api'
+import { prefetchRoute } from '../router'
 import { useAuth } from '../composables/useAuth'
 import { useRobotStatus } from '../composables/useRobotStatus'
 import { useTeachMode } from '../composables/useTeachMode'
@@ -216,6 +219,7 @@ const { user: authUser, logoutAccount } = useAuth()
 const { mobileSidebarOpen, toggleMobileSidebar, closeMobileSidebar } = useMobileSidebar()
 const { teachMode, armConnected, togglingTeachMode, syncTeachModeState, toggleTeachMode } = useTeachMode()
 const {
+  statusLoaded,
   liveConnected,
   busOffline,
   agentRunning,
@@ -299,6 +303,7 @@ const statusPillText = computed(() => {
   if (agentRunning.value) {
     return agentDryRun.value ? '干跑运行中' : '真机运行中'
   }
+  if (!statusLoaded.value && !effectiveConnected.value) return '检测连接'
   return effectiveConnected.value ? '真机已连接' : '未连机'
 })
 

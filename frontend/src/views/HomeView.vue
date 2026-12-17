@@ -132,9 +132,9 @@
       </div>
 
       <!-- 顶部轻量状态条（断线时安静收敛为单条提示，不再刷屏） -->
-      <div v-if="!connected || isBusOffline || servoErrors.length || teachMode" class="hud-top-banners">
+      <div v-if="(statusLoaded && !connected) || isBusOffline || servoErrors.length || teachMode" class="hud-top-banners">
         <div
-          v-if="!connected || isBusOffline"
+          v-if="(statusLoaded && !connected) || isBusOffline"
           class="top-pill has-action"
           :class="isBusOffline ? 'danger' : 'info'"
         >
@@ -216,7 +216,7 @@
         </header>
 
         <div class="action-scroll">
-          <div v-if="!actions.length" class="empty-hint">
+          <div v-if="actionsLoaded && !actions.length" class="empty-hint">
             暂无动作，点击右上角「+」保存当前位姿（安全归位需先示教一次初始位姿）
           </div>
 
@@ -463,7 +463,9 @@ const showGrid = ref(true)
 const showAxes = ref(false)
 const freeze = ref(false)
 
-const connected = ref(false)
+const { snapshot: sharedStatus, statusLoaded: sharedStatusLoaded, refreshSharedRobotStatus } = useRobotStatus()
+const connected = ref(Boolean(sharedStatus.value?.connected))
+const statusLoaded = ref(Boolean(sharedStatusLoaded.value || sharedStatus.value))
 const socketState = ref<SocketState>('connecting')
 const port = ref('')
 const baud = ref<number | null>(1_000_000)
@@ -499,6 +501,7 @@ const calibration = ref<ArmViewCalibration>(defaultArmViewCalibration())
 
 // ── 示教动作与播放状态 ───────────────────────────────────────────────────────
 const actions = ref<ActionRecord[]>([])
+const actionsLoaded = ref(false)
 const expandedActionId = ref<string | null>(null)
 const speedPercent = ref(100)
 
@@ -733,6 +736,9 @@ function sameServosSnapshot(a: Record<string, ServoState>, b: Record<string, Ser
 }
 
 function commitWsMessage(msg: SocketMessage): void {
+  if (msg.connected !== undefined) {
+    statusLoaded.value = true
+  }
   if (msg.connected !== undefined && connected.value !== msg.connected) {
     connected.value = msg.connected
     if (!msg.connected) {
@@ -834,8 +840,6 @@ async function disconnect(): Promise<void> {
   }
 }
 
-const { snapshot: sharedStatus, refreshSharedRobotStatus } = useRobotStatus()
-
 function applySharedStatus(status: {
   connected: boolean
   port?: string
@@ -843,6 +847,7 @@ function applySharedStatus(status: {
   teach_mode?: boolean
   servos?: Record<string, ServoState>
 }): void {
+  statusLoaded.value = true
   connected.value = status.connected
   if (status.port) port.value = status.port
   if (status.baud) baud.value = status.baud
@@ -860,8 +865,12 @@ watch(sharedStatus, (st) => {
 })
 
 async function refreshStatus(): Promise<void> {
-  const st = await refreshSharedRobotStatus(true)
-  if (st) applySharedStatus(st)
+  try {
+    const st = await refreshSharedRobotStatus(true)
+    if (st) applySharedStatus(st)
+  } finally {
+    statusLoaded.value = true
+  }
 }
 
 // ── 示教动作与播放控制 ───────────────────────────────────────────────────────
@@ -871,6 +880,8 @@ async function loadActions(): Promise<void> {
     actions.value = data.actions || []
   } catch {
     // ignore
+  } finally {
+    actionsLoaded.value = true
   }
 }
 

@@ -3,7 +3,7 @@
     <header class="section-header">
       <div class="section-title-group">
         <h1 class="section-title">云端存储</h1>
-        <span class="conn-indicator" :class="{ on: active }">
+        <span v-if="loaded" class="conn-indicator" :class="{ on: active }">
           <span class="conn-dot" />
           {{ active ? `已连接 · ${cfg.bucket}` : '待配置' }}
         </span>
@@ -165,6 +165,7 @@ const ADDRESSING_OPTIONS = [
 const { message } = AntApp.useApp()
 
 const active = ref(false)
+const loaded = ref(false)
 const secretMasked = ref('')
 const saving = ref(false)
 const testing = ref(false)
@@ -208,6 +209,8 @@ async function loadConfig(): Promise<void> {
     active.value = Boolean(s.active)
   } catch (err) {
     message.error(`读取云端存储配置失败：${errorMessage(err)}`)
+  } finally {
+    loaded.value = true
   }
 }
 

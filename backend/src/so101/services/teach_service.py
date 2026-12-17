@@ -74,12 +74,27 @@ class TeachService:
         if not ids:
             raise HTTPException(status_code=409, detail="未发现舵机")
         positions = self._reading_positions(bus, ids)
-        return self._repo.create_action(name, positions, is_home=is_home)
+        action = self._repo.create_action(name, positions, is_home=is_home)
+        if action.get("id") == HOME_ID:
+            try:
+                from so101.services.calibration_service import sync_scan_pose_from_home
+
+                sync_scan_pose_from_home(action.get("positions") or positions)
+            except Exception:
+                pass
+        return action
 
     def update_action(self, action_id: str, name: str | None, positions: dict[str, int] | None) -> dict[str, Any]:
         action = self._repo.update_action(action_id, name, positions)
         if action is None:
             raise HTTPException(status_code=404, detail="动作不存在")
+        if action_id == HOME_ID and isinstance(action.get("positions"), dict):
+            try:
+                from so101.services.calibration_service import sync_scan_pose_from_home
+
+                sync_scan_pose_from_home(action["positions"])
+            except Exception:
+                pass
         return action
 
     def delete_action(self, action_id: str) -> dict[str, Any]:
