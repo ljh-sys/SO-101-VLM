@@ -1,222 +1,216 @@
 <template>
   <div class="posture-page">
-    <!-- 已完成态：仅展示精简参数卡片，不加载 3D 与 WebSocket -->
+    <!-- 摘要态：聚焦「按硬件限位自动对齐」+ 5 关节精简遥测 -->
     <div v-if="initialLoaded && isSummaryMode" class="posture-summary-wrap">
-      <a-card :bordered="false" size="small" class="panel-card summary-card">
-        <template #title>
-          <div class="head-row">
-            <span class="card-title">姿态校准</span>
-            <span class="summary-badge">已生效</span>
-            <span v-if="updatedAt" class="live-meta">{{ updatedAt }}</span>
-          </div>
-        </template>
-        <template #extra>
-          <a-space :size="8" wrap>
-            <a-button
-              size="small"
-              :type="eepromAlignment?.needs_align ? 'primary' : 'default'"
-              :loading="aligning"
-              :disabled="!eepromAlignment?.available"
-              @click="autoAlignFromEeprom"
-            >
-              按硬件限位自动对齐
-            </a-button>
-            <a-button size="small" :type="eepromAlignment?.needs_align ? 'default' : 'primary'" @click="enterEditMode">
-              查看并修改
-            </a-button>
-            <a-button size="small" @click="goNextEndEffector">
-              下一步：夹爪标定
-            </a-button>
-          </a-space>
-        </template>
-
-        <div
-          class="eeprom-status-strip"
-          :class="eepromAlignment?.available ? (eepromAlignment.needs_align ? 'warn' : 'ok') : 'idle'"
-        >
-          <span class="eeprom-dot" />
-          <span class="eeprom-status-text">
-            <template v-if="eepromAlignment?.available && eepromAlignment.needs_align">
-              硬件零位偏差 {{ eepromAlignment.max_delta_deg }}°
-            </template>
-            <template v-else-if="eepromAlignment?.available">
-              硬件零位已对齐
-            </template>
-            <template v-else>
-              连接机械臂后可自动对齐硬件零位
-            </template>
+      <div class="posture-topbar">
+        <div class="head-row">
+          <span class="page-title">姿态校准</span>
+          <span class="status-pill" :class="alignStatusClass">
+            <span class="status-dot" />
+            {{ alignStatusText }}
           </span>
-          <a-button
-            v-if="eepromAlignment?.available && eepromAlignment.needs_align"
-            size="small"
-            type="primary"
-            :loading="aligning"
-            @click="autoAlignFromEeprom"
-          >
-            一键对齐
+          <span v-if="updatedAt" class="live-meta">{{ updatedAt }}</span>
+        </div>
+        <div class="top-actions">
+          <button type="button" class="ghost-btn" :disabled="loading" @click="loadCalibration(false)">
+            刷新
+          </button>
+          <a-button size="small" @click="enterEditMode">
+            3D 对照 / 高级
+          </a-button>
+          <a-button size="small" @click="goNextEndEffector">
+            下一步：夹爪标定
           </a-button>
         </div>
+      </div>
 
-        <div class="summary-joint-grid">
-          <div
-            v-for="row in JOINT_ROWS"
-            :key="row.sid"
-            class="summary-joint-item"
-            :class="{ 'has-delta': jointNeedsAlign(row.sid) }"
-          >
-            <div class="summary-joint-top">
-              <span class="joint-id">{{ row.sid }}</span>
-              <span class="summary-joint-label">{{ row.label }}</span>
-              <span
-                class="dir-chip"
-                :class="{ reversed: calibration.joints[String(row.sid)].sign === -1 }"
-              >
-                {{ calibration.joints[String(row.sid)].sign === -1 ? '反向' : '正向' }}
-              </span>
-            </div>
-            <div class="summary-joint-val-row">
-              <span class="summary-joint-val">
-                {{ formatOffset(calibration.joints[String(row.sid)].offset_deg) }}
-              </span>
-              <span v-if="jointNeedsAlign(row.sid)" class="joint-rec-pill">
-                → {{ formatOffset(eepromAlignment?.recommended_offsets?.[String(row.sid)] ?? 0) }}
-              </span>
-            </div>
-            <div class="joint-gauge-track" aria-hidden="true">
-              <span class="joint-gauge-mid" />
-              <span class="joint-gauge-fill" :style="jointGaugeStyle(calibration.joints[String(row.sid)].offset_deg)" />
-            </div>
+      <div class="hero-action-box">
+        <a-button
+          type="primary"
+          block
+          class="hero-align-btn"
+          :loading="aligning"
+          :disabled="!eepromAlignment?.available"
+          @click="autoAlignFromEeprom"
+        >
+          <template #icon><ThunderboltOutlined /></template>
+          {{ eepromAlignment?.needs_align ? '一键按硬件限位自动对齐' : '按硬件限位自动对齐' }}
+        </a-button>
+      </div>
+
+      <div class="summary-joint-grid">
+        <div
+          v-for="row in JOINT_ROWS"
+          :key="row.sid"
+          class="summary-joint-item"
+          :class="{ 'has-delta': jointNeedsAlign(row.sid) }"
+        >
+          <div class="summary-joint-top">
+            <span class="joint-id">{{ row.sid }}</span>
+            <span class="summary-joint-label">{{ row.label }}</span>
+            <span v-if="calibration.joints[String(row.sid)].sign === -1" class="dir-chip reversed">
+              反向
+            </span>
+          </div>
+          <div class="summary-joint-val-row">
+            <span class="summary-joint-val">
+              {{ formatOffset(calibration.joints[String(row.sid)].offset_deg) }}
+            </span>
+            <span v-if="jointNeedsAlign(row.sid)" class="joint-rec-pill">
+              → {{ formatOffset(eepromAlignment?.recommended_offsets?.[String(row.sid)] ?? 0) }}
+            </span>
+          </div>
+          <div class="joint-gauge-track" aria-hidden="true">
+            <span class="joint-gauge-mid" />
+            <span class="joint-gauge-fill" :style="jointGaugeStyle(calibration.joints[String(row.sid)].offset_deg)" />
           </div>
         </div>
-
-        <div class="summary-meta-line">
-          <span>3D 夹爪映射：闭合 {{ calibration.gripper.closed_tick }} · 张开 {{ calibration.gripper.open_tick }} tick</span>
-          <a-button size="small" type="link" class="summary-refresh-btn" :loading="loading" @click="loadCalibration(false)">
-            刷新
-          </a-button>
-        </div>
-      </a-card>
+      </div>
     </div>
 
-    <!-- 编辑态（未配置或主动点击「查看并修改」时才挂载 3D 与 25Hz WebSocket） -->
+    <!-- 3D 实时对照态：左 3D 视口 + 右侧聚焦「按硬件限位自动对齐」与可折叠高级微调 -->
     <div v-else-if="initialLoaded" class="posture-layout">
       <!-- 左侧：实时 3D 机械臂对照视口 -->
       <section class="viewer-col">
-        <a-card :bordered="false" size="small" class="panel-card">
-          <template #title>
-            <div class="head-row">
-              <span class="card-title">实时 3D 姿态对照</span>
-              <span v-if="updatedAt" class="live-meta">更新于 {{ updatedAt }}</span>
-            </div>
-          </template>
-          <template #extra>
-            <a-space :size="6">
-              <a-radio-group v-model:value="viewMode" size="small" @change="applyViewMode">
-                <a-radio-button value="iso">等轴</a-radio-button>
-                <a-radio-button value="front">正</a-radio-button>
-                <a-radio-button value="side">侧</a-radio-button>
-                <a-radio-button value="top">顶</a-radio-button>
-              </a-radio-group>
-              <a-button size="small" @click="fitView">复位</a-button>
-            </a-space>
-          </template>
-
-          <div class="viewer-stage">
-            <RobotViewer
-              ref="viewerRef"
-              :ticks="robotTicks"
-              :calibration="calibration"
-              :show-grid="true"
-              :show-axes="true"
-            />
-            <div v-if="robotPose" class="pose-hud">
-              <span>X {{ robotPose.x_mm }}</span>
-              <span>Y {{ robotPose.y_mm }}</span>
-              <span>Z {{ robotPose.z_mm }}</span>
-              <span>Pitch {{ robotPose.pitch_deg }}°</span>
-              <span>Roll {{ robotPose.roll_deg }}°</span>
-            </div>
-            <div v-else class="pose-hud muted">
-              未连接机械臂，连接串口后可实时对照 3D 姿态
-            </div>
+        <div class="section-head">
+          <div class="head-row">
+            <span class="card-title">实时 3D 姿态对照</span>
+            <span v-if="updatedAt" class="live-meta">{{ updatedAt }}</span>
           </div>
+          <a-space :size="6">
+            <a-radio-group v-model:value="viewMode" size="small" @change="applyViewMode">
+              <a-radio-button value="iso">等轴</a-radio-button>
+              <a-radio-button value="front">正</a-radio-button>
+              <a-radio-button value="side">侧</a-radio-button>
+              <a-radio-button value="top">顶</a-radio-button>
+            </a-radio-group>
+            <a-button size="small" @click="fitView">复位</a-button>
+          </a-space>
+        </div>
 
-
-        </a-card>
+        <div class="viewer-stage">
+          <RobotViewer
+            ref="viewerRef"
+            :ticks="robotTicks"
+            :calibration="calibration"
+            :show-grid="true"
+            :show-axes="true"
+          />
+          <div v-if="robotPose" class="pose-hud">
+            <span>X {{ robotPose.x_mm }}</span>
+            <span>Y {{ robotPose.y_mm }}</span>
+            <span>Z {{ robotPose.z_mm }}</span>
+            <span>Pitch {{ robotPose.pitch_deg }}°</span>
+            <span>Roll {{ robotPose.roll_deg }}°</span>
+          </div>
+          <div v-else class="pose-hud muted">
+            未连接机械臂
+          </div>
+        </div>
       </section>
 
-      <!-- 右侧：J1~J5 零位偏移与方向微调 -->
+      <!-- 右侧：主操作「按硬件限位自动对齐」+ 精简遥测 + 可折叠高级微调 -->
       <aside class="control-col">
-        <a-card :bordered="false" size="small" class="panel-card">
-          <template #title>
+        <!-- 核心区块 1：硬件限位自动对齐 -->
+        <section class="side-block">
+          <div class="section-head">
             <div class="head-row">
-              <span class="card-title">关节零位与方向（J1~J5）</span>
-              <span v-if="dirty" class="dirty-pill">有未保存修改</span>
+              <span class="card-title">硬件限位对齐</span>
+              <span class="status-pill" :class="alignStatusClass">
+                <span class="status-dot" />
+                {{ alignStatusText }}
+              </span>
             </div>
-          </template>
-          <template #extra>
-            <a-space :size="6">
-              <a-button
-                size="small"
-                :type="eepromAlignment?.needs_align ? 'primary' : 'default'"
-                :loading="aligning"
-                :disabled="!eepromAlignment?.available"
-                @click="autoAlignFromEeprom"
-              >
-                按硬件限位自动对齐
-              </a-button>
-              <a-button size="small" type="text" :loading="loading" @click="loadCalibration(false)">
-                重新读取
-              </a-button>
-            </a-space>
-          </template>
+            <button type="button" class="ghost-btn" :disabled="loading" @click="loadCalibration(false)">
+              刷新
+            </button>
+          </div>
 
-          <div class="joint-list">
-            <div v-for="row in JOINT_ROWS" :key="row.sid" class="joint-row">
-              <div class="joint-head">
-                <span class="joint-name">
+          <a-button
+            type="primary"
+            block
+            class="hero-align-btn"
+            :loading="aligning"
+            :disabled="!eepromAlignment?.available"
+            @click="autoAlignFromEeprom"
+          >
+            <template #icon><ThunderboltOutlined /></template>
+            {{ eepromAlignment?.needs_align ? '一键按硬件限位自动对齐' : '按硬件限位自动对齐' }}
+          </a-button>
+
+          <!-- 5 关节精简遥测条 -->
+          <div class="telemetry-list">
+            <div
+              v-for="row in JOINT_ROWS"
+              :key="row.sid"
+              class="telemetry-row"
+              :class="{ 'has-delta': jointNeedsAlign(row.sid) }"
+            >
+              <div class="telemetry-left">
+                <span class="joint-id">{{ row.sid }}</span>
+                <span class="telemetry-label">{{ row.label }}</span>
+                <span v-if="calibration.joints[String(row.sid)].sign === -1" class="dir-chip reversed">
+                  反向
+                </span>
+              </div>
+              <div class="telemetry-gauge" aria-hidden="true">
+                <span class="joint-gauge-mid" />
+                <span class="joint-gauge-fill" :style="jointGaugeStyle(calibration.joints[String(row.sid)].offset_deg)" />
+              </div>
+              <div class="telemetry-right">
+                <span class="telemetry-offset">
+                  {{ formatOffset(calibration.joints[String(row.sid)].offset_deg) }}
+                </span>
+                <span v-if="jointNeedsAlign(row.sid)" class="joint-rec-pill">
+                  → {{ formatOffset(eepromAlignment?.recommended_offsets?.[String(row.sid)] ?? 0) }}
+                </span>
+                <span v-else class="telemetry-live">{{ currentDegText(row.sid) }}</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 弱化区块 2：高级手动微调（默认折叠） -->
+        <section class="side-block">
+          <button
+            type="button"
+            class="advanced-toggle"
+            :aria-expanded="showManualTune"
+            @click="showManualTune = !showManualTune"
+          >
+            <span class="advanced-toggle-left">
+              <span>高级：方向与手动微调</span>
+              <span v-if="dirty" class="dirty-pill">未保存</span>
+            </span>
+            <span class="advanced-chevron" :class="{ open: showManualTune }">▾</span>
+          </button>
+
+          <div v-if="showManualTune" class="manual-list">
+            <div v-for="row in JOINT_ROWS" :key="row.sid" class="manual-row">
+              <div class="manual-top">
+                <span class="manual-name">
                   <span class="joint-id">{{ row.sid }}</span>
                   {{ row.label }}
                 </span>
-                <span class="joint-live">
-                  {{ robotTicks[String(row.sid)] ?? '—' }} tick · {{ currentDegText(row.sid) }}
-                </span>
-              </div>
-
-              <div class="joint-controls">
-                <a-switch
-                  size="small"
-                  :checked="calibration.joints[String(row.sid)].sign === -1"
-                  checked-children="反向"
-                  un-checked-children="正向"
-                  @change="(v) => setSign(row.sid, v === true)"
-                />
-                <a-input-number
-                  size="small"
-                  :value="calibration.joints[String(row.sid)].offset_deg"
-                  :min="-180"
-                  :max="180"
-                  :step="0.1"
-                  class="deg-input"
-                  @change="(v) => setOffset(row.sid, v)"
-                />
-                <span class="deg-unit">°</span>
-                <a-button
-                  v-if="row.sid <= 4"
-                  size="small"
-                  :disabled="robotTicks[String(row.sid)] == null"
-                  @click="alignCurrentToDeg(row.sid, 0)"
-                >
-                  当前=0°
-                </a-button>
-                <a-button
-                  v-else
-                  size="small"
-                  :disabled="robotTicks['5'] == null"
-                  @click="alignCurrentToDeg(5, -90)"
-                >
-                  正面=-90°
-                </a-button>
+                <div class="manual-inputs">
+                  <a-switch
+                    size="small"
+                    :checked="calibration.joints[String(row.sid)].sign === -1"
+                    checked-children="反向"
+                    un-checked-children="正向"
+                    @change="(v) => setSign(row.sid, v === true)"
+                  />
+                  <a-input-number
+                    size="small"
+                    :value="calibration.joints[String(row.sid)].offset_deg"
+                    :min="-180"
+                    :max="180"
+                    :step="0.1"
+                    class="deg-input"
+                    @change="(v) => setOffset(row.sid, v)"
+                  />
+                  <span class="deg-unit">°</span>
+                </div>
               </div>
 
               <a-slider
@@ -229,73 +223,33 @@
               />
 
               <div v-if="row.sid === 5" class="quick-row">
-                <span class="quick-label">常见 90° 安装偏差：</span>
+                <span class="quick-label">90° 装偏修正</span>
                 <a-button size="small" @click="nudgeOffset(5, -90)">-90°</a-button>
                 <a-button size="small" @click="nudgeOffset(5, 90)">+90°</a-button>
               </div>
             </div>
           </div>
+        </section>
 
-          <div class="gripper-toggle-row">
-            <a-button size="small" type="link" @click="showGripperView = !showGripperView">
-              {{ showGripperView ? '收起 3D 夹爪显示映射' : '展开 3D 夹爪显示映射（仅影响 3D 预览）' }}
-            </a-button>
+        <!-- 底部流转 -->
+        <div class="wizard-footer">
+          <div class="footer-left">
+            <template v-if="dirty">
+              <a-button type="primary" size="small" :loading="saving" @click="saveCalibration">
+                保存修改
+              </a-button>
+              <a-button size="small" @click="discardChanges">
+                放弃
+              </a-button>
+            </template>
+            <button v-else-if="configured" type="button" class="ghost-btn" @click="cancelEditMode">
+              收起 3D 视图
+            </button>
           </div>
-
-          <div v-if="showGripperView" class="gripper-view-box">
-            <div class="gripper-line">
-              <span>闭合端点</span>
-              <a-input-number
-                size="small"
-                :value="calibration.gripper.closed_tick"
-                :min="0"
-                :max="4095"
-                :precision="0"
-                class="tick-input"
-                @change="(v) => setGripperTick('closed_tick', v)"
-              />
-              <span class="deg-unit">tick</span>
-              <a-button size="small" :disabled="robotTicks['6'] == null" @click="captureGripperTick('closed_tick')">
-                取当前
-              </a-button>
-            </div>
-            <div class="gripper-line">
-              <span>张开端点</span>
-              <a-input-number
-                size="small"
-                :value="calibration.gripper.open_tick"
-                :min="0"
-                :max="4095"
-                :precision="0"
-                class="tick-input"
-                @change="(v) => setGripperTick('open_tick', v)"
-              />
-              <span class="deg-unit">tick</span>
-              <a-button size="small" :disabled="robotTicks['6'] == null" @click="captureGripperTick('open_tick')">
-                取当前
-              </a-button>
-            </div>
-          </div>
-
-          <div class="wizard-footer">
-            <a-space :size="8">
-              <a-button
-                type="primary"
-                :loading="saving"
-                :disabled="configured && !dirty"
-                @click="saveCalibration"
-              >
-                {{ configured && !dirty ? '已保存' : '保存并收起' }}
-              </a-button>
-              <a-button v-if="configured" @click="cancelEditMode">
-                {{ dirty ? '放弃并收起' : '收起' }}
-              </a-button>
-            </a-space>
-            <a-button @click="goNextEndEffector">
-              下一步：夹爪标定
-            </a-button>
-          </div>
-        </a-card>
+          <a-button size="small" @click="goNextEndEffector">
+            下一步：夹爪标定
+          </a-button>
+        </div>
       </aside>
     </div>
   </div>
@@ -306,7 +260,6 @@ import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactiv
 import {
   App as AntApp,
   Button as AButton,
-  Card as ACard,
   InputNumber as AInputNumber,
   RadioButton as ARadioButton,
   RadioGroup as ARadioGroup,
@@ -314,9 +267,9 @@ import {
   Space as ASpace,
   Switch as ASwitch,
 } from 'ant-design-vue'
+import { ThunderboltOutlined } from '@ant-design/icons-vue'
 import type RobotViewerType from './RobotViewer.vue'
 import {
-  TICK_CENTER,
   calibratedDegFromTick,
   defaultArmViewCalibration,
   normalizeArmViewCalibration,
@@ -382,9 +335,20 @@ const loading = ref(false)
 const saving = ref(false)
 const aligning = ref(false)
 const eepromAlignment = ref<EepromAlignmentInfo | null>(null)
-const showGripperView = ref(false)
+const showManualTune = ref(false)
 
 const isSummaryMode = computed(() => configured.value && !editing.value)
+
+const alignStatusClass = computed(() => {
+  if (!eepromAlignment.value?.available) return 'idle'
+  return eepromAlignment.value.needs_align ? 'warn' : 'ok'
+})
+
+const alignStatusText = computed(() => {
+  if (!eepromAlignment.value?.available) return '未连机'
+  if (eepromAlignment.value.needs_align) return `待对齐 · 偏 ${eepromAlignment.value.max_delta_deg}°`
+  return '已对齐'
+})
 
 const robotConnected = ref(false)
 const robotTeachMode = ref(false)
@@ -501,33 +465,6 @@ function nudgeOffset(sid: number, delta: number): void {
   setOffset(sid, next)
 }
 
-function alignCurrentToDeg(sid: number, targetDeg: number): void {
-  const t = robotTicks.value[String(sid)]
-  if (typeof t !== 'number') return
-  const sign = calibration.value.joints[String(sid)]?.sign ?? 1
-  const rawDeg = (sign * (t - TICK_CENTER) * 360) / 4096
-  setOffset(sid, targetDeg - rawDeg)
-}
-
-function setGripperTick(field: 'closed_tick' | 'open_tick', value: NumberInput): void {
-  const num = toFiniteNumber(value)
-  if (num === null) return
-  calibration.value = {
-    ...calibration.value,
-    gripper: {
-      ...calibration.value.gripper,
-      [field]: Math.round(Math.max(0, Math.min(4095, num))),
-    },
-  }
-  dirty.value = true
-}
-
-function captureGripperTick(field: 'closed_tick' | 'open_tick'): void {
-  const t = robotTicks.value['6']
-  if (typeof t !== 'number') return
-  setGripperTick(field, t)
-}
-
 function applyViewMode(): void {
   viewerRef.value?.setView(viewMode.value)
 }
@@ -617,8 +554,13 @@ function openSocket(): void {
 
 function enterEditMode(): void {
   editing.value = true
+  showManualTune.value = false
   openSocket()
   void fetchInitialRobotState()
+}
+
+async function discardChanges(): Promise<void> {
+  await loadCalibration(true)
 }
 
 async function cancelEditMode(): Promise<void> {
@@ -626,7 +568,7 @@ async function cancelEditMode(): Promise<void> {
     await loadCalibration(true)
   }
   editing.value = false
-  showGripperView.value = false
+  showManualTune.value = false
   closeSocket()
 }
 
@@ -664,7 +606,7 @@ async function loadCalibration(silent = false): Promise<void> {
       closeSocket()
     }
     emitStatus()
-    if (!silent) message.success('已读取姿态校准')
+    if (!silent) message.success('已刷新硬件限位与姿态状态')
   } catch (err) {
     if (!silent) message.error(`读取姿态校准失败: ${errorMessage(err)}`)
   } finally {
@@ -674,10 +616,6 @@ async function loadCalibration(silent = false): Promise<void> {
 }
 
 async function saveCalibration(): Promise<boolean> {
-  if (calibration.value.gripper.closed_tick === calibration.value.gripper.open_tick) {
-    message.error('夹爪闭合与张开刻度不能相同')
-    return false
-  }
   saving.value = true
   try {
     const res = await api<ArmViewApiResponse>('/api/settings/arm-view', 'POST', calibration.value)
@@ -688,16 +626,9 @@ async function saveCalibration(): Promise<boolean> {
       eepromAlignment.value = res.eeprom_alignment ?? null
     }
     dirty.value = false
-    // 保存后自动收起 3D 视口并断开实时推流，释放资源
-    editing.value = false
-    showGripperView.value = false
-    closeSocket()
+    showManualTune.value = false
     emitStatus()
-    if (res.joints_changed === false) {
-      message.success('已保存并收起（关节零位未变化，现有末端与手眼标定继续有效）')
-    } else {
-      message.success('姿态校准已保存并收起（关节零位已更新，请继续确认末端与手眼标定）')
-    }
+    message.success('姿态参数已保存')
     return true
   } catch (err) {
     message.error(`保存姿态校准失败: ${errorMessage(err)}`)
@@ -710,8 +641,8 @@ async function saveCalibration(): Promise<boolean> {
 function goNextEndEffector(): void {
   if (dirty.value) {
     modal.confirm({
-      title: '当前姿态校准尚未保存',
-      content: '是否先保存当前关节零位偏移，再进入第 2 步「夹爪标定」？',
+      title: '当前姿态修改尚未保存',
+      content: '是否先保存当前修改，再进入第 2 步「夹爪标定」？',
       okText: '保存并继续',
       cancelText: '暂不保存',
       onOk: async () => {
@@ -736,13 +667,11 @@ async function autoAlignFromEeprom(): Promise<void> {
     calibration.value = normalizeArmViewCalibration(res.calibration)
     eepromAlignment.value = res.eeprom_alignment ?? null
     dirty.value = false
-    editing.value = false
-    showGripperView.value = false
-    closeSocket()
+    showManualTune.value = false
     emitStatus()
     const j = calibration.value.joints
     message.success(
-      `已按硬件限位自动对齐：J2 ${formatOffset(j['2'].offset_deg)}、J3 ${formatOffset(j['3'].offset_deg)}、J4 ${formatOffset(j['4'].offset_deg)}，请重跑手眼标定与自动触板消零`,
+      `已对齐硬件限位：J2 ${formatOffset(j['2'].offset_deg)} · J3 ${formatOffset(j['3'].offset_deg)} · J4 ${formatOffset(j['4'].offset_deg)}`,
     )
   } catch (err) {
     message.error(`自动对齐失败: ${errorMessage(err)}`)
@@ -863,31 +792,127 @@ onBeforeUnmount(() => {
 }
 
 .posture-summary-wrap {
-  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
 }
 
-.summary-card {
-  border-radius: 14px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+.posture-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 14px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.065);
 }
 
-.summary-badge {
+.page-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text, #0f172a);
+  letter-spacing: -0.01em;
+}
+
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.head-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.card-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text, #0f172a);
+  letter-spacing: -0.01em;
+}
+
+.live-meta {
+  font-size: 11.5px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+
+.status-pill {
   display: inline-flex;
   align-items: center;
-  padding: 2px 8px;
+  gap: 5px;
+  padding: 2px 9px;
   border-radius: 999px;
   font-size: 11.5px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.status-pill.ok {
+  background: #ecfdf5;
   color: #15803d;
-  background: rgba(22, 163, 74, 0.1);
+  border: 1px solid #bbf7d0;
+}
+
+.status-pill.warn {
+  background: #fffbeb;
+  color: #b45309;
+  border: 1px solid #fde68a;
+}
+
+.status-pill.idle {
+  background: #f1f5f9;
+  color: #64748b;
+  border: 1px solid #e2e8f0;
+}
+
+.status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.ghost-btn {
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 3px 6px;
+  border-radius: 6px;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.ghost-btn:hover:not(:disabled) {
+  color: #0f172a;
+  background: rgba(15, 23, 42, 0.05);
+}
+
+.ghost-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.hero-action-box {
+  max-width: 440px;
+}
+
+.hero-align-btn {
+  height: 40px;
+  font-size: 13.5px;
+  font-weight: 600;
+  border-radius: 9px;
 }
 
 .summary-joint-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px;
-  margin-bottom: 12px;
 }
 
 .summary-joint-item {
@@ -900,13 +925,17 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
+.summary-joint-item.has-delta {
+  border-color: #fcd34d;
+  background: #fffdf5;
+}
+
 .summary-joint-top {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   font-size: 12px;
   color: #334155;
-  flex-wrap: wrap;
 }
 
 .summary-joint-label {
@@ -914,14 +943,40 @@ onBeforeUnmount(() => {
   color: #0f172a;
 }
 
+.summary-joint-val-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.summary-joint-val {
+  font-size: 18px;
+  font-weight: 700;
+  color: #0f172a;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.joint-id {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #334155;
+  background: #e2e8f0;
+  flex-shrink: 0;
+}
+
 .dir-chip {
-  margin-left: auto;
   font-size: 10.5px;
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
-  color: #475569;
-  background: rgba(15, 23, 42, 0.06);
 }
 
 .dir-chip.reversed {
@@ -929,68 +984,69 @@ onBeforeUnmount(() => {
   background: rgba(245, 158, 11, 0.14);
 }
 
-.summary-joint-val {
-  font-size: 18px;
-  font-weight: 700;
-  color: #0f172a;
+.joint-rec-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: #b45309;
+  background: #fef3c7;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-variant-numeric: tabular-nums;
-  letter-spacing: -0.01em;
+  white-space: nowrap;
 }
 
-.summary-meta-line {
+.joint-gauge-track,
+.telemetry-gauge {
+  position: relative;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.08);
+  overflow: hidden;
+}
+
+.joint-gauge-mid {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(15, 23, 42, 0.25);
+}
+
+.joint-gauge-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: #0f172a;
+  transition: left 0.2s ease, width 0.2s ease;
+}
+
+.has-delta .joint-gauge-fill {
+  background: #d97706;
+}
+
+/* 3D 对照双栏布局 */
+.posture-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.24fr) minmax(320px, 0.96fr);
+  gap: 28px;
+  align-items: start;
+}
+
+.viewer-col {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.section-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  font-size: 12px;
-  color: #64748b;
-  font-variant-numeric: tabular-nums;
-}
-
-.summary-refresh-btn {
-  padding: 0 4px;
-  height: auto;
-}
-
-.posture-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 410px;
-  gap: 28px;
-  align-items: start;
-}
-
-.head-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.card-title {
-  font-size: 15px;
-  font-weight: 600;
-  color: #0f172a;
-  letter-spacing: -0.01em;
-}
-
-.live-meta {
-  font-size: 11.5px;
-  color: #94a3b8;
-  font-weight: 400;
-}
-
-.dirty-pill {
-  padding: 1px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  color: #b45309;
-  background: rgba(245, 158, 11, 0.14);
-}
-
-.panel-card {
-  background: #ffffff;
 }
 
 .viewer-stage {
@@ -1015,6 +1071,7 @@ onBeforeUnmount(() => {
   background: rgba(15, 23, 42, 0.78);
   color: #f8fafc;
   font-size: 11.5px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-variant-numeric: tabular-nums;
   backdrop-filter: blur(6px);
   pointer-events: none;
@@ -1022,97 +1079,171 @@ onBeforeUnmount(() => {
 
 .pose-hud.muted {
   color: #cbd5e1;
+  font-family: inherit;
 }
 
-.guide-note {
-  margin-top: 12px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: #f8fafc;
-  border: 1px solid rgba(15, 23, 42, 0.06);
-  font-size: 12px;
-  line-height: 1.65;
-  color: #475569;
-}
-
-.posture-caution {
-  margin-bottom: 12px;
-  padding: 8px 12px;
-  border-radius: 8px;
-  background: #fffbeb;
-  border: 1px solid #fde68a;
-  font-size: 12px;
-  line-height: 1.6;
-  color: #92400e;
-}
-
-.guide-note.posture-caution {
-  margin-top: 12px;
-  margin-bottom: 0;
-}
-
-.joint-list {
+.control-col {
   display: flex;
   flex-direction: column;
-  gap: 10px;
 }
 
-.joint-row {
-  padding: 10px 12px;
+.side-block {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 0;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.065);
+}
+
+.side-block:first-child {
+  padding-top: 0;
+}
+
+.telemetry-list {
+  display: flex;
+  flex-direction: column;
   border-radius: 10px;
   background: #f8fafc;
-  border: 1px solid rgba(15, 23, 42, 0.07);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  overflow: hidden;
 }
 
-.joint-head {
+.telemetry-row {
+  display: grid;
+  grid-template-columns: 108px minmax(52px, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 11px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.05);
+}
+
+.telemetry-row:last-child {
+  border-bottom: none;
+}
+
+.telemetry-row.has-delta {
+  background: #fffdf5;
+}
+
+.telemetry-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.telemetry-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #0f172a;
+  white-space: nowrap;
+}
+
+.telemetry-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+  min-width: 96px;
+}
+
+.telemetry-offset {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #0f172a;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.telemetry-live {
+  font-size: 11px;
+  color: #94a3b8;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-variant-numeric: tabular-nums;
+  min-width: 44px;
+  text-align: right;
+}
+
+.advanced-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #64748b;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+
+.advanced-toggle:hover {
+  color: #0f172a;
+}
+
+.advanced-toggle-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.advanced-chevron {
+  font-size: 12px;
+  transition: transform 0.18s ease;
+}
+
+.advanced-chevron.open {
+  transform: rotate(180deg);
+}
+
+.dirty-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.manual-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.manual-row {
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: #f8fafc;
+  border: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.manual-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 8px;
 }
 
-.joint-name {
+.manual-name {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
   color: #0f172a;
 }
 
-.joint-id {
+.manual-inputs {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
-  font-size: 11px;
-  font-weight: 700;
-  color: #0f172a;
-  background: #e2e8f0;
-}
-
-.joint-live {
-  font-size: 11.5px;
-  color: #64748b;
-  font-variant-numeric: tabular-nums;
-}
-
-.joint-controls {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .deg-input {
-  width: 82px;
-}
-
-.tick-input {
-  width: 86px;
+  width: 78px;
 }
 
 .deg-unit {
@@ -1132,163 +1263,38 @@ onBeforeUnmount(() => {
 }
 
 .quick-label {
-  font-size: 11.5px;
+  font-size: 11px;
   color: #64748b;
 }
 
-.gripper-toggle-row {
-  margin-top: 6px;
-  text-align: right;
-}
-
-.gripper-view-box {
-  margin-top: 4px;
-  padding: 10px 12px;
-  border-radius: 9px;
-  background: #f8fafc;
-  border: 1px dashed rgba(15, 23, 42, 0.12);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.gripper-line {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: #475569;
-}
-
 .wizard-footer {
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid rgba(15, 23, 42, 0.07);
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  padding-top: 14px;
+}
+
+.footer-left {
+  display: flex;
+  align-items: center;
   gap: 8px;
 }
 
 @media (max-width: 980px) {
   .posture-layout {
     grid-template-columns: 1fr;
-    gap: 16px;
+    gap: 20px;
   }
-  .summary-joint-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
 
-@media (max-width: 640px) {
   .summary-joint-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
-  .summary-card :deep(.ant-card-head-wrapper) {
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 8px 0;
-  }
-  .summary-card :deep(.ant-card-extra) {
-    margin-left: 0;
-  }
-  .wizard-footer {
-    flex-wrap: wrap;
   }
 }
 
-.eeprom-status-strip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 12px;
-  padding: 8px 12px;
-  border-radius: 10px;
-  font-size: 12.5px;
-  font-weight: 500;
-  border: 1px solid rgba(15, 23, 42, 0.07);
-  background: #f8fafc;
-  color: #475569;
+@media (max-width: 600px) {
+  .summary-joint-grid {
+    grid-template-columns: 1fr;
+  }
 }
-
-.eeprom-status-strip.ok {
-  background: #f0fdf4;
-  border-color: #bbf7d0;
-  color: #15803d;
-}
-
-.eeprom-status-strip.warn {
-  background: #fffbeb;
-  border-color: #fde68a;
-  color: #b45309;
-}
-
-.eeprom-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: currentColor;
-  flex-shrink: 0;
-}
-
-.eeprom-status-text {
-  flex: 1;
-  font-variant-numeric: tabular-nums;
-}
-
-.summary-joint-item.has-delta {
-  border-color: #fcd34d;
-  background: #fffdf5;
-}
-
-.summary-joint-val-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.joint-rec-pill {
-  font-size: 11px;
-  font-weight: 600;
-  color: #b45309;
-  background: #fef3c7;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
-  font-variant-numeric: tabular-nums;
-}
-
-.joint-gauge-track {
-  position: relative;
-  height: 4px;
-  margin-top: 8px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.08);
-  overflow: hidden;
-}
-
-.joint-gauge-mid {
-  position: absolute;
-  left: 50%;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: rgba(15, 23, 42, 0.25);
-}
-
-.joint-gauge-fill {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  border-radius: 999px;
-  background: #0f172a;
-  transition: left 0.2s ease, width 0.2s ease;
-}
-
-.summary-joint-item.has-delta .joint-gauge-fill {
-  background: #d97706;
-}
-
 </style>
