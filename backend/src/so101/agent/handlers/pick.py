@@ -30,6 +30,17 @@ from so101.motion.calibrated_pick import compute_fixed_jaw_clearance_mm
 @tool_registry.register("descend_and_pick", category="calibrated", requires_empty_gripper=True)
 def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_ticks: dict[int, int]) -> ToolReturn:
     curr_pose = kinematics.fk_ticks(curr_ticks)
+    if ctx.dry_arm is None and ctx.hover_incomplete_error:
+        ctx.metrics.guardrail_blocks += 1
+        return {
+            "ok": False,
+            "guardrail_blocked": True,
+            "blocked": True,
+            "holding": False,
+            "error": ctx.hover_incomplete_error,
+            "reason": ctx.hover_incomplete_error,
+            "achieved": curr_pose,
+        }, 0.0, False, True, False
     surface_z_val = float(ctx.surface_z_mm) if ctx.surface_z_mm is not None else 0.0
     obj_h = float(args.get("object_height_mm", 25.0))
     eff_obj_h = obj_h

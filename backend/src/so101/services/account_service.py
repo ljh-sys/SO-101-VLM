@@ -97,9 +97,11 @@ def purge_user_account(
     if target is None:
         raise FileNotFoundError("账号不存在")
 
-    # 1. 删库前快照该账号所有数据集与策略的存储位置
+    # 1. 删库前快照该账号所有数据集的存储位置（策略模型为全局共享，删账号时不销毁共享模型）
     datasets = drepo.list_all(user_id=user_id)
     models = prepo.list_all(user_id=user_id)
+    other_users = [u for u in urepo.list_users_with_stats() if str(u.get("id")) != user_id]
+    preserve_shared_models = bool(other_users)
 
     oss_prefixes: list[str] = []
     seen_prefixes: set[str] = set()
@@ -130,19 +132,16 @@ def purge_user_account(
             local_dataset_slugs.append(str(ds["slug"]))
 
     local_model_ids: list[str] = []
-    for pm in models:
-        backend = str(pm.get("storage_backend") or "oss")
-        if backend == "oss":
-            prefix = str(pm.get("storage_prefix") or "")
-            if not prefix and pm.get("id"):
-                prefix = (
-                    f"users/{user_id}/models/{pm['id']}"
-                    if user_id != DEFAULT_PRIMARY_USER_ID
-                    else f"models/{pm['id']}"
-                )
-            _add_prefix(prefix)
-        elif pm.get("id"):
-            local_model_ids.append(str(pm["id"]))
+    if not preserve_shared_models:
+        for pm in models:
+            backend = str(pm.get("storage_backend") or "oss")
+            if backend == "oss":
+                prefix = str(pm.get("storage_prefix") or "")
+                if not prefix and pm.get("id"):
+                    prefix = f"models/{pm['id']}"
+                _add_prefix(prefix)
+            elif pm.get("id"):
+                local_model_ids.append(str(pm["id"]))
 
     # 如果已有父前缀 users/{uid}，过滤掉其子前缀避免重复 list/delete
     root_user_prefix = f"users/{user_id}"
@@ -170,7 +169,10 @@ def purge_user_account(
                 logger.warning(msg)
                 warnings.append(msg)
 
-    # 3. 删除 PostgreSQL 用户行（ON DELETE CASCADE 自动清空 9 张关联业务表）
+    # 3. 留存账号存在时先将共享策略模型归属转交给留存账号，再删除用户行（ON DELETE CASCADE 自动清空其私有业务表）
+    if preserve_shared_models and hasattr(prepo, "reassign_user"):
+        fallback_uid = str(other_users[0]["id"])
+        prepo.reassign_user(user_id, fallback_uid)
     deleted = urepo.delete_user(user_id)
 
     # 4. 清理本地磁盘临时缓存目录（/tmp/so101_model_cache/{uid} 及本地专属目录）

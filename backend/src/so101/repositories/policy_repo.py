@@ -1,4 +1,4 @@
-"""按账号隔离的策略模型元数据仓储（PostgreSQL 16 原生 JSONB/TIMESTAMPTZ）。"""
+"""全局共享的策略模型元数据仓储（PostgreSQL 16 原生 JSONB/TIMESTAMPTZ；任何账号上传的模型对所有账号可见）。"""
 from __future__ import annotations
 
 import json
@@ -31,6 +31,7 @@ class PolicyRepository:
         files = _as_list(row.get("files"))
         return {
             "user_id": str(row["user_id"]),
+            "uploaded_by": str(row.get("uploaded_by") or ""),
             "id": str(row["id"]),
             "name": str(row["name"] or row["id"]),
             "type": str(row["model_type"] or "act"),
@@ -52,26 +53,74 @@ class PolicyRepository:
         }
 
     def list_all(self, *, user_id: str | None = None) -> list[dict[str, Any]]:
-        uid = user_id or get_current_user_id()
+        """返回策略模型列表；默认全局共享（返回所有账号上传的模型，按 id 去重取最新），显式传 user_id 时按上传者过滤。"""
         with self._db.connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM policy_models WHERE user_id = ? ORDER BY updated_at DESC, id ASC",
-                (uid,),
-            ).fetchall()
-        return [self._row_to_model(r) for r in rows]
+            if user_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT pm.*, COALESCE(u.username, '') AS uploaded_by
+                    FROM policy_models pm
+                    LEFT JOIN users u ON u.id = pm.user_id
+                    WHERE pm.user_id = ?
+                    ORDER BY pm.updated_at DESC, pm.id ASC
+                    """,
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT pm.*, COALESCE(u.username, '') AS uploaded_by
+                    FROM policy_models pm
+                    LEFT JOIN users u ON u.id = pm.user_id
+                    ORDER BY pm.updated_at DESC, pm.id ASC
+                    """,
+                ).fetchall()
+        out: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for r in rows:
+            item = self._row_to_model(r)
+            if item["id"] in seen_ids:
+                continue
+            seen_ids.add(item["id"])
+            out.append(item)
+        return out
 
     def get(self, model_id: str, *, user_id: str | None = None) -> dict[str, Any] | None:
-        uid = user_id or get_current_user_id()
+        """按模型标识查询元数据；默认全局可见，显式传 user_id 时按上传者限定。"""
         with self._db.connection() as conn:
-            row = conn.execute(
-                "SELECT * FROM policy_models WHERE user_id = ? AND id = ?",
-                (uid, model_id),
-            ).fetchone()
+            if user_id is not None:
+                row = conn.execute(
+                    """
+                    SELECT pm.*, COALESCE(u.username, '') AS uploaded_by
+                    FROM policy_models pm
+                    LEFT JOIN users u ON u.id = pm.user_id
+                    WHERE pm.user_id = ? AND pm.id = ?
+                    """,
+                    (user_id, model_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT pm.*, COALESCE(u.username, '') AS uploaded_by
+                    FROM policy_models pm
+                    LEFT JOIN users u ON u.id = pm.user_id
+                    WHERE pm.id = ?
+                    ORDER BY pm.updated_at DESC
+                    LIMIT 1
+                    """,
+                    (model_id,),
+                ).fetchone()
         return self._row_to_model(row) if row is not None else None
 
     def upsert(self, item: dict[str, Any], *, user_id: str | None = None) -> None:
         uid = user_id or str(item.get("user_id") or "") or get_current_user_id()
+        mid = str(item["id"])
         with self._db.connection() as conn:
+            # 保持同 model_id 全局唯一，避免不同账号覆盖上传后残留重复记录
+            conn.execute(
+                "DELETE FROM policy_models WHERE id = ? AND user_id <> ?",
+                (mid, uid),
+            )
             conn.execute(
                 """
                 INSERT INTO policy_models (
@@ -104,8 +153,8 @@ class PolicyRepository:
                 """,
                 (
                     uid,
-                    str(item["id"]),
-                    str(item.get("name") or item["id"]),
+                    mid,
+                    str(item.get("name") or mid),
                     str(item.get("type") or "act"),
                     str(item.get("vision_backbone") or "resnet18"),
                     int(item.get("chunk_size") or 50),
@@ -116,7 +165,7 @@ class PolicyRepository:
                     int(item.get("action_dim") or 6),
                     float(item.get("size_mb") or 0.0),
                     str(item.get("storage_backend") or "oss"),
-                    str(item.get("storage_prefix") or f"models/{item['id']}"),
+                    str(item.get("storage_prefix") or f"models/{mid}"),
                     str(item.get("weights_etag") or ""),
                     str(item.get("readme") or ""),
                     Jsonb(item.get("files") or []),
@@ -126,10 +175,34 @@ class PolicyRepository:
             )
 
     def delete(self, model_id: str, *, user_id: str | None = None) -> bool:
-        uid = user_id or get_current_user_id()
+        with self._db.connection() as conn:
+            if user_id is not None:
+                cur = conn.execute(
+                    "DELETE FROM policy_models WHERE user_id = ? AND id = ?",
+                    (user_id, model_id),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM policy_models WHERE id = ?",
+                    (model_id,),
+                )
+        return cur.rowcount > 0
+
+    def reassign_user(self, from_user_id: str, to_user_id: str) -> int:
+        """账号删除前将其上传的全局共享模型归属转交给留存账号，避免级联误删共享模型。"""
+        if not from_user_id or not to_user_id or from_user_id == to_user_id:
+            return 0
         with self._db.connection() as conn:
             cur = conn.execute(
-                "DELETE FROM policy_models WHERE user_id = ? AND id = ?",
-                (uid, model_id),
+                """
+                UPDATE policy_models
+                SET user_id = ?
+                WHERE user_id = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM policy_models p2
+                      WHERE p2.user_id = ? AND p2.id = policy_models.id
+                  )
+                """,
+                (to_user_id, from_user_id, to_user_id),
             )
-        return cur.rowcount > 0
+        return int(cur.rowcount or 0)

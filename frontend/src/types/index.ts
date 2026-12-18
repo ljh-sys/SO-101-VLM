@@ -573,6 +573,9 @@ export interface DatasetValidateReport {
 
 export interface PolicyModelInfo {
   id: string
+  user_id?: string
+  uploaded_by?: string
+  can_delete?: boolean
   type: string
   vision_backbone: string
   chunk_size: number

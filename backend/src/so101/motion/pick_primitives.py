@@ -368,7 +368,7 @@ def execute_descend_and_pick(
             open_span_gap = effective_open_span_mm()
             base_clear = compute_fixed_jaw_clearance_mm(w_gap, open_span_gap)
             droop_pad = max(0.0, min(3.5, (math.hypot(px, py) - 240.0) * 0.04))
-            need_fixed = round(min(29.5, max(6.0, base_clear + droop_pad)), 1)
+            need_fixed = round(min(22.0, max(6.0, base_clear + droop_pad)), 1)
             # 用真实物高算肩部高度，避免高窄物体低估指腹斜率侵占
             shoulder_z = local_z + max(12.0, float(object_height_mm) * 0.85, w_gap * 0.65)
             grip_probe = compute_pre_grasp_tick(w_gap, base_clear)
@@ -642,40 +642,23 @@ def execute_descend_and_pick(
             except RuntimeError:
                 pass
     else:
-        if not abort() and descent_final_z is not None:
-            overshoot = float(grasp_z) - float(descent_final_z)  # >0 表示比目标更深
-            if overshoot > 2.0:
-                back_mm = min(8.0, round(overshoot + 1.2, 1))
-                target_fix_z = min(float(grasp_z) + 1.5, float(descent_final_z) + back_mm)
-                try:
-                    ticks, dt_fix, ab_fix, _, _ = _cp()._move_cartesian_linear(
-                        bus, ticks,
-                        tx=px, ty=py, tz=target_fix_z,
-                        pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
-                        timeout_s=1.5, settle_after_s=0.02, max_speed_rad_s=1.35,
-                        enable_gravity_trim=True,
-                    )
-                    total_s += dt_fix
-                    aborted = aborted or ab_fix
-                except RuntimeError:
-                    pass
-                descent_final_z = _safe_tip_z(ticks)
-
-        # 硬护栏：回补后仍明显低于局部桌面（>2.5mm）时再强制抬至桌面安全余量，防顶压桌面
-        if not abort() and descent_final_z is not None and float(descent_final_z) < float(local_z) - 2.5:
+        # 仅当实测指尖已实际压入标定桌面以下（< local_z - 2.0mm）时才轻退至贴桌安全位（local_z + 0.5mm）；
+        # 若指尖仍在桌面上方，严禁反向拉高离开桌面导致闭爪悬空抓不到。
+        if not abort() and descent_final_z is not None and float(descent_final_z) < float(local_z) - 2.0:
             logger.warning(
-                "下探落点低于桌面: tip=%.1fmm table=%.1fmm，已触发回补但仍有下压",
+                "下探落点低于桌面: tip=%.1fmm table=%.1fmm，已轻退至贴桌安全位",
                 float(descent_final_z), float(local_z),
             )
             try:
-                ticks, dt_fix, _, _, _ = _cp()._move_cartesian_linear(
+                ticks, dt_fix, ab_fix, _, _ = _cp()._move_cartesian_linear(
                     bus, ticks,
-                    tx=px, ty=py, tz=float(local_z) + 1.5,
+                    tx=px, ty=py, tz=float(local_z) + 0.5,
                     pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
-                    timeout_s=1.5, settle_after_s=0.02, max_speed_rad_s=1.35,
-                    enable_gravity_trim=True,
+                    timeout_s=1.5, settle_after_s=0.02, max_speed_rad_s=1.2,
+                    enable_gravity_trim=False,
                 )
                 total_s += dt_fix
+                aborted = aborted or ab_fix
                 descent_final_z = _safe_tip_z(ticks)
             except RuntimeError:
                 pass

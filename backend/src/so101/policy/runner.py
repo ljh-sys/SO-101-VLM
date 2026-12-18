@@ -32,6 +32,60 @@ logger = logging.getLogger(__name__)
 # 安全单拍（33ms）最大位移步幅（ticks），防止策略偶发跳变导致猛甩
 MAX_STEP_TICKS_ARM = 65
 MAX_STEP_TICKS_GRIPPER = 110
+# ACT 闭环真实持物判定阈值（防张爪 65~70% 落在 hold_max 内误判「已夹持」提前收口）
+POLICY_HOLD_SQUEEZE_PCT = 3.0
+POLICY_HOLD_LOAD_MIN = 80
+POLICY_HOLD_MAX_CMD_PCT = 55.0
+POLICY_CLOSE_DROP_PCT = 12.0
+
+
+def _is_policy_holding(
+    g_tick: int,
+    *,
+    g_cmd_pct: float,
+    g_load: int | float | None,
+    close_commanded: bool,
+) -> bool:
+    """ACT 闭环执行期真实持物判定：区分「真正闭爪夹住物体」与「空爪张开落在 hold_max 以下」。"""
+    if not close_commanded:
+        return False
+    if not kinematics.is_gripper_holding(g_tick, load=g_load):
+        return False
+    g_cur_pct = float(kinematics.gripper_tick_to_pct(g_tick))
+    # 正在明确张爪释放时不算持物
+    if float(g_cmd_pct) > g_cur_pct + 4.0:
+        return False
+    # 满足任一物理闭爪证据：存在压紧过冲（实测 > 目标 >=3%）、检测到真实夹持负载、或目标开度已收窄至 <=55%
+    has_squeeze = (g_cur_pct - float(g_cmd_pct)) >= POLICY_HOLD_SQUEEZE_PCT
+    has_load = g_load is not None and float(g_load) >= POLICY_HOLD_LOAD_MIN
+    closed_deep = float(g_cmd_pct) <= POLICY_HOLD_MAX_CMD_PCT
+    return bool(has_squeeze or has_load or closed_deep)
+
+
+def _align_scan_target_for_policy(
+    target: dict[int, int],
+    state_stats: tuple[list[float], list[float]] | None,
+) -> tuple[dict[int, int], str | None]:
+    """若模型训练期 J5 腕角高度集中（std <= 12°）且与当前扫描位相差 >=25°（如旧标定 -90° vs 新标定 0°），
+    启动前在扫描位自动对齐 J5 腕角，使初始状态与腕部画面朝向匹配训练分布。"""
+    if state_stats is None or 5 not in target:
+        return target, None
+    mean_v, std_v = state_stats
+    if len(mean_v) < 5 or len(std_v) < 5:
+        return target, None
+    j5_mean = float(mean_v[4])
+    j5_std = abs(float(std_v[4]))
+    cur_scan_j5 = float(kinematics.joint_tick_to_deg(5, target[5]))
+    if j5_std > 12.0 or abs(j5_mean - cur_scan_j5) < 25.0:
+        return target, None
+    aligned_tick = clamp_joint_tick_to_limits(5, kinematics.joint_deg_to_tick(5, j5_mean))
+    aligned_deg = float(kinematics.joint_tick_to_deg(5, aligned_tick))
+    if abs(aligned_deg - j5_mean) > 10.0:
+        return target, None
+    aligned = dict(target)
+    aligned[5] = aligned_tick
+    note = f"已自动对齐策略训练腕角 J5: {cur_scan_j5:.1f}° → {aligned_deg:.1f}°"
+    return aligned, note
 
 
 @dataclass(frozen=True)
@@ -163,7 +217,13 @@ class ACTPolicyRunner:
         ).start()
         return {"ok": True, "model_id": spec.model_id}
 
-    def _safe_move_to_scan_pose(self, bus: ServoBus, cur_ticks: dict[int, int]) -> dict[int, int]:
+    def _safe_move_to_scan_pose(
+        self,
+        bus: ServoBus,
+        cur_ticks: dict[int, int],
+        *,
+        policy: ACTPolicyRuntime | None = None,
+    ) -> dict[int, int]:
         calib = load_handeye_calibration()
         raw_st = calib.get("scan_ticks") if isinstance(calib, dict) else None
         if not isinstance(raw_st, dict) or len(raw_st) < 5:
@@ -172,7 +232,13 @@ class ACTPolicyRunner:
         # 训练首帧为张爪扫描位；但若当前夹爪在持物区则保持原开度防高空掉物
         cur_g = cur_ticks.get(6, kinematics.gripper_open_tick())
         target[6] = cur_g if kinematics.is_gripper_holding(cur_g) else kinematics.gripper_open_tick()
-        self._update(phase="moving_scan", detail="正在平滑移动至扫描位（对齐策略初始分布）...")
+        stats = policy.state_stats() if (policy is not None and hasattr(policy, "state_stats")) else None
+        target, align_note = _align_scan_target_for_policy(target, stats)
+        if align_note:
+            logger.info("ACT 扫描位兼容对齐: %s", align_note)
+            self._update(phase="moving_scan", detail=f"正在平滑移动至扫描位（{align_note}）...")
+        else:
+            self._update(phase="moving_scan", detail="正在平滑移动至扫描位（对齐策略初始分布）...")
         _, mr = safe_move_to_preset(bus, cur_ticks, target, abort_fn=self._aborted)
         return dict(mr.achieved_ticks)
 
@@ -216,9 +282,9 @@ class ACTPolicyRunner:
                 final_summary = "启动阶段已急停中止"
                 return
 
-            # 2. 平滑归位到标定扫描位
+            # 2. 平滑归位到标定扫描位（自动对齐模型训练期 J5 腕角分布）
             if spec.auto_scan_start:
-                cur_ticks = self._safe_move_to_scan_pose(bus, cur_ticks)
+                cur_ticks = self._safe_move_to_scan_pose(bus, cur_ticks, policy=policy)
                 if self._aborted():
                     final_phase = "stopped"
                     final_summary = "归扫描位阶段已急停中止"
@@ -252,6 +318,9 @@ class ACTPolicyRunner:
             last_cmd_ticks = dict(cur_ticks)
             prev_action_vec: np.ndarray | None = None
             hold_still_streak = 0
+            init_g_pct = float(kinematics.gripper_tick_to_pct(cur_ticks.get(6, kinematics.gripper_open_tick())))
+            peak_open_pct = init_g_pct
+            close_commanded = False
 
             self._update(phase="running", detail="ACT 闭环策略运行中...")
 
@@ -292,11 +361,11 @@ class ACTPolicyRunner:
                     for k, alpha in enumerate((0.45, 0.72, 0.90)):
                         exec_chunk[k] = prev_action_vec * (1.0 - alpha) + exec_chunk[k] * alpha
 
-                # 首次起动防跳变检查：若首步与当前实测差 > 35 ticks，先余弦 6 拍柔和接入
+                # 首次起动防跳变检查：若首步与当前实测差 > 35 ticks，先余弦柔和接入
                 first_ticks = state_vec_to_ticks(exec_chunk[0].tolist())
                 init_gap = max(abs(first_ticks[sid] - last_cmd_ticks.get(sid, first_ticks[sid])) for sid in range(1, 6))
                 if chunk_count == 1 and init_gap > 35:
-                    ramp_n = min(12, max(5, int(math.ceil(init_gap / 30.0))))
+                    ramp_n = min(45, max(5, int(math.ceil(init_gap / 25.0))))
                     start_snap = dict(last_cmd_ticks)
                     for r_i in range(1, ramp_n + 1):
                         if self._aborted():
@@ -335,12 +404,27 @@ class ACTPolicyRunner:
                     prev_action_vec = act_vec
                     step_count += 1
 
-                    # 刷新实时状态 & 持物抬离完成检测
+                    # 刷新实时状态 & 真实持物抬离完成检测（区分主动闭爪夹物 vs 张爪悬空误判）
                     live_ticks, _ = runtime.get_live_motion_snapshot()
                     if len(live_ticks) >= 6:
                         cur_ticks = live_ticks
                     g_tick = cur_ticks.get(6, kinematics.gripper_open_tick())
-                    holding_now = kinematics.is_gripper_holding(g_tick)
+                    g_cur_pct = float(kinematics.gripper_tick_to_pct(g_tick))
+                    g_cmd_pct = float(act_vec[5])
+                    peak_open_pct = max(peak_open_pct, g_cur_pct, g_cmd_pct)
+                    if g_cmd_pct <= peak_open_pct - POLICY_CLOSE_DROP_PCT or (g_cur_pct - g_cmd_pct) >= 3.5:
+                        close_commanded = True
+                    elif g_cmd_pct >= g_cur_pct + 5.0 and g_cmd_pct >= 62.0:
+                        close_commanded = False
+                    s6_snap = runtime.servos().get("6") or {}
+                    g_load_raw = s6_snap.get("load")
+                    g_load = abs(int(g_load_raw)) if isinstance(g_load_raw, (int, float)) and not isinstance(g_load_raw, bool) else None
+                    holding_now = _is_policy_holding(
+                        g_tick,
+                        g_cmd_pct=g_cmd_pct,
+                        g_load=g_load,
+                        close_commanded=close_commanded,
+                    )
 
                     if step_i % 3 == 0:
                         self._update(
@@ -367,8 +451,25 @@ class ACTPolicyRunner:
                         else:
                             hold_still_streak = 0
                         if hold_still_streak >= 14:
-                            completed_by_hold = True
-                            break
+                            # 结案前直读一次 J6 硬件位置+负载做终审，防空爪误收口
+                            verified_hold = holding_now
+                            try:
+                                r6 = bus.read_status(6)
+                                if not r6.error and r6.position is not None:
+                                    r6_load = (r6.load & 0x03FF) if (r6.load is not None and r6.load >= 1024) else (abs(r6.load) if r6.load is not None else None)
+                                    verified_hold = _is_policy_holding(
+                                        int(r6.position),
+                                        g_cmd_pct=g_cmd_pct,
+                                        g_load=r6_load,
+                                        close_commanded=close_commanded,
+                                    )
+                                    cur_ticks[6] = int(r6.position)
+                            except Exception:
+                                pass
+                            if verified_hold:
+                                completed_by_hold = True
+                                break
+                            hold_still_streak = 0
 
                     next_t = chunk_t0 + (step_i + 1) * period
                     rem = next_t - time.monotonic()

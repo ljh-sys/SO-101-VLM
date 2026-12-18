@@ -857,18 +857,18 @@ def test_low_object_grasp_z_balanced_jaw_margin_and_hover_rgb_edge() -> None:
     from so101.motion.cartesian_primitives import _compute_grasp_z, compute_fixed_jaw_clearance_mm
     from unittest.mock import patch
 
-    # 1. 矮物体（<=20mm）直贴桌面仅留 +0.5mm，中高物体连续过渡到中线抓深
-    assert abs((_compute_grasp_z(-80.0, 8.0) - (-80.0)) - 0.5) <= 0.05
-    assert abs((_compute_grasp_z(-80.0, 12.0) - (-80.0)) - 0.5) <= 0.05
-    assert abs((_compute_grasp_z(-80.0, 15.0) - (-80.0)) - 0.5) <= 0.05
+    # 1. 矮物体（<=15mm）直贴桌面（0.0mm），常规物体尽量贴桌（<=1.5mm），中高物体压低至 <=5mm
+    assert abs((_compute_grasp_z(-80.0, 8.0) - (-80.0)) - 0.0) <= 0.05
+    assert abs((_compute_grasp_z(-80.0, 12.0) - (-80.0)) - 0.0) <= 0.05
+    assert abs((_compute_grasp_z(-80.0, 15.0) - (-80.0)) - 0.0) <= 0.05
     assert abs((_compute_grasp_z(-80.0, 20.0) - (-80.0)) - 0.5) <= 0.05
-    assert abs((_compute_grasp_z(-80.0, 30.0) - (-80.0)) - 3.8) <= 0.2
-    assert 11.0 <= (_compute_grasp_z(-80.0, 67.0) - (-80.0)) <= 13.0
+    assert abs((_compute_grasp_z(-80.0, 30.0) - (-80.0)) - 1.2) <= 0.2
+    assert 4.0 <= (_compute_grasp_z(-80.0, 67.0) - (-80.0)) <= 5.5
 
-    # 2. 宽物体定爪净隙均衡分配（67mm 球在 105mm 真实全张口下定爪 >= 10mm 而不再被压窄到 6mm）
-    assert compute_fixed_jaw_clearance_mm(67.0, 105.0) >= 18.5
-    assert compute_graze_margin_mm(67.0, 105.0) >= 17.0
-    assert 25.5 <= compute_fixed_jaw_clearance_mm(10.0, 105.0) <= 28.0
+    # 2. 宽物体定爪净隙均衡分配（67mm 球在 105mm 全张口下定爪 ~11.7mm、细物 ~15.8mm）
+    assert 10.5 <= compute_fixed_jaw_clearance_mm(67.0, 105.0) <= 13.5
+    assert 10.5 <= compute_graze_margin_mm(67.0, 105.0) <= 13.5
+    assert 14.5 <= compute_fixed_jaw_clearance_mm(10.0, 105.0) <= 16.5
 
     # 3. 悬停 RGB 自适应色差边缘实测（零深度依赖检测 12mm 细笔外缘）
     # 构造垂直向下俯拍的合成木色桌面 + 一根位于 x∈[274, 286]mm、y∈[-30, 30]mm 的深色笔杆

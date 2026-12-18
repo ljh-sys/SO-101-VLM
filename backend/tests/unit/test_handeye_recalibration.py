@@ -370,9 +370,9 @@ class HandeyeRecalibrationTests(unittest.TestCase):
         desc = descent_calls[0]
         self.assertFalse(desc.get("enable_gravity_trim", True))
         self.assertTrue(desc.get("contact_stop_on_load", False))
-        # min_table_z_mm=-83.0 高于外推平面，抓取深度应基于 -83.0（44mm 物体压至下 18% -> 约 -75.1mm）而非低桌面
+        # min_table_z_mm=-83.0 高于外推平面，抓取深度应基于 -83.0 贴桌下探（44mm 物体约 -80.6mm）而非低桌面
         self.assertGreaterEqual(float(res["local_table_z_mm"]), -83.0)
-        self.assertGreaterEqual(float(desc["tz"]), -75.2)
+        self.assertGreaterEqual(float(desc["tz"]), -81.0)
 
     def test_measure_jaw_axis_edges_and_dynamic_graze_margin(self) -> None:
         import numpy as np
@@ -406,10 +406,142 @@ class HandeyeRecalibrationTests(unittest.TestCase):
         self.assertAlmostEqual(edges_from_tip["s_fixed_mm"], 3.0, delta=1.8)
         g_ball = compute_graze_margin_mm(edges_from_tip["span_mm"], 108.0)
         g_pen = compute_graze_margin_mm(12.0, 108.0)
-        self.assertTrue(19.0 <= g_ball <= 26.5)
-        self.assertTrue(24.5 <= g_pen <= 26.5)
+        self.assertTrue(11.0 <= g_ball <= 14.0)
+        self.assertTrue(14.5 <= g_pen <= 16.0)
         # 需向外（-e_x = +Y）退让 shift_along = s_fixed - g_ball < 0
         self.assertLess(edges_from_tip["s_fixed_mm"] - g_ball, -1.5)
+
+    def test_hover_3d_near_core_ignores_nearby_taller_basket_wall(self) -> None:
+        import numpy as np
+        from so101.domain.rgbd_perception import DepthFrame, ScanDepthGeometry, analyze_hover_target_3d
+
+        # 复现 2ada2b40c89f：正下方 (205, -45) 有高 28mm 物体，55mm 外 (260, -45) 有高 72mm 框壁；
+        # 悬停 3D 必须锁在正下方 28mm 物体，严禁被远处框壁拉高 r_top 后吸走质心！
+        h, w = 120, 160
+        fx = fy = 220.0
+        cx, cy = 80.0, 60.0
+        # 相机光心位于 (215, -45, 110)，竖直向下俯拍 (-Z_base)
+        c_base = np.array([215.0, -45.0, 110.0], dtype=np.float64)
+        r_c2b = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+        geom = ScanDepthGeometry(
+            fx=fx, fy=fy, cx=cx, cy=cy, img_w=float(w), img_h=float(h),
+            r_c2b=r_c2b, c_base=c_base, z_table=-100.0, table_plane=None,
+        )
+        # 默认整张桌面在 z=-100 (depth=210mm -> u16=2100, scale=0.1mm)
+        depth_mm = np.full((h, w), 210.0, dtype=np.float64)
+        yy, xx = np.mgrid[0:h, 0:w]
+        # 按 210mm 桌面反算每像素 X, Y，在物体区压低深度对应高度
+        world_x_tbl = c_base[0] + (xx - cx) / fx * 210.0
+        world_y_tbl = c_base[1] - (yy - cy) / fy * 210.0
+        # 正下方 28mm 物体（中心 x=205, y=-45，半径 16mm -> depth=182mm）
+        toy_mask = np.hypot(world_x_tbl - 205.0, world_y_tbl - (-45.0)) <= 16.0
+        depth_mm[toy_mask] = 182.0
+        # 远处 72mm 框壁（中心 x=262, y=-45，宽 24mm 高 72mm -> depth=138mm）
+        wall_mask = (np.abs(world_x_tbl - 262.0) <= 14.0) & (np.abs(world_y_tbl - (-45.0)) <= 36.0)
+        depth_mm[wall_mask] = 138.0
+        dframe = DepthFrame(
+            depth_u16=np.round(depth_mm * 10.0).astype(np.uint16),
+            width=w,
+            height=h,
+            depth_scale_mm=0.1,
+            timestamp=0.0,
+            seq=1,
+            device="/dev/video-depth",
+            rotate=0,
+            usb_speed_mbps=5000,
+        )
+        ticks = {1: 2048, 2: 2048, 3: 2048, 4: 3072, 5: 2048, 6: 2900}
+        with (
+            patch("so101.domain.rgbd_perception.camera_pose_at_ticks", return_value=geom),
+            patch("so101.domain.rgbd_perception.filter_robot_self_points", side_effect=lambda pts, *a, **kw: np.ones(len(pts), dtype=bool)),
+            patch("so101.kinematics.fk.fk_ticks", return_value={"x_mm": 215.0, "y_mm": -10.0, "z_mm": 40.0, "pitch_deg": 90.0, "roll_deg": 0.0}),
+        ):
+            res = analyze_hover_target_3d(
+                dframe, ticks, {"scan_ticks": ticks}, (218.0, -45.0), expected_obj_height_mm=28.0
+            )
+        self.assertTrue(res.get("reliable"), msg=str(res))
+        self.assertLess(abs(float(res["center_xy_mm"][0]) - 205.0), 6.0)
+        self.assertLess(abs(float(res["height_mm"]) - 28.0), 6.0)
+
+    def test_scan_3d_center_fusion_and_hover_blocked_guardrail(self) -> None:
+        from so101.agent.context import SessionContext
+        from so101.agent.handlers.hover import handle_hover_pixel
+        from so101.agent.handlers.pick import handle_descend_and_pick
+        from so101.domain.agent import AgentRunSpec
+
+        ticks = {1: 2048, 2: 1400, 3: 2300, 4: 3050, 5: 2048, 6: 2900}
+        calib = {
+            "version": "v2_6dof",
+            "calibrated": True,
+            "image_width": 640,
+            "image_height": 480,
+            "surface_z_mm": -100.0,
+            "scan_ticks": ticks,
+            "homography": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        }
+        ctx = SessionContext(
+            spec=AgentRunSpec(instruction="抓起桌面物体"),
+            bus=object(),
+            dry_arm=None,
+            init_ticks=dict(ticks),
+            handeye_calib=calib,
+            surface_z_mm=-100.0,
+            table_plane=None,
+            scan_ticks_map=dict(ticks),
+            cruise_z=50.0,
+            grasp_z=-95.0,
+            at_scan_pose=True,
+            has_initial_empty_scan=True,
+            scan_depth_frame=object(),
+            primary_camera=None,
+        )
+        captured_hover_xy: list[tuple[float, float]] = []
+
+        def fake_hover_xy(_bus, _ticks, *, target_x_mm, target_y_mm, **kw):
+            captured_hover_xy.append((target_x_mm, target_y_mm))
+            # 模拟悬停受阻且未到位（目标与实测差 55mm）
+            return {
+                "ok": True,
+                "blocked": True,
+                "aborted": False,
+                "target_xy_mm": [target_x_mm, target_y_mm + 30.0],
+                "object_center_xy_mm": [target_x_mm, target_y_mm],
+                "jaw_shift_mm": [0.0, 30.0],
+                "hover_z_mm": -10.0,
+                "achieved": {"x_mm": target_x_mm - 45.0, "y_mm": target_y_mm - 10.0, "z_mm": 60.0, "roll_deg": 0.0},
+                "elapsed_s": 0.5,
+            }
+
+        scan_3d_res = {
+            "reliable": True,
+            "center_xy_mm": [210.0, -40.0],
+            "width_mm": 34.0,
+            "height_mm": 28.0,
+            "length_mm": 60.0,
+            "fg_points": 1200,
+        }
+        with (
+            patch("so101.agent.handlers.hover.norm_pixel_to_robot_xyz", return_value=(224.0, -35.0, -100.0)),
+            patch("so101.agent.handlers.hover.correct_ray_height_parallax", return_value=(222.0, -36.0, (-2.0, -1.0))),
+            patch("so101.agent.handlers.hover._workspace_reach_error", return_value=None),
+            patch("so101.agent.handlers.hover.kinematics.check_spherical_reach", return_value=(True, "ok")),
+            patch("so101.agent.dispatch.measure_scan_target_3d", return_value=scan_3d_res),
+            patch("so101.agent.dispatch.execute_hover_xy", side_effect=fake_hover_xy),
+            patch("so101.domain.rgbd_perception.measure_scan_jaw_edges_3d", return_value=None),
+        ):
+            res_h, _, _, _, _ = handle_hover_pixel(ctx, {"u": 560, "v": 460, "object_width_mm": 40, "object_height_mm": 30}, ticks)
+        # 1. 扫描 3D 中心 (210, -40) 应前置替代偏差 12.6mm 的 VLM 粗点击点 (222, -36)
+        self.assertEqual(captured_hover_xy, [(210.0, -40.0)])
+        self.assertTrue(res_h["depth_3d_measure"].get("scan_center_applied"))
+        # 2. 悬停受阻且水平偏离目标 > 15mm 时，必须拦截紧随其后的 descend_and_pick 盲降
+        self.assertIsNotNone(ctx.hover_incomplete_error)
+        res_dp, _, _, blk_dp, _ = handle_descend_and_pick(ctx, {"object_height_mm": 28}, ticks)
+        self.assertFalse(res_dp["ok"])
+        self.assertTrue(res_dp.get("guardrail_blocked"))
+        self.assertTrue(blk_dp)
+        # 3. 清理悬停态后拦截标志自动解除
+        ctx.clear_hover_state()
+        self.assertIsNone(ctx.hover_incomplete_error)
 
 
 if __name__ == "__main__":

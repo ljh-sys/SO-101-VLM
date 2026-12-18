@@ -128,7 +128,7 @@ def test_multi_account_complete_device_isolation() -> None:
         finally:
             reset_request_user(t1)
 
-        # 账号 2 完全看不到账号 1 的任何数据，且可独立建同名数据集/模型，OSS 路径独立隔离
+        # 账号 2 完全看不到账号 1 的私有设备/数采数据，但全局共享策略模型对所有账号可见
         t2 = set_request_user(u2["id"], u2["username"])
         try:
             assert settings.get("serial_port") is None
@@ -136,7 +136,8 @@ def test_multi_account_complete_device_isolation() -> None:
             assert vertical.get_samples() == []
             assert agent.recent_sessions() == []
             assert ds_store.list_datasets() == []
-            assert pol_repo.list_all() == []
+            shared_models = pol_repo.list_all()
+            assert len(shared_models) == 1 and shared_models[0]["id"] == "act_v1"
 
             settings.set("serial_port", "/dev/ttyUSB0")
             teach.ensure_home([1, 2, 3, 4, 5, 6])
@@ -273,5 +274,67 @@ def test_register_disabled_and_admin_only_user_management() -> None:
                 assert res_upd["user"]["device_label"] == "设备B-已修改"
             finally:
                 reset_request_user(t_adm)
+    finally:
+        db.drop_schema()
+
+
+def test_shared_policy_model_delete_only_admin_or_uploader() -> None:
+    """任意账号上传的策略模型全局可见，但仅管理员与上传者本人可以删除。"""
+    from so101.policy import registry as policy_registry
+
+    db = Database(schema=f"test_pol_perm_{uuid.uuid4().hex[:8]}")
+    try:
+        users = UserRepository(db)
+        pol_repo = PolicyRepository(db)
+        fake_s3 = FakeS3Storage("so-101-vlm")
+
+        admin_u = users.create_user(username="adm_01", password="pass123456", is_admin=True)
+        owner_u = users.create_user(username="owner_01", password="pass123456", is_admin=False)
+        other_u = users.create_user(username="other_01", password="pass123456", is_admin=False)
+
+        # owner_01 上传两个共享模型
+        t_owner = set_request_user(owner_u["id"], owner_u["username"])
+        try:
+            for mid in ("m_self_del", "m_admin_del"):
+                pol_repo.upsert({"id": mid, "name": mid, "storage_prefix": f"models/{mid}"})
+                fake_s3.put_text(f"models/{mid}/pretrained_model/config.json", "{}")
+            listed_owner = policy_registry.list_local_models(repo=pol_repo, u_repo=users)
+            assert len(listed_owner) == 2
+            assert all(m["can_delete"] is True for m in listed_owner)
+            assert all(m["uploaded_by"] == "owner_01" for m in listed_owner)
+        finally:
+            reset_request_user(t_owner)
+
+        # other_01 可见但无删除权限
+        t_other = set_request_user(other_u["id"], other_u["username"])
+        try:
+            listed_other = policy_registry.list_local_models(repo=pol_repo, u_repo=users)
+            assert len(listed_other) == 2
+            assert all(m["can_delete"] is False for m in listed_other)
+            try:
+                policy_registry.delete_model("m_self_del", repo=pol_repo, storage=fake_s3, u_repo=users)
+                raise AssertionError("Non-owner non-admin should be rejected")
+            except PermissionError:
+                pass
+        finally:
+            reset_request_user(t_other)
+
+        # 上传者本人可以删除自己的模型
+        t_owner2 = set_request_user(owner_u["id"], owner_u["username"])
+        try:
+            policy_registry.delete_model("m_self_del", repo=pol_repo, storage=fake_s3, u_repo=users)
+            assert pol_repo.get("m_self_del") is None
+        finally:
+            reset_request_user(t_owner2)
+
+        # 管理员可以删除其他账号上传的模型
+        t_adm = set_request_user(admin_u["id"], admin_u["username"])
+        try:
+            listed_adm = policy_registry.list_local_models(repo=pol_repo, u_repo=users)
+            assert len(listed_adm) == 1 and listed_adm[0]["can_delete"] is True
+            policy_registry.delete_model("m_admin_del", repo=pol_repo, storage=fake_s3, u_repo=users)
+            assert pol_repo.get("m_admin_del") is None
+        finally:
+            reset_request_user(t_adm)
     finally:
         db.drop_schema()

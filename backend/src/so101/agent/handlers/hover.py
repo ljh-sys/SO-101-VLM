@@ -168,6 +168,25 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
     tx, ty, parallax_shift = correct_ray_height_parallax(
         ctx.handeye_calib, raw_tx, raw_ty, local_z, object_center_height_mm=center_h
     )
+    # 扫描位 3D 质心前置融合：常规抓取若 D405 已在扫描位可靠测出真实 3D 中心（且与 VLM 单应点偏差在 3~28mm 内），
+    # 直接采纳 3D 中心作为悬停目标，消除 10~20mm 初始单应/点击偏差；偏心抓点保持 VLM 指定的物理重心位置不拉回。
+    if (
+        not off_center_grasp
+        and ctx.dry_arm is None
+        and isinstance(depth_target_meta, dict)
+        and depth_target_meta.get("reliable")
+    ):
+        sc_xy = depth_target_meta.get("center_xy_mm")
+        if isinstance(sc_xy, (list, tuple)) and len(sc_xy) == 2:
+            scx, scy = round(float(sc_xy[0]), 1), round(float(sc_xy[1]), 1)
+            scan_shift = math.hypot(scx - tx, scy - ty)
+            if 3.0 <= scan_shift <= 28.0 and _workspace_reach_error(scx, scy, local_z) is None:
+                depth_target_meta = {
+                    **depth_target_meta,
+                    "scan_center_applied": True,
+                    "scan_center_shift_mm": [round(scx - tx, 1), round(scy - ty, 1)],
+                }
+                tx, ty = scx, scy
     reach_err = _workspace_reach_error(tx, ty, local_z)
     if reach_err is not None:
         return {
@@ -387,6 +406,18 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
         else None
     )
     ctx.last_blocked = bool(res_h.get("blocked", False))
+    ctx.hover_incomplete_error = None
+    if res_h.get("blocked") and not res_h.get("aborted") and isinstance(raw_tgt, (list, tuple)) and len(raw_tgt) == 2:
+        ach_h = res_h.get("achieved") or {}
+        if isinstance(ach_h, dict) and ach_h.get("x_mm") is not None and ach_h.get("y_mm") is not None:
+            blk_xy_err = math.hypot(float(ach_h["x_mm"]) - float(raw_tgt[0]), float(ach_h["y_mm"]) - float(raw_tgt[1]))
+            if blk_xy_err > 15.0:
+                ctx.hover_incomplete_error = (
+                    f"上一步悬停运动受阻未到达目标正上方（水平偏差 {blk_xy_err:.1f}mm），"
+                    "禁止盲目垂降，请先回扫描位或调整抓点后再重新悬停对准。"
+                )
+                ctx.last_hover_target_xy = None
+                res_h["hover_incomplete_xy_error_mm"] = round(blk_xy_err, 1)
     ctx.hover_depth_frame = None
     ctx.hover_3d_refinement = None
     ctx.hover_table_z_mm = round(float(local_z), 1)
@@ -445,13 +476,15 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                     # 明确长条物抓取（如笔/杆 >=40mm），悬停仅扫到 <15mm 孤立小点说明未完整扫到杆身，拒绝用噪点改写物高/物宽
                     h3d = {**h3d, "reliable": False, "reason": "slender_cluster_too_small"}
                 res_h["hover_3d_servo"] = h3d
-                # 动态实时桌面高度防护：若悬停深度测得当前处真实桌面高于外推标定平面（table_bias_mm > 0），动态抬高下探底板防顶桌。
-                # 矮物（<=20mm）必须直贴桌面抓取：此时若仍抬高 12mm 会把下探终点架空到物体顶面之上，
-                # 指尖从矮物上方擦过导致反复抓空；矮物档仅允许 1.0mm 微抬，真正的防顶桌由下探负载触停（contact_stop_on_load）兜底。
+                # 动态实时桌面高度防护：
+                # 6-DoF 标定已在扫描位通过 RANSAC 实时拟合真实桌面并完成下垂补偿，悬停近距常见的 +2~4mm table_bias_mm
+                # 属于 D405 近距双目系统偏置而非桌面抬高；严禁据此把下探底板整体架高 4~12mm 导致夹爪悬空夹不到。
+                # 6-DoF 标定或矮物统一将微抬上限压至 1.0mm（旧版非 6-DoF 标定封顶 4.0mm），真实触桌由负载触停兜底。
                 h3_bias = h3d.get("table_bias_mm")
                 if isinstance(h3_bias, (int, float)) and math.isfinite(float(h3_bias)) and float(h3_bias) > 1.0:
-                    is_low_object = obj_h_opt is not None and float(obj_h_opt) <= 20.0
-                    bias_cap = 1.0 if is_low_object else 12.0
+                    is_6dof_calib = isinstance(ctx.handeye_calib, dict) and ctx.handeye_calib.get("version") == "v2_6dof"
+                    is_low_object = obj_h_opt is not None and float(obj_h_opt) <= 25.0
+                    bias_cap = 1.0 if (is_6dof_calib or is_low_object) else 4.0
                     ctx.hover_table_z_mm = round(float(local_z) + min(bias_cap, float(h3_bias)), 1)
                 if not h3d.get("reliable"):
                     # 悬停 3D 检出异常/与脚印冲突时同步清空扫描期物高保护，防止错误高度带入下探
@@ -503,7 +536,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                             fe_fb = jedge_fb["fixed_edge_xy_mm"]
                             me_fb = jedge_fb["moving_edge_xy_mm"]
                             ctx.hover_jaw_edges_xy_mm = ((float(fe_fb[0]), float(fe_fb[1])), (float(me_fb[0]), float(me_fb[1])))
-                        need_shift_fb = (live_clear < g_target - 1.5) or (not off_center_grasp and live_clear > g_target + 6.0)
+                        need_shift_fb = (live_clear < g_target - 1.5) or (live_clear > g_target + 4.5)
                         if (
                             6.0 <= live_span <= open_span_fb - 10.0
                             and abs(shift_along) <= 18.0
@@ -591,16 +624,20 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                             pass
                 elif float(h3d.get("delta_norm_mm", 999.0)) <= 36.0:
                     delta_norm_h3 = float(h3d.get("delta_norm_mm", 999.0))
-                    # 当悬停 3D 实测可靠（|table_bias_mm| <= 18mm，兼容常规 -11~-14mm 桌面偏置）且非偏心抓点时，
-                    # 若实测正上方 3D 质心与扫描点有 3.0~16.0mm 偏移，直接同步对齐正上方真实 3D 中心
-                    # （同时修正沿张合轴与垂直张合轴两方向偏移，避免球体/高物沿垂直轴偏心擦边）；
-                    # 更大偏差 (>16mm) 交由带红线的悬停视觉复核确认正上方。
+                    # 当悬停 3D 实测可靠（|table_bias_mm| <= 18mm）且非偏心抓点时，直接对齐正上方真实 3D 中心；
+                    # 若悬停物高与扫描位实测一致（确认锁在同一物体而非邻物），纠偏上限放宽至 24mm，否则保持保守的 16mm 上限。
                     abs_h3_bias = abs(float(h3d.get("table_bias_mm", 0.0) or 0.0))
                     c_h3 = h3d.get("center_xy_mm")
+                    h3_h_val = float(h3d.get("height_mm", 0.0) or 0.0)
+                    h3_height_matches_scan = (
+                        depth_measured_h is None
+                        or abs(h3_h_val - float(depth_measured_h)) <= max(12.0, float(depth_measured_h) * 0.45)
+                    )
+                    max_xy_shift_mm = 24.0 if h3_height_matches_scan else 16.0
                     if (
                         not off_center_grasp
                         and abs_h3_bias <= 18.0
-                        and 3.0 <= delta_norm_h3 <= 16.0
+                        and 3.0 <= delta_norm_h3 <= max_xy_shift_mm
                         and isinstance(c_h3, (list, tuple))
                         and len(c_h3) == 2
                         and _workspace_reach_error(float(c_h3[0]), float(c_h3[1]), local_z) is None
@@ -729,7 +766,9 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                                         h3d["target_graze_mm"] = g_target
                         shift_along = live_clear - g_target
                         new_mov_clear = open_span_now - (live_mov - shift_along)
-                        need_shift = (live_clear < g_target - 1.5) or (not off_center_grasp and live_clear > g_target + 6.0)
+                        # 沿张合轴微调仅修正定爪外侧净距，不改变沿物体长轴的偏心重心抓点；
+                        # 因此偏心模式同样允许收回过大的定爪留白（> g_target + 4.5mm），防动爪漏抓
+                        need_shift = (live_clear < g_target - 1.5) or (live_clear > g_target + 4.5)
                         if (
                             6.0 <= live_span <= open_span_now - 8.0
                             and abs(shift_along) <= 24.0

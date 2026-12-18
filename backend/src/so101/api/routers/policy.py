@@ -87,6 +87,8 @@ async def upload_policy(
             )
             policy_runner.invalidate_model_cache(str(model["id"]))
             return {"ok": True, "model": model}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except ObjectStorageError as exc:
@@ -114,6 +116,8 @@ def remove_policy(model_id: str) -> dict[str, Any]:
         delete_model(model_id)
         policy_runner.invalidate_model_cache(model_id)
         return {"ok": True}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

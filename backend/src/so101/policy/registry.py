@@ -16,8 +16,8 @@ from typing import Any
 
 from so101.core import config
 from so101.core.app_config import get_app_config
-from so101.core.auth import DEFAULT_PRIMARY_USER_ID, get_current_user_id
-from so101.repositories import PolicyRepository, policy_repo
+from so101.core.auth import DEFAULT_PRIMARY_USER_ID, get_current_user_id, get_current_username
+from so101.repositories import PolicyRepository, UserRepository, policy_repo, user_repo
 from so101.storage import ObjectStorageError, get_object_storage, load_storage_config
 
 logger = logging.getLogger(__name__)
@@ -47,23 +47,49 @@ def _validate_model_id(model_id: str) -> str:
 
 
 def _model_oss_prefix(model_id: str) -> str:
-    uid = get_current_user_id()
-    if uid and uid != DEFAULT_PRIMARY_USER_ID:
-        return f"users/{uid}/models/{model_id}"
+    """所有策略模型统一存放在全局共享前缀 models/{model_id}，任意账号均可访问。"""
     return f"models/{model_id}"
 
 
 def _model_cache_dir(model_id: str) -> Path:
+    """全局共享运行期 /tmp 模型缓存目录，避免多账号重复下载同一份权重。"""
+    return MODEL_CACHE_ROOT / "shared" / model_id
+
+
+def _current_actor_access(u_repo: UserRepository | None = None) -> tuple[str, bool]:
+    """返回 (current_user_id, is_admin)。"""
     uid = get_current_user_id()
-    return MODEL_CACHE_ROOT / (uid or DEFAULT_PRIMARY_USER_ID) / model_id
+    urepo = u_repo if u_repo is not None else user_repo
+    is_admin = False
+    try:
+        user = urepo.get_by_id(uid)
+        is_admin = bool(user and user.get("is_admin"))
+    except Exception:
+        is_admin = False
+    return uid, is_admin
 
 
-def _format_public_model(item: dict[str, Any], *, bucket: str = "") -> dict[str, Any]:
+def _can_manage_model(meta: dict[str, Any], *, actor_uid: str, actor_is_admin: bool) -> bool:
+    """仅管理员或模型上传者本人拥有删除/覆盖权限。"""
+    if actor_is_admin:
+        return True
+    owner_uid = str(meta.get("user_id") or "")
+    return bool(owner_uid and owner_uid == actor_uid)
+
+
+def _format_public_model(
+    item: dict[str, Any],
+    *,
+    bucket: str = "",
+    can_delete: bool | None = None,
+) -> dict[str, Any]:
     out = dict(item)
     prefix = str(out.get("storage_prefix") or _model_oss_prefix(str(out["id"])))
     if out.get("storage_backend") == "oss":
         b = bucket or str(load_storage_config().get("bucket") or "oss")
         out["path"] = f"oss://{b}/{prefix}"
+    if can_delete is not None:
+        out["can_delete"] = bool(can_delete)
     return out
 
 
@@ -153,9 +179,15 @@ def upload_model_dir_to_oss(
     readme_override: str | None = None,
     repo: PolicyRepository | None = None,
     storage: Any | None = None,
+    u_repo: UserRepository | None = None,
 ) -> dict[str, Any]:
     """校验本地模型目录、全量上传至云端 OSS，并在 PostgreSQL 注册元数据。"""
     clean_id = _validate_model_id(model_id)
+    db_repo = repo if repo is not None else policy_repo
+    existing = db_repo.get(clean_id)
+    actor_uid, actor_is_admin = _current_actor_access(u_repo)
+    if existing is not None and not _can_manage_model(existing, actor_uid=actor_uid, actor_is_admin=actor_is_admin):
+        raise PermissionError("同名模型由其他账号上传，仅管理员或上传者本人可覆盖")
     pretrained, found_readme = _find_pretrained_in_extracted(local_dir)
     cfg = json.loads((pretrained / "config.json").read_text(encoding="utf-8"))
     if str(cfg.get("type", "")).lower() != "act":
@@ -196,9 +228,9 @@ def upload_model_dir_to_oss(
         uploaded_files.append("README.txt")
 
     now = _utc_now_iso()
-    db_repo = repo if repo is not None else policy_repo
-    existing = db_repo.get(clean_id)
     record: dict[str, Any] = {
+        "user_id": actor_uid,
+        "uploaded_by": get_current_username(),
         "id": clean_id,
         "name": (name or "").strip() or clean_id,
         "type": str(cfg.get("type", "act")),
@@ -225,7 +257,7 @@ def upload_model_dir_to_oss(
     if cache_dir.exists():
         shutil.rmtree(cache_dir, ignore_errors=True)
 
-    return _format_public_model(record, bucket=cli.bucket)
+    return _format_public_model(record, bucket=cli.bucket, can_delete=True)
 
 
 def upload_model_zip(
@@ -426,6 +458,7 @@ def inspect_model(
     root: Path | None = None,
     *,
     repo: PolicyRepository | None = None,
+    u_repo: UserRepository | None = None,
 ) -> dict[str, Any]:
     clean_id = _validate_model_id(model_id)
     if root is not None:
@@ -434,15 +467,117 @@ def inspect_model(
     meta = db_repo.get(clean_id)
     if meta is None:
         raise FileNotFoundError(f"未找到策略模型: {clean_id}")
-    return _format_public_model(meta)
+    actor_uid, actor_is_admin = _current_actor_access(u_repo)
+    return _format_public_model(
+        meta,
+        can_delete=_can_manage_model(meta, actor_uid=actor_uid, actor_is_admin=actor_is_admin),
+    )
+
+
+_oss_sync_last_ts = 0.0
+
+
+def sync_models_from_oss(
+    *,
+    repo: PolicyRepository | None = None,
+    storage: Any | None = None,
+) -> int:
+    """扫描云端共享目录 models/ 中尚未在数据库登记的 ACT 策略模型，轻量读取 config.json 后自动注册（不下载大权重）。"""
+    cli = storage if storage is not None else get_object_storage()
+    if cli is None:
+        return 0
+    db_repo = repo if repo is not None else policy_repo
+    existing_ids = {str(m["id"]) for m in db_repo.list_all()}
+
+    objs = cli.list_objects("models/")
+    if not objs:
+        return 0
+
+    grouped: dict[str, dict[str, dict[str, Any]]] = {}
+    for obj in objs:
+        rel = str(obj.get("rel_path") or "").lstrip("/")
+        parts = rel.split("/")
+        if len(parts) < 3 or parts[0] != "models":
+            continue
+        mid = parts[1]
+        if not _MODEL_ID_RE.fullmatch(mid):
+            continue
+        inner = "/".join(parts[2:])
+        grouped.setdefault(mid, {})[inner] = obj
+
+    registered = 0
+    now = _utc_now_iso()
+    for mid, files_map in sorted(grouped.items()):
+        if mid in existing_ids:
+            continue
+        if "pretrained_model/config.json" in files_map and "pretrained_model/model.safetensors" in files_map:
+            cfg_inner = "pretrained_model/config.json"
+            weights_inner = "pretrained_model/model.safetensors"
+        elif "config.json" in files_map and "model.safetensors" in files_map:
+            cfg_inner = "config.json"
+            weights_inner = "model.safetensors"
+        else:
+            continue
+        try:
+            cfg_raw = cli.get_text(f"models/{mid}/{cfg_inner}")
+            cfg = json.loads(cfg_raw)
+        except Exception as exc:
+            logger.warning("同步云端模型 %s 读取 config.json 失败，已跳过: %s", mid, exc)
+            continue
+        if str(cfg.get("type", "")).lower() != "act":
+            continue
+
+        in_feats = cfg.get("input_features") or {}
+        out_feats = cfg.get("output_features") or {}
+        cam_keys = [k for k, v in in_feats.items() if isinstance(v, dict) and v.get("type") == "VISUAL"]
+        cam_shape = in_feats[cam_keys[0]].get("shape") if cam_keys else None
+        weights_meta = files_map[weights_inner]
+        size_mb = round(int(weights_meta.get("size") or 0) / (1024 * 1024), 1)
+        weights_etag = str(weights_meta.get("etag") or "").strip('"')[:32]
+
+        readme_text = ""
+        for rname in ("README.txt", "README.md", "pretrained_model/README.md"):
+            if rname in files_map:
+                try:
+                    readme_text = cli.get_text(f"models/{mid}/{rname}").strip()
+                except Exception:
+                    readme_text = ""
+                break
+
+        record: dict[str, Any] = {
+            "id": mid,
+            "name": mid,
+            "type": str(cfg.get("type", "act")),
+            "vision_backbone": str(cfg.get("vision_backbone", "resnet18")),
+            "chunk_size": int(cfg.get("chunk_size", 50)),
+            "n_action_steps": int(cfg.get("n_action_steps", 50)),
+            "camera_keys": cam_keys,
+            "image_shape": cam_shape,
+            "state_dim": int((in_feats.get("observation.state") or {}).get("shape", [6])[0]),
+            "action_dim": int((out_feats.get("action") or {}).get("shape", [6])[0]),
+            "size_mb": size_mb,
+            "storage_backend": "oss",
+            "storage_prefix": f"models/{mid}",
+            "weights_etag": weights_etag,
+            "readme": readme_text,
+            "files": sorted(files_map.keys()),
+            "created_at": now,
+            "updated_at": now,
+        }
+        db_repo.upsert(record)
+        registered += 1
+        logger.info("已自动从云端同步共享策略模型: %s (%.1f MB)", mid, size_mb)
+    return registered
 
 
 def list_local_models(
     root: Path | None = None,
     *,
     repo: PolicyRepository | None = None,
+    u_repo: UserRepository | None = None,
 ) -> list[dict[str, Any]]:
-    """返回已注册策略模型列表（默认读 PostgreSQL；显式传 root 时扫描目录供单元测试使用）。"""
+    """返回全局共享策略模型列表（默认读 PostgreSQL，首次为空时自动同步云端 models/ 目录；显式传 root 时扫描目录供单元测试使用）。"""
+    global _oss_sync_last_ts
     if root is not None:
         base = Path(root)
         if not base.is_dir():
@@ -458,8 +593,24 @@ def list_local_models(
         return items
 
     db_repo = repo if repo is not None else policy_repo
+    models = db_repo.list_all()
+    if repo is None and not models and (time.monotonic() - _oss_sync_last_ts) > 30.0:
+        _oss_sync_last_ts = time.monotonic()
+        try:
+            if sync_models_from_oss(repo=db_repo) > 0:
+                models = db_repo.list_all()
+        except Exception as exc:
+            logger.debug("自动同步云端共享模型跳过: %s", exc)
     bucket = str(load_storage_config().get("bucket") or "")
-    return [_format_public_model(m, bucket=bucket) for m in db_repo.list_all()]
+    actor_uid, actor_is_admin = _current_actor_access(u_repo)
+    return [
+        _format_public_model(
+            m,
+            bucket=bucket,
+            can_delete=_can_manage_model(m, actor_uid=actor_uid, actor_is_admin=actor_is_admin),
+        )
+        for m in models
+    ]
 
 
 def delete_model(
@@ -467,12 +618,16 @@ def delete_model(
     *,
     repo: PolicyRepository | None = None,
     storage: Any | None = None,
+    u_repo: UserRepository | None = None,
 ) -> None:
     clean_id = _validate_model_id(model_id)
     db_repo = repo if repo is not None else policy_repo
     meta = db_repo.get(clean_id)
     if meta is None:
         raise FileNotFoundError(f"未找到策略模型: {clean_id}")
+    actor_uid, actor_is_admin = _current_actor_access(u_repo)
+    if not _can_manage_model(meta, actor_uid=actor_uid, actor_is_admin=actor_is_admin):
+        raise PermissionError("仅管理员或上传者本人可删除该模型")
     cli = storage if storage is not None else get_object_storage()
     if cli is not None:
         prefix = str(meta.get("storage_prefix") or _model_oss_prefix(clean_id))

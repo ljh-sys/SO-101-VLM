@@ -37,26 +37,27 @@ def effective_open_span_mm() -> float:
 
 
 def _compute_grasp_z(local_surface_z: float, object_height_mm: float) -> float:
-    """根据局部桌面高度与物体估算高度计算安全抓取深度（适配单动爪圆弧抬升，扁矮物直贴桌面、高物抱稳腰线）。
+    """根据局部桌面高度与物体估算高度计算紧贴桌面的安全抓取深度（适配单动爪圆弧抬升，全物体尽量贴桌抓稳）。
 
     SO-101 为单铰链动爪结构：张口时动爪尖端沿圆弧相对定爪尖额外抬高 4~18mm。
-    定爪尖必须压到物体中线以下，动爪闭合时才能把物体真正兜进两侧爪掌之间。
-    - 扁平/极矮物体（<=15mm）：目标直贴桌面（offset=0.0mm），配合下探负载触停（contact_stop_on_load）
-      与轻柔贴桌探底闭环，彻底消除手眼/TCP 标定残余误差导致的悬空擦顶；
-    - 矮小物体（15~20mm）：连续平滑过渡到 0.0~0.5mm；
-    - 中小物体（20~40mm）：连续过渡到 +0.5~7.0mm 的中线抓深；
-    - 中高/球形物体（>40mm）：定爪尖压低至下 18%（+7.0~20.0mm），
-      确保铰链动爪尖端依然落在球体赤道下方，避免动爪压在球顶斜面把圆球挤飞。
+    因此定爪尖需尽量贴近桌面下探，配合下探负载触停（contact_stop_on_load=True）兜底防顶桌：
+    - 扁矮物体（<=15mm）：直贴桌面（offset=0.0mm）；
+    - 矮小物体（15~20mm）：平滑过渡 0.0~0.5mm；
+    - 常规物体（20~35mm）：紧贴桌面仅留 +0.5~1.5mm，杜绝在物体上方悬空擦顶；
+    - 中高物体（35~65mm）：平滑过渡 +1.5~4.5mm，保证动爪尖低于圆球/物体腰线以下；
+    - 超高物体（>65mm）：封顶 +8.0mm，避免抬高到半空脱抓。
     """
     h = max(4.0, min(140.0, float(object_height_mm)))
     if h <= 15.0:
         offset = 0.0
     elif h <= 20.0:
         offset = (h - 15.0) * (0.5 / 5.0)
-    elif h <= 40.0:
-        offset = 0.5 + (h - 20.0) * (6.5 / 20.0)
+    elif h <= 35.0:
+        offset = 0.5 + (h - 20.0) * (1.0 / 15.0)
+    elif h <= 65.0:
+        offset = 1.5 + (h - 35.0) * (3.0 / 30.0)
     else:
-        offset = max(7.0, min(20.0, h * 0.18))
+        offset = min(8.0, 4.5 + (h - 65.0) * 0.08)
     return max(_cp().kinematics.Z_FLOOR_MM, min(_cp().kinematics.Z_MAX_MM, round(local_surface_z + offset, 1)))
 
 
@@ -229,11 +230,13 @@ def compute_fixed_jaw_clearance_mm(object_width_mm: float, open_span_mm: float) 
     实测净隙闭环共同保证（见 pick_primitives 的下探净隙校验）。
     """
     w = max(0.0, float(object_width_mm))
-    free_gap = max(0.0, float(open_span_mm) - w)
-    # 连续线性收窄：27.5mm(细件) -> 21.0mm(超宽件)，优先确保定爪留足充裕防撞间隙
-    desired = max(21.0, min(27.5, 28.2 - w * 0.062))
-    # 优先保障定爪侧防顶撞，同时为动爪侧保留 >=8mm 基础包夹余量；极端宽物允许压到 5.0mm 下限
-    max_safe = max(5.0, (free_gap - 8.0) * 0.65)
+    # 桌面抓取高度处动爪指腹有效水平净跨度保守封顶 102mm，避免高估大张角弦长把物体挤出动爪包夹区
+    eff_open = min(float(open_span_mm), 102.0)
+    free_gap = max(0.0, eff_open - w)
+    # 适配 6-DoF 高精度手眼标定：连续线性收窄 15.8mm(细件) -> 11.0mm(超宽件)，
+    # 既避免定爪撞边，又把物体稳留在两爪包夹居中区（动爪侧保底 >=10mm）
+    desired = max(11.0, min(15.8, 16.5 - w * 0.072))
+    max_safe = max(5.0, (free_gap - 10.0) * 0.52)
     return round(min(desired, max_safe), 1)
 
 

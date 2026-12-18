@@ -427,6 +427,17 @@ class ACTPolicyRuntime:
         elif self._pre_stats:
             self._post_stats = self._pre_stats
 
+    def state_stats(self) -> tuple[list[float], list[float]] | None:
+        """返回模型训练期 observation.state 的 (mean, std) 统计向量（6 维），用于启动姿态分布对齐。"""
+        mean = self._pre_stats.get("observation.state.mean")
+        std = self._pre_stats.get("observation.state.std")
+        if mean is None or std is None or mean.numel() < 6 or std.numel() < 6:
+            return None
+        return (
+            [float(x) for x in mean.detach().cpu().tolist()[:6]],
+            [float(x) for x in std.detach().cpu().tolist()[:6]],
+        )
+
     def _normalize(self, key: str, ftype: str, tensor: torch.Tensor) -> torch.Tensor:
         mode = str(self.norm_map.get(ftype, "MEAN_STD")).upper()
         if mode == "IDENTITY":

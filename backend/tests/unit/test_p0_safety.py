@@ -66,6 +66,103 @@ def test_bus_health_voltage_and_temperature_thresholds():
     )
     assert very_hot["level"] == "warn"
 
+    # 总线干扰产生的失真温度尖刺（>110°C，如 150°C）自动过滤，不触发假高温告警
+    spike = evaluate_bus_health(
+        {"2": {"voltage": 11.8, "temperature": 150}},
+        nominal_12v=True,
+    )
+    assert spike["level"] == "ok" and spike["max_temperature"] is None
+
+
+def test_poll_servo_transient_comm_debounce_and_immediate_hw_fault():
+    """轮询遇到瞬时无响应先重试 1 次并经连续 3 帧防抖确认；真实硬件状态故障立即透传。"""
+    from so101.hardware.runtime import ArmRuntime
+    from so101.hardware.servo_bus import ServoReading
+
+    rt = ArmRuntime.__new__(ArmRuntime)
+    rt._comm_err_streak = {}
+
+    class FakeBus:
+        def __init__(self, seq):
+            self.seq = list(seq)
+
+        def read_status(self, sid):
+            return self.seq.pop(0)
+
+    good = ServoReading(id=5, position=2048, voltage=11.8, temperature=42)
+    no_resp = ServoReading(id=5, error="servo 5: no response")
+    hw_err = ServoReading(id=5, error="servo 5: status error 0x20 (过载)")
+    prev_good = {
+        "position": 2048, "goal": 2048, "temperature": 42, "voltage": 11.8,
+        "speed": 0, "torque": 1, "moving": 0, "error": None,
+    }
+
+    # 1. 单帧抖动通过立即重试 1 次直接恢复，零误报
+    r1 = rt._poll_servo_with_debounce(FakeBus([no_resp, good]), 5, prev_good)
+    assert r1["error"] is None and r1["position"] == 2048 and rt._comm_err_streak[5] == 0
+
+    # 2. 持续失联前 2 轮沿用上一帧健康数据防闪烁，第 3 轮确认上报故障
+    bus_dead = FakeBus([no_resp] * 6)
+    f1 = rt._poll_servo_with_debounce(bus_dead, 5, prev_good)
+    assert f1["error"] is None and f1["position"] == 2048
+    f2 = rt._poll_servo_with_debounce(bus_dead, 5, f1)
+    assert f2["error"] is None and f2["position"] == 2048
+    f3 = rt._poll_servo_with_debounce(bus_dead, 5, f2)
+    assert f3["error"] == "servo 5: no response"
+
+    # 3. 通信恢复后连续错误计数清零
+    f4 = rt._poll_servo_with_debounce(FakeBus([good]), 5, f3)
+    assert f4["error"] is None and rt._comm_err_streak[5] == 0
+
+    # 4. 非通信类真实硬件故障（如过载状态位）首帧立即上报，不做防抖掩盖
+    f5 = rt._poll_servo_with_debounce(FakeBus([hw_err]), 5, prev_good)
+    assert f5["error"] == hw_err.error
+
+    # 5. 温度滑动中值 + EMA + 迟滞滤波：吸收瞬时尖刺（94/150°C）与 ±1°C 边界抖动，同时真实升温可正常跟踪
+    rt_t = ArmRuntime.__new__(ArmRuntime)
+    rt_t._comm_err_streak = {}
+    noisy_seq = [60, 61, 60, 94, 60, 150, 61, 60, 61, 60]
+    outs = [rt_t._smooth_temperature(5, t) for t in noisy_seq]
+    assert all(59 <= v <= 62 for v in outs), f"unexpected flicker: {outs}"
+    # 持续升温至 72°C 后应平稳跟随上升至 >=70°C
+    for _ in range(15):
+        last_t = rt_t._smooth_temperature(5, 72)
+    assert last_t >= 70
+
+
+def test_act_policy_holding_guard_and_scan_j5_alignment():
+    """ACT 闭环持物判定不得在张爪 65~70% 悬空时误报已夹持；旧标定 J5 分布模型启动时自动对齐扫描位 J5。"""
+    from so101.policy.runner import _align_scan_target_for_policy, _is_policy_holding
+
+    # 1. 复现 tennis_pick_act 截图误判：未执行闭爪、开度 69%（<= hold_max）绝不能判持物
+    t_69 = kinematics.gripper_pct_to_tick(69.0)
+    assert not _is_policy_holding(t_69, g_cmd_pct=68.4, g_load=None, close_commanded=False)
+    # 即使曾经闭爪，若目标开度正在张开（释放阶段）也不算持物
+    t_50 = kinematics.gripper_pct_to_tick(50.0)
+    assert not _is_policy_holding(t_50, g_cmd_pct=58.0, g_load=120, close_commanded=True)
+    # 真正闭爪夹住物体（压紧过冲或收窄至 <=55%）正确判持物
+    assert _is_policy_holding(t_50, g_cmd_pct=36.0, g_load=None, close_commanded=True)
+    t_64 = kinematics.gripper_pct_to_tick(64.0)
+    assert _is_policy_holding(t_64, g_cmd_pct=58.0, g_load=None, close_commanded=True)
+    # 空闭（低于 hold_min 且无负载）不判持物
+    t_empty = kinematics.gripper_close_tick() + 5
+    assert not _is_policy_holding(t_empty, g_cmd_pct=0.0, g_load=40, close_commanded=True)
+
+    # 2. 训练期 J5 高度集中在 -91.5°±2.1° 而当前扫描位在 0.5° 时，自动对齐启动位 J5
+    scan_ticks = {1: 2090, 2: 1373, 3: 2342, 4: 3051, 5: 2054, 6: 2973}
+    tennis_stats = ([-11.3, -5.1, 7.9, 83.5, -91.46, 67.5], [22.6, 16.8, 16.3, 12.3, 2.08, 31.2])
+    aligned, note = _align_scan_target_for_policy(scan_ticks, tennis_stats)
+    assert note is not None and "J5" in note
+    assert abs(kinematics.joint_tick_to_deg(5, aligned[5]) - (-91.46)) < 1.5
+    # 其余 1~4/6 轴保持扫描位原刻度不变
+    for sid in (1, 2, 3, 4, 6):
+        assert aligned[sid] == scan_ticks[sid]
+
+    # 3. 与当前标定一致的新模型（J5 均值 +3.2°±18.2°）保持原扫描位不改动
+    cube_stats = ([-8.7, -30.3, 31.1, 65.2, 3.24, 15.1], [15.3, 60.3, 54.6, 14.8, 18.24, 14.4])
+    same, note2 = _align_scan_target_for_policy(scan_ticks, cube_stats)
+    assert note2 is None and same == scan_ticks
+
 
 def test_servo_thermal_status_bit_never_blocks_motion():
     """固件过热位 0x04 必须只告警不阻断：温度再高也不能让示教/上力矩/数据采集整链停摆。"""

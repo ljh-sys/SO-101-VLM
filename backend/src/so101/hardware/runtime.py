@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import statistics
 import threading
+from collections import deque
 from typing import Any
 
 from fastapi import HTTPException
@@ -18,13 +20,31 @@ logger = logging.getLogger(__name__)
 # 真正的过热保护由 STS3215 固件自身的过热位（0x04）承担。
 TEMP_WARN_C = 55
 TEMP_HOT_C = 70
+TEMP_MAX_PLAUSIBLE_C = 110
 HEALTH_CRITICAL_CONSECUTIVE = 3
+SERVO_COMM_ERROR_CONSECUTIVE = 3
 VOLT_12V_DETECT_THRESHOLD = 9.0
 VOLT_12V_WARN_V = 10.5
 VOLT_12V_CRIT_V = 9.8
 VOLT_6V_WARN_V = 5.8
 VOLT_6V_CRIT_V = 5.2
 VOLT_OVER_CRIT_V = 14.5
+
+_TRANSIENT_COMM_MARKERS = (
+    "no response",
+    "truncated frame",
+    "checksum mismatch",
+    "wrong id in reply",
+    "short read",
+)
+
+
+def _is_transient_comm_error(err: str | None) -> bool:
+    """判断舵机读状态错误是否属于总线瞬时通信抖动（不含硬件状态位故障或串口断开）。"""
+    if not err:
+        return False
+    low = err.lower()
+    return any(m in low for m in _TRANSIENT_COMM_MARKERS)
 
 
 def evaluate_bus_health(
@@ -42,7 +62,7 @@ def evaluate_bus_health(
         t = s.get("temperature")
         if isinstance(v, (int, float)) and v > 0.5:
             voltages.append((sid_str, float(v)))
-        if isinstance(t, (int, float)) and t > 0:
+        if isinstance(t, (int, float)) and 0 < int(t) <= TEMP_MAX_PLAUSIBLE_C:
             temps.append((sid_str, int(t)))
 
     alerts: list[str] = []
@@ -118,6 +138,10 @@ class ArmRuntime:
         }
         self._nominal_12v: bool | None = None
         self._crit_streak: int = 0
+        self._comm_err_streak: dict[int, int] = {}
+        self._temp_windows: dict[int, deque[int]] = {}
+        self._temp_ema: dict[int, float] = {}
+        self._temp_display: dict[int, int] = {}
         self._poll_thread: threading.Thread | None = None
         self._poll_stop = threading.Event()
         self._live_motion_ticks: dict[int, int] = {}
@@ -202,28 +226,110 @@ class ArmRuntime:
             baud = int(self.state["serial_baud"])
         config.save_settings(speed, port, baud)
 
+    def _smooth_temperature(self, sid: int, raw_temp: int | float | None) -> int | None:
+        """对舵机温度做滑动中值 + EMA + 迟滞滤波，消除 NTC/ADC 瞬时抖动导致的数值闪烁与反复告警。"""
+        if not hasattr(self, "_temp_windows"):
+            self._temp_windows = {}
+            self._temp_ema = {}
+            self._temp_display = {}
+        if not isinstance(raw_temp, (int, float)) or isinstance(raw_temp, bool):
+            return self._temp_display.get(sid)
+        t_val = int(round(float(raw_temp)))
+        if t_val <= 0 or t_val > TEMP_MAX_PLAUSIBLE_C:
+            return self._temp_display.get(sid)
+
+        win = self._temp_windows.get(sid)
+        if win is None:
+            win = deque(maxlen=9)
+            self._temp_windows[sid] = win
+        win.append(t_val)
+        med = float(statistics.median(win))
+
+        prev_ema = self._temp_ema.get(sid)
+        ema = med if prev_ema is None else (prev_ema * 0.75 + med * 0.25)
+        self._temp_ema[sid] = ema
+
+        prev_disp = self._temp_display.get(sid)
+        if prev_disp is None or abs(ema - float(prev_disp)) >= 0.8:
+            disp = int(round(ema))
+            self._temp_display[sid] = disp
+            return disp
+        return prev_disp
+
+    def _poll_servo_with_debounce(
+        self,
+        bus: ServoBus,
+        sid: int,
+        prev_entry: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """轮询单个舵机状态：瞬时通信抖动先静默重试 1 次，连续 3 帧仍失败才上报异常。"""
+        import time
+
+        reading = bus.read_status(sid)
+        if _is_transient_comm_error(reading.error):
+            time.sleep(0.004)
+            reading = bus.read_status(sid)
+
+        if not reading.error:
+            self._comm_err_streak[sid] = 0
+            return {
+                "position": reading.position,
+                "goal": reading.goal,
+                "temperature": self._smooth_temperature(sid, reading.temperature),
+                "voltage": reading.voltage,
+                "speed": reading.speed,
+                "torque": reading.torque,
+                "moving": reading.moving,
+                "error": reading.error,
+            }
+
+        if _is_transient_comm_error(reading.error):
+            streak = self._comm_err_streak.get(sid, 0) + 1
+            self._comm_err_streak[sid] = streak
+            has_valid_prev = (
+                isinstance(prev_entry, dict)
+                and prev_entry.get("position") is not None
+                and not prev_entry.get("error")
+            )
+            if streak < SERVO_COMM_ERROR_CONSECUTIVE and has_valid_prev:
+                logger.debug(
+                    "舵机 #%d 瞬时通信无响应已防抖忽略 (%d/%d): %s",
+                    sid,
+                    streak,
+                    SERVO_COMM_ERROR_CONSECUTIVE,
+                    reading.error,
+                )
+                return dict(prev_entry)
+        else:
+            # 硬件状态位故障或底层串口 I/O 异常立即透传，不做通信防抖掩盖
+            self._comm_err_streak[sid] = SERVO_COMM_ERROR_CONSECUTIVE
+
+        return {
+            "position": reading.position,
+            "goal": reading.goal,
+            "temperature": reading.temperature,
+            "voltage": reading.voltage,
+            "speed": reading.speed,
+            "torque": reading.torque,
+            "moving": reading.moving,
+            "error": reading.error,
+        }
+
     def _poll_loop(self) -> None:
         while not self._poll_stop.is_set():
             with self.lock:
                 bus: ServoBus | None = self.state["bus"]
                 ids: list[int] = list(self.state["ids"])
+                prev_servos: dict[str, Any] = dict(self.state.get("servos") or {})
             if bus is None or not bus.is_open:
                 self._poll_stop.wait(0.5)
                 continue
             try:
                 snapshot: dict[str, Any] = {}
                 for sid in ids:
-                    reading = bus.read_status(sid)
-                    snapshot[str(sid)] = {
-                        "position": reading.position,
-                        "goal": reading.goal,
-                        "temperature": reading.temperature,
-                        "voltage": reading.voltage,
-                        "speed": reading.speed,
-                        "torque": reading.torque,
-                        "moving": reading.moving,
-                        "error": reading.error,
-                    }
+                    snapshot[str(sid)] = self._poll_servo_with_debounce(
+                        bus, sid, prev_servos.get(str(sid))
+                    )
             except Exception:
                 logger.exception("状态轮询异常,已跳过本轮")
                 self._poll_stop.wait(0.5)
@@ -336,6 +442,10 @@ class ArmRuntime:
         with self.lock:
             self._nominal_12v = None
             self._crit_streak = 0
+            self._comm_err_streak.clear()
+            self._temp_windows.clear()
+            self._temp_ema.clear()
+            self._temp_display.clear()
             self.state.update(
                 {
                     "bus": bus,
@@ -355,6 +465,10 @@ class ArmRuntime:
         with self.lock:
             bus: ServoBus | None = self.state["bus"]
             self._nominal_12v = None
+            self._comm_err_streak.clear()
+            self._temp_windows.clear()
+            self._temp_ema.clear()
+            self._temp_display.clear()
             self.state.update(
                 {
                     "bus": None,

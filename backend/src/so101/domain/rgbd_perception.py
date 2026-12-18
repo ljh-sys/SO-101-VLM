@@ -709,10 +709,12 @@ def measure_jaw_axis_edges_mm(
 def compute_graze_margin_mm(jaw_span_mm: float, open_span_mm: float) -> float:
     """按沿张合轴实测跨度与夹爪物理有效全张口动态均衡分配固定爪外侧安全贴边净距（mm）。"""
     span = max(4.0, float(jaw_span_mm))
-    free_gap = max(0.0, float(open_span_mm) - span)
-    # 优先保障定爪侧防顶撞（22.5~26.0mm 充裕间隙），同时确保动爪侧保留 >=8mm 包夹余量
-    desired = max(22.5, min(26.0, free_gap * 0.50))
-    max_safe = max(6.0, (free_gap - 8.0) * 0.62)
+    # 桌面抓取高度处动爪指腹有效水平净跨度保守封顶 102mm，避免高估大张角弦长导致定爪过度外退
+    eff_open = min(float(open_span_mm), 102.0)
+    free_gap = max(0.0, eff_open - span)
+    # 适配 6-DoF 高精度手眼标定：细物 15.5mm -> 宽物 11.5mm，同时确保动爪侧保留 >=10mm 包夹余量
+    desired = max(11.5, min(15.5, 16.2 - span * 0.065))
+    max_safe = max(5.5, (free_gap - 10.0) * 0.52)
     return round(min(desired, max_safe), 1)
 
 
@@ -1205,13 +1207,31 @@ def analyze_hover_target_3d(
     h_rel = h_raw - table_bias
 
     exp_x, exp_y = float(expected_obj_xy_mm[0]), float(expected_obj_xy_mm[1])
+    exp_h_val = float(expected_obj_height_mm) if (expected_obj_height_mm is not None and float(expected_obj_height_mm) > 0.0) else None
+    h_seed_ceil = (
+        min(185.0, max(exp_h_val * 1.65 + 16.0, exp_h_val + 28.0))
+        if exp_h_val is not None
+        else 185.0
+    )
+
     def _extract_cluster(pts_xyz: np.ndarray, pts_h: np.ndarray) -> tuple[dict[str, Any] | None, np.ndarray | None, np.ndarray | None, float, float, float, float, np.ndarray, np.ndarray]:
         xy_d = np.hypot(pts_xyz[:, 0] - exp_x, pts_xyz[:, 1] - exp_y)
-        near_r_loc = 42.0 if off_center_grasp else 78.0
-        n_fg = (pts_h >= 5.0) & (pts_h <= 185.0) & (xy_d <= near_r_loc)
-        if off_center_grasp and int(np.count_nonzero(n_fg)) < 25:
-            n_fg = (pts_h >= 5.0) & (pts_h <= 185.0) & (xy_d <= 78.0)
-        if int(np.count_nonzero(n_fg)) < 35:
+        # 近核优先逐级扩圈选种：先在预期目标紧邻小核（36mm）内确定局部顶高与中心，
+        # 彻底杜绝 50~78mm 外的更高物体或容器框壁拉高 r_top 后反手过滤掉正下方真实目标
+        core_radii = (36.0, 48.0, 78.0) if off_center_grasp else (36.0, 56.0, 78.0)
+        n_fg = None
+        seed_used_h_ceil = False
+        for h_cap in ((h_seed_ceil, 185.0) if h_seed_ceil < 184.5 else (185.0,)):
+            for rad in core_radii:
+                cand_fg = (pts_h >= 5.0) & (pts_h <= h_cap) & (xy_d <= rad)
+                min_pts = 25 if (off_center_grasp and rad <= 48.0) else 35
+                if int(np.count_nonzero(cand_fg)) >= min_pts:
+                    n_fg = cand_fg
+                    seed_used_h_ceil = h_cap < 184.5
+                    break
+            if n_fg is not None:
+                break
+        if n_fg is None:
             return (
                 {
                     "reliable": False,
@@ -1229,8 +1249,11 @@ def analyze_hover_target_3d(
             c_mask = n_fg & (pts_h >= max(h_fl, r_top * 0.48))
             r_xy = np.median(pts_xyz[c_mask if int(np.count_nonzero(c_mask)) >= 20 else n_fg, :2], axis=0)
             ax, ay = float(r_xy[0]), float(r_xy[1])
-            c_r = max(26.0, min(56.0, r_top * 0.95 + 14.0))
-        f_mask = (pts_h >= h_fl) & (pts_h <= 185.0) & (np.hypot(pts_xyz[:, 0] - ax, pts_xyz[:, 1] - ay) <= c_r)
+            c_r = max(26.0, min(52.0, r_top * 0.95 + 14.0))
+        f_h_cap = h_seed_ceil if seed_used_h_ceil else 185.0
+        f_mask = (pts_h >= h_fl) & (pts_h <= f_h_cap) & (np.hypot(pts_xyz[:, 0] - ax, pts_xyz[:, 1] - ay) <= c_r)
+        if int(np.count_nonzero(f_mask)) < 30 and f_h_cap < 184.5:
+            f_mask = (pts_h >= h_fl) & (pts_h <= 185.0) & (np.hypot(pts_xyz[:, 0] - ax, pts_xyz[:, 1] - ay) <= c_r)
         if int(np.count_nonzero(f_mask)) < 30:
             return {"reliable": False, "reason": "too_few_cluster_points", "fg_points": int(np.count_nonzero(f_mask))}, None, None, 0.0, 0.0, 0.0, 0.0, np.zeros(2), np.zeros(2)
         f_xyz = pts_xyz[f_mask]
