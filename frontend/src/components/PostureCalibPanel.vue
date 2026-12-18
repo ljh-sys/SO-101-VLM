@@ -12,7 +12,16 @@
         </template>
         <template #extra>
           <a-space :size="8" wrap>
-            <a-button size="small" type="primary" @click="enterEditMode">
+            <a-button
+              size="small"
+              :type="eepromAlignment?.needs_align ? 'primary' : 'default'"
+              :loading="aligning"
+              :disabled="!eepromAlignment?.available"
+              @click="autoAlignFromEeprom"
+            >
+              按硬件限位自动对齐
+            </a-button>
+            <a-button size="small" :type="eepromAlignment?.needs_align ? 'default' : 'primary'" @click="enterEditMode">
               查看并修改
             </a-button>
             <a-button size="small" @click="goNextEndEffector">
@@ -21,12 +30,40 @@
           </a-space>
         </template>
 
-        <div class="posture-caution">
-          除舵机方向装反外，请保持默认 0°，不要手动修改姿态校准。
+        <div
+          class="eeprom-status-strip"
+          :class="eepromAlignment?.available ? (eepromAlignment.needs_align ? 'warn' : 'ok') : 'idle'"
+        >
+          <span class="eeprom-dot" />
+          <span class="eeprom-status-text">
+            <template v-if="eepromAlignment?.available && eepromAlignment.needs_align">
+              硬件零位偏差 {{ eepromAlignment.max_delta_deg }}°
+            </template>
+            <template v-else-if="eepromAlignment?.available">
+              硬件零位已对齐
+            </template>
+            <template v-else>
+              连接机械臂后可自动对齐硬件零位
+            </template>
+          </span>
+          <a-button
+            v-if="eepromAlignment?.available && eepromAlignment.needs_align"
+            size="small"
+            type="primary"
+            :loading="aligning"
+            @click="autoAlignFromEeprom"
+          >
+            一键对齐
+          </a-button>
         </div>
 
         <div class="summary-joint-grid">
-          <div v-for="row in JOINT_ROWS" :key="row.sid" class="summary-joint-item">
+          <div
+            v-for="row in JOINT_ROWS"
+            :key="row.sid"
+            class="summary-joint-item"
+            :class="{ 'has-delta': jointNeedsAlign(row.sid) }"
+          >
             <div class="summary-joint-top">
               <span class="joint-id">{{ row.sid }}</span>
               <span class="summary-joint-label">{{ row.label }}</span>
@@ -37,8 +74,17 @@
                 {{ calibration.joints[String(row.sid)].sign === -1 ? '反向' : '正向' }}
               </span>
             </div>
-            <div class="summary-joint-val">
-              {{ formatOffset(calibration.joints[String(row.sid)].offset_deg) }}
+            <div class="summary-joint-val-row">
+              <span class="summary-joint-val">
+                {{ formatOffset(calibration.joints[String(row.sid)].offset_deg) }}
+              </span>
+              <span v-if="jointNeedsAlign(row.sid)" class="joint-rec-pill">
+                → {{ formatOffset(eepromAlignment?.recommended_offsets?.[String(row.sid)] ?? 0) }}
+              </span>
+            </div>
+            <div class="joint-gauge-track" aria-hidden="true">
+              <span class="joint-gauge-mid" />
+              <span class="joint-gauge-fill" :style="jointGaugeStyle(calibration.joints[String(row.sid)].offset_deg)" />
             </div>
           </div>
         </div>
@@ -95,9 +141,7 @@
             </div>
           </div>
 
-          <div class="guide-note posture-caution">
-            除舵机方向装反外，请保持 J1~J5 零位为 0°，不要凭肉眼微调姿态校准；改动后需重跑手眼标定。
-          </div>
+
         </a-card>
       </section>
 
@@ -111,9 +155,20 @@
             </div>
           </template>
           <template #extra>
-            <a-button size="small" type="text" :loading="loading" @click="loadCalibration(false)">
-              重新读取
-            </a-button>
+            <a-space :size="6">
+              <a-button
+                size="small"
+                :type="eepromAlignment?.needs_align ? 'primary' : 'default'"
+                :loading="aligning"
+                :disabled="!eepromAlignment?.available"
+                @click="autoAlignFromEeprom"
+              >
+                按硬件限位自动对齐
+              </a-button>
+              <a-button size="small" type="text" :loading="loading" @click="loadCalibration(false)">
+                重新读取
+              </a-button>
+            </a-space>
           </template>
 
           <div class="joint-list">
@@ -273,11 +328,23 @@ import type { CalibrationStateResponse, SocketMessage, TcpPose } from '../types'
 
 const RobotViewer = defineAsyncComponent(() => import('./RobotViewer.vue'))
 
+interface EepromAlignmentInfo {
+  available: boolean
+  reason?: string
+  hw_limits?: Record<string, [number, number]>
+  recommended_offsets: Record<string, number>
+  deltas_deg?: Record<string, number>
+  max_delta_deg: number
+  needs_align: boolean
+}
+
 interface ArmViewApiResponse {
   ok?: boolean
   configured?: boolean
   joints_changed?: boolean
   calibration: (ArmViewCalibration & { updated_at?: string | null }) | null
+  eeprom_alignment?: EepromAlignmentInfo | null
+  applied_offsets?: Record<string, number>
 }
 
 type ViewMode = 'iso' | 'front' | 'side' | 'top'
@@ -313,6 +380,8 @@ const updatedAt = ref<string | null>(null)
 const dirty = ref(false)
 const loading = ref(false)
 const saving = ref(false)
+const aligning = ref(false)
+const eepromAlignment = ref<EepromAlignmentInfo | null>(null)
 const showGripperView = ref(false)
 
 const isSummaryMode = computed(() => configured.value && !editing.value)
@@ -333,6 +402,20 @@ let isUnmounted = false
 function formatOffset(deg: number): string {
   const rounded = Math.round(deg * 10) / 10
   return `${rounded > 0 ? '+' : ''}${rounded.toFixed(1)}°`
+}
+
+function jointNeedsAlign(sid: number): boolean {
+  if (!eepromAlignment.value?.available) return false
+  const d = eepromAlignment.value.deltas_deg?.[String(sid)]
+  return typeof d === 'number' && Math.abs(d) >= 3.0
+}
+
+function jointGaugeStyle(deg: number): Record<string, string> {
+  const clamped = Math.max(-45, Math.min(45, Number(deg) || 0))
+  const halfPct = (Math.abs(clamped) / 45) * 50
+  return clamped >= 0
+    ? { left: '50%', width: `${halfPct}%` }
+    : { left: `${50 - halfPct}%`, width: `${halfPct}%` }
 }
 
 function toFiniteNumber(value: NumberInput): number | null {
@@ -572,6 +655,7 @@ async function loadCalibration(silent = false): Promise<void> {
     configured.value = Boolean(res.configured ?? res.calibration)
     updatedAt.value = res.calibration?.updated_at ?? null
     calibration.value = normalizeArmViewCalibration(res.calibration)
+    eepromAlignment.value = res.eeprom_alignment ?? null
     dirty.value = false
     if (!configured.value) {
       editing.value = true
@@ -600,6 +684,9 @@ async function saveCalibration(): Promise<boolean> {
     configured.value = true
     updatedAt.value = res.calibration?.updated_at ?? null
     calibration.value = normalizeArmViewCalibration(res.calibration)
+    if (res.eeprom_alignment !== undefined) {
+      eepromAlignment.value = res.eeprom_alignment ?? null
+    }
     dirty.value = false
     // 保存后自动收起 3D 视口并断开实时推流，释放资源
     editing.value = false
@@ -638,6 +725,30 @@ function goNextEndEffector(): void {
     return
   }
   emit('go-end-effector')
+}
+
+async function autoAlignFromEeprom(): Promise<void> {
+  aligning.value = true
+  try {
+    const res = await api<ArmViewApiResponse>('/api/settings/arm-view/auto-align-eeprom', 'POST')
+    configured.value = true
+    updatedAt.value = res.calibration?.updated_at ?? null
+    calibration.value = normalizeArmViewCalibration(res.calibration)
+    eepromAlignment.value = res.eeprom_alignment ?? null
+    dirty.value = false
+    editing.value = false
+    showGripperView.value = false
+    closeSocket()
+    emitStatus()
+    const j = calibration.value.joints
+    message.success(
+      `已按硬件限位自动对齐：J2 ${formatOffset(j['2'].offset_deg)}、J3 ${formatOffset(j['3'].offset_deg)}、J4 ${formatOffset(j['4'].offset_deg)}，请重跑手眼标定与自动触板消零`,
+    )
+  } catch (err) {
+    message.error(`自动对齐失败: ${errorMessage(err)}`)
+  } finally {
+    aligning.value = false
+  }
 }
 
 async function resetAll(): Promise<void> {
@@ -1086,4 +1197,98 @@ onBeforeUnmount(() => {
     flex-wrap: wrap;
   }
 }
+
+.eeprom-status-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  background: #f8fafc;
+  color: #475569;
+}
+
+.eeprom-status-strip.ok {
+  background: #f0fdf4;
+  border-color: #bbf7d0;
+  color: #15803d;
+}
+
+.eeprom-status-strip.warn {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #b45309;
+}
+
+.eeprom-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.eeprom-status-text {
+  flex: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.summary-joint-item.has-delta {
+  border-color: #fcd34d;
+  background: #fffdf5;
+}
+
+.summary-joint-val-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.joint-rec-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: #b45309;
+  background: #fef3c7;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.joint-gauge-track {
+  position: relative;
+  height: 4px;
+  margin-top: 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.08);
+  overflow: hidden;
+}
+
+.joint-gauge-mid {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(15, 23, 42, 0.25);
+}
+
+.joint-gauge-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: #0f172a;
+  transition: left 0.2s ease, width 0.2s ease;
+}
+
+.summary-joint-item.has-delta .joint-gauge-fill {
+  background: #d97706;
+}
+
 </style>

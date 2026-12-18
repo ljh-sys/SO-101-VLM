@@ -253,3 +253,99 @@ def estimate_cartesian_position(ticks: dict[int, int]) -> tuple[float, float, fl
     """返回指尖 (x, y, z)，单位 mm。"""
     pose = fk_ticks(ticks)
     return pose["x_mm"], pose["y_mm"], pose["z_mm"]
+
+
+# SO-101 物理机械限位在 URDF 坐标系下的标称中点（度）：
+# 实测多台出厂/标准装机 SO-101 的硬件 EEPROM 限位总行程高度一致（J2≈207°、J3≈194°、J4≈205°），
+# 但机械硬限位相对 URDF 0° 存在固定结构非对称（J2≈-3.0°、J3≈+3.2°、J4≈-6.5°）。
+SO101_EEPROM_NOMINAL_MID_DEG: dict[int, float] = {
+    2: -4.5,
+    3: 3.2,
+    4: -6.0,
+}
+SO101_EEPROM_VALID_SPAN_TICKS: tuple[int, int] = (1700, 2900)
+SO101_EEPROM_MAX_OFFSET_DEG = 45.0
+SO101_EEPROM_NEEDS_ALIGN_THRESHOLD_DEG = 4.5
+
+
+def estimate_joint_offsets_from_eeprom_limits(
+    hw_limits: dict[int, tuple[int, int]] | None,
+    current_joints: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """根据舵机硬件 EEPROM 机械限位自动估算 J2/J3/J4 零位偏置（度），免除人工肉眼微调姿态校准。"""
+    if not isinstance(hw_limits, dict) or not hw_limits:
+        return {
+            "available": False,
+            "reason": "未读取到舵机硬件 EEPROM 限位，请先连接机械臂串口",
+            "hw_limits": {},
+            "recommended_offsets": {},
+            "deltas_deg": {},
+            "max_delta_deg": 0.0,
+            "needs_align": False,
+        }
+
+    lo_span, hi_span = SO101_EEPROM_VALID_SPAN_TICKS
+    recommended: dict[str, float] = {}
+    deltas: dict[str, float] = {}
+    used_limits: dict[str, list[int]] = {}
+
+    for sid in (2, 3, 4):
+        lim = hw_limits.get(sid)
+        if not isinstance(lim, (tuple, list)) or len(lim) != 2:
+            return {
+                "available": False,
+                "reason": f"舵机 J{sid} 缺少有效的硬件 EEPROM 限位，无法自动对齐",
+                "hw_limits": used_limits,
+                "recommended_offsets": {},
+                "deltas_deg": {},
+                "max_delta_deg": 0.0,
+                "needs_align": False,
+            }
+        lo, hi = int(lim[0]), int(lim[1])
+        if (lo == 0 and hi >= 4095) or hi <= lo:
+            return {
+                "available": False,
+                "reason": f"舵机 J{sid} 硬件 EEPROM 限位处于出厂无限制状态（{lo}~{hi}），请先完成底层限位写入",
+                "hw_limits": used_limits,
+                "recommended_offsets": {},
+                "deltas_deg": {},
+                "max_delta_deg": 0.0,
+                "needs_align": False,
+            }
+        span = hi - lo
+        if not (lo_span <= span <= hi_span):
+            return {
+                "available": False,
+                "reason": f"舵机 J{sid} 硬件 EEPROM 行程异常（{lo}~{hi}，跨度 {span} tick），为防误对齐已取消",
+                "hw_limits": used_limits,
+                "recommended_offsets": {},
+                "deltas_deg": {},
+                "max_delta_deg": 0.0,
+                "needs_align": False,
+            }
+
+        key = str(sid)
+        entry = current_joints.get(key) if isinstance(current_joints, dict) else None
+        sign = -1 if isinstance(entry, dict) and entry.get("sign") == -1 else 1
+        cur_off = float(entry.get("offset_deg", 0.0)) if isinstance(entry, dict) else 0.0
+        if not math.isfinite(cur_off):
+            cur_off = 0.0
+
+        mid_tick = 0.5 * (lo + hi)
+        actual_mid_deg = sign * (mid_tick - POSITION_CENTER) * DEG_PER_TICK
+        rec_off = SO101_EEPROM_NOMINAL_MID_DEG[sid] - actual_mid_deg
+        rec_off = round(max(-SO101_EEPROM_MAX_OFFSET_DEG, min(SO101_EEPROM_MAX_OFFSET_DEG, rec_off)), 1)
+        recommended[key] = rec_off
+        deltas[key] = round(rec_off - cur_off, 1)
+        used_limits[key] = [lo, hi]
+
+    max_delta = max((abs(v) for v in deltas.values()), default=0.0)
+    return {
+        "available": True,
+        "reason": "",
+        "hw_limits": used_limits,
+        "recommended_offsets": recommended,
+        "deltas_deg": deltas,
+        "max_delta_deg": round(max_delta, 1),
+        "needs_align": max_delta >= SO101_EEPROM_NEEDS_ALIGN_THRESHOLD_DEG,
+    }

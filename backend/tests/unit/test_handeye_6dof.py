@@ -679,5 +679,89 @@ class TestHandeye6DoF(unittest.TestCase):
         self.assertEqual(good_sag["posture_warning"], "")
 
 
+
+    def test_14dof_closed_loop_j4_touch_refinement(self) -> None:
+        from unittest.mock import patch
+        from so101.domain.handeye_6dof import refine_handeye_j4_with_near_touches
+
+        spec = CharucoBoardSpec()
+        xs = np.arange(1, spec.cols, dtype=np.float64) * spec.square_mm
+        ys = np.arange(1, spec.rows, dtype=np.float64) * spec.square_mm
+        gx, gy = np.meshgrid(xs, ys)
+        obj_nom = np.column_stack([gx.ravel(), gy.ravel(), np.zeros(gx.size, dtype=np.float64)])
+        true_scale = 0.96
+        obj_real = obj_nom * true_scale
+
+        img_w, img_h = 640, 480
+        K_true = np.array([[395.8, 0.0, 313.5], [0.0, 395.1, 239.8], [0.0, 0.0, 1.0]], dtype=np.float64)
+        dist_true = np.array([-0.045, 0.037, 0.0, 0.0, 0.0], dtype=np.float64)
+        t_wc_true = _make_true_t_wc()
+        t_bb_true = _make_true_board_tf(tilt_x_deg=0.0, tilt_y_deg=0.0, z_mm=-97.0)
+        tip_tf = np.asarray(kinematics.get_tcp_tip_tf(), dtype=np.float64).reshape(4, 4)
+        tip_tf[:3, 3] *= 1000.0
+
+        with patch.object(kinematics.fk, "get_arm_joint_calib", return_value={s: (1, 0.0) for s in range(1, 6)}):
+            poses = generate_charuco_capture_poses({1: 2106, 2: 1569, 3: 2268, 4: 3121, 5: 2029, 6: 1426})
+            dq4_true = -2.8
+            rng = np.random.default_rng(19)
+            obs = []
+            for p in poses:
+                q_sw = [kinematics.joint_tick_to_deg(s, p["ticks"][s]) for s in range(1, 6)]
+                q_rl = [q_sw[0], q_sw[1], q_sw[2], q_sw[3] + dq4_true, q_sw[4]]
+                w_sw = np.asarray(kinematics.fk_wrist_tf_deg(q_sw), dtype=np.float64).reshape(4, 4)
+                w_sw[:3, 3] *= 1000.0
+                w_rl = np.asarray(kinematics.fk_wrist_tf_deg(q_rl), dtype=np.float64).reshape(4, 4)
+                w_rl[:3, 3] *= 1000.0
+                t_cb = _se3_inv(t_wc_true) @ _se3_inv(w_rl) @ t_bb_true
+                p_cam = (obj_real @ t_cb[:3, :3].T) + t_cb[:3, 3]
+                uv = _project_points_pinhole_dist(p_cam, K_true, dist_true) + rng.normal(0.0, 0.25, (len(obj_nom), 2))
+                obs.append({
+                    "corners": uv,
+                    "corner_ids": np.arange(len(obj_nom), dtype=np.int32),
+                    "obj_points": obj_nom,
+                    "wrist_tf_mm": w_sw,
+                    "q_deg": q_sw,
+                    "corner_depths_mm": p_cam[:, 2].copy(),
+                })
+            near_qs = []
+            for tx, ty in ((182.0, 60.0), (182.0, -40.0)):
+                lo, hi = -130.0, -70.0
+                q_best = None
+                for _ in range(18):
+                    mid = 0.5 * (lo + hi)
+                    sol, _, _ = kinematics.solve_ik_flexible_pitch(tx, ty, mid, preferred_pitch_deg=90.0, roll_deg=0.0)
+                    if sol is None:
+                        lo = mid
+                        continue
+                    q_sw = [kinematics.joint_tick_to_deg(s, sol[s]) for s in range(1, 6)]
+                    q_rl = [q_sw[0], q_sw[1], q_sw[2], q_sw[3] + dq4_true, q_sw[4]]
+                    w_rl = np.asarray(kinematics.fk_wrist_tf_deg(q_rl), dtype=np.float64).reshape(4, 4)
+                    w_rl[:3, 3] *= 1000.0
+                    z_rl = float((w_rl @ tip_tf)[2, 3])
+                    q_best = q_sw
+                    if z_rl < -96.0:
+                        lo = mid
+                    else:
+                        hi = mid
+                assert q_best is not None
+                near_qs.append(q_best)
+
+            sol_13 = solve_handeye_6dof(obs, image_size=(img_w, img_h), spec=spec, return_views=True)
+            ref = refine_handeye_j4_with_near_touches(
+                sol_13["_kept_views"],
+                near_qs,
+                sol_13["camera_matrix"],
+                sol_13["dist_coeffs"],
+                sol_13["cam_in_ee_tf"],
+                sol_13["board_in_base_tf"],
+                s_board_init=float(sol_13["board_scale"]),
+                spec=spec,
+            )
+            self.assertTrue(ref["ok"])
+            self.assertAlmostEqual(ref["dq4_deg"], dq4_true, delta=0.8)
+            self.assertLess(ref["board_tilt_deg"], 2.0)
+            self.assertLess(ref["reproj_mean_px"], 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

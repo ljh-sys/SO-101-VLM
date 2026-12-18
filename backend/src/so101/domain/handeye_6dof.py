@@ -735,6 +735,7 @@ def solve_handeye_6dof(
     spec: CharucoBoardSpec | None = None,
     max_reproj_px: float = DEFAULT_MAX_REPROJ_PX,
     max_board_std_mm: float = DEFAULT_MAX_BOARD_STD_MM,
+    return_views: bool = False,
 ) -> dict[str, Any]:
     """由多视角 ChArUco 检测 + 对应腕部 FK 位姿联合解算 6-DoF 眼在手上标定结果。
 
@@ -1236,6 +1237,7 @@ def solve_handeye_6dof(
             "effective_square_mm": round(board_spec.square_mm * s_board, 2),
             "per_view_reproj_px": per_view_errs,
         },
+        **({"_kept_views": kept_views} if return_views else {}),
     }
 
 
@@ -1271,6 +1273,230 @@ def eval_sag_dz_mm(sag_model: dict[str, Any] | None, x_mm: float, y_mm: float) -
         return 0.0
     r = math.hypot(float(x_mm), float(y_mm))
     return max(-35.0, min(40.0, c0 + k * (r - r0)))
+
+
+
+
+def refine_handeye_j4_with_near_touches(
+    views: list[dict[str, Any]],
+    near_touch_q_list: list[list[float]],
+    camera_matrix: np.ndarray | list[list[float]],
+    dist_coeffs: np.ndarray | list[float],
+    t_wc_init: np.ndarray | list[list[float]],
+    t_bb_init: np.ndarray | list[list[float]],
+    *,
+    s_board_init: float = 1.0,
+    spec: CharucoBoardSpec | None = None,
+    nominal_near_sag_mm: float = 1.0,
+    max_dq4_deg: float = 8.0,
+    max_iters: int = 40,
+) -> dict[str, Any]:
+    """14-DoF 视觉+近端触板闭环联合精修 (T_wrist_cam, T_base_board, s_board, ΔJ4)。
+
+    在完成硬件限位对齐与 6-DoF 手眼标定后，利用第 2 步垂降（pitch=90°）近端触板高度约束
+    打破俯拍视角中 (ΔJ4, t_wc_z) 的弱可观退化，自动消除 3D 打印机械硬限位个体 ±2°~4° 公差。
+    """
+    from so101.kinematics.fk import fk_wrist_tf_deg
+    from so101.kinematics.gripper import get_tcp_tip_tf
+
+    if len(views) < 6 or not near_touch_q_list:
+        return {"ok": False, "reason": "insufficient_inputs"}
+
+    board_spec = spec or CharucoBoardSpec()
+    K = np.asarray(camera_matrix, dtype=np.float64).reshape(3, 3)
+    dist = np.asarray(dist_coeffs, dtype=np.float64).reshape(-1)
+    t_wc = np.asarray(t_wc_init, dtype=np.float64).reshape(4, 4).copy()
+    t_bb = np.asarray(t_bb_init, dtype=np.float64).reshape(4, 4).copy()
+    s_b = float(max(0.85, min(1.04, s_board_init)))
+    dq4 = 0.0
+
+    tip_tf = np.asarray(get_tcp_tip_tf(), dtype=np.float64).reshape(4, 4)
+    tip_tf[:3, 3] *= 1000.0
+
+    def _fk_tip_mm(q_deg: list[float]) -> np.ndarray:
+        w = np.asarray(fk_wrist_tf_deg(q_deg), dtype=np.float64).reshape(4, 4)
+        w[:3, 3] *= 1000.0
+        return (w @ tip_tf)[:3, 3]
+
+    q0_list = [np.asarray(v["q_deg"], dtype=np.float64).reshape(5) for v in views]
+    obj_list = [np.asarray(v["obj_points"], dtype=np.float64).reshape(-1, 3) for v in views]
+    obs_list = [np.asarray(v["corners"], dtype=np.float64).reshape(-1, 2) for v in views]
+    dz_list = [v.get("corner_depths_mm") for v in views]
+    has_depth = any(isinstance(dz, np.ndarray) and int(np.count_nonzero(dz > 0.0)) > 0 for dz in dz_list)
+    touch_qs = [np.asarray(q, dtype=np.float64).reshape(5) for q in near_touch_q_list]
+
+    def _apply(cwc: np.ndarray, cbb: np.ndarray, cs: float, cdq4: float, dx: np.ndarray):
+        nwc = cwc.copy()
+        nwc[:3, :3] = cwc[:3, :3] @ _so3_exp(dx[0:3])
+        nwc[:3, 3] = cwc[:3, 3] + dx[3:6]
+        nbb = cbb.copy()
+        nbb[:3, :3] = cbb[:3, :3] @ _so3_exp(dx[6:9])
+        nbb[:3, 3] = cbb[:3, 3] + dx[9:12]
+        ns = max(0.85, min(1.04, cs + float(dx[12])))
+        ndq4 = max(-max_dq4_deg, min(max_dq4_deg, cdq4 + float(dx[13])))
+        return nwc, nbb, ns, ndq4
+
+    def _residuals(cwc: np.ndarray, cbb: np.ndarray, cs: float, cdq4: float) -> tuple[np.ndarray, int, int]:
+        inv_wc = _se3_inv(cwc)
+        px_chunks: list[np.ndarray] = []
+        d_chunks: list[np.ndarray] = []
+        for q0, obj, obs, dz in zip(q0_list, obj_list, obs_list, dz_list):
+            q = [float(q0[0]), float(q0[1]), float(q0[2]), float(q0[3]) + cdq4, float(q0[4])]
+            w = np.asarray(fk_wrist_tf_deg(q), dtype=np.float64).reshape(4, 4)
+            w[:3, 3] *= 1000.0
+            t_cb = inv_wc @ _se3_inv(w) @ cbb
+            p_cam = ((obj * cs) @ t_cb[:3, :3].T) + t_cb[:3, 3]
+            px_chunks.append((_project_points_pinhole_dist(p_cam, K, dist) - obs).reshape(-1))
+            if has_depth and isinstance(dz, np.ndarray) and dz.shape[0] == p_cam.shape[0]:
+                vd = dz > 0.0
+                if np.any(vd):
+                    d_chunks.append((p_cam[vd, 2] - dz[vd]) * 0.25)
+        px_r = np.concatenate(px_chunks) if px_chunks else np.empty(0, dtype=np.float64)
+        n_px = int(px_r.size)
+        d_r = np.empty(0, dtype=np.float64)
+        if d_chunks:
+            d_raw = np.concatenate(d_chunks) / 0.25
+            med_b = float(np.median(d_raw))
+            ex = max(0.0, abs(med_b) - 2.5) * (1.0 if med_b >= 0.0 else -1.0)
+            d_r = (d_raw - med_b + ex) * 0.25
+        n_d = int(d_r.size)
+
+        normal = cbb[:3, 2].copy()
+        if float(normal[2]) < 0.0:
+            normal = -normal
+        origin = cbb[:3, 3]
+        t_res: list[float] = []
+        for qt in touch_qs:
+            q_cor = [float(qt[0]), float(qt[1]), float(qt[2]), float(qt[3]) + cdq4, float(qt[4])]
+            tip = _fk_tip_mm(q_cor)
+            sd = float(np.dot(normal, tip - origin)) - float(nominal_near_sag_mm)
+            t_res.append(sd * 2.5)
+
+        bn = cbb[:3, 2]
+        bn_xy = float(math.hypot(float(bn[0]), float(bn[1])))
+        td = math.sin(math.radians(3.5))
+        if bn_xy > td and bn_xy > 1e-9:
+            er = (bn_xy - td) / bn_xy
+            tilt_r = np.array([float(bn[0]) * er * 160.0, float(bn[1]) * er * 160.0], dtype=np.float64)
+        else:
+            tilt_r = np.zeros(2, dtype=np.float64)
+        dq_r = np.array([cdq4 * 0.3], dtype=np.float64)
+        scale_r = np.array([(cs - s_board_init) * (35.0 if has_depth else 15.0)], dtype=np.float64)
+        return np.concatenate([px_r, d_r, np.asarray(t_res, dtype=np.float64), tilt_r, dq_r, scale_r]), n_px, n_d
+
+    def _cost_w(r: np.ndarray, n_px: int, n_d: int) -> tuple[float, np.ndarray]:
+        rp = r[:n_px].reshape(-1, 2)
+        nm = np.linalg.norm(rp, axis=1)
+        wp = np.where(nm <= 2.0, 1.0, 2.0 / np.maximum(nm, 1e-9))
+        parts = [np.repeat(wp, 2)]
+        if n_d > 0:
+            rd = np.abs(r[n_px : n_px + n_d])
+            parts.append(np.where(rd <= 3.0, 1.0, 3.0 / np.maximum(rd, 1e-9)))
+        n_tail = int(r.size - n_px - n_d)
+        if n_tail > 0:
+            parts.append(np.ones(n_tail, dtype=np.float64))
+        w = np.concatenate(parts)
+        return float(0.5 * np.sum(w * r * r)), w
+
+    r0, n_px, n_d = _residuals(t_wc, t_bb, s_b, dq4)
+    if n_px < 24 or not np.all(np.isfinite(r0)):
+        return {"ok": False, "reason": "invalid_initial_residuals"}
+
+    cost, w = _cost_w(r0, n_px, n_d)
+    lam = 1e-2
+    eps = np.array(
+        [1e-5, 1e-5, 1e-5, 1e-3, 1e-3, 1e-3, 1e-5, 1e-5, 1e-5, 1e-3, 1e-3, 1e-3, 1e-4, 2e-3],
+        dtype=np.float64,
+    )
+    for _ in range(max_iters):
+        J = np.empty((r0.size, 14), dtype=np.float64)
+        for j in range(14):
+            dp = np.zeros(14, dtype=np.float64)
+            dp[j] = eps[j]
+            rp, _, _ = _residuals(*_apply(t_wc, t_bb, s_b, dq4, dp))
+            J[:, j] = (rp - r0) / eps[j]
+        if not np.all(np.isfinite(J)):
+            break
+        Jw = J * w[:, None]
+        H = Jw.T @ J
+        g = Jw.T @ r0
+        diag_h = np.maximum(np.diag(H), 1e-6)
+        accepted = False
+        done_converged = False
+        for _ in range(8):
+            try:
+                dx = -np.linalg.solve(H + lam * np.diag(diag_h), g)
+            except np.linalg.LinAlgError:
+                lam *= 10.0
+                continue
+            if not np.all(np.isfinite(dx)):
+                lam *= 10.0
+                continue
+            cand = _apply(t_wc, t_bb, s_b, dq4, dx)
+            rc, _, _ = _residuals(*cand)
+            if not np.all(np.isfinite(rc)):
+                lam *= 10.0
+                continue
+            cc, cw = _cost_w(rc, n_px, n_d)
+            if cc < cost:
+                imp = cost - cc
+                t_wc, t_bb, s_b, dq4 = cand
+                r0, cost, w = rc, cc, cw
+                lam = max(1e-7, lam * 0.35)
+                accepted = True
+                if imp < 1e-6 or float(np.linalg.norm(dx)) < 1e-6:
+                    done_converged = True
+                break
+            lam = min(1e6, lam * 5.0)
+        if not accepted or done_converged:
+            break
+
+    inv_wc = _se3_inv(t_wc)
+    all_errs: list[float] = []
+    depth_diffs: list[float] = []
+    for q0, obj, obs, dz in zip(q0_list, obj_list, obs_list, dz_list):
+        q = [float(q0[0]), float(q0[1]), float(q0[2]), float(q0[3]) + dq4, float(q0[4])]
+        w_m = np.asarray(fk_wrist_tf_deg(q), dtype=np.float64).reshape(4, 4)
+        w_m[:3, 3] *= 1000.0
+        t_cb = inv_wc @ _se3_inv(w_m) @ t_bb
+        p_cam = ((obj * s_b) @ t_cb[:3, :3].T) + t_cb[:3, 3]
+        all_errs.extend(np.linalg.norm(_project_points_pinhole_dist(p_cam, K, dist) - obs, axis=1).tolist())
+        if has_depth and isinstance(dz, np.ndarray) and dz.shape[0] == p_cam.shape[0]:
+            vd = dz > 0.0
+            if np.any(vd):
+                depth_diffs.extend((p_cam[vd, 2] - dz[vd]).tolist())
+
+    errs_arr = np.asarray(all_errs, dtype=np.float64)
+    reproj_mean = float(np.mean(errs_arr)) if errs_arr.size else 999.0
+    reproj_rmse = float(np.sqrt(np.mean(errs_arr * errs_arr))) if errs_arr.size else 999.0
+    reproj_p95 = float(np.percentile(errs_arr, 95)) if errs_arr.size else 999.0
+    plane, normal = _plane_from_tf(t_bb)
+    tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(normal[2])))))
+    bc_local = np.array(
+        [0.5 * (board_spec.cols - 2) * board_spec.square_mm * s_b, 0.5 * (board_spec.rows - 2) * board_spec.square_mm * s_b, 0.0],
+        dtype=np.float64,
+    )
+    bc_world = (t_bb[:3, :3] @ bc_local) + t_bb[:3, 3]
+    raw_depth_bias = float(np.median(depth_diffs)) if depth_diffs else 0.0
+    depth_bias = max(-6.0, min(6.0, raw_depth_bias))
+
+    return {
+        "ok": True,
+        "dq4_deg": round(float(dq4), 2),
+        "t_wc": t_wc,
+        "t_bb": t_bb,
+        "s_board": round(float(s_b), 4),
+        "effective_square_mm": round(float(board_spec.square_mm * s_b), 2),
+        "cam_in_ee_tf": [[round(float(x), 6) for x in row] for row in t_wc.tolist()],
+        "board_in_base_tf": [[round(float(x), 6) for x in row] for row in t_bb.tolist()],
+        "board_plane_base": plane,
+        "board_center_base_mm": [round(float(x), 2) for x in bc_world.tolist()],
+        "board_tilt_deg": round(float(tilt_deg), 2),
+        "reproj_mean_px": round(reproj_mean, 3),
+        "reproj_rmse_px": round(reproj_rmse, 3),
+        "reproj_p95_px": round(reproj_p95, 3),
+        "depth_z_bias_mm": round(depth_bias, 2),
+    }
 
 
 def fit_sag_model_from_touches(
@@ -1368,11 +1594,9 @@ def fit_sag_model_from_touches(
     near_samples = [item for item in clean_samples if float(item["radius_mm"]) <= 215.0]
     worst_near = max(near_samples, key=lambda item: abs(float(item["sag_dz_mm"]))) if near_samples else None
     posture_warning = ""
-    if worst_near is not None and abs(float(worst_near["sag_dz_mm"])) >= 8.0:
+    if worst_near is not None and abs(float(worst_near["sag_dz_mm"])) >= 9.5:
         posture_warning = (
-            f"近端触板高度偏差偏大（{float(worst_near['sag_dz_mm']):+.1f} mm），"
-            "通常说明第 1 步「姿态校准」J2/J3/J4 零位与真机不一致（易导致垂降水平前冲/后偏），"
-            "建议先重新核对姿态校准后再执行手眼标定"
+            f"近端触板偏差 {float(worst_near['sag_dz_mm']):+.1f} mm，请检查相机支架固定与姿态校准后重跑标定"
         )
     return {
         "calibrated": True,

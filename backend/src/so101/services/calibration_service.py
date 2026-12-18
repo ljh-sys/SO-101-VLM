@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from so101 import kinematics, motion
-from so101.core.auth import get_current_username, run_in_user_context
+from so101.core.auth import get_current_user_id, get_current_username, run_in_user_context
 from so101.domain.handeye import (
     compute_homography,
     eval_table_z,
@@ -30,6 +30,7 @@ from so101.domain.handeye_6dof import (
     fit_sag_model_from_touches,
     generate_charuco_capture_poses,
     is_6dof_calib,
+    refine_handeye_j4_with_near_touches,
     refresh_6dof_calib_for_pose,
     render_charuco_overlay_jpeg,
     solve_handeye_6dof,
@@ -58,6 +59,49 @@ _auto6dof_jobs_by_user: dict[str, dict[str, Any]] = {}
 _auto6dof_abort_by_user: dict[str, threading.Event] = {}
 # uid -> worker Thread handle（用于检测异常退出，防止状态永久卡死）
 _auto6dof_threads_by_user: dict[str, threading.Thread] = {}
+# uid -> 最近一次 6-DoF 求解观测上下文（供第 2 步自动触板联合闭环精修残余 J4 零偏）
+_last_6dof_ctx_by_user: dict[str, dict[str, Any]] = {}
+
+
+def _maybe_auto_align_eeprom_before_6dof() -> dict[str, float] | None:
+    """若当前连接机械臂的硬件 EEPROM 限位与已存 J2/J3/J4 零位偏差 >= 4.5°，自动对齐以适配任意异构 SO-101 机台。"""
+    try:
+        from so101.motion.trajectory import get_hardware_joint_limits
+
+        hw_limits = get_hardware_joint_limits()
+        if not hw_limits:
+            return None
+        arm_raw = settings_repo.get("arm_view_calibration")
+        arm_obj = json.loads(arm_raw) if arm_raw else {}
+        if not isinstance(arm_obj, dict):
+            arm_obj = {}
+        j_map = arm_obj.get("joints") if isinstance(arm_obj.get("joints"), dict) else {}
+        est = kinematics.fk.estimate_joint_offsets_from_eeprom_limits(hw_limits, j_map)
+        if not (est.get("available") and est.get("needs_align")):
+            return None
+        rec = est.get("recommended_offsets") or {}
+        for sid in range(1, 6):
+            ks = str(sid)
+            ent = dict(j_map.get(ks)) if isinstance(j_map.get(ks), dict) else {"sign": 1, "offset_deg": 0.0}
+            if ks in rec:
+                ent["offset_deg"] = float(rec[ks])
+            j_map[ks] = ent
+        arm_obj["joints"] = j_map
+        if not isinstance(arm_obj.get("gripper"), dict):
+            arm_obj["gripper"] = {"closed_tick": 1450, "open_tick": 2850, "closed_deg": -10.0, "open_deg": 100.0}
+        arm_obj["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        settings_repo.set("arm_view_calibration", json.dumps(arm_obj, ensure_ascii=False))
+        kinematics.refresh_arm_calib()
+        logger.info(
+            "6-DoF 启动前已自动按硬件 EEPROM 限位对齐 J2/J3/J4 零位: J2=%+.1f° J3=%+.1f° J4=%+.1f°",
+            float(rec.get("2", 0.0)),
+            float(rec.get("3", 0.0)),
+            float(rec.get("4", 0.0)),
+        )
+        return {k: float(v) for k, v in rec.items()}
+    except Exception:
+        logger.warning("6-DoF 启动前自动硬件限位对齐失败，沿用现有姿态校准", exc_info=True)
+        return None
 
 
 def _default_calib() -> dict[str, Any]:
@@ -1033,7 +1077,8 @@ def start_auto_6dof_calib(uid: str) -> dict[str, Any]:
                 return
 
             _set_job(uid, status="solving", current_label="联合优化解算", message="正在执行多算法手眼解算与 2D 重投影精修...")
-            sol = solve_handeye_6dof(observations, image_size=img_size, spec=spec)
+            sol = solve_handeye_6dof(observations, image_size=img_size, spec=spec, return_views=True)
+            solved_kept_views = sol.pop("_kept_views", None)
             _m = sol.get("metrics") or {}
             _twc_t = [round(float(sol["cam_in_ee_tf"][r][3]), 1) for r in range(3)]
             _bp = sol.get("board_plane_base") or [0.0, 0.0, 0.0]
@@ -1147,9 +1192,22 @@ def start_auto_6dof_calib(uid: str) -> dict[str, Any]:
                     except Exception:
                         logger.warning("同步关节零位偏置失败，保留原有姿态校准", exc_info=True)
 
-                # 若关节零位发生 >= 1° 修正，旧下垂曲线对应修正前倾角，需重置等待第 2 步自动三点重测
+                # 若关节零位修正 >= 1° 或物理桌面/标定板平面变化明显（如重跑 6-DoF 后平面倾角/高度改变），
+                # 旧下垂曲线对应旧平面，继续沿用会掩盖新标定误差，必须重置等待第 2 步自动三点重测
+                old_phys = old_cal.get("physical_table_plane")
+                plane_changed = False
+                if isinstance(old_phys, list) and len(old_phys) == 3:
+                    try:
+                        plane_changed = (
+                            abs(float(old_phys[0]) - float(phys_plane[0])) > 0.015
+                            or abs(float(old_phys[1]) - float(phys_plane[1])) > 0.015
+                            or abs(float(old_phys[2]) - float(phys_plane[2])) > 3.0
+                        )
+                    except Exception:
+                        plane_changed = False
                 keep_sag = (
                     (not dq_applied or dq_max < 1.0)
+                    and not plane_changed
                     and isinstance(old_cal.get("sag_model"), dict)
                     and bool(old_cal["sag_model"].get("calibrated"))
                 )
@@ -1191,6 +1249,20 @@ def start_auto_6dof_calib(uid: str) -> dict[str, Any]:
                     physical_table_plane=phys_plane,
                 )
                 _save_calib(new_cal)
+                if isinstance(solved_kept_views, list) and len(solved_kept_views) >= 6:
+                    _last_6dof_ctx_by_user[uid] = {
+                        "views": solved_kept_views,
+                        "camera_matrix": sol["camera_matrix"],
+                        "dist_coeffs": sol["dist_coeffs"],
+                        "t_wc": sol["cam_in_ee_tf"],
+                        "t_bb": sol["board_in_base_tf"],
+                        "s_board": float(sol.get("board_scale") or 1.0),
+                        "spec": spec,
+                        "reproj_mean_px": float(_m.get("reproj_mean_px") or 0.0),
+                        "board_tilt_deg": float(_btilt),
+                        "calib_updated_at": new_cal.get("updated_at"),
+                        "ts": time.time(),
+                    }
 
             elapsed_s = round(time.time() - float(_auto6dof_jobs_by_user[uid].get("started_at") or time.time()), 1)
             home_tip = "；主页尚未设置初始位置，建议前往主页记录初始位姿作为默认扫描位" if home_ticks is None else ""
@@ -1422,6 +1494,14 @@ def auto_probe_sag_2points() -> dict[str, Any]:
                 detail=f"{slot_names.get(slot, slot)}探点下探至 {z_floor:.1f}mm 仍未检测到桌面轻触，请确认标定板平稳放置且重跑 6-DoF 标定",
             )
 
+        sol_contact, _, _ = kinematics.solve_ik_flexible_pitch(
+            x_p, y_p, touch_z, preferred_pitch_deg=90.0, roll_deg=0.0, seed_ticks=step_ticks
+        )
+        contact_ticks = (
+            {sid: int(sol_contact[sid]) for sid in range(1, 6)}
+            if sol_contact is not None
+            else {sid: int(step_ticks.get(sid, kinematics.POSITION_CENTER)) for sid in range(1, 6)}
+        )
         return {
             "slot": slot,
             "x_mm": round(x_p, 2),
@@ -1430,6 +1510,7 @@ def auto_probe_sag_2points() -> dict[str, Any]:
             "radius_mm": round(math.hypot(x_p, y_p), 1),
             "pitch_deg": 90.0,
             "mode": "auto_probe",
+            "_touch_ticks": contact_ticks,
         }
 
     probe_samples: list[dict[str, Any]] = []
@@ -1462,14 +1543,186 @@ def auto_probe_sag_2points() -> dict[str, Any]:
         sag_model = fit_sag_model_from_touches(probe_samples, physical_table_plane=phys_plane)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # 闭环 14-DoF 残余 J4 精修：当近端触板偏差 >= 4.0mm 且内存存在本次 6-DoF 视觉观测时，
+    # 自动联合 ChArUco 视角与近端触板高度，消除 3D 打印机械硬限位个体 ±2°~4° 公差，免除人工调参。
+    uid = get_current_user_id()
+    j4_refined_payload: dict[str, Any] | None = None
+    near_clean = [s for s in (sag_model.get("samples") or []) if float(s.get("radius_mm") or 999.0) <= 215.0]
+    worst_near_abs = max((abs(float(s.get("sag_dz_mm") or 0.0)) for s in near_clean), default=0.0)
+    with _lock:
+        ctx_6dof = _last_6dof_ctx_by_user.get(uid)
+    if (
+        worst_near_abs >= 4.0
+        and isinstance(ctx_6dof, dict)
+        and (time.time() - float(ctx_6dof.get("ts") or 0.0)) <= 3600.0
+    ):
+        try:
+            import numpy as _np
+
+            near_qs: list[list[float]] = []
+            for sp in (near_left_sample, near_right_sample):
+                if isinstance(sp, dict) and isinstance(sp.get("_touch_ticks"), dict):
+                    tk = sp["_touch_ticks"]
+                    near_qs.append([kinematics.joint_tick_to_deg(s, tk[s]) for s in range(1, 6)])
+            if near_qs:
+                ref = refine_handeye_j4_with_near_touches(
+                    ctx_6dof["views"],
+                    near_qs,
+                    ctx_6dof["camera_matrix"],
+                    ctx_6dof["dist_coeffs"],
+                    ctx_6dof["t_wc"],
+                    ctx_6dof["t_bb"],
+                    s_board_init=float(ctx_6dof.get("s_board") or 1.0),
+                    spec=ctx_6dof.get("spec"),
+                )
+                dq4 = float(ref.get("dq4_deg") or 0.0)
+                if (
+                    ref.get("ok")
+                    and 0.4 <= abs(dq4) <= 8.0
+                    and float(ref.get("reproj_mean_px") or 99.0) <= max(float(ctx_6dof.get("reproj_mean_px") or 1.5) + 0.35, 2.0)
+                    and float(_np.linalg.norm(_np.asarray(ref["t_wc"], dtype=_np.float64)[:3, 3])) <= 165.0
+                    and float(ref.get("board_tilt_deg") or 99.0) <= max(float(ctx_6dof.get("board_tilt_deg") or 3.0) + 0.5, 4.5)
+                ):
+                    arm_raw = settings_repo.get("arm_view_calibration")
+                    arm_obj = json.loads(arm_raw) if arm_raw else {}
+                    if not isinstance(arm_obj, dict):
+                        arm_obj = {}
+                    j_map = arm_obj.get("joints") if isinstance(arm_obj.get("joints"), dict) else {}
+                    cur_j4_ent = dict(j_map.get("4")) if isinstance(j_map.get("4"), dict) else {"sign": 1, "offset_deg": 0.0}
+                    old_j4_off = float(cur_j4_ent.get("offset_deg", 0.0) or 0.0)
+                    new_j4_off = round(max(-180.0, min(180.0, old_j4_off + dq4)), 2)
+
+                    recomputed_samples: list[dict[str, Any]] = []
+                    for sp in probe_samples:
+                        tk = sp.get("_touch_ticks")
+                        if isinstance(tk, dict) and len(tk) >= 5:
+                            q_new = [kinematics.joint_tick_to_deg(s, tk[s]) + (dq4 if s == 4 else 0.0) for s in range(1, 6)]
+                            w_m = _np.asarray(kinematics.fk_wrist_tf_deg(q_new), dtype=_np.float64).reshape(4, 4)
+                            w_m[:3, 3] *= 1000.0
+                            tip_m = _np.asarray(kinematics.get_tcp_tip_tf(), dtype=_np.float64).reshape(4, 4)
+                            tip_m[:3, 3] *= 1000.0
+                            p_new = (w_m @ tip_m)[:3, 3]
+                            sp2 = dict(sp)
+                            sp2["x_mm"] = round(float(p_new[0]), 2)
+                            sp2["y_mm"] = round(float(p_new[1]), 2)
+                            sp2["z_mm"] = round(float(p_new[2]), 2)
+                            sp2["radius_mm"] = round(math.hypot(sp2["x_mm"], sp2["y_mm"]), 1)
+                            recomputed_samples.append(sp2)
+                        else:
+                            recomputed_samples.append(dict(sp))
+
+                    sag_new = fit_sag_model_from_touches(recomputed_samples, physical_table_plane=ref["board_plane_base"])
+                    near_new = [s for s in (sag_new.get("samples") or []) if float(s.get("radius_mm") or 999.0) <= 215.0]
+                    worst_near_new = max((abs(float(s.get("sag_dz_mm") or 0.0)) for s in near_new), default=99.0)
+                    old_k_sag = float(sag_model.get("k_sag") or 0.0)
+                    new_k_sag = float(sag_new.get("k_sag") or 0.0)
+                    ksag_sane = (old_k_sag < 0.02) or (new_k_sag >= -0.08)
+                    depth_sane = abs(float(ref.get("depth_z_bias_mm") or 0.0)) <= 5.8
+                    if worst_near_new < worst_near_abs - 1.5 and worst_near_new <= 6.5 and ksag_sane and depth_sane:
+                        old_reproj_log = float(ctx_6dof.get("reproj_mean_px") or 0.0)
+                        old_tilt_log = float(ctx_6dof.get("board_tilt_deg") or 0.0)
+                        for sid in range(1, 6):
+                            ks = str(sid)
+                            ent = dict(j_map.get(ks)) if isinstance(j_map.get(ks), dict) else {"sign": 1, "offset_deg": 0.0}
+                            if sid == 4:
+                                ent["offset_deg"] = new_j4_off
+                            j_map[ks] = ent
+                        arm_obj["joints"] = j_map
+                        if not isinstance(arm_obj.get("gripper"), dict):
+                            arm_obj["gripper"] = {"closed_tick": 1450, "open_tick": 2850, "closed_deg": -10.0, "open_deg": 100.0}
+                        arm_obj["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                        settings_repo.set("arm_view_calibration", json.dumps(arm_obj, ensure_ascii=False))
+                        kinematics.refresh_arm_calib()
+
+                        sag_new["j4_closed_loop_deg"] = round(dq4, 2)
+                        sag_model = sag_new
+                        phys_plane = list(ref["board_plane_base"])
+                        near_left_sample = recomputed_samples[0]
+                        if near_right_sample is not None and len(recomputed_samples) >= 3:
+                            near_right_sample = recomputed_samples[1]
+                            far_sample = recomputed_samples[2]
+                        elif len(recomputed_samples) >= 2:
+                            far_sample = recomputed_samples[1]
+                        j4_refined_payload = ref
+                        for v in ctx_6dof["views"]:
+                            if isinstance(v.get("q_deg"), list) and len(v["q_deg"]) == 5:
+                                v["q_deg"] = [
+                                    float(v["q_deg"][0]),
+                                    float(v["q_deg"][1]),
+                                    float(v["q_deg"][2]),
+                                    float(v["q_deg"][3]) + dq4,
+                                    float(v["q_deg"][4]),
+                                ]
+                        ctx_6dof["t_wc"] = ref["cam_in_ee_tf"]
+                        ctx_6dof["t_bb"] = ref["board_in_base_tf"]
+                        ctx_6dof["s_board"] = ref["s_board"]
+                        ctx_6dof["reproj_mean_px"] = ref["reproj_mean_px"]
+                        ctx_6dof["board_tilt_deg"] = ref["board_tilt_deg"]
+                        logger.info(
+                            "自动触板闭环 J4 精修生效: ΔJ4=%+.2f° (J4_off=%.2f°) reproj=%.2f->%.2fpx tilt=%.2f->%.2f° near_sag=%.1f->%.1fmm",
+                            dq4,
+                            new_j4_off,
+                            old_reproj_log,
+                            float(ref["reproj_mean_px"]),
+                            old_tilt_log,
+                            float(ref["board_tilt_deg"]),
+                            worst_near_abs,
+                            worst_near_new,
+                        )
+                    else:
+                        logger.info(
+                            "自动触板闭环 J4 精修未采纳(触板验收门禁): ΔJ4=%+.2f° near_sag=%.1f->%.1fmm k_sag=%.4f->%.4f depth_bias=%.2fmm",
+                            dq4,
+                            worst_near_abs,
+                            worst_near_new,
+                            old_k_sag,
+                            new_k_sag,
+                            float(ref.get("depth_z_bias_mm") or 0.0),
+                        )
+                else:
+                    logger.info(
+                        "自动触板闭环 J4 精修未采纳(几何门禁): ok=%s ΔJ4=%+.2f° reproj=%.2fpx tilt=%.2f°",
+                        ref.get("ok"),
+                        dq4,
+                        float(ref.get("reproj_mean_px") or 99.0),
+                        float(ref.get("board_tilt_deg") or 99.0),
+                    )
+        except Exception:
+            logger.warning("自动触板闭环 J4 精修异常，回退常规下垂拟合", exc_info=True)
+
+    def _strip_internal(sample: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(sample, dict):
+            return None
+        return {k: v for k, v in sample.items() if not str(k).startswith("_")}
+
+    near_left_clean = _strip_internal(near_left_sample)
+    near_right_clean = _strip_internal(near_right_sample)
+    far_clean = _strip_internal(far_sample)
+
     if sag_model.get("posture_warning"):
         logger.warning("自动触板消零提示: %s", sag_model["posture_warning"])
     with _lock:
         calib = _load_calib()
+        if j4_refined_payload is not None:
+            calib["cam_in_ee_tf"] = j4_refined_payload["cam_in_ee_tf"]
+            calib["board_in_base_tf"] = j4_refined_payload["board_in_base_tf"]
+            calib["board_plane_base"] = j4_refined_payload["board_plane_base"]
+            calib["physical_table_plane"] = list(j4_refined_payload["board_plane_base"])
+            calib["board_center_base_mm"] = j4_refined_payload["board_center_base_mm"]
+            calib["depth_z_bias_mm"] = j4_refined_payload["depth_z_bias_mm"]
+            if isinstance(calib.get("metrics"), dict):
+                calib["metrics"]["reproj_mean_px"] = j4_refined_payload["reproj_mean_px"]
+                calib["metrics"]["reproj_rmse_px"] = j4_refined_payload["reproj_rmse_px"]
+                calib["metrics"]["reproj_p95_px"] = j4_refined_payload["reproj_p95_px"]
+                calib["metrics"]["board_scale"] = j4_refined_payload["s_board"]
+                if j4_refined_payload.get("effective_square_mm") is not None:
+                    calib["metrics"]["effective_square_mm"] = j4_refined_payload["effective_square_mm"]
+            calib["check_error_mm"] = j4_refined_payload["reproj_mean_px"]
         calib["sag_samples"] = {
-            "near": near_left_sample,
-            "near_right": near_right_sample,
-            "far": far_sample,
+            "near": near_left_clean,
+            "near_right": near_right_clean,
+            "far": far_clean,
         }
         calib["sag_model"] = sag_model
         eff_plane, surf_z = combine_physical_plane_with_sag(phys_plane, sag_model)
@@ -1487,7 +1740,7 @@ def auto_probe_sag_2points() -> dict[str, Any]:
     return {
         "ok": True,
         "sag_model": sag_model,
-        "samples": {"near": near_left_sample, "near_right": near_right_sample, "far": far_sample},
+        "samples": {"near": near_left_clean, "near_right": near_right_clean, "far": far_clean},
         "calibration": calib,
         "robot": _live_robot_info(),
     }

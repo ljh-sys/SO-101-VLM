@@ -77,3 +77,51 @@ def test_calibrated_j5_zero_used_instead_of_raw_2048() -> None:
     with _with_joint_calib(calib):
         t5_zero = fk.joint_deg_to_tick(5, 0.0)
         assert abs(t5_zero - 1024) <= 1
+
+
+def test_eeprom_auto_align_estimates_lgg123_and_ljh123_offsets() -> None:
+    # lgg123 实机硬件限位：J3 中点相对 2048 偏 -10.0°、J4 偏 +4.6°
+    lgg_limits = {1: (705, 3421), 2: (891, 3256), 3: (831, 3038), 4: (928, 3273), 6: (1426, 2928)}
+    est_lgg = fk.estimate_joint_offsets_from_eeprom_limits(lgg_limits, None)
+    assert est_lgg["available"] is True
+    assert est_lgg["needs_align"] is True
+    rec = est_lgg["recommended_offsets"]
+    assert abs(rec["2"] - (-6.7)) <= 0.2
+    assert abs(rec["3"] - 13.2) <= 0.2
+    assert abs(rec["4"] - (-10.6)) <= 0.2
+    assert "1" not in rec and "5" not in rec
+
+    # 对齐后再次检测应不再提示需对齐
+    aligned_joints = {
+        "1": {"sign": 1, "offset_deg": 0.0},
+        "2": {"sign": 1, "offset_deg": rec["2"]},
+        "3": {"sign": 1, "offset_deg": rec["3"]},
+        "4": {"sign": 1, "offset_deg": rec["4"]},
+        "5": {"sign": 1, "offset_deg": 0.0},
+    }
+    est_after = fk.estimate_joint_offsets_from_eeprom_limits(lgg_limits, aligned_joints)
+    assert est_after["available"] is True
+    assert est_after["needs_align"] is False
+    assert est_after["max_delta_deg"] == 0.0
+
+    # ljh123 实机硬件限位（零位接近标准）不应误报 needs_align
+    ljh_limits = {1: (823, 3541), 2: (804, 3182), 3: (980, 3189), 4: (818, 3153), 6: (1128, 2638)}
+    est_ljh = fk.estimate_joint_offsets_from_eeprom_limits(ljh_limits, None)
+    assert est_ljh["available"] is True
+    assert est_ljh["needs_align"] is False
+    assert est_ljh["max_delta_deg"] < 3.0
+
+
+def test_eeprom_auto_align_respects_sign_and_rejects_invalid_limits() -> None:
+    # 反向舵机（sign = -1）符号换算正确
+    limits = {2: (891, 3256), 3: (831, 3038), 4: (928, 3273)}
+    rev_joints = {"3": {"sign": -1, "offset_deg": 0.0}}
+    est_rev = fk.estimate_joint_offsets_from_eeprom_limits(limits, rev_joints)
+    assert est_rev["available"] is True
+    # mid=1934.5 => (mid-2048)*deg = -10.0°, sign=-1 => actual_mid=+10.0°, nominal=+3.2° => offset=-6.8°
+    assert abs(est_rev["recommended_offsets"]["3"] - (-6.8)) <= 0.2
+
+    # 出厂无限制哨兵 (0, 4095) 与异常窄跨度均拒绝
+    assert fk.estimate_joint_offsets_from_eeprom_limits({2: (0, 4095), 3: (831, 3038), 4: (928, 3273)})["available"] is False
+    assert fk.estimate_joint_offsets_from_eeprom_limits({2: (1500, 2200), 3: (831, 3038), 4: (928, 3273)})["available"] is False
+    assert fk.estimate_joint_offsets_from_eeprom_limits({})["available"] is False

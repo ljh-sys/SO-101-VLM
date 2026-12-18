@@ -111,27 +111,26 @@
             <span>{{ cameraDevice ? '等待相机画面...' : '请先在「设置」页配置腕部相机' }}</span>
           </div>
 
-          <!-- 点击画布选点准星 -->
+          <!-- 点击画布选点准星（脉冲光环 + 悬浮坐标胶囊） -->
           <svg
             v-if="verifyPin && !isAutoRunning"
             class="he6-pin-svg"
             :viewBox="`0 0 ${calib.image_width || 640} ${calib.image_height || 480}`"
             preserveAspectRatio="xMidYMid meet"
           >
-            <circle :cx="verifyPin.u" :cy="verifyPin.v" r="10" fill="none" stroke="#9333ea" stroke-width="2.4" />
-            <line :x1="verifyPin.u - 16" :y1="verifyPin.v" :x2="verifyPin.u + 16" :y2="verifyPin.v" stroke="#9333ea" stroke-width="1.8" />
-            <line :x1="verifyPin.u" :y1="verifyPin.v - 16" :x2="verifyPin.u" :y2="verifyPin.v + 16" stroke="#9333ea" stroke-width="1.8" />
-            <circle :cx="verifyPin.u" :cy="verifyPin.v" r="2.6" fill="#9333ea" />
-            <text
-              :x="Math.min((calib.image_width || 640) - 135, verifyPin.u + 14)"
-              :y="Math.max(20, verifyPin.v - 10)"
-              fill="#9333ea"
-              font-size="13"
-              font-weight="700"
-              stroke="#ffffff"
-              stroke-width="3.5"
-              paint-order="stroke"
-            >({{ verifyPin.x_mm }}, {{ verifyPin.y_mm }}) mm</text>
+            <circle class="he6-pin-pulse" :cx="verifyPin.u" :cy="verifyPin.v" r="16" fill="none" stroke="#10b981" stroke-width="1.8" />
+            <circle :cx="verifyPin.u" :cy="verifyPin.v" r="9" fill="rgba(16,185,129,0.16)" stroke="#10b981" stroke-width="2.2" />
+            <line :x1="verifyPin.u - 16" :y1="verifyPin.v" :x2="verifyPin.u - 5" :y2="verifyPin.v" stroke="#10b981" stroke-width="1.8" />
+            <line :x1="verifyPin.u + 5" :y1="verifyPin.v" :x2="verifyPin.u + 16" :y2="verifyPin.v" stroke="#10b981" stroke-width="1.8" />
+            <line :x1="verifyPin.u" :y1="verifyPin.v - 16" :x2="verifyPin.u" :y2="verifyPin.v - 5" stroke="#10b981" stroke-width="1.8" />
+            <line :x1="verifyPin.u" :y1="verifyPin.v + 5" :x2="verifyPin.u" :y2="verifyPin.v + 16" stroke="#10b981" stroke-width="1.8" />
+            <circle :cx="verifyPin.u" :cy="verifyPin.v" r="2.4" fill="#ffffff" stroke="#059669" stroke-width="1.2" />
+            <g :transform="`translate(${Math.min((calib.image_width || 640) - 122, verifyPin.u + 14)}, ${Math.max(22, verifyPin.v - 14)})`">
+              <rect x="0" y="-13" width="110" height="20" rx="6" fill="rgba(15, 23, 42, 0.84)" />
+              <text x="55" y="1" text-anchor="middle" fill="#f8fafc" font-size="11" font-family="ui-monospace, monospace">
+                {{ verifyPin.x_mm }}, {{ verifyPin.y_mm }}
+              </text>
+            </g>
           </svg>
 
           <!-- 选点轻提示角标（仅 PC 且未选点时显示） -->
@@ -175,7 +174,7 @@
       <!-- 右侧三步紧凑卡片 -->
       <aside class="he6-side">
         <!-- 卡片 1：6-DoF 自动标定 -->
-        <section class="he6-card">
+        <section class="he6-card" :class="{ 'step-active': activeStep === 1 }">
           <div class="he6-card-head">
             <div class="he6-head-left">
               <span class="he6-step-dot" :class="{ done: is6DoF }">1</span>
@@ -202,10 +201,6 @@
             </div>
           </div>
 
-          <p v-if="!is6DoF && !isAutoRunning" class="he6-brief-tip">
-            平放 A4 标定板于机械臂正前方，自动多视角联校内参、外参与关节零位。
-          </p>
-
           <div class="he6-primary-cta">
             <a-button
               v-if="!isAutoRunning"
@@ -220,7 +215,12 @@
             </a-button>
             <div v-else class="he6-progress-box">
               <div class="he6-progress-top">
-                <span class="he6-progress-msg">{{ autoStatus.message || '自动采集多视角中...' }}</span>
+                <div class="he6-progress-meta">
+                  <span v-if="autoStatus.total_poses" class="he6-step-counter he6-mono">
+                    {{ autoStatus.current_idx }}/{{ autoStatus.total_poses }}
+                  </span>
+                  <span class="he6-progress-msg">{{ autoStatus.current_label || autoStatus.message || '采集中' }}</span>
+                </div>
                 <a-button danger size="small" :loading="busy === 'abort'" @click="abortAutoCalib">
                   中止
                 </a-button>
@@ -237,37 +237,41 @@
             {{ autoStatus.error }}
           </div>
 
-          <!-- 单行四项工业遥测条 -->
+          <!-- 单行四项工业遥测条（带状态指示点） -->
           <div v-if="is6DoF" class="he6-telemetry-strip">
             <div class="he6-metric">
-              <span class="he6-metric-k">重投影</span>
-              <span class="he6-metric-v" :class="{ good: (calib.metrics?.reproj_mean_px ?? 9) <= 1.2 }">
+              <span class="he6-metric-k">
+                <i class="he6-qdot" :class="reprojQualityClass" />重投影
+              </span>
+              <span class="he6-metric-v" :class="reprojQualityClass">
                 {{ calib.metrics?.reproj_mean_px != null ? `${calib.metrics.reproj_mean_px.toFixed(2)} px` : '--' }}
               </span>
             </div>
             <div class="he6-metric">
-              <span class="he6-metric-k">3D 一致</span>
-              <span class="he6-metric-v" :class="{ good: (calib.metrics?.board_pos_std_mm ?? 9) <= 1.8 }">
+              <span class="he6-metric-k">
+                <i class="he6-qdot" :class="stdQualityClass" />3D 一致
+              </span>
+              <span class="he6-metric-v" :class="stdQualityClass">
                 {{ calib.metrics?.board_pos_std_mm != null ? `${calib.metrics.board_pos_std_mm.toFixed(2)} mm` : '--' }}
               </span>
             </div>
             <div class="he6-metric">
               <span class="he6-metric-k">深度偏置</span>
               <span class="he6-metric-v">
-                {{ calib.depth_z_bias_mm != null ? `${calib.depth_z_bias_mm >= 0 ? '+' : ''}${calib.depth_z_bias_mm.toFixed(1)}` : '0.0' }}
+                {{ calib.depth_z_bias_mm != null ? `${calib.depth_z_bias_mm >= 0 ? '+' : ''}${calib.depth_z_bias_mm.toFixed(1)} mm` : '0.0 mm' }}
               </span>
             </div>
             <div class="he6-metric">
               <span class="he6-metric-k">桌面 Z</span>
               <span class="he6-metric-v">
-                {{ calib.surface_z_mm != null ? `${calib.surface_z_mm.toFixed(1)}` : '--' }}
+                {{ calib.surface_z_mm != null ? `${calib.surface_z_mm.toFixed(1)} mm` : '--' }}
               </span>
             </div>
           </div>
         </section>
 
         <!-- 卡片 2：桌面触板消零 -->
-        <section class="he6-card">
+        <section class="he6-card" :class="{ 'step-active': activeStep === 2 }">
           <div class="he6-card-head">
             <div class="he6-head-left">
               <span class="he6-step-dot" :class="{ done: Boolean(calib.sag_model?.calibrated) }">2</span>
@@ -292,10 +296,6 @@
             </div>
           </div>
 
-          <p v-if="!calib.sag_model?.calibrated" class="he6-brief-tip">
-            自动轻触桌面三点，消除机身远伸下垂与桌面倾角偏置。
-          </p>
-
           <a-button
             type="primary"
             block
@@ -307,10 +307,20 @@
             {{ calib.sag_model?.calibrated ? '重新自动触板消零' : '一键自动触板消零' }}
           </a-button>
 
-          <div v-if="calib.sag_model?.calibrated" class="he6-sag-summary he6-mono">
-            <span>斜率 {{ (calib.sag_model.k_sag * 100) >= 0 ? '+' : '' }}{{ (calib.sag_model.k_sag * 100).toFixed(1) }} mm/100mm</span>
-            <span class="he6-sep">·</span>
-            <span>偏置 {{ calib.sag_model.c0_mm >= 0 ? '+' : '' }}{{ calib.sag_model.c0_mm.toFixed(1) }} mm</span>
+          <div v-if="calib.sag_model?.calibrated" class="he6-sag-panel">
+            <div v-if="sagPointChips.length" class="he6-touch-chips">
+              <div v-for="pt in sagPointChips" :key="pt.slot" class="he6-touch-chip">
+                <span class="he6-touch-k">{{ pt.label }}</span>
+                <span class="he6-touch-v he6-mono">{{ pt.zText }}</span>
+              </div>
+            </div>
+            <div class="he6-sag-pills he6-mono">
+              <span class="he6-sag-pill">斜率 {{ (calib.sag_model.k_sag * 100) >= 0 ? '+' : '' }}{{ (calib.sag_model.k_sag * 100).toFixed(1) }} mm/100mm</span>
+              <span class="he6-sag-pill">偏置 {{ calib.sag_model.c0_mm >= 0 ? '+' : '' }}{{ calib.sag_model.c0_mm.toFixed(1) }} mm</span>
+              <span v-if="calib.sag_model.j4_closed_loop_deg" class="he6-sag-pill accent">
+                闭环 J4 {{ calib.sag_model.j4_closed_loop_deg > 0 ? '+' : '' }}{{ calib.sag_model.j4_closed_loop_deg.toFixed(1) }}°
+              </span>
+            </div>
           </div>
 
           <div v-if="calib.sag_model?.posture_warning" class="he6-hint-line warn">
@@ -365,38 +375,47 @@
         </section>
 
         <!-- 卡片 3：点图精度验收 -->
-        <section class="he6-card">
+        <section class="he6-card" :class="{ 'step-active': activeStep === 3 }">
           <div class="he6-card-head">
             <div class="he6-head-left">
               <span class="he6-step-dot" :class="{ done: Boolean(verifyResult) }">3</span>
               <span class="he6-card-title">点图精度验收</span>
             </div>
-            <div v-if="verifyPin" class="he6-pin-chip he6-mono">
-              <span>({{ verifyPin.x_mm }}, {{ verifyPin.y_mm }})</span>
-              <button type="button" class="he6-pin-clear" aria-label="清除选点" @click="verifyPin = null">&times;</button>
+            <div class="he6-hover-seg" role="group" aria-label="悬停高度">
+              <button
+                v-for="opt in HOVER_OPTIONS"
+                :key="opt.value"
+                type="button"
+                class="he6-seg-btn"
+                :class="{ active: verifyHoverMm === opt.value }"
+                @click="verifyHoverMm = opt.value"
+              >
+                {{ opt.label }}
+              </button>
             </div>
           </div>
 
           <div class="he6-verify-row">
-            <a-select v-model:value="verifyHoverMm" size="middle" style="width: 128px; flex: 0 0 128px">
-              <a-select-option :value="10">悬停 +10mm</a-select-option>
-              <a-select-option :value="20">悬停 +20mm</a-select-option>
-              <a-select-option :value="0">贴桌 +0mm</a-select-option>
-            </a-select>
             <a-button
               type="primary"
-              style="flex: 1"
+              block
               :disabled="!is6DoF || !verifyPin || !robot.connected || robot.teach_mode || isAutoRunning"
               :loading="busy === 'verify_pin'"
               @click="verifySelectedPin"
             >
               <template #icon><SendOutlined /></template>
-              {{ verifyPin ? '飞往选中点' : '先点击左侧画面选点' }}
+              {{ verifyPin ? `飞往 (${verifyPin.x_mm}, ${verifyPin.y_mm}) mm` : '点击左侧画面选点验收' }}
             </a-button>
           </div>
 
-          <div v-if="verifyResult" class="he6-verify-res he6-mono">
-            实到 ({{ verifyResult.achieved.x_mm }}, {{ verifyResult.achieved.y_mm }}, {{ verifyResult.achieved.z_mm }}) mm · {{ verifyResult.elapsed_s }}s
+          <div v-if="verifyResult" class="he6-verify-card he6-mono">
+            <div class="he6-verify-coords">
+              <span>实到 ({{ verifyResult.achieved.x_mm }}, {{ verifyResult.achieved.y_mm }}, {{ verifyResult.achieved.z_mm }})</span>
+              <span class="he6-verify-time">{{ verifyResult.elapsed_s }}s</span>
+            </div>
+            <span class="he6-verify-err" :class="verifyErrClass">
+              ΔXY {{ verifyXyErrMm.toFixed(1) }} mm
+            </span>
           </div>
         </section>
       </aside>
@@ -414,8 +433,6 @@ import {
   Progress as AProgress,
   RadioButton as ARadioButton,
   RadioGroup as ARadioGroup,
-  Select as ASelect,
-  SelectOption as ASelectOption,
 } from 'ant-design-vue'
 import {
   AimOutlined,
@@ -530,9 +547,60 @@ const modeBadgeText = computed(() => {
   return '未标定'
 })
 
+const HOVER_OPTIONS = [
+  { value: 0, label: '贴桌' },
+  { value: 10, label: '+10mm' },
+  { value: 20, label: '+20mm' },
+] as const
+
+const activeStep = computed(() => {
+  if (!is6DoF.value) return 1
+  if (!props.calib.sag_model?.calibrated) return 2
+  return 3
+})
+
+const reprojQualityClass = computed(() => {
+  const v = props.calib.metrics?.reproj_mean_px
+  if (v == null) return ''
+  if (v <= 1.8) return 'good'
+  if (v <= 2.6) return 'warn'
+  return 'bad'
+})
+
+const stdQualityClass = computed(() => {
+  const v = props.calib.metrics?.board_pos_std_mm
+  if (v == null) return ''
+  if (v <= 3.0) return 'good'
+  if (v <= 4.5) return 'warn'
+  return 'bad'
+})
+
+const sagPointChips = computed(() => {
+  const list = props.calib.sag_model?.samples
+  if (!Array.isArray(list) || !list.length) return []
+  const labels: Record<string, string> = { near_left: '近左', near_right: '近右', near: '近端', far: '远端' }
+  return list.map((s) => ({
+    slot: s.slot,
+    label: labels[s.slot] || s.slot,
+    zText: `${Number(s.z_mm).toFixed(1)} mm`,
+  }))
+})
+
+const verifyXyErrMm = computed(() => {
+  if (!verifyResult.value) return 0
+  const dx = verifyResult.value.achieved.x_mm - verifyResult.value.target.x_mm
+  const dy = verifyResult.value.achieved.y_mm - verifyResult.value.target.y_mm
+  return Math.hypot(dx, dy)
+})
+
+const verifyErrClass = computed(() => {
+  if (verifyXyErrMm.value <= 5.0) return 'good'
+  if (verifyXyErrMm.value <= 10.0) return 'warn'
+  return 'bad'
+})
+
 const modeAlertText = computed(() => {
-  if (isAutoRunning.value) return '机械臂自动采集中，请勿触碰标定板'
-  if (!props.calib.calibrated) return '依次完成下方 1、2 两步即可生效'
+  if (isAutoRunning.value) return '采集中'
   return ''
 })
 
@@ -1353,6 +1421,9 @@ async function rollbackCalib(): Promise<void> {
 }
 
 .he6-metric-k {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 11px;
   color: var(--text-tertiary, #94a3b8);
 }
@@ -1475,4 +1546,185 @@ async function rollbackCalib(): Promise<void> {
     grid-template-columns: 1fr;
   }
 }
+
+.he6-card.step-active .he6-step-dot:not(.done) {
+  background: #0f172a;
+  color: #ffffff;
+}
+
+.he6-pin-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: he6PinPulse 1.6s ease-out infinite;
+}
+
+@keyframes he6PinPulse {
+  0% { transform: scale(0.75); opacity: 0.9; }
+  100% { transform: scale(1.45); opacity: 0; }
+}
+
+.he6-progress-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.he6-step-counter {
+  font-size: 11px;
+  font-weight: 600;
+  color: #0f172a;
+  background: rgba(15, 23, 42, 0.07);
+  padding: 1px 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.he6-qdot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #94a3b8;
+}
+
+.he6-qdot.good { background: #16a34a; }
+.he6-qdot.warn { background: #d97706; }
+.he6-qdot.bad { background: #dc2626; }
+
+.he6-metric-v.warn { color: #b45309; }
+.he6-metric-v.bad { color: #dc2626; }
+
+.he6-sag-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.he6-touch-chips {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.he6-touch-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 5px 6px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.he6-touch-k {
+  font-size: 10.5px;
+  color: #64748b;
+}
+
+.he6-touch-v {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.he6-sag-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.he6-sag-pill {
+  font-size: 11px;
+  font-weight: 500;
+  color: #334155;
+  background: #f1f5f9;
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+
+.he6-sag-pill.accent {
+  color: #15803d;
+  background: #f0fdf4;
+  border-color: #bbf7d0;
+  font-weight: 600;
+}
+
+.he6-hover-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: #f1f5f9;
+  border: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.he6-seg-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #64748b;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.he6-seg-btn.active {
+  background: #ffffff;
+  color: #0f172a;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.he6-verify-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: #f8fafc;
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  font-size: 11.5px;
+}
+
+.he6-verify-coords {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #334155;
+  min-width: 0;
+}
+
+.he6-verify-time {
+  color: #94a3b8;
+}
+
+.he6-verify-err {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.he6-verify-err.good {
+  color: #15803d;
+  background: #dcfce7;
+}
+
+.he6-verify-err.warn {
+  color: #b45309;
+  background: #fef3c7;
+}
+
+.he6-verify-err.bad {
+  color: #dc2626;
+  background: #fee2e2;
+}
+
 </style>

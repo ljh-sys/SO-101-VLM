@@ -410,8 +410,8 @@ def execute_cartesian_path(
             if at_final_wp and sid <= 5 and abs(tgt[sid] - nxt) <= 4 and step_start - t0 >= 0.30:
                 err = tgt[sid] - present[sid]
                 trim_streak_req = 4 if sid == 1 else 3
-                # 首次突破静摩擦后抬高重触发死区至 14 ticks，防止“冲破静摩擦 → 差 10~13 ticks → 向前二次蹭动”
-                trim_err_thresh = 9 if sid == 1 else (14 if trim_moved_once[sid] else 10)
+                # 承重俯仰轴 J2/J3/J4 受单向重力下拉，死区收紧至 6/7 ticks（约 0.5~0.6°），防止三轴同向滞后叠加成 10~12mm 远端短少
+                trim_err_thresh = 9 if sid == 1 else (7 if trim_moved_once[sid] else 6)
                 axis_trim_cap = J1_TRIM_MAX_TICKS if sid == 1 else TRIM_MAX_TICKS
                 if loads[sid] >= 620 and abs(err) > 25 and stopped_streak[sid] >= 2:
                     hard_blocked = True
@@ -518,10 +518,12 @@ def execute_cartesian_path(
             ):
                 break
 
+            pitch_gap_ok = (not enable_gravity_trim) or all(abs(tgt[sid] - present[sid]) <= 6 for sid in (2, 3, 4))
             if (
                 cmd_at_target
                 and step_start - t0 >= 0.22
                 and max(arm_gaps) <= 9
+                and pitch_gap_ok
                 and arm_delta <= 4
                 and (arm_only or grip_gap <= 25 or (stopped_streak[6] >= 4 and grip_gap <= 95))
             ):
@@ -537,7 +539,7 @@ def execute_cartesian_path(
                     settled = all(abs(present[sid] - past_ref[sid]) <= 2 for sid in range(1, 6))
 
             trim_saturated = all(
-                abs(tgt[sid] - present[sid]) <= (10 if sid == 1 else (14 if trim_moved_once[sid] else 11))
+                abs(tgt[sid] - present[sid]) <= (10 if sid == 1 else (8 if trim_moved_once[sid] else 7))
                 or (sid == 5 and stopped_streak[sid] >= 4 and abs(tgt[sid] - present[sid]) <= 32)
                 or abs(trim[sid]) >= ((J1_TRIM_MAX_TICKS if sid == 1 else TRIM_MAX_TICKS) - 4)
                 or loads[sid] >= 620

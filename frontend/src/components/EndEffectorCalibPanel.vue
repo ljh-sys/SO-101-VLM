@@ -76,7 +76,6 @@
             >
               测试闭合
             </a-button>
-            <span class="grip-foot-note">如需重标，请点击左下角「恢复默认」</span>
           </div>
           <a-button type="primary" @click="emit('go-handeye')">
             下一步：前往手眼标定
@@ -86,10 +85,6 @@
 
       <!-- 未锁定视图：两步实机采集 + 一键测试 + 锁定 -->
       <template v-else>
-        <p class="grip-desc">
-          建议开启顶部「示教模式」手掰夹爪依次记录全开与空闭刻度，系统将自动推导防堵转限位与持物判断区间；装机仅需做一次，标准 SO-101 无需额外标定指尖 TCP。
-        </p>
-
         <div class="capture-grid">
           <div class="capture-card">
             <div class="cap-top">
@@ -97,7 +92,6 @@
               <span class="cap-title">最大张开位</span>
               <span class="cap-val">{{ calib.open_tick }} <small>tick</small></span>
             </div>
-            <p class="cap-desc">将夹爪掰至最大张开状态后点击记录</p>
             <a-button
               block
               type="primary"
@@ -115,7 +109,6 @@
               <span class="cap-title">完全空闭位</span>
               <span class="cap-val">{{ calib.close_tick }} <small>tick</small></span>
             </div>
-            <p class="cap-desc">松开物体让两爪轻贴闭合（勿用力过挤）</p>
             <a-button
               block
               type="primary"

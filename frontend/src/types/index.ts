@@ -336,6 +336,7 @@ export interface SagModelData {
     sag_dz_mm: number
   }>
   posture_warning?: string
+  j4_closed_loop_deg?: number
 }
 
 export interface Auto6DoFStatus {

@@ -120,18 +120,43 @@ def update_camera_settings(req: CameraSettingsRequest) -> dict[str, Any]:
     }
 
 
+def _read_live_hw_limits() -> dict[int, tuple[int, int]]:
+    from so101.motion.trajectory import get_hardware_joint_limits, set_hardware_joint_limits
+
+    limits = get_hardware_joint_limits()
+    if limits:
+        return limits
+    with runtime.lock:
+        bus = runtime.state.get("bus")
+        ids = list(runtime.state.get("ids") or [])
+    if bus is not None and getattr(bus, "is_open", False) and ids:
+        try:
+            fresh = bus.read_angle_limits(ids)
+            if fresh:
+                set_hardware_joint_limits(fresh)
+                return get_hardware_joint_limits()
+        except Exception:
+            pass
+    return {}
+
+
 @router.get("/api/settings/arm-view")
 def get_arm_view_calibration() -> dict[str, Any]:
     """读取机械臂关节零位与方向姿态校准（供正逆解与 3D 显示共享）；缺失或损坏时返回 null。"""
     raw = settings_repo.get(ARM_VIEW_CALIBRATION_KEY)
+    hw_limits = _read_live_hw_limits()
     if not raw:
-        return {"ok": True, "configured": False, "calibration": None}
+        est = kinematics.fk.estimate_joint_offsets_from_eeprom_limits(hw_limits, None)
+        return {"ok": True, "configured": False, "calibration": None, "eeprom_alignment": est}
     try:
         calibration = ArmViewCalibrationRequest.model_validate_json(raw)
     except ValidationError:
         logger.warning("存储的三维姿态标定数据无效，已忽略")
-        return {"ok": True, "configured": False, "calibration": None}
-    return {"ok": True, "configured": True, "calibration": calibration.model_dump()}
+        est = kinematics.fk.estimate_joint_offsets_from_eeprom_limits(hw_limits, None)
+        return {"ok": True, "configured": False, "calibration": None, "eeprom_alignment": est}
+    dumped = calibration.model_dump()
+    est = kinematics.fk.estimate_joint_offsets_from_eeprom_limits(hw_limits, dumped.get("joints"))
+    return {"ok": True, "configured": True, "calibration": dumped, "eeprom_alignment": est}
 
 
 def _arm_joints_equal(prev_joints: Any, next_joints: Any) -> bool:
@@ -181,7 +206,83 @@ def update_arm_view_calibration(req: ArmViewCalibrationRequest) -> dict[str, Any
             )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"保存姿态标定失败: {exc}") from exc
-    return {"ok": True, "configured": True, "joints_changed": joints_changed, "calibration": payload}
+    est = kinematics.fk.estimate_joint_offsets_from_eeprom_limits(_read_live_hw_limits(), payload.get("joints"))
+    return {"ok": True, "configured": True, "joints_changed": joints_changed, "calibration": payload, "eeprom_alignment": est}
+
+
+@router.post("/api/settings/arm-view/auto-align-eeprom")
+def auto_align_arm_view_from_eeprom() -> dict[str, Any]:
+    """根据当前连接舵机的硬件 EEPROM 机械限位中点，自动对齐 J2/J3/J4 零位偏置并保存。"""
+    hw_limits = _read_live_hw_limits()
+    prev_data: dict[str, Any] | None = None
+    raw_prev = settings_repo.get(ARM_VIEW_CALIBRATION_KEY)
+    if raw_prev:
+        try:
+            prev_data = ArmViewCalibrationRequest.model_validate_json(raw_prev).model_dump()
+        except ValidationError:
+            prev_data = None
+
+    cur_joints: dict[str, dict[str, Any]] = {}
+    for sid in range(1, 6):
+        k = str(sid)
+        ent = (prev_data or {}).get("joints", {}).get(k) if isinstance(prev_data, dict) else None
+        cur_joints[k] = {
+            "sign": -1 if isinstance(ent, dict) and ent.get("sign") == -1 else 1,
+            "offset_deg": float(ent.get("offset_deg", 0.0)) if isinstance(ent, dict) else 0.0,
+        }
+
+    est = kinematics.fk.estimate_joint_offsets_from_eeprom_limits(hw_limits, cur_joints)
+    if not est.get("available"):
+        raise HTTPException(status_code=400, detail=str(est.get("reason") or "未读取到有效硬件 EEPROM 限位"))
+
+    rec_offsets = est.get("recommended_offsets") or {}
+    next_joints = {k: dict(v) for k, v in cur_joints.items()}
+    for sid in ("2", "3", "4"):
+        if sid in rec_offsets:
+            next_joints[sid]["offset_deg"] = float(rec_offsets[sid])
+
+    prev_gripper = (prev_data or {}).get("gripper") if isinstance(prev_data, dict) else None
+    gripper_payload = (
+        dict(prev_gripper)
+        if isinstance(prev_gripper, dict)
+        else {"closed_tick": 1450, "open_tick": 2850, "closed_deg": -10.0, "open_deg": 100.0}
+    )
+
+    req_model = ArmViewCalibrationRequest(joints=next_joints, gripper=gripper_payload)
+    payload = req_model.model_dump()
+    joints_changed = prev_data is None or not _arm_joints_equal(prev_data.get("joints"), payload.get("joints"))
+    prev_updated_at = prev_data.get("updated_at") if isinstance(prev_data, dict) else None
+    payload["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S") if (joints_changed or not prev_updated_at) else prev_updated_at
+
+    try:
+        settings_repo.set(ARM_VIEW_CALIBRATION_KEY, json.dumps(payload, ensure_ascii=False))
+        kinematics.refresh_arm_calib()
+        if joints_changed:
+            from so101.services.calibration_service import sync_calibrations_after_posture_change
+
+            sync_calibrations_after_posture_change(
+                prev_data.get("joints") if isinstance(prev_data, dict) else None,
+                payload.get("joints"),
+            )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"自动对齐姿态校准失败: {exc}") from exc
+
+    new_est = kinematics.fk.estimate_joint_offsets_from_eeprom_limits(hw_limits, payload.get("joints"))
+    logger.info(
+        "已按舵机硬件 EEPROM 限位自动对齐 J2/J3/J4 零位: J2=%+.1f° J3=%+.1f° J4=%+.1f° (limits=%s)",
+        float(next_joints["2"]["offset_deg"]),
+        float(next_joints["3"]["offset_deg"]),
+        float(next_joints["4"]["offset_deg"]),
+        est.get("hw_limits"),
+    )
+    return {
+        "ok": True,
+        "configured": True,
+        "joints_changed": joints_changed,
+        "calibration": payload,
+        "eeprom_alignment": new_est,
+        "applied_offsets": rec_offsets,
+    }
 
 
 @router.post("/api/settings")
