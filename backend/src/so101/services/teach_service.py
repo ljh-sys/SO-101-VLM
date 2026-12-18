@@ -126,13 +126,16 @@ class TeachService:
         """
         if not pos_dict:
             return
-        sids = list(pos_dict.keys())
+        from so101.motion.trajectory import clamp_joint_tick_to_limits
+
+        clamped_dict = {int(sid): clamp_joint_tick_to_limits(int(sid), int(tgt)) for sid, tgt in pos_dict.items()}
+        sids = list(clamped_dict.keys())
         cur_map: dict[int, int] = {}
         speeds: dict[int, int] | None = None
         if self._get_servos is not None:
             cached = self._get_servos()
             deltas: dict[int, int] = {}
-            for sid, tgt in pos_dict.items():
+            for sid, tgt in clamped_dict.items():
                 cur = (cached.get(str(sid)) or {}).get("position")
                 if isinstance(cur, (int, float)):
                     cur_int = int(cur)
@@ -145,14 +148,14 @@ class TeachService:
                     sid: max(280, int(round(peak * (deltas.get(sid, max_span) / float(max_span)))))
                     for sid in sids
                 }
-        logger.info("示教位姿下发: current=%s -> target=%s", cur_map, pos_dict)
+        logger.info("示教位姿下发: current=%s -> target=%s", cur_map, clamped_dict)
         # 先按当前位置就地预锁并确保力矩开启（不改变目标且覆盖上电 RAM Goal=0）
         if cur_map:
             bus.sync_set_goals(cur_map)
             bus.sync_set_torque(sids, True)
         # 最后单帧原子写入 Accel+Goal_Pos+Goal_Time(0)+Goal_Speed，绝不在其后再写 Torque_En=1
         if hasattr(bus, "sync_write_pos_ex"):
-            bus.sync_write_pos_ex(pos_dict, speeds=speeds, accel=24)
+            bus.sync_write_pos_ex(clamped_dict, speeds=speeds, accel=24)
         else:
             try:
                 if hasattr(bus, "sync_set_acceleration"):
@@ -161,7 +164,7 @@ class TeachService:
                     bus.sync_set_goal_speeds(speeds)
             except ServoError:
                 pass
-            bus.sync_set_goals(pos_dict)
+            bus.sync_set_goals(clamped_dict)
 
     def goto(self, action_id: str) -> dict[str, Any]:
         if self._is_teach_mode():

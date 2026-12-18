@@ -114,11 +114,13 @@ CREATE TABLE IF NOT EXISTS datasets (
     slug               TEXT NOT NULL,
     name               TEXT NOT NULL,
     task               TEXT NOT NULL,
+    scene_tag          TEXT NOT NULL DEFAULT '' CHECK (scene_tag IN ('', '工业', '农业', '家庭服务')),
     target_episodes    INTEGER NOT NULL DEFAULT 50 CHECK (target_episodes > 0),
     fps                SMALLINT NOT NULL DEFAULT 30 CHECK (fps BETWEEN 1 AND 240),
     auto_return_scan   BOOLEAN NOT NULL DEFAULT TRUE,
     storage_backend    TEXT NOT NULL DEFAULT 'oss',
     storage_prefix     TEXT NOT NULL DEFAULT '',
+    global_video_key   TEXT NOT NULL DEFAULT '',
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (user_id, slug)

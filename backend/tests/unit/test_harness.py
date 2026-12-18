@@ -235,18 +235,18 @@ class TestVerifierAndPrompt(unittest.TestCase):
         self.assertEqual(dirs_p90["up"], "left")
         self.assertEqual(dirs_p90["right"], "forward")
 
-        # 5. 细扁长物（如 8mm 笔）直贴桌面仅留 0.5mm 防爪垫蹭台，球体（60mm）压低至 18%（10.8mm）确保单铰链动爪尖端落在赤道之下
-        self.assertAlmostEqual(_compute_grasp_z(0.0, 8.0), 0.0, places=1)
-        self.assertAlmostEqual(_compute_grasp_z(0.0, 60.0), 4.0, places=1)
+        # 5. 扁矮物（8mm）安稳停在桌面 +1.5mm 防砸桌偏移，球体（60mm）保持 +4.6mm 确保动爪低于赤道
+        self.assertAlmostEqual(_compute_grasp_z(0.0, 8.0), 1.5, places=1)
+        self.assertAlmostEqual(_compute_grasp_z(0.0, 60.0), 4.6, places=1)
 
     def test_narrow_object_dynamic_fixed_jaw_clearance_and_thin_hold_threshold(self) -> None:
         from so101.kinematics.gripper import _sanitize_calib
         from so101.motion.calibrated_pick import compute_fixed_jaw_clearance_mm
 
-        # 全物宽连续退让（无档位跳变，适配 6-DoF 精度）：细件 ~15.4mm，中件 ~14.7mm，宽球 ~11.8mm
-        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(15.0, 105.0), 15.4, places=1)
-        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(25.0, 105.0), 14.7, places=1)
-        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(65.0, 105.0), 11.8, places=1)
+        # 全物宽连续退让（适配 6-DoF 高精度标定 + 短边转腕）：细件 ~9.2mm，中件 ~8.5mm，宽球 ~6.0mm
+        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(15.0, 105.0), 9.2, places=1)
+        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(25.0, 105.0), 8.5, places=1)
+        self.assertAlmostEqual(compute_fixed_jaw_clearance_mm(65.0, 105.0), 6.0, places=1)
         # 单调性：宽度越大退让越小，且任意宽度都不低于 2.5mm 物理下限
         widths = [8.0, 15.0, 30.0, 50.0, 70.0, 90.0]
         clears = [compute_fixed_jaw_clearance_mm(w, 105.0) for w in widths]

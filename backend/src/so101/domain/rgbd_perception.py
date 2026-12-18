@@ -521,6 +521,82 @@ def probe_pixel_3d(
     return out
 
 
+_CALIPER_ANGLES_RAD = np.deg2rad(np.arange(0.0, 180.0, 3.0, dtype=np.float64))
+_CALIPER_DIRS = np.column_stack([np.cos(_CALIPER_ANGLES_RAD), np.sin(_CALIPER_ANGLES_RAD)])
+
+
+def compute_oriented_footprint_2d(xy_pts: np.ndarray) -> dict[str, Any]:
+    """用旋转卡壳（3°步长 60 向平行卡尺）直接求解 2D 点云的最小外接矩形（OBB）与最优短边抓取轴。
+
+    相比传统 2D PCA，旋转卡壳与平行两指夹爪物理几何严格同构：
+    - 细长物（笔/胡萝卜/香蕉）：精确锁定最短夹持宽与垂直长轴；
+    - 略偏长/不规则软物（玩偶/鼠标）与斜放方盒：自动避开对角线，选择最小张口短边；
+    - 圆形/球形物体：max_span_mm ≈ width_mm，不触发无谓转腕。
+    """
+    pts = np.asarray(xy_pts, dtype=np.float64).reshape(-1, 2)
+    n_pts = int(pts.shape[0])
+    if n_pts < 6:
+        med = np.median(pts, axis=0) if n_pts > 0 else np.zeros(2, dtype=np.float64)
+        return {
+            "width_mm": 12.0,
+            "length_mm": 12.0,
+            "max_span_mm": 12.0,
+            "span_saving_mm": 0.0,
+            "elongation": 1.0,
+            "major_vec": np.array([1.0, 0.0], dtype=np.float64),
+            "minor_vec": np.array([0.0, 1.0], dtype=np.float64),
+            "box_center_xy": med,
+        }
+    if n_pts > 2400:
+        stride = max(1, n_pts // 2400)
+        sample = pts[::stride]
+    else:
+        sample = pts
+    xy_mean = np.mean(sample, axis=0)
+    centered = sample - xy_mean
+    proj = centered @ _CALIPER_DIRS.T  # shape (M, 60)
+    lo = np.percentile(proj, 3, axis=0)
+    hi = np.percentile(proj, 97, axis=0)
+    spans = np.maximum(1.0, hi - lo)
+    orth_idx = (np.arange(60) + 30) % 60
+    orth_spans = spans[orth_idx]
+    areas = spans * orth_spans
+
+    min_w = float(np.min(spans))
+    max_w = float(np.max(spans))
+    # 在最小短边 +1.0mm 容差内按最小外接矩形面积择优，使旋转框紧贴物体轮廓
+    cand_mask = spans <= (min_w + 1.0)
+    cand_indices = np.nonzero(cand_mask)[0]
+    best_i = int(cand_indices[int(np.argmin(areas[cand_indices]))]) if cand_indices.size > 0 else int(np.argmin(spans))
+    orth_i = int((best_i + 30) % 60)
+
+    minor_vec = _CALIPER_DIRS[best_i].copy()  # 最优短边（两爪张合方向）
+    major_vec = _CALIPER_DIRS[orth_i].copy()  # 最优长边（垂直于两爪张合方向）
+    raw_w = float(spans[best_i])
+    raw_l = float(orth_spans[best_i])
+    if raw_w > raw_l:
+        raw_w, raw_l = raw_l, raw_w
+        major_vec, minor_vec = minor_vec, major_vec
+        best_i, orth_i = orth_i, best_i
+
+    width_mm = float(max(6.0, min(110.0, raw_w)))
+    length_mm = float(max(width_mm, min(220.0, raw_l)))
+    max_span_mm = float(max(length_mm, min(220.0, max_w)))
+    mid_short = 0.5 * (float(lo[best_i]) + float(hi[best_i]))
+    mid_long = 0.5 * (float(lo[orth_i]) + float(hi[orth_i]))
+    box_center = xy_mean + mid_short * minor_vec + mid_long * major_vec
+    return {
+        "width_mm": width_mm,
+        "length_mm": length_mm,
+        "max_span_mm": max_span_mm,
+        "span_saving_mm": round(max(0.0, max_span_mm - width_mm), 1),
+        "elongation": round(length_mm / max(1.0, width_mm), 2),
+        "major_vec": major_vec,
+        "minor_vec": minor_vec,
+        "box_center_xy": box_center,
+    }
+
+
 def measure_scan_target_3d(
     depth_frame: DepthFrame | None,
     calib: dict[str, Any] | None,
@@ -630,32 +706,28 @@ def measure_scan_target_3d(
     fg_h = h_rel[fg_mask]
     height_mm = float(max(4.0, min(160.0, np.percentile(fg_h, 95))))
 
-    # 2D PCA 计算旋转无关的真实外接短边 (width_mm) 与长边 (length_mm)
+    # 旋转卡壳计算旋转无关的最小外接矩形：精确获得最短夹持边 (width_mm)、长边 (length_mm)、主轴与旋转框中心
     xy_pts = fg_xyz[:, :2]
-    xy_mean = np.mean(xy_pts, axis=0)
-    centered = xy_pts - xy_mean
-    cov = np.cov(centered.T)
-    eigvals, eigvecs = np.linalg.eigh(cov)
-    major_vec = eigvecs[:, 1]
-    minor_vec = eigvecs[:, 0]
-    proj_major = centered @ major_vec
-    proj_minor = centered @ minor_vec
-    length_mm = float(np.percentile(proj_major, 96) - np.percentile(proj_major, 4))
-    width_mm = float(np.percentile(proj_minor, 96) - np.percentile(proj_minor, 4))
-    if width_mm > length_mm:
-        width_mm, length_mm = length_mm, width_mm
-    width_mm = float(max(6.0, min(110.0, width_mm)))
-    length_mm = float(max(width_mm, min(220.0, length_mm)))
-
-    center_x = float(np.median(xy_pts[:, 0]))
-    center_y = float(np.median(xy_pts[:, 1]))
+    obb = compute_oriented_footprint_2d(xy_pts)
+    width_mm = float(obb["width_mm"])
+    length_mm = float(obb["length_mm"])
+    max_span_mm = float(obb["max_span_mm"])
+    major_vec = obb["major_vec"]
+    minor_vec = obb["minor_vec"]
+    box_center = obb["box_center_xy"]
+    center_x = float(box_center[0])
+    center_y = float(box_center[1])
     out_scan: dict[str, Any] = {
         "reliable": True,
         "height_mm": round(height_mm, 1),
         "width_mm": round(width_mm, 1),
         "length_mm": round(length_mm, 1),
+        "max_span_mm": round(max_span_mm, 1),
+        "span_saving_mm": float(obb["span_saving_mm"]),
+        "elongation": float(obb["elongation"]),
         "center_xy_mm": [round(center_x, 1), round(center_y, 1)],
         "major_axis_xy": [round(float(major_vec[0]), 4), round(float(major_vec[1]), 4)],
+        "short_axis_xy": [round(float(minor_vec[0]), 4), round(float(minor_vec[1]), 4)],
         "valid_ratio": round(valid_ratio, 3),
         "fg_points": fg_cnt,
         "depth_scale_mm": scale,
@@ -712,9 +784,9 @@ def compute_graze_margin_mm(jaw_span_mm: float, open_span_mm: float) -> float:
     # 桌面抓取高度处动爪指腹有效水平净跨度保守封顶 102mm，避免高估大张角弦长导致定爪过度外退
     eff_open = min(float(open_span_mm), 102.0)
     free_gap = max(0.0, eff_open - span)
-    # 适配 6-DoF 高精度手眼标定：细物 15.5mm -> 宽物 11.5mm，同时确保动爪侧保留 >=10mm 包夹余量
-    desired = max(11.5, min(15.5, 16.2 - span * 0.065))
-    max_safe = max(5.5, (free_gap - 10.0) * 0.52)
+    # 适配 6-DoF 高精度标定 + 短边转腕：细物 9.0mm -> 宽物 6.0mm，紧贴物体外缘下落并给动爪留足包夹余量
+    desired = max(6.0, min(9.0, 9.6 - span * 0.06))
+    max_safe = max(4.5, (free_gap - 8.0) * 0.48)
     return round(min(desired, max_safe), 1)
 
 
@@ -1259,21 +1331,12 @@ def analyze_hover_target_3d(
         f_xyz = pts_xyz[f_mask]
         f_h = pts_h[f_mask]
         h_mm = float(max(4.0, min(160.0, np.percentile(f_h, 93))))
-        xy_p = f_xyz[:, :2]
-        cent = xy_p - np.mean(xy_p, axis=0)
-        _, evecs = np.linalg.eigh(np.cov(cent.T))
-        maj_v = evecs[:, 1]
-        min_v = evecs[:, 0]
-        p_maj = cent @ maj_v
-        p_min = cent @ min_v
-        l_mm = float(np.percentile(p_maj, 96) - np.percentile(p_maj, 4))
-        w_mm = float(np.percentile(p_min, 96) - np.percentile(p_min, 4))
-        if w_mm > l_mm:
-            w_mm, l_mm = l_mm, w_mm
-            maj_v, min_v = min_v, maj_v
-        w_mm = float(max(6.0, min(110.0, w_mm)))
-        l_mm = float(max(w_mm, min(220.0, l_mm)))
-        return None, f_xyz, f_h, h_mm, w_mm, l_mm, round(l_mm / max(1.0, w_mm), 2), maj_v, min_v
+        obb_h = compute_oriented_footprint_2d(f_xyz[:, :2])
+        w_mm = float(obb_h["width_mm"])
+        l_mm = float(obb_h["length_mm"])
+        maj_v = obb_h["major_vec"]
+        min_v = obb_h["minor_vec"]
+        return None, f_xyz, f_h, h_mm, w_mm, l_mm, float(obb_h["elongation"]), maj_v, min_v
 
     err_c, fg_xyz, fg_h, height_mm, width_mm, length_mm, elongation, major_vec, minor_vec = _extract_cluster(xyz, h_rel)
     if err_c is not None or fg_xyz is None or fg_h is None:
@@ -1319,8 +1382,11 @@ def analyze_hover_target_3d(
             "valid_ratio": round(valid_ratio, 3),
         }
 
-    cx = float(np.median(xy_pts[:, 0]))
-    cy = float(np.median(xy_pts[:, 1]))
+    obb_final = compute_oriented_footprint_2d(xy_pts)
+    box_c = obb_final["box_center_xy"]
+    max_span_mm = float(obb_final["max_span_mm"])
+    cx = float(box_c[0])
+    cy = float(box_c[1])
     dx = cx - exp_x
     dy = cy - exp_y
     delta_norm = float(math.hypot(dx, dy))
@@ -1337,27 +1403,6 @@ def analyze_hover_target_3d(
             if outer_p85 - inner_med >= 18.0 and inner_med <= height_mm * 0.65:
                 is_hollow = True
 
-    # 细长物体自动解算垂直短边抓取角 roll_deg
-    rec_roll: float | None = None
-    if elongation >= 1.55 and length_mm >= 28.0 and width_mm <= 65.0 and not is_hollow:
-        try:
-            from so101 import kinematics
-
-            solved_r, rotated, _ = kinematics.solve_perpendicular_roll_deg(
-                cx,
-                cy,
-                float(geom.z_table) + max(35.0, height_mm + 20.0),
-                float(major_vec[0]) * length_mm,
-                float(major_vec[1]) * length_mm,
-                pitch_deg=90.0,
-                preferred_roll_deg=float(preferred_roll_deg),
-                seed_ticks=curr_ticks,
-            )
-            if rotated:
-                rec_roll = float(solved_r)
-        except Exception:
-            rec_roll = None
-
     jaw_edge_3d: dict[str, Any] | None = None
     try:
         from so101.kinematics.fk import fk_ticks, jaw_opening_dir_world
@@ -1373,6 +1418,32 @@ def analyze_hover_target_3d(
     except Exception:
         jaw_edge_3d = None
 
+    # 通用短边最优抓取角求解：只要物体存在显著短边（细长/偏长），或当前腕角跨过对角线比最优短边宽 >=6.5mm 且 >=14%
+    # （如斜放玩偶、方盒等），即自动解算使两爪沿最短边张合的 roll_deg；圆球因各向跨度一致不触发转腕
+    live_jaw_span = float(jaw_edge_3d["span_mm"]) if isinstance(jaw_edge_3d, dict) else 0.0
+    short_side_clear = elongation >= 1.28 and (length_mm - width_mm) >= 7.0
+    diagonal_saving = live_jaw_span > 0.0 and (live_jaw_span - width_mm) >= 6.5 and width_mm <= live_jaw_span * 0.86
+    rec_roll: float | None = None
+    if (short_side_clear or diagonal_saving) and length_mm >= 24.0 and width_mm <= 68.0 and not is_hollow:
+        try:
+            from so101 import kinematics
+
+            solved_r, rotated, _ = kinematics.solve_perpendicular_roll_deg(
+                cx,
+                cy,
+                float(geom.z_table) + max(35.0, height_mm + 20.0),
+                float(major_vec[0]) * length_mm,
+                float(major_vec[1]) * length_mm,
+                pitch_deg=90.0,
+                preferred_roll_deg=float(preferred_roll_deg),
+                seed_ticks=curr_ticks,
+                deadband_deg=8.0,
+            )
+            if rotated:
+                rec_roll = float(solved_r)
+        except Exception:
+            rec_roll = None
+
     return {
         "reliable": not top_in_blind_zone,
         "reason": "inside_min_stereo_range" if top_in_blind_zone else None,
@@ -1384,8 +1455,11 @@ def analyze_hover_target_3d(
         "height_mm": round(height_mm, 1),
         "width_mm": round(width_mm, 1),
         "length_mm": round(length_mm, 1),
+        "max_span_mm": round(max_span_mm, 1),
+        "span_saving_mm": float(obb_final["span_saving_mm"]),
         "elongation": elongation,
         "major_axis_xy": [round(float(major_vec[0]), 4), round(float(major_vec[1]), 4)],
+        "short_axis_xy": [round(float(minor_vec[0]), 4), round(float(minor_vec[1]), 4)],
         "recommended_roll_deg": rec_roll,
         "off_center_grasp": bool(off_center_grasp),
         "is_hollow_container": is_hollow,

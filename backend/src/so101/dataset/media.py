@@ -240,12 +240,14 @@ def _render_dataset_readme(slug: str, reg: dict[str, Any]) -> str:
     eps = reg.get("episodes", [])
     total_frames = sum(int(e.get("length", 0)) for e in eps)
     fps = int(reg.get("fps", DEFAULT_FPS))
+    scene_tag = str(reg.get("scene_tag") or "").strip()
     lines = [
         f"# {reg['name']} ({slug})",
         "",
         f"- **Format**: LeRobot Dataset `{LEROBOT_CODEBASE_VERSION}` (ACT ready)",
         f"- **Robot**: `{ROBOT_TYPE}` (6-DOF: `{', '.join(JOINT_NAMES)}`)",
         f"- **Task**: `{reg['task']}`",
+        *([f"- **Scene**: `{scene_tag}`"] if scene_tag else []),
         f"- **Camera**: Single wrist RGB (`{CAMERA_KEY}`, `{IMAGE_WIDTH}x{IMAGE_HEIGHT}` @ `{fps}fps`, H.264 `yuv420p`)",
         f"- **Episodes**: `{len(eps)}` (`{total_frames}` frames, `{total_frames / max(fps, 1):.1f}s` active motion)",
         f"- **Updated**: `{reg['updated_at']}`",

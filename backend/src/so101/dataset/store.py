@@ -61,6 +61,7 @@ from so101.dataset.schema import (
     RecordedFrame,
     build_lerobot_info,
     compute_actions,
+    normalize_scene_tag,
 )
 from so101.repositories import DatasetRepository, dataset_repo, settings_repo
 from so101.storage import ObjectStorageError, get_object_storage, load_storage_config
@@ -284,6 +285,7 @@ class DatasetStore:
             "slug": reg["slug"],
             "name": reg["name"],
             "task": reg["task"],
+            "scene_tag": str(reg.get("scene_tag") or ""),
             "fps": fps,
             "target_episodes": int(reg.get("target_episodes", 50)),
             "auto_return_scan": bool(reg.get("auto_return_scan", True)),
@@ -361,6 +363,7 @@ class DatasetStore:
         *,
         name: str,
         task: str,
+        scene_tag: str = "",
         slug: str | None = None,
         target_episodes: int = 50,
         auto_return_scan: bool = True,
@@ -368,6 +371,7 @@ class DatasetStore:
     ) -> dict[str, Any]:
         clean_name = name.strip()
         clean_task = task.strip()
+        clean_scene_tag = normalize_scene_tag(scene_tag)
         if not clean_name:
             raise ValueError("数据集名称不能为空")
         if not clean_task:
@@ -393,6 +397,7 @@ class DatasetStore:
                 "slug": final_slug,
                 "name": clean_name,
                 "task": clean_task,
+                "scene_tag": clean_scene_tag,
                 "fps": max(10, min(60, int(fps))),
                 "target_episodes": max(1, min(10000, int(target_episodes))),
                 "auto_return_scan": bool(auto_return_scan),
@@ -416,15 +421,19 @@ class DatasetStore:
         *,
         name: str | None = None,
         task: str | None = None,
+        scene_tag: str | None = None,
         target_episodes: int | None = None,
         auto_return_scan: bool | None = None,
     ) -> dict[str, Any]:
+        clean_scene_tag = normalize_scene_tag(scene_tag) if scene_tag is not None else None
         with self._lock:
             reg = self._read_registry(slug)
             if name is not None and name.strip():
                 reg["name"] = name.strip()
             if task is not None and task.strip():
                 reg["task"] = task.strip()
+            if clean_scene_tag is not None:
+                reg["scene_tag"] = clean_scene_tag
             if target_episodes is not None:
                 reg["target_episodes"] = max(1, min(10000, int(target_episodes)))
             if auto_return_scan is not None:

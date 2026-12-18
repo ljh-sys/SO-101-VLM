@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import glob
 import logging
 import time
@@ -157,7 +158,10 @@ def set_teach_mode(req: TeachModeRequest) -> dict[str, Any]:
                 bus.set_torque(sid, False, ignore_status=True)
         else:
             # 退出示教前按原始字节严格就地锁位（含 J5 多圈/负值/非位置模式与 J6 防堵转）：
-            # 严禁对 J6 主动偏移目标位，避免夹爪机械卡滞或顶在限位时持续堵转拉低整机总线电压
+            # 若任意关节（除 J5）当前真实物理位置已超出旧 EEPROM 限位（如换臂后手掰闭爪至 1151 < 旧限位 1414），
+            # 先在断力矩态自动扩宽越界侧 EEPROM 限位再就地锁位，彻底消除上力矩瞬间自动弹开/猛弹
+            from so101.hardware.runtime import ensure_servo_eeprom_covers_position
+
             lock_logs: list[str] = []
             for sid in ids:
                 reading = bus.read_status(sid)
@@ -165,6 +169,8 @@ def set_teach_mode(req: TeachModeRequest) -> dict[str, Any]:
                     bus.set_torque(sid, False, ignore_status=True)
                     lock_logs.append(f"J{sid}=ERR({reading.error})")
                     continue
+                with contextlib.suppress(Exception):
+                    ensure_servo_eeprom_covers_position(bus, sid, int(reading.position))
                 if hasattr(bus, "lock_in_place"):
                     info = bus.lock_in_place(sid)
                     lock_logs.append(

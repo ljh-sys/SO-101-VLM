@@ -31,6 +31,7 @@ from so101.storage import ObjectStorageError
 class DatasetCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     task: str = Field(..., min_length=1, max_length=300)
+    scene_tag: str = Field(default="", max_length=16)
     slug: str | None = Field(default=None, max_length=64)
     target_episodes: int = Field(default=50, ge=1, le=10000)
     auto_return_scan: bool = True
@@ -40,6 +41,7 @@ class DatasetCreateRequest(BaseModel):
 class DatasetUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     task: str | None = Field(default=None, min_length=1, max_length=300)
+    scene_tag: str | None = Field(default=None, max_length=16)
     target_episodes: int | None = Field(default=None, ge=1, le=10000)
     auto_return_scan: bool | None = None
 
@@ -85,6 +87,7 @@ def create_router(agent_service: AgentService) -> APIRouter:
             ds = dataset_store.create_dataset(
                 name=req.name,
                 task=req.task,
+                scene_tag=req.scene_tag,
                 slug=req.slug,
                 target_episodes=req.target_episodes,
                 auto_return_scan=req.auto_return_scan,
@@ -133,6 +136,7 @@ def create_router(agent_service: AgentService) -> APIRouter:
                 slug,
                 name=req.name,
                 task=req.task,
+                scene_tag=req.scene_tag,
                 target_episodes=req.target_episodes,
                 auto_return_scan=req.auto_return_scan,
             )

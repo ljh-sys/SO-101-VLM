@@ -1119,7 +1119,7 @@ def start_auto_6dof_calib(uid: str) -> dict[str, Any]:
 
                 dq_applied = False
                 dq_max = max(abs(float(_dq_map.get(str(s), 0.0) or 0.0)) for s in (2, 3, 4))
-                if dq_max >= 0.4:
+                if 0.4 <= dq_max <= 8.0:
                     try:
                         arm_raw = settings_repo.get("arm_view_calibration")
                         arm_obj = json.loads(arm_raw) if arm_raw else {}
@@ -1321,14 +1321,15 @@ def auto_probe_sag_2points() -> dict[str, Any]:
             )
             step_ticks = dict(mr_pre.achieved_ticks)
 
-        # 2. 读取自由悬空态基准静差与 J2/J3/J4 有符号负载（触桌瞬间重力卸载会使负载骤降而非仅绝对值增大）
+        # 2. 读取自由悬空态基准静差与 J2/J3/J4 有符号负载（触桌瞬间刚体受阻会使实测 Z 相对指令 Z 骤升）
         present, base_loads = read_arm_state(bus, step_ticks)
         prev_ach_z = float(kinematics.fk_ticks(present)["z_mm"])
         baseline_lag = prev_ach_z - z_start
+        min_free_lag = baseline_lag
         base_signed = {sid: int(base_loads.get(sid, 0)) for sid in (2, 3, 4)}
         prev_signed = dict(base_signed)
 
-        # 3. 分段温和垂直下探（近桌 10mm 内自动切 1.5mm 细步），一检测到轻触/重力卸载即刻抬离防顶桌
+        # 3. 分段温和垂直下探（近桌 10mm 内自动切 1.5mm 细步），一检测到真实刚体受阻即刻抬离防顶桌
         prev_cmd_z = z_start
         cmd_z = z_start
         touch_z: float | None = None
@@ -1364,31 +1365,38 @@ def auto_probe_sag_2points() -> dict[str, Any]:
             present, cur_loads = read_arm_state(bus, step_ticks)
             ach_z = float(kinematics.fk_ticks(present)["z_mm"])
             step_drop = prev_ach_z - ach_z
-            delta_lag = (ach_z - cmd_z) - baseline_lag
+            cur_lag = ach_z - cmd_z
+            delta_lag = cur_lag - baseline_lag
+            # 跟踪自由下探阶段最低静差（兼容远端重力下垂使 cur_lag 随深度负漂），
+            # 触桌瞬间必表现为实测 Z 停住、cur_lag 相对自由下探底线正向抬升（lag_rise > 0）
+            if cur_lag < min_free_lag:
+                min_free_lag = cur_lag
+            lag_rise = cur_lag - min_free_lag
             cur_signed = {sid: int(cur_loads.get(sid, 0)) for sid in (2, 3, 4)}
             load_delta_base = max(abs(cur_signed[sid] - base_signed[sid]) for sid in (2, 3, 4))
             load_delta_step = max(abs(cur_signed[sid] - prev_signed[sid]) for sid in (2, 3, 4))
 
-            if step_drop <= step_mm * 0.45:
+            if step_drop <= step_mm * 0.50:
                 stall_streak += 1
             else:
                 stall_streak = 0
 
+            # 远端大臂展下单个 1.5mm 微步（仅 ~4 ticks）易受舵机静摩擦死区偶发停顿，
+            # 因此要求连续 2 步受阻（stall_streak >= 2 且 lag_rise >= 1.8mm）或单步强阻挡（lag_rise >= 2.6mm），
+            # 既彻底滤除远端单步静摩擦误判，又在触桌后 1~2 个微步（~2~3mm 轻触）内立刻抬离防顶桌
             contacted = (
                 mr_d.blocked
-                or (delta_lag >= 1.4 and step_drop <= step_mm * 0.65)
-                or (stall_streak >= 2 and delta_lag >= 0.8)
-                or (step_idx >= 1 and load_delta_step >= 55 and (delta_lag >= 0.35 or step_drop <= step_mm * 0.72))
-                or (step_idx >= 1 and load_delta_base >= 95 and (delta_lag >= 0.45 or step_drop <= step_mm * 0.78))
-                or (step_idx >= 1 and load_delta_base >= 150)
+                or (stall_streak >= 2 and lag_rise >= 1.8)
+                or (lag_rise >= 2.6 and step_drop <= step_mm * 0.45)
+                or (step_idx >= 1 and load_delta_step >= 75 and lag_rise >= 1.0 and step_drop <= step_mm * 0.50)
             )
             if contacted:
-                # 由刚体接触几何反推精确初触指令高度 cmd_z + delta_lag（与 prev_cmd_z 取较高值，彻底消除步进下压偏低）
-                est_contact_z = cmd_z + max(0.0, delta_lag)
+                # 由刚体接触几何反推精确初触指令高度 cmd_z + lag_rise（与 prev_cmd_z 取较高值，彻底消除步进下压偏低）
+                est_contact_z = cmd_z + max(0.0, lag_rise)
                 touch_z = round(max(prev_cmd_z, min(z_start, est_contact_z)), 2)
                 logger.info(
-                    "自动触板检测到桌面 [%s]: x=%.1f y=%.1f touch_z=%.2f (phys_z=%.2f base_lag=%.2f delta_lag=%.2f dload_base=%d dload_step=%d blocked=%s)",
-                    slot, x_p, y_p, touch_z, z_phys, baseline_lag, delta_lag, load_delta_base, load_delta_step, mr_d.blocked,
+                    "自动触板检测到桌面 [%s]: x=%.1f y=%.1f touch_z=%.2f (phys_z=%.2f base_lag=%.2f lag_rise=%.2f delta_lag=%.2f dload_base=%d dload_step=%d blocked=%s)",
+                    slot, x_p, y_p, touch_z, z_phys, baseline_lag, lag_rise, delta_lag, load_delta_base, load_delta_step, mr_d.blocked,
                 )
                 break
             prev_ach_z = ach_z
@@ -1454,6 +1462,8 @@ def auto_probe_sag_2points() -> dict[str, Any]:
         sag_model = fit_sag_model_from_touches(probe_samples, physical_table_plane=phys_plane)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if sag_model.get("posture_warning"):
+        logger.warning("自动触板消零提示: %s", sag_model["posture_warning"])
     with _lock:
         calib = _load_calib()
         calib["sag_samples"] = {

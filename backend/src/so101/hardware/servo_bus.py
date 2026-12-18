@@ -31,6 +31,7 @@ REG_ACCELERATION = 0x29
 REG_GOAL_POSITION = 0x2A
 REG_GOAL_SPEED = 0x2E
 REG_TORQUE_LIMIT = 0x30
+REG_LOCK = 0x37
 REG_PRESENT_POSITION = 0x38
 REG_PRESENT_SPEED = 0x3A
 REG_PRESENT_LOAD = 0x3C
@@ -247,6 +248,32 @@ class ServoBus:
             except ServoError:
                 continue
         return limits
+
+    def write_angle_limits(self, sid: int, min_limit: int, max_limit: int) -> tuple[int, int]:
+        """解锁 STS3215 EEPROM 并写入新的物理角度限位 (Min_Angle_Limit, Max_Angle_Limit)，写后重新加锁并回读校验。"""
+        lo = max(POSITION_MIN, min(POSITION_MAX - 1, int(min_limit)))
+        hi = max(lo + 1, min(POSITION_MAX, int(max_limit)))
+        payload = bytes([lo & 0xFF, (lo >> 8) & 0xFF, hi & 0xFF, (hi >> 8) & 0xFF])
+        self.write_u8(sid, REG_TORQUE_ENABLE, 0, ignore_status=True)
+        self.write_u8(sid, REG_LOCK, 0, ignore_status=True)
+        try:
+            self.write(sid, REG_MIN_ANGLE_LIMIT, payload, ignore_status=True)
+            time.sleep(0.015)
+        finally:
+            try:
+                self.write_u8(sid, REG_LOCK, 1, ignore_status=True)
+            except ServoError:
+                pass
+        try:
+            _, raw = self.read_raw(sid, REG_MIN_ANGLE_LIMIT, 4)
+            r_lo = raw[0] | (raw[1] << 8)
+            r_hi = raw[2] | (raw[3] << 8)
+            if 0 <= r_lo < r_hi <= POSITION_MAX:
+                lo, hi = r_lo, r_hi
+        except ServoError:
+            pass
+        logger.info("已更新舵机 #%d EEPROM 硬件限位: (%d, %d)", sid, lo, hi)
+        return (lo, hi)
 
     def read(self, sid: int, address: int, length: int) -> bytes:
         _, payload = self._transact(sid, INST_READ, bytes([address, length]))

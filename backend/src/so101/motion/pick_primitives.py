@@ -330,11 +330,9 @@ def execute_descend_and_pick(
         else tip_table_z
     )
     if is_flush_grasp:
-        # 扁平/矮薄物体（<=18mm）必须贴紧物体所在处桌面：若单爪退让落在倾斜桌面的高侧，
-        # 绝不能按高侧基准把低侧物体架空；允许追随物体处桌面高度（最多低于爪尖侧 4.5mm，由负载触停实时护航）
-        local_z = max(tip_table_z - 4.5, min(tip_table_z, obj_table_z))
+        # 扁矮物体（<=18mm）保持在真实桌面上方安全落位，避免追随倾斜低侧把爪尖砸进高侧桌面
+        local_z = max(tip_table_z - 1.0, min(tip_table_z, obj_table_z))
         if min_table_z_mm is not None and math.isfinite(float(min_table_z_mm)):
-            # 仅采纳不超过物体处桌面 +1.0mm 的保守微调，防高侧退让叠加把矮物架空
             local_z = max(local_z, min(float(min_table_z_mm), obj_table_z + 1.0))
     else:
         local_z = tip_table_z
@@ -367,8 +365,8 @@ def execute_descend_and_pick(
             w_gap = max(0.0, float(object_width_mm))
             open_span_gap = effective_open_span_mm()
             base_clear = compute_fixed_jaw_clearance_mm(w_gap, open_span_gap)
-            droop_pad = max(0.0, min(3.5, (math.hypot(px, py) - 240.0) * 0.04))
-            need_fixed = round(min(22.0, max(6.0, base_clear + droop_pad)), 1)
+            droop_pad = max(0.0, min(1.5, (math.hypot(px, py) - 250.0) * 0.025))
+            need_fixed = round(min(13.0, max(5.0, base_clear + droop_pad)), 1)
             # 用真实物高算肩部高度，避免高窄物体低估指腹斜率侵占
             shoulder_z = local_z + max(12.0, float(object_height_mm) * 0.85, w_gap * 0.65)
             grip_probe = compute_pre_grasp_tick(w_gap, base_clear)
@@ -511,10 +509,10 @@ def execute_descend_and_pick(
     align_xy_err = math.hypot(px - float(curr_pose["x_mm"]), py - float(curr_pose["y_mm"]))
     align_roll_err = abs(use_roll - float(curr_pose.get("roll_deg", use_roll)))
     approach_z = min(
-        float(curr_pose["z_mm"]) - 18.0,
-        max(grasp_z + 32.0, local_z + float(object_height_mm) + 16.0),
+        float(curr_pose["z_mm"]) - 16.0,
+        max(grasp_z + 32.0, local_z + float(object_height_mm) + 20.0),
     )
-    use_two_stage = bool(fast_approach and float(curr_pose["z_mm"]) > approach_z + 18.0 and approach_z > grasp_z + 24.0)
+    use_two_stage = bool(fast_approach and float(curr_pose["z_mm"]) > approach_z + 16.0 and approach_z > grasp_z + 20.0)
 
     cur_g = ticks.get(6, close_tick)
     need_pre_open = (cur_g < pre_tick - 45) if open_tick >= close_tick else (cur_g > pre_tick + 45)
@@ -552,14 +550,14 @@ def execute_descend_and_pick(
         except RuntimeError:
             pass
 
-    # 2. 两段变速垂直下探（当 D405 精确测得物高时，高空段高速直降到物顶+16mm，贴近段切轻柔抓握速度防碰滚）
+    # 2. 两段变速垂直下探：高空段快速逼近物顶+20mm，末段切换轻柔慢速落位防惯性砸桌偏移
     if use_two_stage and not abort():
         try:
             ticks, dt_fast, ab_fast, _, _ = _cp()._move_cartesian_linear(
                 bus, ticks,
                 tx=px, ty=py, tz=approach_z,
                 pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
-                timeout_s=3.5, settle_after_s=0.0, max_speed_rad_s=2.45,
+                timeout_s=3.5, settle_after_s=0.0, max_speed_rad_s=2.0,
             )
             total_s += dt_fast
             if ab_fast:
@@ -567,14 +565,14 @@ def execute_descend_and_pick(
         except RuntimeError:
             pass
 
-    # 下探末端接近桌面/物体时关闭重力积分微调并开启负载动态触停，杜绝触桌后积分顶死或把底盘顶起
+    # 末段下探低速平稳落至桌面 +1.5mm 以上，关闭重力积分微调并开启负载动态触停，杜绝惯性砸桌导致底盘/爪尖偏移
     descent_start_z = _safe_tip_z(ticks)
     try:
         ticks, dt, aborted, blk_descend, _ = _cp()._move_cartesian_linear(
             bus, ticks,
             tx=px, ty=py, tz=grasp_z,
             pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
-            timeout_s=5.0, settle_after_s=0.0, max_speed_rad_s=1.65 if fast_approach else 1.55,
+            timeout_s=5.0, settle_after_s=0.05, max_speed_rad_s=0.85 if fast_approach else 0.80,
             enable_gravity_trim=False, contact_stop_on_load=True,
         )
     except RuntimeError as exc:
@@ -592,11 +590,8 @@ def execute_descend_and_pick(
     total_s += dt
 
     # 下探落点 Z 闭环：
-    # - 常规中高物体（>18mm）：实测深于目标 >2.0mm 时做 1 次干脆的向上回补，避免下垂压桌；
-    # - 扁平/矮薄物体（<=18mm）：必须贴桌抓取，绝不在未触桌时把爪尖反抬悬空！
-    #   若初探到位后尚未触发负载触桌（not blk_descend）且未明显沉入标定桌面以下，
-    #   以轻柔低速（contact_stop_on_load=True）向下贴桌探底最多 3.5mm（消化手眼/TCP 标定误差），
-    #   一旦轻触真实桌面即由负载保护柔和停住，确保贴桌闭爪不擦顶。
+    # - 扁矮物（<=18mm）若初探偏高（高于桌面 +3.0mm）仅轻柔补降到桌面 +1.2mm，严禁向下探破桌面砸桌；
+    # - 任何物体若因重力/惯性沉入标定桌面以下（< local_z + 0.5mm），轻抬回桌面 +1.2mm 防顶桌偏移。
     descent_final_z = _safe_tip_z(ticks)
     if is_flush_grasp:
         if (
@@ -604,17 +599,16 @@ def execute_descend_and_pick(
             and not aborted
             and not blk_descend
             and descent_final_z is not None
-            and float(descent_final_z) >= float(local_z) - 1.5
+            and float(descent_final_z) > float(local_z) + 3.0
         ):
-            flush_floor_z = max(_cp().kinematics.Z_FLOOR_MM, round(float(local_z) - 4.5, 1))
-            flush_target_z = max(flush_floor_z, round(min(float(descent_final_z), float(local_z)) - 3.0, 1))
+            flush_target_z = max(_cp().kinematics.Z_FLOOR_MM, round(float(local_z) + 1.2, 1))
             if flush_target_z < float(descent_final_z) - 0.5:
                 try:
                     ticks, dt_fl, ab_fl, blk_fl, _ = _cp()._move_cartesian_linear(
                         bus, ticks,
                         tx=px, ty=py, tz=flush_target_z,
                         pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
-                        timeout_s=1.8, settle_after_s=0.0, max_speed_rad_s=0.65,
+                        timeout_s=1.8, settle_after_s=0.04, max_speed_rad_s=0.55,
                         enable_gravity_trim=False, contact_stop_on_load=True,
                     )
                     total_s += dt_fl
@@ -623,18 +617,17 @@ def execute_descend_and_pick(
                     descent_final_z = _safe_tip_z(ticks)
                 except RuntimeError:
                     pass
-        # 扁矮物防过度下压硬护栏：仅在深于标定桌面 >5.0mm 时轻退至贴桌附近（-1.0mm），绝不拉高到 +1.5mm 悬空
-        if not abort() and descent_final_z is not None and float(descent_final_z) < float(local_z) - 5.0:
+        if not abort() and descent_final_z is not None and float(descent_final_z) < float(local_z) - 0.5:
             logger.warning(
-                "扁矮物贴桌下探过深: tip=%.1fmm table=%.1fmm，已轻退至贴桌安全位",
+                "扁矮物下探触及桌面以下: tip=%.1fmm table=%.1fmm，已轻抬至桌面上方 +1.2mm",
                 float(descent_final_z), float(local_z),
             )
             try:
                 ticks, dt_fix, _, _, _ = _cp()._move_cartesian_linear(
                     bus, ticks,
-                    tx=px, ty=py, tz=float(local_z) - 1.0,
+                    tx=px, ty=py, tz=round(float(local_z) + 1.2, 1),
                     pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
-                    timeout_s=1.5, settle_after_s=0.02, max_speed_rad_s=1.0,
+                    timeout_s=1.5, settle_after_s=0.03, max_speed_rad_s=0.8,
                     enable_gravity_trim=False,
                 )
                 total_s += dt_fix

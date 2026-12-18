@@ -20,6 +20,51 @@ from so101.services.calibration_service import (
 ee_router = APIRouter(tags=["calibration"])
 
 
+def _sync_j6_eeprom_limits_if_needed(open_tick: int, close_tick: int) -> tuple[int, int] | None:
+    """将实测夹爪行程同步写入 J6 舵机 EEPROM 限位，确保换任意陌生机械臂均可完整闭死/张开且不顶死堵转。"""
+    span = abs(int(open_tick) - int(close_tick))
+    if span < 100:
+        return None
+    try:
+        bus = runtime.bus()
+    except HTTPException:
+        return None
+    if not hasattr(bus, "write_angle_limits"):
+        return None
+    lo_phys = min(int(open_tick), int(close_tick))
+    hi_phys = max(int(open_tick), int(close_tick))
+    lo_ee = max(0, lo_phys - 20)
+    hi_ee = min(4095, hi_phys + 20)
+    from so101.motion.trajectory import get_hardware_joint_limits, update_hardware_joint_limit
+
+    hw = get_hardware_joint_limits().get(6)
+    if hw is None:
+        try:
+            hw = bus.read_angle_limits([6]).get(6)
+        except Exception:
+            hw = None
+    need_write = (
+        hw is None
+        or hw[0] > lo_phys
+        or hw[1] < hi_phys
+        or abs(hw[0] - lo_ee) > 40
+        or abs(hw[1] - hi_ee) > 40
+    )
+    if not need_write:
+        return None
+    try:
+        written = bus.write_angle_limits(6, lo_ee, hi_ee)
+        update_hardware_joint_limit(6, written[0], written[1])
+        if not runtime.teach_mode():
+            if hasattr(bus, "lock_in_place"):
+                bus.lock_in_place(6, ignore_status=True)
+            else:
+                bus.set_torque(6, True, ignore_status=True)
+        return written
+    except Exception:
+        return None
+
+
 class EndEffectorRecordGripperRequest(BaseModel):
     kind: str = Field(..., pattern="^(open|close|hold_sample)$")
 
@@ -107,6 +152,8 @@ def record_end_effector_gripper(req: EndEffectorRecordGripperRequest) -> dict[st
         calib["calibrated"] = True
         stroke_health = kinematics.check_gripper_stroke_health(int(calib["open_tick"]), int(calib["close_tick"]))
         saved = kinematics.save_end_effector_calib(calib)
+        if req.kind in ("open", "close") and stroke_health.get("level") != "error":
+            _sync_j6_eeprom_limits_if_needed(int(saved["open_tick"]), int(saved["close_tick"]))
 
     return {
         "ok": True,
@@ -148,14 +195,26 @@ def save_end_effector_params(req: EndEffectorSaveRequest) -> dict[str, Any]:
         if gripper_touched or tcp_touched:
             calib["calibrated"] = True
         saved = kinematics.save_end_effector_calib(calib)
+        if gripper_touched:
+            _sync_j6_eeprom_limits_if_needed(int(saved["open_tick"]), int(saved["close_tick"]))
     return {"ok": True, "stroke_health": stroke_health, "calibration": saved, "robot": _live_ee_robot_info()}
 
 
 @ee_router.post("/end-effector/test-gripper")
 def test_end_effector_gripper(req: EndEffectorTestGripperRequest) -> dict[str, Any]:
-    if runtime.teach_mode():
-        raise HTTPException(status_code=409, detail="请先退出示教模式再测试夹爪动作")
     bus = runtime.bus()
+    calib = kinematics.get_end_effector_calib()
+    if calib.get("gripper_calibrated"):
+        _sync_j6_eeprom_limits_if_needed(int(calib["open_tick"]), int(calib["close_tick"]))
+    # 示教模式下也允许单独测试夹爪开合：仅对 J6 就地上力矩测试，不惊动已卸力的 J1~J5
+    if runtime.teach_mode():
+        try:
+            if hasattr(bus, "lock_in_place"):
+                bus.lock_in_place(6, ignore_status=True)
+            else:
+                bus.set_torque(6, True, ignore_status=True)
+        except Exception:
+            pass
     res = motion.execute_gripper(bus, open_gripper=req.open)
     return {"ok": True, "result": res, "robot": _live_ee_robot_info()}
 
@@ -302,6 +361,8 @@ def finalize_end_effector_calibration() -> dict[str, Any]:
         calib["calibrated"] = True
         calib["finalized"] = True
         saved = kinematics.save_end_effector_calib(calib)
+        if saved.get("gripper_calibrated"):
+            _sync_j6_eeprom_limits_if_needed(int(saved["open_tick"]), int(saved["close_tick"]))
     return {"ok": True, "warning": warning, "calibration": saved, "robot": _live_ee_robot_info()}
 
 

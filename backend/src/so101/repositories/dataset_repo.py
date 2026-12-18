@@ -21,6 +21,7 @@ class DatasetRepository:
             "slug": str(row["slug"]),
             "name": str(row["name"]),
             "task": str(row["task"]),
+            "scene_tag": str(row.get("scene_tag") or ""),
             "target_episodes": int(row["target_episodes"]),
             "fps": int(row["fps"]),
             "auto_return_scan": bool(row["auto_return_scan"]),
@@ -66,7 +67,7 @@ class DatasetRepository:
             rows = conn.execute(
                 """
                 SELECT
-                    d.user_id, d.slug, d.name, d.task, d.target_episodes, d.fps,
+                    d.user_id, d.slug, d.name, d.task, d.scene_tag, d.target_episodes, d.fps,
                     d.auto_return_scan, d.storage_backend, d.storage_prefix,
                     d.global_video_key, d.created_at, d.updated_at,
                     COALESCE(a.total_episodes, 0) AS total_episodes,
@@ -199,12 +200,13 @@ class DatasetRepository:
             conn.execute(
                 """
                 INSERT INTO datasets (
-                    user_id, slug, name, task, target_episodes, fps,
+                    user_id, slug, name, task, scene_tag, target_episodes, fps,
                     auto_return_scan, storage_backend, storage_prefix, global_video_key, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, '')::timestamptz, NOW()), COALESCE(NULLIF(?, '')::timestamptz, NOW()))
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, '')::timestamptz, NOW()), COALESCE(NULLIF(?, '')::timestamptz, NOW()))
                 ON CONFLICT(user_id, slug) DO UPDATE SET
                     name = excluded.name,
                     task = excluded.task,
+                    scene_tag = excluded.scene_tag,
                     target_episodes = excluded.target_episodes,
                     fps = excluded.fps,
                     auto_return_scan = excluded.auto_return_scan,
@@ -218,6 +220,7 @@ class DatasetRepository:
                     slug,
                     str(reg["name"]),
                     str(reg["task"]),
+                    str(reg.get("scene_tag") or ""),
                     int(reg.get("target_episodes", 50)),
                     int(reg.get("fps", 30)),
                     bool(reg.get("auto_return_scan", True)),

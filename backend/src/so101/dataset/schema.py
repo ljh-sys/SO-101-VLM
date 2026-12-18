@@ -20,6 +20,20 @@ RAW_VIDEO_KEY = "raw"
 GLOBAL_VIDEO_DIR = "global"
 GLOBAL_VIDEO_FILENAME = "overview.mp4"
 DEPTH_CAMERA_KEY = "observation.images.wrist_depth"
+DATASET_SCENE_TAGS: tuple[str, ...] = ("工业", "农业", "家庭服务")
+
+
+def normalize_scene_tag(tag: str | None) -> str:
+    """校验并规范化数据集单选场景标签（允许空字符串表示未设置）。"""
+    if tag is None:
+        return ""
+    cleaned = str(tag).strip()
+    if not cleaned:
+        return ""
+    if cleaned not in DATASET_SCENE_TAGS:
+        allowed = " / ".join(DATASET_SCENE_TAGS)
+        raise ValueError(f"不支持的场景标签: {cleaned!r}（仅支持：{allowed}）")
+    return cleaned
 JOINT_NAMES: list[str] = [
     "shoulder_pan",
     "shoulder_lift",

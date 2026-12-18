@@ -184,27 +184,66 @@ def _resolve_auto_grasp_roll(
     curr_ticks: dict[int, int],
     object_width_mm: float | None = None,
     grasp_z_mm: float | None = None,
+    scan_3d_meta: dict[str, Any] | None = None,
+    off_center_grasp: bool = False,
 ) -> tuple[float, dict[str, Any] | None]:
-    """若提供了长条物体首尾像素端点 axis_u1..v2，则由手眼矩阵与运动学自动求解垂直抓取腕角 roll_deg。
+    """根据扫描位 3D 旋转外接矩形（优先）或 VLM 提供的长轴端点 axis_u1..v2，自动求解沿物体短边抓取的腕角 roll_deg。
 
-    对于靠近工作区外沿的目标，比较垂直角与其 180° 等效翻转角在单爪退让后的桌面可达性：
-    若首选角向外退让导致桌面抓取点逼近/超出球形臂展，而 180° 等效角向内退让且在 J5 安全行程内可达，
-    则自动选用向内退让的等效腕角，避免飞到悬停位后下探报 unreachable。
+    - 只要 3D 点云存在清晰短边（长宽比 >= 1.24 或旋转短边较最宽对角线收窄 >= 8mm 且 >= 15%），
+      即使 VLM 未手填 axis_u1..v2，也能在起飞前直接转腕对准短边（圆球各向跨度一致则保持 0° 不乱转）；
+    - 对于靠近工作区外沿的目标，自动比较 180° 等效翻转角的可达性，必要时改向内退让防下探报 unreachable。
     """
     base_roll = resolve_default_grasp_roll(ctx, args, curr_ticks)
-    axis_keys = ("axis_u1", "axis_v1", "axis_u2", "axis_v2")
-    if ctx.handeye_calib is None or not all(args.get(k) is not None for k in axis_keys):
+    if ctx.handeye_calib is None:
         return base_roll, None
 
-    raw_x1, raw_y1, z1 = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["axis_u1"]), float(args["axis_v1"]))
-    raw_x2, raw_y2, z2 = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["axis_u2"]), float(args["axis_v2"]))
-    x1, y1, _ = correct_ray_height_parallax(
-        ctx.handeye_calib, raw_x1, raw_y1, z1, object_center_height_mm=center_height_mm
-    )
-    x2, y2, _ = correct_ray_height_parallax(
-        ctx.handeye_calib, raw_x2, raw_y2, z2, object_center_height_mm=center_height_mm
-    )
-    dx_mm, dy_mm = x2 - x1, y2 - y1
+    axis_keys = ("axis_u1", "axis_v1", "axis_u2", "axis_v2")
+    has_vlm_axis = all(args.get(k) is not None for k in axis_keys)
+
+    # 评估扫描位 3D 旋转外接框是否给出可靠短边主轴
+    scan_axis_xy: tuple[float, float] | None = None
+    scan_axis_strong = False
+    if isinstance(scan_3d_meta, dict) and scan_3d_meta.get("reliable"):
+        maj = scan_3d_meta.get("major_axis_xy")
+        sw = float(scan_3d_meta.get("width_mm", 0.0) or 0.0)
+        sl = float(scan_3d_meta.get("length_mm", 0.0) or 0.0)
+        smax = float(scan_3d_meta.get("max_span_mm", sl) or sl)
+        fg_n = int(scan_3d_meta.get("fg_points", 0) or 0)
+        if (
+            isinstance(maj, (list, tuple))
+            and len(maj) == 2
+            and fg_n >= 80
+            and 6.0 <= sw <= 72.0
+            and sl >= 24.0
+        ):
+            el_s = sl / max(1.0, sw)
+            saving_s = smax - sw
+            has_short_side = (el_s >= 1.24 and (sl - sw) >= 6.0) or (
+                saving_s >= 8.0 and sw <= smax * 0.85
+            )
+            if has_short_side:
+                scan_axis_xy = (float(maj[0]) * sl, float(maj[1]) * sl)
+                scan_axis_strong = (fg_n >= 150) and (el_s >= 1.35 or saving_s >= 10.0)
+
+    dx_mm: float | None = None
+    dy_mm: float | None = None
+    axis_source = "vlm"
+    if scan_axis_xy is not None and ((not has_vlm_axis) or (scan_axis_strong and not off_center_grasp)):
+        dx_mm, dy_mm = scan_axis_xy
+        axis_source = "scan_3d_obb"
+    elif has_vlm_axis:
+        raw_x1, raw_y1, z1 = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["axis_u1"]), float(args["axis_v1"]))
+        raw_x2, raw_y2, z2 = norm_pixel_to_robot_xyz(ctx.handeye_calib, float(args["axis_u2"]), float(args["axis_v2"]))
+        x1, y1, _ = correct_ray_height_parallax(
+            ctx.handeye_calib, raw_x1, raw_y1, z1, object_center_height_mm=center_height_mm
+        )
+        x2, y2, _ = correct_ray_height_parallax(
+            ctx.handeye_calib, raw_x2, raw_y2, z2, object_center_height_mm=center_height_mm
+        )
+        dx_mm, dy_mm = x2 - x1, y2 - y1
+    else:
+        return base_roll, None
+
     solved_roll, rotated, axis_len = kinematics.solve_perpendicular_roll_deg(
         target_x_mm,
         target_y_mm,
@@ -214,6 +253,7 @@ def _resolve_auto_grasp_roll(
         pitch_deg=90.0,
         preferred_roll_deg=base_roll,
         seed_ticks=curr_ticks,
+        deadband_deg=8.0 if axis_source == "scan_3d_obb" else 12.0,
     )
     inward_flipped = False
     if object_width_mm is not None and grasp_z_mm is not None and axis_len >= 20.0:
@@ -256,13 +296,14 @@ def _resolve_auto_grasp_roll(
                     ok2 = sol2 is not None and err2 <= 4.0
                     if ok2 and ((not ok1) or r2 <= r1 - 15.0):
                         solved_roll = alt_roll
-                        rotated = abs(solved_roll - base_roll) >= 12.0
+                        rotated = abs(solved_roll - base_roll) >= 8.0
                         inward_flipped = True
         except Exception:
             pass
     meta: dict[str, Any] = {
         "roll_deg": solved_roll,
         "rotated": rotated,
+        "source": axis_source,
         "axis_len_mm": axis_len,
         "axis_dx_mm": round(dx_mm, 1),
         "axis_dy_mm": round(dy_mm, 1),

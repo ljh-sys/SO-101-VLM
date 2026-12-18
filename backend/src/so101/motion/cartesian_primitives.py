@@ -37,27 +37,23 @@ def effective_open_span_mm() -> float:
 
 
 def _compute_grasp_z(local_surface_z: float, object_height_mm: float) -> float:
-    """根据局部桌面高度与物体估算高度计算紧贴桌面的安全抓取深度（适配单动爪圆弧抬升，全物体尽量贴桌抓稳）。
+    """根据局部桌面高度与物体估算高度计算安稳贴近桌面的抓取深度（始终保持 >=1.5mm 防砸桌偏移）。
 
-    SO-101 为单铰链动爪结构：张口时动爪尖端沿圆弧相对定爪尖额外抬高 4~18mm。
-    因此定爪尖需尽量贴近桌面下探，配合下探负载触停（contact_stop_on_load=True）兜底防顶桌：
-    - 扁矮物体（<=15mm）：直贴桌面（offset=0.0mm）；
-    - 矮小物体（15~20mm）：平滑过渡 0.0~0.5mm；
-    - 常规物体（20~35mm）：紧贴桌面仅留 +0.5~1.5mm，杜绝在物体上方悬空擦顶；
-    - 中高物体（35~65mm）：平滑过渡 +1.5~4.5mm，保证动爪尖低于圆球/物体腰线以下；
-    - 超高物体（>65mm）：封顶 +8.0mm，避免抬高到半空脱抓。
+    SO-101 为单铰链动爪结构，6-DoF 标定 + 三点触板已将桌面精度收敛至 ~1mm：
+    - 扁矮物体（<=15mm）：桌面以上 +1.5mm，稳稳贴近不砸桌；
+    - 常规物体（15~35mm）：平滑过渡 +1.5~2.5mm，既不碰桌偏移又位于物体底部以下；
+    - 中高物体（35~65mm）：平滑过渡 +2.5~5.0mm，保证动爪尖低于圆球/物体腰线以下；
+    - 超高物体（>65mm）：封顶 +8.5mm，避免抬高到半空脱抓。
     """
     h = max(4.0, min(140.0, float(object_height_mm)))
     if h <= 15.0:
-        offset = 0.0
-    elif h <= 20.0:
-        offset = (h - 15.0) * (0.5 / 5.0)
+        offset = 1.5
     elif h <= 35.0:
-        offset = 0.5 + (h - 20.0) * (1.0 / 15.0)
+        offset = 1.5 + (h - 15.0) * (1.0 / 20.0)
     elif h <= 65.0:
-        offset = 1.5 + (h - 35.0) * (3.0 / 30.0)
+        offset = 2.5 + (h - 35.0) * (2.5 / 30.0)
     else:
-        offset = min(8.0, 4.5 + (h - 65.0) * 0.08)
+        offset = min(8.5, 5.0 + (h - 65.0) * 0.08)
     return max(_cp().kinematics.Z_FLOOR_MM, min(_cp().kinematics.Z_MAX_MM, round(local_surface_z + offset, 1)))
 
 
@@ -233,10 +229,10 @@ def compute_fixed_jaw_clearance_mm(object_width_mm: float, open_span_mm: float) 
     # 桌面抓取高度处动爪指腹有效水平净跨度保守封顶 102mm，避免高估大张角弦长把物体挤出动爪包夹区
     eff_open = min(float(open_span_mm), 102.0)
     free_gap = max(0.0, eff_open - w)
-    # 适配 6-DoF 高精度手眼标定：连续线性收窄 15.8mm(细件) -> 11.0mm(超宽件)，
-    # 既避免定爪撞边，又把物体稳留在两爪包夹居中区（动爪侧保底 >=10mm）
-    desired = max(11.0, min(15.8, 16.5 - w * 0.072))
-    max_safe = max(5.0, (free_gap - 10.0) * 0.52)
+    # 适配 6-DoF 高精度标定 + 短边自动转腕：紧凑连续收窄 9.5mm(细件) -> 6.0mm(宽件)，
+    # 让固定爪贴近物体外缘下落，既不顶边又不把物体推出动爪包夹区
+    desired = max(6.0, min(9.5, 10.2 - w * 0.068))
+    max_safe = max(4.5, (free_gap - 8.0) * 0.48)
     return round(min(desired, max_safe), 1)
 
 

@@ -209,3 +209,41 @@ def test_motion_gated_recorder_skips_vlm_pauses_and_discards_failures(tmp_path: 
     )
     assert res_fail["outcome"] == "discarded"
     assert store.get_dataset("gate_test")["total_episodes"] == 1
+
+
+def test_dataset_single_scene_tag_create_update_and_validation(tmp_path: Path) -> None:
+    store = DatasetStore(root=tmp_path)
+    ds = store.create_dataset(
+        name="工业分拣",
+        task="把零件放进料盒",
+        scene_tag="工业",
+        slug="industrial_sort",
+    )
+    assert ds["scene_tag"] == "工业"
+    readme = (store.dataset_dir("industrial_sort") / "README.md").read_text(encoding="utf-8")
+    assert "- **Scene**: `工业`" in readme
+
+    # 切换单选场景标签
+    updated = store.update_dataset("industrial_sort", scene_tag="家庭服务")
+    assert updated["scene_tag"] == "家庭服务"
+    readme2 = (store.dataset_dir("industrial_sort") / "README.md").read_text(encoding="utf-8")
+    assert "- **Scene**: `家庭服务`" in readme2
+    assert "- **Scene**: `工业`" not in readme2
+
+    # 列表摘要同步返回 scene_tag
+    listed = store.list_datasets()
+    assert listed[0]["scene_tag"] == "家庭服务"
+
+    # 允许清空标签
+    cleared = store.update_dataset("industrial_sort", scene_tag="")
+    assert cleared["scene_tag"] == ""
+    readme3 = (store.dataset_dir("industrial_sort") / "README.md").read_text(encoding="utf-8")
+    assert "- **Scene**:" not in readme3
+
+    # 拒绝非法或多选拼接标签
+    for bad in ("医疗", "工业,农业", "工业 农业"):
+        try:
+            store.update_dataset("industrial_sort", scene_tag=bad)
+            raise AssertionError(f"应拒绝非法标签: {bad}")
+        except ValueError:
+            pass

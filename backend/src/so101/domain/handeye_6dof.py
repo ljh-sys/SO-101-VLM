@@ -640,6 +640,79 @@ def _bundle_adjust_handeye_with_joints_lm(
     return t_wc, t_bb, s_board, dq
 
 
+def _estimate_16dof_dq_uncertainty_deg(
+    views: list[dict[str, Any]],
+    K: np.ndarray,
+    dist: np.ndarray,
+    t_wc: np.ndarray,
+    t_bb: np.ndarray,
+    s_board: float,
+    dq: np.ndarray,
+) -> tuple[float, float]:
+    """用像素雅可比 Schur 补计算边际化 (T_wc, T_bb, s_board) 后 [ΔJ2, ΔJ3, ΔJ4] 的后验 1-sigma 不确定度（度）。
+
+    当俯拍视角集 J4 跨度较窄且存在真实舵机回差时，(ΔJ3, -ΔJ4) 零空间会被 t_wc_z 吸收导致
+    最小 Schur 奇异值极小、后验不确定度骤增（数度乃至十余度）；该指标可在数学上严格拦截零空间漂移。
+    """
+    from so101.kinematics.fk import fk_wrist_tf_deg
+
+    q0_list = [np.asarray(v["q_deg"], dtype=np.float64).reshape(5) for v in views]
+
+    def _px_res(cur_wc: np.ndarray, cur_bb: np.ndarray, cur_s: float, cur_dq: np.ndarray) -> np.ndarray:
+        inv_wc = _se3_inv(cur_wc)
+        chunks: list[np.ndarray] = []
+        d2, d3, d4 = float(cur_dq[0]), float(cur_dq[1]), float(cur_dq[2])
+        for q0, v in zip(q0_list, views):
+            q = [float(q0[0]), float(q0[1]) + d2, float(q0[2]) + d3, float(q0[3]) + d4, float(q0[4])]
+            w = np.asarray(fk_wrist_tf_deg(q), dtype=np.float64).reshape(4, 4)
+            w[:3, 3] *= 1000.0
+            t_cb = inv_wc @ _se3_inv(w) @ cur_bb
+            p_cam = ((v["obj_points"] * cur_s) @ t_cb[:3, :3].T) + t_cb[:3, 3]
+            chunks.append((_project_points_pinhole_dist(p_cam, K, dist) - v["corners"]).reshape(-1))
+        return np.concatenate(chunks) if chunks else np.empty(0, dtype=np.float64)
+
+    r0 = _px_res(t_wc, t_bb, s_board, dq)
+    if r0.size < 32 or not np.all(np.isfinite(r0)):
+        return 999.0, 0.0
+
+    eps_vec = np.array(
+        [1e-5, 1e-5, 1e-5, 1e-3, 1e-3, 1e-3, 1e-5, 1e-5, 1e-5, 1e-3, 1e-3, 1e-3, 1e-4, 2e-3, 2e-3, 2e-3],
+        dtype=np.float64,
+    )
+    J = np.empty((r0.size, 16), dtype=np.float64)
+    for j in range(16):
+        dp = np.zeros(16, dtype=np.float64)
+        dp[j] = eps_vec[j]
+        wc_p = t_wc.copy()
+        wc_p[:3, :3] = wc_p[:3, :3] @ _so3_exp(dp[0:3])
+        wc_p[:3, 3] = wc_p[:3, 3] + dp[3:6]
+        bb_p = t_bb.copy()
+        bb_p[:3, :3] = bb_p[:3, :3] @ _so3_exp(dp[6:9])
+        bb_p[:3, 3] = bb_p[:3, 3] + dp[9:12]
+        rp = _px_res(wc_p, bb_p, s_board + float(dp[12]), dq + dp[13:16])
+        J[:, j] = (rp - r0) / eps_vec[j]
+
+    if not np.all(np.isfinite(J)):
+        return 999.0, 0.0
+
+    sigma_px = float(np.sqrt(np.mean(r0 * r0)))
+    H = J.T @ J
+    H_ww = H[:13, :13] + np.eye(13, dtype=np.float64) * 1e-6
+    H_wq = H[:13, 13:]
+    H_qq = H[13:, 13:]
+    try:
+        S_qq = H_qq - H_wq.T @ np.linalg.solve(H_ww, H_wq)
+        S_qq = 0.5 * (S_qq + S_qq.T)
+        eigvals = np.linalg.eigvalsh(S_qq)
+    except np.linalg.LinAlgError:
+        return 999.0, 0.0
+    min_eig = float(np.min(eigvals))
+    if not math.isfinite(min_eig) or min_eig <= 1e-6:
+        return 999.0, 0.0
+    min_sv = math.sqrt(min_eig)
+    return sigma_px / min_sv, min_sv
+
+
 def _plane_from_tf(t_base_board: np.ndarray) -> tuple[list[float], np.ndarray]:
     """由标定板在基坐标系下的 4x4 位姿导出板面平面方程 z = a*x + b*y + c 与法向量。"""
     normal = t_base_board[:3, 2].copy()
@@ -1018,10 +1091,17 @@ def solve_handeye_6dof(
             c16_arr = np.asarray(c_16, dtype=np.float64)
             std_16 = float(np.sqrt(np.mean(np.sum((c16_arr - np.median(c16_arr, axis=0)) ** 2, axis=1))))
             max_abs_dq = float(np.max(np.abs(dq_j)))
+            dq_std_deg, _ = _estimate_16dof_dq_uncertainty_deg(j_views, K, dist, wc_j, bb_j, s_j, dq_j)
+            # 拦截 (ΔJ3, -ΔJ4) 反向零空间漂移：俯拍 J4 跨度窄时 ΔJ3=+α/ΔJ4=-α 可被 t_wc_z 几乎完全吸收，
+            # 但在垂降抓取姿态（J4≈20°）会放大为 15~25mm 水平前冲与 -10~15mm 虚高偏置
+            nullspace_spike = (float(dq_j[1]) * float(dq_j[2]) < -12.0) and (abs(float(dq_j[1]) - float(dq_j[2])) > 8.0)
 
             if (
-                max_abs_dq >= 0.4
-                and reproj_16 < reproj_13 - 0.15
+                0.4 <= max_abs_dq <= 10.0
+                and not nullspace_spike
+                and dq_std_deg <= 0.95
+                and reproj_16 <= 1.15
+                and reproj_16 < reproj_13 - 0.25
                 and std_16 <= max(std_13 + 0.35, 3.0)
                 and float(np.linalg.norm(wc_j[:3, 3])) <= 185.0
             ):
@@ -1285,6 +1365,15 @@ def fit_sag_model_from_touches(
         round(float(np.mean(dxs)), 2) if dxs else 0.0,
         round(float(np.mean(dys)), 2) if dys else 0.0,
     ]
+    near_samples = [item for item in clean_samples if float(item["radius_mm"]) <= 215.0]
+    worst_near = max(near_samples, key=lambda item: abs(float(item["sag_dz_mm"]))) if near_samples else None
+    posture_warning = ""
+    if worst_near is not None and abs(float(worst_near["sag_dz_mm"])) >= 8.0:
+        posture_warning = (
+            f"近端触板高度偏差偏大（{float(worst_near['sag_dz_mm']):+.1f} mm），"
+            "通常说明第 1 步「姿态校准」J2/J3/J4 零位与真机不一致（易导致垂降水平前冲/后偏），"
+            "建议先重新核对姿态校准后再执行手眼标定"
+        )
     return {
         "calibrated": True,
         "r0_mm": SAG_REF_RADIUS_MM,
@@ -1293,6 +1382,7 @@ def fit_sag_model_from_touches(
         "plane_offset": plane_offset,
         "radius_span_mm": round(r_span, 1),
         "xy_offset_mm": xy_off,
+        "posture_warning": posture_warning,
         "samples": clean_samples,
     }
 

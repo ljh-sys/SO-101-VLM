@@ -21,6 +21,10 @@
           </a-space>
         </template>
 
+        <div class="posture-caution">
+          除舵机方向装反外，请保持默认 0°，不要手动修改姿态校准。
+        </div>
+
         <div class="summary-joint-grid">
           <div v-for="row in JOINT_ROWS" :key="row.sid" class="summary-joint-item">
             <div class="summary-joint-top">
@@ -91,8 +95,8 @@
             </div>
           </div>
 
-          <div class="guide-note">
-            开启示教模式摆正基准姿态，微调 J1~J5 零位使 3D 与真机重合；改动零位后需重标末端与手眼。
+          <div class="guide-note posture-caution">
+            除舵机方向装反外，请保持 J1~J5 零位为 0°，不要凭肉眼微调姿态校准；改动后需重跑手眼标定。
           </div>
         </a-card>
       </section>
@@ -918,6 +922,22 @@ onBeforeUnmount(() => {
   font-size: 12px;
   line-height: 1.65;
   color: #475569;
+}
+
+.posture-caution {
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #92400e;
+}
+
+.guide-note.posture-caution {
+  margin-top: 12px;
+  margin-bottom: 0;
 }
 
 .joint-list {

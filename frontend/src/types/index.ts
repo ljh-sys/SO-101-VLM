@@ -335,6 +335,7 @@ export interface SagModelData {
     phys_z_mm: number
     sag_dz_mm: number
   }>
+  posture_warning?: string
 }
 
 export interface Auto6DoFStatus {
@@ -494,10 +495,13 @@ export interface DatasetEpisodeItem {
   has_raw_video?: boolean
 }
 
+export type DatasetSceneTag = '' | '工业' | '农业' | '家庭服务'
+
 export interface DatasetSummary {
   slug: string
   name: string
   task: string
+  scene_tag?: DatasetSceneTag
   fps: number
   target_episodes: number
   auto_return_scan: boolean

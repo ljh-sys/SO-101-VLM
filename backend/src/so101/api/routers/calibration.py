@@ -4,10 +4,13 @@
 """
 from __future__ import annotations
 
+import logging
 import math
 import pathlib
 import time
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import Response
@@ -754,7 +757,9 @@ def verify_goto_pixel(req: VerifyGotoRequest) -> dict[str, Any]:
         keep_vertical=False,
         settle_after_s=0.08,
         max_speed_rad_s=0.95,
-        enable_gravity_trim=(False if has_6dof_sag else (req.hover_mm > 2.0)),
+        # 悬停验收（hover_mm > 2mm）未接触桌面，开启重力微调消除远端 2~3° 重力下垂造成的 10~12mm XY/Z 偏差；
+        # 贴桌验收（hover_mm <= 2mm）关闭重力微调防触桌后积分顶死
+        enable_gravity_trim=(req.hover_mm > 2.0),
     )
     uid = get_current_user_id()
     with _lock:
@@ -762,6 +767,12 @@ def verify_goto_pixel(req: VerifyGotoRequest) -> dict[str, Any]:
     total_elapsed += mr.elapsed_s
     ach = mr.achieved_pose
     achieved_err_mm = round(math.hypot(float(ach["x_mm"]) - x_mm, float(ach["y_mm"]) - y_mm), 2)
+    logger.info(
+        "点图验收飞往: pred=(%.1f, %.1f, %.1f) ach=(%.1f, %.1f, %.1f) xy_err=%.1fmm hover=%.1fmm trim=%s",
+        x_mm, y_mm, target_z,
+        float(ach["x_mm"]), float(ach["y_mm"]), float(ach["z_mm"]),
+        achieved_err_mm, float(req.hover_mm), req.hover_mm > 2.0,
+    )
     close_t = kinematics.gripper_close_tick()
     open_t = kinematics.gripper_open_tick()
     sign = 1 if open_t >= close_t else -1

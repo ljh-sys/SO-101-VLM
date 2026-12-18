@@ -62,7 +62,7 @@
           <div class="grip-foot-left">
             <a-button
               size="small"
-              :disabled="!robot.connected || robot.teach_mode"
+              :disabled="!robot.connected"
               :loading="busy === 'test_open'"
               @click="testGripper(true)"
             >
@@ -70,7 +70,7 @@
             </a-button>
             <a-button
               size="small"
-              :disabled="!robot.connected || robot.teach_mode"
+              :disabled="!robot.connected"
               :loading="busy === 'test_close'"
               @click="testGripper(false)"
             >
@@ -132,7 +132,7 @@
           <div class="grip-foot-left">
             <a-button
               size="small"
-              :disabled="!robot.connected || robot.teach_mode"
+              :disabled="!robot.connected"
               :loading="busy === 'test_open'"
               @click="testGripper(true)"
             >
@@ -140,7 +140,7 @@
             </a-button>
             <a-button
               size="small"
-              :disabled="!robot.connected || robot.teach_mode"
+              :disabled="!robot.connected"
               :loading="busy === 'test_close'"
               @click="testGripper(false)"
             >

@@ -61,7 +61,16 @@
                 {{ ds.total_episodes }}/{{ ds.target_episodes }}
               </span>
             </div>
-            <div class="dataset-task-preview">{{ ds.task }}</div>
+            <div class="dataset-row-sub">
+              <span
+                v-if="ds.scene_tag"
+                class="scene-tag-chip sm"
+                :class="sceneTagClass(ds.scene_tag)"
+              >
+                {{ ds.scene_tag }}
+              </span>
+              <div class="dataset-task-preview">{{ ds.task }}</div>
+            </div>
             <div class="dataset-progress-track">
               <div
                 class="dataset-progress-fill"
@@ -135,6 +144,50 @@
           <div class="header-identity">
             <div class="title-line">
               <h1 class="ds-title">{{ activeDataset.name }}</h1>
+              <a-dropdown
+                v-model:open="sceneTagMenuOpen"
+                placement="bottomLeft"
+                :trigger="['click']"
+                :disabled="isCollecting || sceneTagSaving"
+              >
+                <button
+                  type="button"
+                  class="scene-tag-btn"
+                  :class="activeDataset.scene_tag ? sceneTagClass(activeDataset.scene_tag) : 'empty'"
+                  :disabled="isCollecting || sceneTagSaving"
+                  :title="activeDataset.scene_tag ? '点击切换场景标签' : '点击设置场景标签'"
+                >
+                  <span>{{ sceneTagSaving ? '保存中...' : (activeDataset.scene_tag || '+ 场景标签') }}</span>
+                </button>
+                <template #overlay>
+                  <div class="so101-scene-popover" role="menu">
+                    <div class="so101-scene-title">场景标签（单选）</div>
+                    <button
+                      v-for="tag in SCENE_TAG_OPTIONS"
+                      :key="tag"
+                      type="button"
+                      class="so101-scene-item"
+                      :class="{ active: activeDataset.scene_tag === tag }"
+                      role="menuitemradio"
+                      :aria-checked="activeDataset.scene_tag === tag"
+                      @click="quickSetSceneTag(tag)"
+                    >
+                      <span class="so101-scene-dot" :class="sceneTagClass(tag)" />
+                      <span class="so101-scene-label">{{ tag }}</span>
+                      <span v-if="activeDataset.scene_tag === tag" class="so101-scene-check">当前</span>
+                    </button>
+                    <button
+                      v-if="activeDataset.scene_tag"
+                      type="button"
+                      class="so101-scene-item clear"
+                      role="menuitem"
+                      @click="quickSetSceneTag('')"
+                    >
+                      <span>清除标签</span>
+                    </button>
+                  </div>
+                </template>
+              </a-dropdown>
               <span
                 v-if="activeDataset.total_episodes >= activeDataset.target_episodes"
                 class="goal-badge"
@@ -472,6 +525,23 @@
           placeholder="例如：把小球拿起来"
         />
       </a-form-item>
+      <a-form-item label="场景标签（单选）">
+        <div class="scene-tag-picker" role="radiogroup" aria-label="场景标签">
+          <button
+            v-for="tag in SCENE_TAG_OPTIONS"
+            :key="tag"
+            type="button"
+            class="scene-tag-option"
+            :class="[sceneTagClass(tag), { selected: form.scene_tag === tag }]"
+            role="radio"
+            :aria-checked="form.scene_tag === tag"
+            @click="toggleFormSceneTag(tag)"
+          >
+            <span class="scene-option-dot" />
+            <span>{{ tag }}</span>
+          </button>
+        </div>
+      </a-form-item>
       <a-form-item label="目标条数">
         <a-input-number v-model:value="form.target_episodes" :min="1" :max="10000" style="width: 100%" />
       </a-form-item>
@@ -685,9 +755,19 @@ import type {
   CameraLockInfo,
   DatasetCollectorStatus,
   DatasetDetail,
+  DatasetSceneTag,
   DatasetSummary,
   DatasetValidateReport,
 } from '../types'
+
+const SCENE_TAG_OPTIONS: ReadonlyArray<Exclude<DatasetSceneTag, ''>> = ['工业', '农业', '家庭服务']
+
+function sceneTagClass(tag?: string): string {
+  if (tag === '工业') return 'is-industrial'
+  if (tag === '农业') return 'is-agriculture'
+  if (tag === '家庭服务') return 'is-home'
+  return ''
+}
 
 const { message, modal } = AntApp.useApp()
 const { liveConnected: connected, refreshSharedRobotStatus } = useRobotStatus()
@@ -725,12 +805,47 @@ const collector = ref<DatasetCollectorStatus>({
 const modalOpen = ref(false)
 const modalMode = ref<'create' | 'edit'>('create')
 const modalSaving = ref(false)
+const sceneTagMenuOpen = ref(false)
+const sceneTagSaving = ref(false)
 const form = reactive({
   name: '',
   task: '',
+  scene_tag: '' as DatasetSceneTag,
   target_episodes: 50,
   auto_return_scan: true,
 })
+
+function toggleFormSceneTag(tag: Exclude<DatasetSceneTag, ''>) {
+  form.scene_tag = form.scene_tag === tag ? '' : tag
+}
+
+async function quickSetSceneTag(tag: DatasetSceneTag) {
+  const ds = activeDataset.value
+  if (!ds || sceneTagSaving.value || isCollecting.value) return
+  sceneTagMenuOpen.value = false
+  if ((ds.scene_tag || '') === tag) return
+  sceneTagSaving.value = true
+  try {
+    const res = await api<{ ok: boolean; dataset: DatasetDetail }>(
+      `/api/datasets/${encodeURIComponent(ds.slug)}`,
+      'PATCH',
+      { scene_tag: tag },
+    )
+    if (res?.dataset) {
+      if (activeDataset.value?.slug === res.dataset.slug) {
+        activeDataset.value = res.dataset
+      }
+      datasets.value = datasets.value.map((item) =>
+        item.slug === res.dataset.slug ? { ...item, scene_tag: res.dataset.scene_tag } : item,
+      )
+    }
+    message.success(tag ? `已设置场景标签「${tag}」` : '已清除场景标签')
+  } catch (err) {
+    message.error(errorMessage(err))
+  } finally {
+    sceneTagSaving.value = false
+  }
+}
 
 const deleteDatasetModalOpen = ref(false)
 const deleteDatasetLoading = ref(false)
@@ -932,6 +1047,7 @@ function openCreateModal() {
   modalMode.value = 'create'
   form.name = ''
   form.task = ''
+  form.scene_tag = ''
   form.target_episodes = 50
   form.auto_return_scan = true
   modalOpen.value = true
@@ -942,6 +1058,7 @@ function openEditModal() {
   modalMode.value = 'edit'
   form.name = activeDataset.value.name
   form.task = activeDataset.value.task
+  form.scene_tag = (activeDataset.value.scene_tag || '') as DatasetSceneTag
   form.target_episodes = activeDataset.value.target_episodes
   form.auto_return_scan = true
   modalOpen.value = true
@@ -958,6 +1075,7 @@ async function submitModal() {
       const res = await api<{ ok: boolean; dataset: DatasetDetail }>('/api/datasets', 'POST', {
         name: form.name.trim(),
         task: form.task.trim(),
+        scene_tag: form.scene_tag,
         target_episodes: form.target_episodes,
         auto_return_scan: form.auto_return_scan,
       })
@@ -972,6 +1090,7 @@ async function submitModal() {
         {
           name: form.name.trim(),
           task: form.task.trim(),
+          scene_tag: form.scene_tag,
           target_episodes: form.target_episodes,
           auto_return_scan: form.auto_return_scan,
         }
@@ -1420,13 +1539,236 @@ onMounted(async () => {
   color: #059669;
 }
 
+.dataset-row-sub {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .dataset-task-preview {
-  margin-top: 3px;
   font-size: 12px;
   color: #64748b;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.scene-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px 0 6px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: #f8fafc;
+  color: #334155;
+  font-variant-numeric: tabular-nums;
+}
+
+.scene-tag-chip::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.scene-tag-chip.sm {
+  height: 18px;
+  padding: 0 6px 0 5px;
+  gap: 4px;
+  font-size: 10.5px;
+}
+
+.scene-tag-chip.is-industrial {
+  color: #1e3a5f;
+  background: rgba(59, 130, 246, 0.065);
+  border-color: rgba(59, 130, 246, 0.19);
+}
+.scene-tag-chip.is-industrial::before {
+  background: #3b82f6;
+}
+
+.scene-tag-chip.is-agriculture {
+  color: #14532d;
+  background: rgba(16, 185, 129, 0.065);
+  border-color: rgba(16, 185, 129, 0.19);
+}
+.scene-tag-chip.is-agriculture::before {
+  background: #10b981;
+}
+
+.scene-tag-chip.is-home {
+  color: #4c1d95;
+  background: rgba(139, 92, 246, 0.07);
+  border-color: rgba(139, 92, 246, 0.2);
+}
+.scene-tag-chip.is-home::before {
+  background: #8b5cf6;
+}
+
+.scene-tag-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px 0 7px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: #f8fafc;
+  color: #334155;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.scene-tag-btn::before {
+  content: "";
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: currentColor;
+  opacity: 0.7;
+}
+
+.scene-tag-btn:hover:not(:disabled) {
+  border-color: rgba(15, 23, 42, 0.2);
+  background: rgba(15, 23, 42, 0.03);
+}
+
+.scene-tag-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.scene-tag-btn.empty {
+  background: transparent;
+  color: #64748b;
+  border: 1px dashed rgba(15, 23, 42, 0.2);
+  font-weight: 500;
+}
+
+.scene-tag-btn.empty::before {
+  display: none;
+}
+
+.scene-tag-btn.empty:hover:not(:disabled) {
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.36);
+  background: rgba(15, 23, 42, 0.03);
+}
+
+.scene-tag-btn.is-industrial {
+  color: #1e3a5f;
+  background: rgba(59, 130, 246, 0.065);
+  border-color: rgba(59, 130, 246, 0.19);
+}
+.scene-tag-btn.is-industrial::before {
+  background: #3b82f6;
+  opacity: 1;
+}
+
+.scene-tag-btn.is-agriculture {
+  color: #14532d;
+  background: rgba(16, 185, 129, 0.065);
+  border-color: rgba(16, 185, 129, 0.19);
+}
+.scene-tag-btn.is-agriculture::before {
+  background: #10b981;
+  opacity: 1;
+}
+
+.scene-tag-btn.is-home {
+  color: #4c1d95;
+  background: rgba(139, 92, 246, 0.07);
+  border-color: rgba(139, 92, 246, 0.2);
+}
+.scene-tag-btn.is-home::before {
+  background: #8b5cf6;
+  opacity: 1;
+}
+
+.scene-tag-picker {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.scene-tag-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+  color: #334155;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.scene-tag-option:hover {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+}
+
+.scene-option-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #cbd5e1;
+  transition: background-color 0.15s ease;
+}
+
+.scene-tag-option.is-industrial .scene-option-dot {
+  background: #3b82f6;
+}
+
+.scene-tag-option.is-agriculture .scene-option-dot {
+  background: #10b981;
+}
+
+.scene-tag-option.is-home .scene-option-dot {
+  background: #8b5cf6;
+}
+
+.scene-tag-option.selected.is-industrial {
+  background: rgba(59, 130, 246, 0.065);
+  border-color: rgba(59, 130, 246, 0.32);
+  color: #1e3a5f;
+  font-weight: 600;
+}
+
+.scene-tag-option.selected.is-agriculture {
+  background: rgba(16, 185, 129, 0.065);
+  border-color: rgba(16, 185, 129, 0.32);
+  color: #14532d;
+  font-weight: 600;
+}
+
+.scene-tag-option.selected.is-home {
+  background: rgba(139, 92, 246, 0.07);
+  border-color: rgba(139, 92, 246, 0.32);
+  color: #4c1d95;
+  font-weight: 600;
 }
 
 .dataset-progress-track {
@@ -1611,7 +1953,7 @@ onMounted(async () => {
 }
 
 .lock-dot.warn {
-  background: #f59e0b;
+  background: #d97706;
 }
 
 .lock-dot.ok {
@@ -1923,7 +2265,7 @@ onMounted(async () => {
 
 .phase-dot.discarded,
 .phase-dot.error {
-  background: #f59e0b;
+  background: #d97706;
 }
 
 .phase-label {
@@ -2560,5 +2902,96 @@ onMounted(async () => {
   font-size: 11.5px;
   color: #64748b;
   line-height: 1.4;
+}
+
+.so101-scene-popover {
+  width: 168px;
+  padding: 6px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.98);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  box-shadow:
+    0 12px 28px -4px rgba(15, 23, 42, 0.14),
+    0 4px 10px -2px rgba(15, 23, 42, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+}
+
+.so101-scene-title {
+  padding: 4px 8px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #94a3b8;
+  letter-spacing: 0.02em;
+}
+
+.so101-scene-item {
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: #0f172a;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.so101-scene-item:hover {
+  background: #f1f5f9;
+}
+
+.so101-scene-item.active {
+  background: #f8fafc;
+  font-weight: 600;
+}
+
+.so101-scene-item.clear {
+  margin-top: 2px;
+  padding-top: 2px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  border-radius: 0 0 7px 7px;
+  color: #64748b;
+  font-size: 12px;
+  justify-content: center;
+}
+
+.so101-scene-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.so101-scene-dot.is-industrial {
+  background: #3b82f6;
+}
+
+.so101-scene-dot.is-agriculture {
+  background: #10b981;
+}
+
+.so101-scene-dot.is-home {
+  background: #8b5cf6;
+}
+
+.so101-scene-label {
+  flex: 1;
+}
+
+.so101-scene-check {
+  font-size: 11px;
+  color: #64748b;
+  font-weight: 500;
 }
 </style>

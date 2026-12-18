@@ -317,10 +317,10 @@ class HandeyeRecalibrationTests(unittest.TestCase):
         self.assertTrue(_is_depth_height_plausible(11.0, fp_diag_pen, 10.0))
         self.assertTrue(_is_depth_height_plausible(47.7, {"long_mm": 63.7, "short_mm": 44.0}, 68.0))
 
-        # 复现 5250da1f3c6d：64mm 圆球在 108mm 全张口下，定爪退让应把定爪尖完整放到球体一侧之外（shift >= 40mm）
+        # 64mm 圆球在 108mm 全张口下，定爪退让应紧贴球体外缘（>=6mm 且 shift >= 38mm）不撞边不过远
         clr = compute_fixed_jaw_clearance_mm(64.2, 108.0)
-        self.assertGreaterEqual(clr, 9.0)
-        self.assertGreaterEqual(64.2 * 0.5 + clr, 41.0)
+        self.assertGreaterEqual(clr, 6.0)
+        self.assertGreaterEqual(64.2 * 0.5 + clr, 38.0)
 
         # 复现 359e1d5f6544：68mm 网球（fp_short=51.2）被悬停截矮至 25.7mm 必须被拒收，防压低抓深顶桌
         self.assertFalse(_is_depth_height_plausible(25.7, {"long_mm": 86.6, "short_mm": 51.2}, 68.0))
@@ -406,8 +406,8 @@ class HandeyeRecalibrationTests(unittest.TestCase):
         self.assertAlmostEqual(edges_from_tip["s_fixed_mm"], 3.0, delta=1.8)
         g_ball = compute_graze_margin_mm(edges_from_tip["span_mm"], 108.0)
         g_pen = compute_graze_margin_mm(12.0, 108.0)
-        self.assertTrue(11.0 <= g_ball <= 14.0)
-        self.assertTrue(14.5 <= g_pen <= 16.0)
+        self.assertTrue(5.5 <= g_ball <= 8.0)
+        self.assertTrue(8.0 <= g_pen <= 9.5)
         # 需向外（-e_x = +Y）退让 shift_along = s_fixed - g_ball < 0
         self.assertLess(edges_from_tip["s_fixed_mm"] - g_ball, -1.5)
 
@@ -542,6 +542,101 @@ class HandeyeRecalibrationTests(unittest.TestCase):
         # 3. 清理悬停态后拦截标志自动解除
         ctx.clear_hover_state()
         self.assertIsNone(ctx.hover_incomplete_error)
+
+    def test_rotating_caliper_obb_and_auto_short_side_grasp_roll(self) -> None:
+        import math
+        import numpy as np
+        from so101.agent.context import SessionContext
+        from so101.agent.handlers.helpers import _resolve_auto_grasp_roll
+        from so101.domain.rgbd_perception import compute_oriented_footprint_2d
+
+        rng = np.random.default_rng(7)
+        # 1. 斜放 18° 的 44x56mm 矩形/玩偶轮廓：准确求得短边 44mm、长边 56mm、旋转框中心与 18° 主轴
+        theta = math.radians(18.0)
+        u_pts = rng.uniform(-22.0, 22.0, 600)
+        v_pts = rng.uniform(-28.0, 28.0, 600)
+        rot = np.array([[math.cos(theta), -math.sin(theta)], [math.sin(theta), math.cos(theta)]])
+        rect_xy = np.column_stack([u_pts, v_pts]) @ rot.T + np.array([204.0, 83.5])
+        obb_rect = compute_oriented_footprint_2d(rect_xy)
+        self.assertAlmostEqual(obb_rect["width_mm"], 44.0, delta=4.0)
+        self.assertAlmostEqual(obb_rect["length_mm"], 56.0, delta=4.5)
+        self.assertGreaterEqual(obb_rect["span_saving_mm"], 12.0)
+        self.assertAlmostEqual(float(obb_rect["box_center_xy"][0]), 204.0, delta=2.0)
+        self.assertAlmostEqual(float(obb_rect["box_center_xy"][1]), 83.5, delta=2.0)
+
+        # 2. 斜放 45° 的 50x50mm 方盒：旋转卡壳避开 70mm 对角线，直接锁到 50mm 平直短边
+        th45 = math.radians(45.0)
+        sq = np.column_stack([rng.uniform(-25.0, 25.0, 600), rng.uniform(-25.0, 25.0, 600)])
+        r45 = np.array([[math.cos(th45), -math.sin(th45)], [math.sin(th45), math.cos(th45)]])
+        obb_sq = compute_oriented_footprint_2d(sq @ r45.T)
+        self.assertAlmostEqual(obb_sq["width_mm"], 50.0, delta=4.5)
+        self.assertGreaterEqual(obb_sq["span_saving_mm"], 9.0)
+
+        # 3. 直径 54mm 圆球：全向跨度近乎一致，不触发无谓转腕
+        ang = rng.uniform(0.0, 2.0 * math.pi, 800)
+        rad = 27.0 * np.sqrt(rng.uniform(0.0, 1.0, 800))
+        obb_ball = compute_oriented_footprint_2d(np.column_stack([rad * np.cos(ang), rad * np.sin(ang)]))
+        self.assertLess(obb_ball["elongation"], 1.12)
+        self.assertLess(obb_ball["span_saving_mm"], 5.0)
+
+        # 4. 扫描位 3D 旋转框驱动 _resolve_auto_grasp_roll（即使 VLM 未传 axis_u1..v2！）
+        from types import SimpleNamespace
+
+        ctx = SimpleNamespace(handeye_calib={"calibrated": True, "record_roll_deg": 0.0})
+        curr_ticks = {1: 2048, 2: 1569, 3: 2268, 4: 3121, 5: 2048, 6: 1147}
+        scan_bunny = {
+            "reliable": True,
+            "width_mm": 44.7,
+            "length_mm": 55.5,
+            "max_span_mm": 65.5,
+            "span_saving_mm": 20.8,
+            "elongation": 1.24,
+            "major_axis_xy": [round(float(obb_rect["major_vec"][0]), 4), round(float(obb_rect["major_vec"][1]), 4)],
+            "fg_points": 4165,
+        }
+        roll_b, meta_b = _resolve_auto_grasp_roll(
+            ctx,
+            {"u": 270, "v": 450},
+            target_x_mm=204.0,
+            target_y_mm=83.5,
+            target_z_mm=-30.0,
+            center_height_mm=15.0,
+            curr_ticks=curr_ticks,
+            object_width_mm=44.7,
+            grasp_z_mm=-95.0,
+            scan_3d_meta=scan_bunny,
+        )
+        self.assertIsNotNone(meta_b)
+        assert meta_b is not None
+        self.assertEqual(meta_b["source"], "scan_3d_obb")
+        self.assertTrue(meta_b["rotated"])
+        self.assertGreater(abs(roll_b), 12.0)
+
+        # 圆球扫描 3D 保持 0° 不乱转
+        scan_ball = {
+            "reliable": True,
+            "width_mm": 52.0,
+            "length_mm": 54.0,
+            "max_span_mm": 55.5,
+            "span_saving_mm": 3.5,
+            "elongation": 1.04,
+            "major_axis_xy": [0.23, 0.97],
+            "fg_points": 6000,
+        }
+        roll_ball, meta_ball = _resolve_auto_grasp_roll(
+            ctx,
+            {"u": 250, "v": 510},
+            target_x_mm=190.6,
+            target_y_mm=78.0,
+            target_z_mm=-20.0,
+            center_height_mm=31.0,
+            curr_ticks=curr_ticks,
+            object_width_mm=52.0,
+            grasp_z_mm=-85.0,
+            scan_3d_meta=scan_ball,
+        )
+        self.assertIsNone(meta_ball)
+        self.assertEqual(roll_ball, 0.0)
 
 
 if __name__ == "__main__":

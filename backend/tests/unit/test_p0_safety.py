@@ -164,6 +164,67 @@ def test_act_policy_holding_guard_and_scan_j5_alignment():
     assert note2 is None and same == scan_ticks
 
 
+def test_cross_arm_eeprom_auto_adapt_and_j6_sync():
+    """换任意陌生机械臂时：越界物理位置自动扩宽旧 EEPROM 限位、夹爪标定自动同步 J6 EEPROM 限位，防止上力矩弹开或堵转。"""
+    from unittest.mock import patch
+    from so101.api.routers.end_effector_calibration import _sync_j6_eeprom_limits_if_needed
+    from so101.hardware.runtime import ensure_servo_eeprom_covers_position
+    from so101.hardware.servo_bus import REG_LOCK, REG_MIN_ANGLE_LIMIT, REG_TORQUE_ENABLE
+    from so101.motion.trajectory import (
+        clamp_joint_tick_to_limits,
+        clear_hardware_joint_limits,
+        get_hardware_joint_limits,
+        set_hardware_joint_limits,
+    )
+
+    # 1. 验证 ServoBus.write_angle_limits 严格按 断力矩 -> 解锁EEPROM -> 写0x09..0x0C -> 重新加锁 时序执行
+    ops: list[tuple] = []
+    fake_self = SimpleNamespace()
+    fake_self.write_u8 = lambda sid, reg, val, ignore_status=False: ops.append(("u8", sid, reg, val))
+    fake_self.write = lambda sid, reg, data, ignore_status=False: ops.append(("w", sid, reg, bytes(data)))
+    fake_self.read_raw = lambda sid, reg, n: (0, bytes([1131 & 0xFF, 1131 >> 8, 2638 & 0xFF, 2638 >> 8]))
+    res_w = ServoBus.write_angle_limits(fake_self, 6, 1131, 2638)
+    assert res_w == (1131, 2638)
+    assert ops[0] == ("u8", 6, REG_TORQUE_ENABLE, 0)
+    assert ops[1] == ("u8", 6, REG_LOCK, 0)
+    assert ops[2][0] == "w" and ops[2][2] == REG_MIN_ANGLE_LIMIT and len(ops[2][3]) == 4
+    assert ops[3] == ("u8", 6, REG_LOCK, 1)
+
+    # 2. 复现陌生机械臂 J6 物理闭爪 1151 < 旧 EEPROM 限位 1414：自动扩宽并刷新运行期缓存
+    writes: list[tuple[int, int, int]] = []
+    class MockBus:
+        def write_angle_limits(self, sid, lo, hi):
+            writes.append((sid, lo, hi))
+            return (lo, hi)
+        def lock_in_place(self, sid, **kw):
+            return {"raw": 1151}
+
+    set_hardware_joint_limits({3: (980, 3189), 6: (1414, 2915)})
+    try:
+        bus = MockBus()
+        # 正常范围内不写 EEPROM
+        assert ensure_servo_eeprom_covers_position(bus, 6, 1800) is None
+        assert writes == []
+        # 物理闭爪 1151 < 1414 -> 自动扩宽下限至 1131
+        expanded = ensure_servo_eeprom_covers_position(bus, 6, 1151)
+        assert expanded == (1131, 2915)
+        assert get_hardware_joint_limits()[6] == (1131, 2915)
+        assert clamp_joint_tick_to_limits(6, 1151) == 1151
+        # J5 连续腕轴永不改写 EEPROM
+        assert ensure_servo_eeprom_covers_position(bus, 5, 50) is None
+
+        # 3. 夹爪标定记录 (close=1151, open=2618) 后自动同步 J6 完整双端 EEPROM 限位 (1131, 2638)
+        with (
+            patch("so101.api.routers.end_effector_calibration.runtime.bus", return_value=bus),
+            patch("so101.api.routers.end_effector_calibration.runtime.teach_mode", return_value=False),
+        ):
+            synced = _sync_j6_eeprom_limits_if_needed(2618, 1151)
+        assert synced == (1131, 2638)
+        assert get_hardware_joint_limits()[6] == (1131, 2638)
+    finally:
+        clear_hardware_joint_limits()
+
+
 def test_servo_thermal_status_bit_never_blocks_motion():
     """固件过热位 0x04 必须只告警不阻断：温度再高也不能让示教/上力矩/数据采集整链停摆。"""
     from so101.hardware.servo_bus import (

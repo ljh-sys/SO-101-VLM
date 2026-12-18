@@ -504,14 +504,14 @@ def test_small_object_grasp_depth_clearance_and_empty_lift_accuracy(monkeypatch)
         execute_descend_and_pick,
     )
 
-    # 1. 小番茄(22mm)贴桌抓在离桌 +0.6mm，即便被误估成 50mm 也仅 +3.0mm（贴桌防悬空擦顶）
-    assert -7.1 <= _compute_grasp_z(-7.6, 22.0) <= -6.8
-    assert _compute_grasp_z(-7.6, 50.0) <= -4.4
-    # 2. 紧凑小物品(22~30mm)定爪退让适配 6-DoF 精度（~14.7mm），细件 ~15.8mm
+    # 1. 小番茄(22mm)稳落在离桌 +1.8~1.9mm（>=1.5mm 防砸桌偏移），误估 50mm 也仅 +3.8mm
+    assert -6.0 <= _compute_grasp_z(-7.6, 22.0) <= -5.5
+    assert _compute_grasp_z(-7.6, 50.0) <= -3.5
+    # 2. 紧凑小物品(22~30mm)定爪退让适配 6-DoF 精度（~8.5mm），细件 ~9.5mm
     c_small = compute_fixed_jaw_clearance_mm(25.0, 105.0)
-    assert 13.0 <= c_small <= 16.0
+    assert 7.5 <= c_small <= 9.5
     c_pen = compute_fixed_jaw_clearance_mm(10.0, 105.0)
-    assert 14.5 <= c_pen <= 16.5
+    assert 8.5 <= c_pen <= 10.0
 
     # 3. 验证 execute_descend_and_pick：抓空抬回开启 enable_gravity_trim=True，持物抬升关闭 enable_gravity_trim=False
     sol_h, _, _ = kinematics.solve_ik_flexible_pitch(210.0, 50.0, 80.0, 90.0, -90.0)
@@ -956,11 +956,11 @@ def test_sphere_grasp_depth_and_empty_grasp_stays_at_hover_height(monkeypatch):
         execute_descend_and_pick,
     )
 
-    # 65mm 球体定爪紧贴桌面（+4.5mm），保证单铰链动爪尖端稳落在 32.5mm 赤道下方
+    # 65mm 球体定爪稳落桌面以上 +5.0mm，保证单铰链动爪尖端稳落在 32.5mm 赤道下方且不砸桌
     gz = _compute_grasp_z(-8.0, 65.0)
-    assert -4.0 <= gz <= -3.0  # -8 + 4.5 = -3.5mm
-    # 65mm 宽球按全物宽连续退让留 ~11.8mm 净隙，既不顶边又不把球挤出动爪包夹区
-    assert 10.5 <= compute_fixed_jaw_clearance_mm(65.0, 115.0) <= 14.0
+    assert -3.5 <= gz <= -2.5  # -8 + 5.0 = -3.0mm
+    # 65mm 宽球按全物宽连续退让留 ~6.0mm 净隙，定爪贴近外缘且给动爪留足包夹余量
+    assert 5.5 <= compute_fixed_jaw_clearance_mm(65.0, 115.0) <= 7.5
 
     sol_h, _, _ = kinematics.solve_ik_flexible_pitch(200.0, 80.0, 92.0, 85.0, -90.0)
     assert sol_h is not None
@@ -1284,12 +1284,12 @@ def test_thin_flat_object_flush_table_grasp(monkeypatch):
     """扁平/矮薄物体（<=18mm，无任何物体名硬编码）应贴桌抓取：不被倾斜桌面退让高侧架空、不反抬悬空且未触桌时轻柔贴桌探底。"""
     from so101.motion.calibrated_pick import _compute_grasp_z, execute_descend_and_pick
 
-    # 1. 连续抓深曲线：<=15mm 零留隙直贴桌面，15~20mm 线性过渡到 +0.5mm，>20mm 保持原曲线
-    assert _compute_grasp_z(-89.0, 8.0) == -89.0
-    assert _compute_grasp_z(-89.0, 12.0) == -89.0
-    assert _compute_grasp_z(-89.0, 15.0) == -89.0
-    assert _compute_grasp_z(-89.0, 17.5) == -88.8
-    assert _compute_grasp_z(-89.0, 20.0) == -88.5
+    # 1. 连续抓深曲线：<=15mm 稳落在桌面上方 +1.5mm（防砸桌偏移），15~35mm 平滑过渡到 +2.5mm
+    assert _compute_grasp_z(-89.0, 8.0) == -87.5
+    assert _compute_grasp_z(-89.0, 12.0) == -87.5
+    assert _compute_grasp_z(-89.0, 15.0) == -87.5
+    assert _compute_grasp_z(-89.0, 25.0) == -87.0
+    assert _compute_grasp_z(-89.0, 35.0) == -86.5
 
     # 2. 倾斜桌面 + 矮薄物体（10mm）：物体中心桌面 -89.2mm，退让后爪尖处桌面 -85.1mm（高 4.1mm）
     #    不应按高侧 -85.1mm 把物体架空，且下探未触桌时必须执行一次轻柔贴桌探底（contact_stop_on_load=True），绝不反抬悬空
@@ -1353,10 +1353,9 @@ def test_thin_flat_object_flush_table_grasp(monkeypatch):
         object_center_xy_mm=obj_center,
     )
     assert res["holding"] is True
-    # 桌面基准必须贴近物体所在处 -89.2mm（而不是退让高侧 -85.1mm）
-    assert res["local_table_z_mm"] <= -88.5, res["local_table_z_mm"]
-    assert res["grasp_z_mm"] == res["local_table_z_mm"]
-    # 必须出现轻柔贴桌探底调用（tz < local_z - 1.0 且开启 contact_stop_on_load=True、关闭 gravity_trim）
-    flush_calls = [c for c in calls if c["contact"] and c["trim"] is False and float(c["tz"]) < res["local_table_z_mm"] - 1.0]
-    assert len(flush_calls) >= 1, calls
-    assert flush_calls[0]["speed"] <= 0.75
+    # 扁矮物稳落在桌面上方 >=1.0mm（绝不向桌面以下硬砸），且末段下探使用低速平稳落位（<=0.90 rad/s）
+    assert res["grasp_z_mm"] >= res["local_table_z_mm"] + 1.0
+    desc_calls = [c for c in calls if c["contact"] and c["trim"] is False]
+    assert len(desc_calls) >= 1, calls
+    assert desc_calls[0]["speed"] <= 0.90
+    assert all(float(c["tz"]) >= res["local_table_z_mm"] + 1.0 for c in desc_calls)

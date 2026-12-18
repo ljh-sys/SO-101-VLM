@@ -47,6 +47,46 @@ def _is_transient_comm_error(err: str | None) -> bool:
     return any(m in low for m in _TRANSIENT_COMM_MARKERS)
 
 
+def ensure_servo_eeprom_covers_position(
+    bus: ServoBus,
+    sid: int,
+    position: int,
+    *,
+    margin: int = 20,
+) -> tuple[int, int] | None:
+    """若舵机当前真实物理位置已超出自身 EEPROM 限位（如换臂或重装舵盘后旧限位残留），
+    在断力矩状态下自动扩宽越界一侧的 EEPROM 限位并刷新运行期缓存，杜绝上力矩瞬间回弹/顶开。"""
+    if sid == 5 or not hasattr(bus, "write_angle_limits"):
+        return None
+    pos = int(position)
+    if not (0 <= pos <= 4095):
+        return None
+    from so101.motion.trajectory import get_hardware_joint_limits, update_hardware_joint_limit
+
+    hw = get_hardware_joint_limits().get(int(sid))
+    if hw is None:
+        return None
+    hw_lo, hw_hi = hw
+    if hw_lo <= pos <= hw_hi:
+        return None
+    new_lo = max(0, min(hw_lo, pos - max(0, int(margin))))
+    new_hi = min(4095, max(hw_hi, pos + max(0, int(margin))))
+    if new_lo >= new_hi:
+        return None
+    written = bus.write_angle_limits(int(sid), new_lo, new_hi)
+    update_hardware_joint_limit(int(sid), written[0], written[1])
+    logger.warning(
+        "检测到舵机 #%d 当前物理位置 %d 超出旧 EEPROM 限位 (%d, %d)，已自动扩宽为 (%d, %d)",
+        sid,
+        pos,
+        hw_lo,
+        hw_hi,
+        written[0],
+        written[1],
+    )
+    return written
+
+
 def evaluate_bus_health(
     servos: dict[str, Any],
     *,
@@ -430,10 +470,20 @@ class ArmRuntime:
                 bus.sync_set_acceleration(found, 24)
                 bus.sync_set_goal_speed(found, goal_speed_limit(speed_percent))
                 hw_limits = bus.read_angle_limits(found)
-                from so101.motion.trajectory import set_hardware_joint_limits
+                from so101.motion.trajectory import get_hardware_joint_limits, set_hardware_joint_limits
                 set_hardware_joint_limits(hw_limits)
                 if hw_limits:
                     logger.info("已读取舵机硬件 EEPROM 限位: %s", hw_limits)
+                    for sid in list(hw_limits.keys()):
+                        if sid == 5:
+                            continue
+                        try:
+                            r = bus.read_status(sid)
+                            if not r.error and r.position is not None:
+                                ensure_servo_eeprom_covers_position(bus, sid, int(r.position))
+                        except Exception:
+                            continue
+                    hw_limits = get_hardware_joint_limits()
         except Exception:
             with contextlib.suppress(Exception):
                 bus.close()

@@ -602,6 +602,82 @@ class TestHandeye6DoF(unittest.TestCase):
         true_center_world = (t_bb_true[:3, :3] @ true_center_local) + t_bb_true[:3, 3]
         self.assertAlmostEqual(res["board_center_base_mm"][2], float(true_center_world[2]), delta=3.5)
 
+    def test_16dof_rejects_nullspace_drift_under_realistic_servo_backlash(self) -> None:
+        from unittest.mock import patch
+
+        spec = CharucoBoardSpec()
+        xs = np.arange(1, spec.cols, dtype=np.float64) * spec.square_mm
+        ys = np.arange(1, spec.rows, dtype=np.float64) * spec.square_mm
+        gx, gy = np.meshgrid(xs, ys)
+        obj_nom = np.column_stack([gx.ravel(), gy.ravel(), np.zeros(gx.size, dtype=np.float64)])
+        obj_real = obj_nom * 0.97
+
+        img_w, img_h = 640, 480
+        K_true = np.array([[415.0, 0.0, 320.0], [0.0, 415.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        dist_true = np.array([-0.04, 0.02, 0.0, 0.0, 0.0], dtype=np.float64)
+        t_wc_true = _make_true_t_wc()
+        t_bb_true = _make_true_board_tf(tilt_x_deg=0.5, tilt_y_deg=-0.3, z_mm=-115.0)
+
+        with patch.object(kinematics.fk, "get_arm_joint_calib", return_value={s: (1, 0.0) for s in range(1, 6)}):
+            seed = {sid: kinematics.POSITION_CENTER for sid in range(1, 7)}
+            poses = generate_charuco_capture_poses(seed)
+            for dj_true in ([0.0, 0.0, 0.0, 0.0, 0.0], [0.0, -2.0, 10.5, -1.3, 0.0]):
+                rng = np.random.default_rng(42)
+                observations: list[dict] = []
+                for p in poses:
+                    tk = p["ticks"]
+                    q_fk = np.array([kinematics.joint_tick_to_deg(s, tk[s]) for s in range(1, 6)], dtype=np.float64)
+                    q_tr = q_fk + np.asarray(dj_true, dtype=np.float64) + rng.normal(0.0, 0.30, size=5)
+                    w_fk = np.asarray(kinematics.fk_wrist_tf_deg(q_fk.tolist()), dtype=np.float64).reshape(4, 4)
+                    w_fk[:3, 3] *= 1000.0
+                    w_tr = np.asarray(kinematics.fk_wrist_tf_deg(q_tr.tolist()), dtype=np.float64).reshape(4, 4)
+                    w_tr[:3, 3] *= 1000.0
+                    t_cb = _se3_inv(t_wc_true) @ _se3_inv(w_tr) @ t_bb_true
+                    p_cam = (obj_real @ t_cb[:3, :3].T) + t_cb[:3, 3]
+                    uv = _project_points_pinhole_dist(p_cam, K_true, dist_true)
+                    idx = np.nonzero(
+                        (p_cam[:, 2] > 70.0)
+                        & (uv[:, 0] >= 8.0)
+                        & (uv[:, 0] <= img_w - 8.0)
+                        & (uv[:, 1] >= 8.0)
+                        & (uv[:, 1] <= img_h - 8.0)
+                    )[0]
+                    if idx.size < 10:
+                        continue
+                    observations.append(
+                        {
+                            "corners": uv[idx] + rng.normal(0.0, 0.35, size=(idx.size, 2)),
+                            "corner_ids": idx.astype(np.int32),
+                            "obj_points": obj_nom[idx],
+                            "wrist_tf_mm": w_fk,
+                            "q_deg": q_fk.tolist(),
+                        }
+                    )
+                res = solve_handeye_6dof(observations, image_size=(img_w, img_h), spec=spec)
+                self.assertEqual(res["joint_offset_delta_deg"], {"2": 0.0, "3": 0.0, "4": 0.0})
+
+    def test_fit_sag_model_flags_large_near_reach_posture_offset(self) -> None:
+        phys_plane = [0.0, 0.0, -102.0]
+        bad_sag = fit_sag_model_from_touches(
+            [
+                {"slot": "near_left", "x_mm": 182.0, "y_mm": 20.0, "z_mm": -115.7},
+                {"slot": "near_right", "x_mm": 182.0, "y_mm": -90.0, "z_mm": -115.6},
+                {"slot": "far", "x_mm": 290.0, "y_mm": -35.0, "z_mm": -116.2},
+            ],
+            physical_table_plane=phys_plane,
+        )
+        self.assertIn("姿态校准", bad_sag["posture_warning"])
+
+        good_sag = fit_sag_model_from_touches(
+            [
+                {"slot": "near_left", "x_mm": 182.0, "y_mm": 20.0, "z_mm": -103.5},
+                {"slot": "near_right", "x_mm": 182.0, "y_mm": -90.0, "z_mm": -103.8},
+                {"slot": "far", "x_mm": 290.0, "y_mm": -35.0, "z_mm": -100.5},
+            ],
+            physical_table_plane=phys_plane,
+        )
+        self.assertEqual(good_sag["posture_warning"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

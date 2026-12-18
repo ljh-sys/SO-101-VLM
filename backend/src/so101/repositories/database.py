@@ -130,6 +130,7 @@ PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         slug               TEXT NOT NULL,
         name               TEXT NOT NULL,
         task               TEXT NOT NULL,
+        scene_tag          TEXT NOT NULL DEFAULT '' CHECK (scene_tag IN ('', '工业', '农业', '家庭服务')),
         target_episodes    INTEGER NOT NULL DEFAULT 50 CHECK (target_episodes > 0),
         fps                SMALLINT NOT NULL DEFAULT 30 CHECK (fps BETWEEN 1 AND 240),
         auto_return_scan   BOOLEAN NOT NULL DEFAULT TRUE,
@@ -926,6 +927,24 @@ _MIGRATION_006_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+# 007 数据集新增单选场景标签（工业 / 农业 / 家庭服务，历史数据默认为空）
+_MIGRATION_007_STATEMENTS: tuple[str, ...] = (
+    "ALTER TABLE datasets ADD COLUMN IF NOT EXISTS scene_tag TEXT NOT NULL DEFAULT ''",
+    """
+    DO $$
+    BEGIN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'chk_datasets_scene_tag' AND conrelid = 'datasets'::regclass
+        ) THEN
+            ALTER TABLE datasets ADD CONSTRAINT chk_datasets_scene_tag CHECK (
+                scene_tag IN ('', '工业', '农业', '家庭服务')
+            );
+        END IF;
+    END $$;
+    """,
+)
+
 # 版本化增量迁移清单（幂等、按序执行并记录在 schema_migrations 表）
 PG_MIGRATIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("001_initial_schema", "初始化 PostgreSQL 16 标准多账号核心业务表与索引", PG_SCHEMA_STATEMENTS),
@@ -953,6 +972,11 @@ PG_MIGRATIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         "006_dataset_universal_episodes",
         "数据集录制解除仅收干净轨迹与步数上限，统一为通用成功与数据完整性门禁",
         _MIGRATION_006_STATEMENTS,
+    ),
+    (
+        "007_dataset_scene_tag",
+        "为数据集增加单选场景标签（工业 / 农业 / 家庭服务）",
+        _MIGRATION_007_STATEMENTS,
     ),
 )
 

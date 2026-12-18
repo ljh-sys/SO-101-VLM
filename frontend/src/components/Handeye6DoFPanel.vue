@@ -313,6 +313,10 @@
             <span>偏置 {{ calib.sag_model.c0_mm >= 0 ? '+' : '' }}{{ calib.sag_model.c0_mm.toFixed(1) }} mm</span>
           </div>
 
+          <div v-if="calib.sag_model?.posture_warning" class="he6-hint-line warn">
+            {{ calib.sag_model.posture_warning }}
+          </div>
+
           <div v-if="showManualSag" class="he6-sag-grid">
             <div class="he6-sag-slot" :class="{ filled: Boolean(calib.sag_samples?.near) }">
               <div class="he6-sag-top">

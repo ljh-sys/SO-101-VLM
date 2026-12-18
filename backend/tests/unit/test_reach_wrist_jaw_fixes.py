@@ -857,18 +857,18 @@ def test_low_object_grasp_z_balanced_jaw_margin_and_hover_rgb_edge() -> None:
     from so101.motion.cartesian_primitives import _compute_grasp_z, compute_fixed_jaw_clearance_mm
     from unittest.mock import patch
 
-    # 1. 矮物体（<=15mm）直贴桌面（0.0mm），常规物体尽量贴桌（<=1.5mm），中高物体压低至 <=5mm
-    assert abs((_compute_grasp_z(-80.0, 8.0) - (-80.0)) - 0.0) <= 0.05
-    assert abs((_compute_grasp_z(-80.0, 12.0) - (-80.0)) - 0.0) <= 0.05
-    assert abs((_compute_grasp_z(-80.0, 15.0) - (-80.0)) - 0.0) <= 0.05
-    assert abs((_compute_grasp_z(-80.0, 20.0) - (-80.0)) - 0.5) <= 0.05
-    assert abs((_compute_grasp_z(-80.0, 30.0) - (-80.0)) - 1.2) <= 0.2
-    assert 4.0 <= (_compute_grasp_z(-80.0, 67.0) - (-80.0)) <= 5.5
+    # 1. 全物体安稳停在桌面 >=+1.5mm 防砸桌偏移：<=15mm 留 +1.5mm，30mm 留 +2.2mm，67mm 留 ~5.2mm
+    assert abs((_compute_grasp_z(-80.0, 8.0) - (-80.0)) - 1.5) <= 0.05
+    assert abs((_compute_grasp_z(-80.0, 12.0) - (-80.0)) - 1.5) <= 0.05
+    assert abs((_compute_grasp_z(-80.0, 15.0) - (-80.0)) - 1.5) <= 0.05
+    assert abs((_compute_grasp_z(-80.0, 20.0) - (-80.0)) - 1.8) <= 0.1
+    assert abs((_compute_grasp_z(-80.0, 30.0) - (-80.0)) - 2.2) <= 0.2
+    assert 4.5 <= (_compute_grasp_z(-80.0, 67.0) - (-80.0)) <= 6.0
 
-    # 2. 宽物体定爪净隙均衡分配（67mm 球在 105mm 全张口下定爪 ~11.7mm、细物 ~15.8mm）
-    assert 10.5 <= compute_fixed_jaw_clearance_mm(67.0, 105.0) <= 13.5
-    assert 10.5 <= compute_graze_margin_mm(67.0, 105.0) <= 13.5
-    assert 14.5 <= compute_fixed_jaw_clearance_mm(10.0, 105.0) <= 16.5
+    # 2. 紧凑固定爪退让（67mm 球 ~6.0mm、细物 ~9.5mm），贴近外缘不顶边不偏远
+    assert 5.5 <= compute_fixed_jaw_clearance_mm(67.0, 105.0) <= 7.5
+    assert 5.5 <= compute_graze_margin_mm(67.0, 105.0) <= 7.5
+    assert 8.5 <= compute_fixed_jaw_clearance_mm(10.0, 105.0) <= 10.0
 
     # 3. 悬停 RGB 自适应色差边缘实测（零深度依赖检测 12mm 细笔外缘）
     # 构造垂直向下俯拍的合成木色桌面 + 一根位于 x∈[274, 286]mm、y∈[-30, 30]mm 的深色笔杆
@@ -1039,8 +1039,8 @@ def test_descend_and_pick_retreats_using_measured_jaw_edges_and_keeps_widened_ti
         object_jaw_edges_xy_mm=(fe_xy, me_xy),
     )
     assert res["ok"] is True
-    assert float(res.get("fixed_gap_shift_mm", 0.0)) >= 12.0
-    assert float(res.get("fixed_gap_mm", 0.0)) >= 10.0
+    assert float(res.get("fixed_gap_shift_mm", 0.0)) >= 8.0
+    assert float(res.get("fixed_gap_mm", 0.0)) >= 6.5
 
 
 def test_hover_off_center_grasp_keeps_measured_jaw_span_and_never_pulls_fixed_jaw_into_edge() -> None:
@@ -1158,9 +1158,9 @@ def test_hover_off_center_grasp_keeps_measured_jaw_span_and_never_pulls_fixed_ja
     assert float(ctx.held_object_width_mm or 0.0) >= 44.0
     assert ctx.hover_jaw_edges_xy_mm == ((fe_3d[0], fe_3d[1]), (me_3d[0], me_3d[1]))
     assert ctx.last_hover_target_xy is not None
-    # 验证最终目标 XY 相对实测固定爪外缘保持 >= 11mm 安全净隙，绝不被拉近物体内部
+    # 验证最终目标 XY 相对实测固定爪外缘保持 >= 6.5mm 紧凑安全净隙，绝不被拉进物体内部
     final_gap = (fe_3d[0] - ctx.last_hover_target_xy[0]) * ux + (fe_3d[1] - ctx.last_hover_target_xy[1]) * uy
-    assert final_gap >= 11.0
+    assert final_gap >= 6.5
 
 
 def test_llm_stream_remote_disconnect_falls_back_to_non_stream_on_second_attempt(monkeypatch) -> None:
@@ -1578,7 +1578,7 @@ def test_hover_axis_grasp_blocks_local_pca_roll_override_and_keeps_jaw_edge_clea
     assert ctx.depth_measured_height_mm is None
     assert ctx.last_hover_target_xy is not None
     final_gap = (fe_3d[0] - ctx.last_hover_target_xy[0]) * ux + (fe_3d[1] - ctx.last_hover_target_xy[1]) * uy
-    assert final_gap >= 12.0
+    assert final_gap >= 7.5
 
 
 def test_select_descent_pitch_relaxes_at_far_reach_and_keeps_90_midrange() -> None:

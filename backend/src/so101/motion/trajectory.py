@@ -106,6 +106,17 @@ def get_hardware_joint_limits() -> dict[int, tuple[int, int]]:
         return dict(_hw_joint_limits)
 
 
+def update_hardware_joint_limit(sid: int, lo: int, hi: int) -> None:
+    """增量更新单个舵机的内存 EEPROM 限位缓存（写入新 EEPROM 限位后即时生效）。"""
+    a = max(POSITION_MIN, min(POSITION_MAX, int(lo)))
+    b = max(POSITION_MIN, min(POSITION_MAX, int(hi)))
+    with _hw_limits_lock:
+        if a < b and not (a == POSITION_MIN and b == POSITION_MAX):
+            _hw_joint_limits[int(sid)] = (a, b)
+        else:
+            _hw_joint_limits.pop(int(sid), None)
+
+
 def clear_hardware_joint_limits() -> None:
     with _hw_limits_lock:
         _hw_joint_limits.clear()
@@ -399,8 +410,8 @@ def execute_cartesian_path(
             if at_final_wp and sid <= 5 and abs(tgt[sid] - nxt) <= 4 and step_start - t0 >= 0.30:
                 err = tgt[sid] - present[sid]
                 trim_streak_req = 4 if sid == 1 else 3
-                # 首次突破静摩擦后抬高重触发死区至 12 ticks，防止“冲破静摩擦 → 差 9 ticks → 二次抽动”
-                trim_err_thresh = 9 if sid == 1 else (12 if trim_moved_once[sid] else 10)
+                # 首次突破静摩擦后抬高重触发死区至 14 ticks，防止“冲破静摩擦 → 差 10~13 ticks → 向前二次蹭动”
+                trim_err_thresh = 9 if sid == 1 else (14 if trim_moved_once[sid] else 10)
                 axis_trim_cap = J1_TRIM_MAX_TICKS if sid == 1 else TRIM_MAX_TICKS
                 if loads[sid] >= 620 and abs(err) > 25 and stopped_streak[sid] >= 2:
                     hard_blocked = True
@@ -526,14 +537,19 @@ def execute_cartesian_path(
                     settled = all(abs(present[sid] - past_ref[sid]) <= 2 for sid in range(1, 6))
 
             trim_saturated = all(
-                abs(tgt[sid] - present[sid]) <= (12 if sid == 1 else 14)
+                abs(tgt[sid] - present[sid]) <= (10 if sid == 1 else (14 if trim_moved_once[sid] else 11))
                 or (sid == 5 and stopped_streak[sid] >= 4 and abs(tgt[sid] - present[sid]) <= 32)
                 or abs(trim[sid]) >= ((J1_TRIM_MAX_TICKS if sid == 1 else TRIM_MAX_TICKS) - 4)
                 or loads[sid] >= 620
                 for sid in range(1, 6)
             )
             grip_settled = arm_only or grip_gap <= 55 or (stopped_streak[6] >= 4 and grip_gap <= 95)
-            if settled and cmd_at_target and grip_settled and (max(arm_gaps) <= 16 or trim_saturated):
+            if (
+                settled
+                and cmd_at_target
+                and grip_settled
+                and ((not enable_gravity_trim and max(arm_gaps) <= 16) or trim_saturated)
+            ):
                 if max(arm_gaps) > 55:
                     blocked = True
                 break
