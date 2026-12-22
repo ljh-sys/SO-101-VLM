@@ -357,8 +357,10 @@ def force_logout_account(user_id: str, response: Response) -> dict[str, Any]:
 
 @router.delete("/users/{user_id}")
 def delete_account(user_id: str, response: Response) -> dict[str, Any]:
-    """彻底删除任意设备账号及其名下全部数据库记录、云端 OSS 对象、本地与内存缓存（仅管理员可操作）。"""
+    """彻底删除其他设备账号及其名下全部数据库记录、云端 OSS 对象、本地与内存缓存（仅管理员可操作，禁止删除自己）。"""
     current = _require_admin_user()
+    if user_id == current["id"]:
+        raise HTTPException(status_code=400, detail="不能删除当前登录的管理员账号")
     from so101.services.account_service import purge_user_account
 
     try:
@@ -367,7 +369,4 @@ def delete_account(user_id: str, response: Response) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    deleted_self = user_id == current["id"]
-    if deleted_self:
-        response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
-    return {"ok": True, "deleted": deleted, "deleted_self": deleted_self, "cleanup": cleanup}
+    return {"ok": True, "deleted": deleted, "cleanup": cleanup}

@@ -102,7 +102,7 @@ class UserRepository:
             like = f"%{kw}%"
             sql += " WHERE LOWER(u.username) LIKE ? OR LOWER(u.display_name) LIKE ? OR LOWER(u.device_label) LIKE ?"
             params.extend([like, like, like])
-        sql += " ORDER BY u.created_at ASC, u.username ASC"
+        sql += " ORDER BY u.is_admin DESC, u.created_at ASC, u.username ASC"
         with self._db.connection() as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
         out: list[dict[str, Any]] = []

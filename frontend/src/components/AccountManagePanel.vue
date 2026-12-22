@@ -71,6 +71,7 @@
             <span>编辑</span>
           </button>
           <button
+            v-if="!item.is_current"
             type="button"
             class="row-btn danger"
             :disabled="deletingId === item.id"
@@ -150,9 +151,6 @@
             </li>
             <li>云端存储（OSS）：该账号名下的全部数据集视频、Parquet 与策略模型文件</li>
             <li>本地缓存：该账号的本地模型临时缓存目录</li>
-            <li v-if="deleteTarget.is_current" class="delete-warn-self">
-              这是你当前登录的账号，删除完成后将立即退出并返回登录页
-            </li>
           </ul>
         </div>
         <div class="delete-input-block">
@@ -190,7 +188,7 @@ import {
   SyncOutlined,
 } from '@ant-design/icons-vue'
 import { api, errorMessage } from '../api'
-import { clearAuthState, ensureAuthChecked } from '../composables/useAuth'
+import { ensureAuthChecked } from '../composables/useAuth'
 
 interface AccountStats {
   actions: number
@@ -344,7 +342,6 @@ function closeDeleteModal(): void {
 
 interface DeleteAccountResp {
   ok: boolean
-  deleted_self?: boolean
   cleanup?: {
     oss_deleted_objects?: number
     warnings?: string[]
@@ -370,11 +367,6 @@ async function executeDelete(): Promise<void> {
     deleteModalOpen.value = false
     deleteTarget.value = null
     deleteConfirmInput.value = ''
-    if (res.deleted_self) {
-      clearAuthState()
-      window.location.href = '/login'
-      return
-    }
     await loadAccounts()
   } catch (err) {
     message.error(errorMessage(err))
@@ -717,10 +709,6 @@ onMounted(() => {
   margin-bottom: 4px;
 }
 
-.delete-warn-self {
-  font-weight: 600;
-  color: #b91c1c;
-}
 
 .delete-input-block {
   display: flex;
