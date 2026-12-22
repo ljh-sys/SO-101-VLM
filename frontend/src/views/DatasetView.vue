@@ -54,24 +54,19 @@
           >
             <div class="dataset-row-top">
               <span class="dataset-name">{{ ds.name }}</span>
-              <span class="dataset-row-side">
-                <span
-                  v-if="ds.scene_tag"
-                  class="scene-tag-chip sm"
-                  :class="sceneTagClass(ds.scene_tag)"
-                >
-                  {{ ds.scene_tag }}
-                </span>
-                <span
-                  class="dataset-count"
-                  :class="{ complete: ds.total_episodes >= ds.target_episodes }"
-                >
-                  {{ ds.total_episodes }}/{{ ds.target_episodes }}
-                </span>
+              <span
+                v-if="ds.scene_tag"
+                class="scene-tag-chip sm"
+                :class="sceneTagClass(ds.scene_tag)"
+              >
+                {{ ds.scene_tag }}
               </span>
-            </div>
-            <div class="dataset-row-sub">
-              <div class="dataset-task-preview">{{ ds.task }}</div>
+              <span
+                class="dataset-count"
+                :class="{ complete: ds.total_episodes >= ds.target_episodes }"
+              >
+                {{ ds.total_episodes }}/{{ ds.target_episodes }}
+              </span>
             </div>
             <div class="dataset-progress-track">
               <div
@@ -1524,20 +1519,6 @@ onMounted(async () => {
   min-width: 0;
 }
 
-.dataset-row-side {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 3px;
-  flex-shrink: 0;
-  width: 62px;
-  margin-left: auto;
-}
-
-.dataset-row-side .scene-tag-chip {
-  justify-content: flex-end;
-}
-
 .dataset-name {
   font-size: 13px;
   font-weight: 600;
@@ -1553,28 +1534,12 @@ onMounted(async () => {
   font-variant-numeric: tabular-nums;
   color: #64748b;
   flex-shrink: 0;
+  min-width: 52px;
+  text-align: right;
 }
 
 .dataset-count.complete {
   color: #059669;
-}
-
-.dataset-row-sub {
-  margin-top: 4px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.dataset-task-preview {
-  font-size: 12px;
-  color: #64748b;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-  flex: 1;
 }
 
 .scene-tag-chip {
