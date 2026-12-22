@@ -54,21 +54,23 @@
           >
             <div class="dataset-row-top">
               <span class="dataset-name">{{ ds.name }}</span>
-              <span
-                class="dataset-count"
-                :class="{ complete: ds.total_episodes >= ds.target_episodes }"
-              >
-                {{ ds.total_episodes }}/{{ ds.target_episodes }}
+              <span class="dataset-row-side">
+                <span
+                  v-if="ds.scene_tag"
+                  class="scene-tag-chip sm"
+                  :class="sceneTagClass(ds.scene_tag)"
+                >
+                  {{ ds.scene_tag }}
+                </span>
+                <span
+                  class="dataset-count"
+                  :class="{ complete: ds.total_episodes >= ds.target_episodes }"
+                >
+                  {{ ds.total_episodes }}/{{ ds.target_episodes }}
+                </span>
               </span>
             </div>
             <div class="dataset-row-sub">
-              <span
-                v-if="ds.scene_tag"
-                class="scene-tag-chip sm"
-                :class="sceneTagClass(ds.scene_tag)"
-              >
-                {{ ds.scene_tag }}
-              </span>
               <div class="dataset-task-preview">{{ ds.task }}</div>
             </div>
             <div class="dataset-progress-track">
@@ -1514,8 +1516,26 @@ onMounted(async () => {
 .dataset-row-top {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
+}
+
+.dataset-row-top .dataset-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.dataset-row-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  flex-shrink: 0;
+  width: 62px;
+  margin-left: auto;
+}
+
+.dataset-row-side .scene-tag-chip {
+  justify-content: flex-end;
 }
 
 .dataset-name {
@@ -1561,58 +1581,41 @@ onMounted(async () => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 20px;
-  padding: 0 7px 0 6px;
+  height: 18px;
+  padding: 0;
   flex-shrink: 0;
-  border-radius: 6px;
+  border: none;
+  background: transparent;
   font-size: 11px;
   font-weight: 500;
   line-height: 1;
   letter-spacing: 0.01em;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  background: #f8fafc;
-  color: #334155;
-  font-variant-numeric: tabular-nums;
+  color: #64748b;
+  white-space: nowrap;
 }
 
 .scene-tag-chip::before {
   content: "";
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   flex-shrink: 0;
 }
 
 .scene-tag-chip.sm {
-  height: 18px;
-  padding: 0 6px 0 5px;
+  height: 16px;
   gap: 4px;
   font-size: 10.5px;
 }
 
-.scene-tag-chip.is-industrial {
-  color: #1e3a5f;
-  background: rgba(59, 130, 246, 0.065);
-  border-color: rgba(59, 130, 246, 0.19);
-}
 .scene-tag-chip.is-industrial::before {
   background: #3b82f6;
 }
 
-.scene-tag-chip.is-agriculture {
-  color: #14532d;
-  background: rgba(16, 185, 129, 0.065);
-  border-color: rgba(16, 185, 129, 0.19);
-}
 .scene-tag-chip.is-agriculture::before {
   background: #10b981;
 }
 
-.scene-tag-chip.is-home {
-  color: #4c1d95;
-  background: rgba(139, 92, 246, 0.07);
-  border-color: rgba(139, 92, 246, 0.2);
-}
 .scene-tag-chip.is-home::before {
   background: #8b5cf6;
 }
@@ -1622,23 +1625,23 @@ onMounted(async () => {
   align-items: center;
   gap: 5px;
   height: 22px;
-  padding: 0 8px 0 7px;
+  padding: 0 6px;
   border-radius: 6px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   letter-spacing: 0.01em;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  background: #f8fafc;
-  color: #334155;
+  border: none;
+  background: transparent;
+  color: #475569;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 
 .scene-tag-btn::before {
   content: "";
-  width: 5.5px;
-  height: 5.5px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   flex-shrink: 0;
   background: currentColor;
@@ -1646,8 +1649,8 @@ onMounted(async () => {
 }
 
 .scene-tag-btn:hover:not(:disabled) {
-  border-color: rgba(15, 23, 42, 0.2);
-  background: rgba(15, 23, 42, 0.03);
+  background: rgba(15, 23, 42, 0.05);
+  color: #0f172a;
 }
 
 .scene-tag-btn:disabled {
@@ -1657,8 +1660,8 @@ onMounted(async () => {
 
 .scene-tag-btn.empty {
   background: transparent;
-  color: #64748b;
-  border: 1px dashed rgba(15, 23, 42, 0.2);
+  color: #94a3b8;
+  border: none;
   font-weight: 500;
 }
 
@@ -1667,36 +1670,20 @@ onMounted(async () => {
 }
 
 .scene-tag-btn.empty:hover:not(:disabled) {
-  color: #0f172a;
-  border-color: rgba(15, 23, 42, 0.36);
-  background: rgba(15, 23, 42, 0.03);
+  color: #475569;
+  background: rgba(15, 23, 42, 0.05);
 }
 
-.scene-tag-btn.is-industrial {
-  color: #1e3a5f;
-  background: rgba(59, 130, 246, 0.065);
-  border-color: rgba(59, 130, 246, 0.19);
-}
 .scene-tag-btn.is-industrial::before {
   background: #3b82f6;
   opacity: 1;
 }
 
-.scene-tag-btn.is-agriculture {
-  color: #14532d;
-  background: rgba(16, 185, 129, 0.065);
-  border-color: rgba(16, 185, 129, 0.19);
-}
 .scene-tag-btn.is-agriculture::before {
   background: #10b981;
   opacity: 1;
 }
 
-.scene-tag-btn.is-home {
-  color: #4c1d95;
-  background: rgba(139, 92, 246, 0.07);
-  border-color: rgba(139, 92, 246, 0.2);
-}
 .scene-tag-btn.is-home::before {
   background: #8b5cf6;
   opacity: 1;
