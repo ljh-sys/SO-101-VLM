@@ -833,6 +833,57 @@ def test_container_place_height_guards_tall_object_and_caps_bounce(monkeypatch):
     assert res_tall["drop_z_mm"] >= 99.0
 
 
+def test_place_xy_releases_when_transit_blocked_but_horizontally_arrived(monkeypatch):
+    """高空平移关闭重力微调时承重轴静差可置 blocked，但指尖已水平到位仍须垂降松爪，不得保物空抖。"""
+    from so101.motion.calibrated_pick import execute_place_xy
+    from so101.domain.pose import MotionResult
+
+    sol_s, _, _ = kinematics.solve_ik_flexible_pitch(200.0, 40.0, 130.0, 82.0, -90.0)
+    assert sol_s is not None
+    start_ticks = {**sol_s, 6: 1800}
+
+    def fake_linear(bus, ticks, *, tx, ty, tz, **kw):
+        sol, _, _ = kinematics.solve_ik_flexible_pitch(tx, ty, tz, preferred_pitch_deg=kw.get("pitch_deg", 90.0), roll_deg=-90.0)
+        nxt = dict(ticks)
+        if sol:
+            nxt.update(sol)
+        return nxt, 0.2, False, False, 0.1
+
+    # 越障平移路点已水平到位，但模拟重力静差导致 blocked=True（旧逻辑会据此拒绝松爪）
+    def fake_path(bus, ticks, wps, **kw):
+        last = dict(wps[-1])
+        return MotionResult(
+            achieved_ticks=last,
+            achieved_pose=kinematics.fk_ticks(last),
+            elapsed_s=0.3,
+            blocked=True,
+            aborted=False,
+        )
+
+    monkeypatch.setattr("so101.motion.calibrated_pick._move_cartesian_linear", fake_linear)
+    monkeypatch.setattr("so101.motion.calibrated_pick.motion.execute_cartesian_path", fake_path)
+    monkeypatch.setattr(
+        "so101.motion.calibrated_pick.motion.execute_gripper",
+        lambda bus, open_gripper, **kw: {"elapsed_s": 0.1, "aborted": False, "holding": False},
+    )
+    monkeypatch.setattr("so101.motion.calibrated_pick.motion.read_arm_ticks", lambda bus, fb: dict(fb))
+
+    res = execute_place_xy(
+        MagicMock(),
+        start_ticks,
+        place_x_mm=240.0,
+        place_y_mm=-20.0,
+        surface_z_mm=0.0,
+        place_height_mm=105.0,
+        held_width_mm=22.0,
+        held_height_mm=22.0,
+        target_height_mm=70.0,
+    )
+    assert res["ok"] is True
+    assert res["placed"] is True
+    assert res["holding"] is False
+
+
 def test_place_xy_overlaps_late_refine_during_flight_and_fuses_post_release_scan(monkeypatch):
     """验证抓起即飞与后台精读并行重叠（抵达高空后安全微调再垂降）以及松爪后融合直返扫描位。"""
     from so101.motion.calibrated_pick import execute_place_xy

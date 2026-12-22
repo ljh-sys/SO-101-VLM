@@ -331,10 +331,12 @@ def execute_place_xy(
     if mr_transit.aborted:
         return {"ok": False, "aborted": True, "placed": False, "holding": True, "achieved": _cp().kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
 
-    # 越障到达杯口正上方前先校验水平位置，若受阻偏离则直接保物中止，绝不斜降撞杯
+    # 越障到达杯口正上方前校验水平位置：仅水平偏离才保物中止，绝不斜降撞杯。
+    # 高空平移按设计关闭重力微调防抽动，承重俯仰轴静差可能把 blocked 置位而指尖已水平到位；
+    # 此类良性静差不应拒绝松爪，交由后续开启重力微调的纯垂直下探收敛并复核到位后再释放。
     above_pose = _cp().kinematics.fk_ticks(ticks)
     above_xy_err = math.hypot(above_pose["x_mm"] - dx, above_pose["y_mm"] - dy)
-    if mr_transit.blocked or above_xy_err > 25.0:
+    if above_xy_err > 25.0:
         logger.warning(
             "放置高位平移未到位（blocked=%s, xy_err=%.1fmm），保持夹紧取消下探松爪",
             mr_transit.blocked,
