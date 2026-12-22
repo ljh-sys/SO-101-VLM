@@ -593,6 +593,35 @@ def test_camera_hub_deduplicates_by_id_and_video_node():
         assert hub.get_active_worker(real_dev) is w1
 
 
+def test_camera_hub_rebinds_after_usb_reenumeration():
+    """USB 重枚举导致 /dev/videoN 漂移后，凭 by-id 身份重新绑定同一 worker，不得钉死旧节点永久断联。"""
+    from so101.hardware.camera_hub import CameraHub
+
+    with tempfile.TemporaryDirectory() as td:
+        old_dev = os.path.join(td, "video4")
+        open(old_dev, "wb").close()
+        sym_dev = os.path.join(td, "by-id-realsense-index4")
+        os.symlink(old_dev, sym_dev)
+
+        hub = CameraHub()
+        w1 = hub.get_worker(sym_dev, 640, 480, 30, 0)
+        assert w1.device == old_dev
+
+        # 模拟掉线重枚举：旧节点消失，by-id 指向新节点
+        os.remove(old_dev)
+        new_dev = os.path.join(td, "video6")
+        open(new_dev, "wb").close()
+        os.remove(sym_dev)
+        os.symlink(new_dev, sym_dev)
+
+        with w1._lock:
+            assert w1._refresh_device_node_locked() is True
+        assert w1.device == new_dev
+        # hub 侧按新节点 / by-id 均应找回同一 worker（键迁移）
+        assert hub.get_worker(sym_dev, 640, 480, 30, 0) is w1
+        assert hub.get_active_worker(new_dev) is w1
+
+
 def test_gripper_empty_close_locks_goal_in_place_to_prevent_idle_overheat(monkeypatch):
     """空爪闭到底(如 1597 vs close_tick=1589 差 8 ticks)后应原地锁目标，既不反向张开也避免顶死限位发烫。"""
     monkeypatch.setattr("so101.motion.gripper.gripper_open_tick", lambda: 3054)

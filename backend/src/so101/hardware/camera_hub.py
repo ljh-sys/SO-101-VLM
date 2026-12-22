@@ -388,8 +388,10 @@ class _StreamWorker:
         rotate: int,
         *,
         initial_seq: int = 0,
+        identity: str | None = None,
     ) -> None:
         self.device = device
+        self._identity = identity or device
         self.width = width
         self.height = height
         self.fps = fps
@@ -421,6 +423,17 @@ class _StreamWorker:
             and self.fps == fps
             and self.rotate == rotate
         )
+
+    def _refresh_device_node_locked(self) -> bool:
+        """USB 重枚举后 /dev/videoN 会漂移；凭稳定 by-id 身份重新解析当前节点，避免钉死旧节点永久断联。"""
+        if os.path.exists(self.device):
+            return False
+        resolved = _canonical_device(self._identity)
+        if resolved == self.device or not os.path.exists(resolved):
+            return False
+        logger.warning("相机节点重枚举: %s -> %s，重新绑定采集管线", self.device, resolved)
+        self.device = resolved
+        return True
 
     def _is_stalled_locked(self, now: float, stall_s: float = 3.5) -> bool:
         if self._proc is None or self._proc.poll() is not None:
@@ -569,6 +582,7 @@ class _StreamWorker:
                 return
             now = time.monotonic()
             self._last_demand_ts = now
+            self._refresh_device_node_locked()
             stalled = self._is_stalled_locked(now, stall_s=stall_s)
             if (
                 not stalled
@@ -578,9 +592,11 @@ class _StreamWorker:
                 and self._proc.poll() is None
             ):
                 return
-            # 连续重启失败时做轻量退避，避免设备短暂掉线时刷爆进程
+            # 连续重启失败时做轻量退避，避免设备短暂掉线时刷爆进程；
+            # 节点整体消失（USB 掉线）时加大退避，防止高频 S_FMT/探针反复触发固件复位
             if self._restart_failures > 0:
-                backoff = min(2.0, 0.25 * (2 ** min(self._restart_failures - 1, 3)))
+                cap = 5.0 if not os.path.exists(self.device) else 2.0
+                backoff = min(cap, 0.25 * (2 ** min(self._restart_failures - 1, 3)))
                 if (now - self._last_restart_ts) < backoff:
                     return
             had_prev_proc = self._proc is not None
@@ -823,6 +839,14 @@ class CameraHub:
             rotate = 0
         return device, width, height, rotate
 
+    def _worker_for_canon_locked(self, canon: str) -> _StreamWorker | None:
+        """按当前真实节点查 worker；若 worker 仍挂在重枚举前的旧节点键下，凭 by-id 身份迁移到新键。"""
+        for key, worker in list(self._workers.items()):
+            if key != canon and not worker.is_closed() and _canonical_device(worker._identity) == canon:
+                self._workers[canon] = self._workers.pop(key)
+                break
+        return self._workers.get(canon)
+
     def get_worker(
         self,
         device: str,
@@ -834,21 +858,23 @@ class CameraHub:
         canon = _canonical_device(device)
         with self._lock:
             self._shutdown = False
-            existing = self._workers.get(canon)
+            existing = self._worker_for_canon_locked(canon)
             initial_seq = 0
             if existing is not None:
+                with existing._lock:
+                    existing._refresh_device_node_locked()
                 if existing.matches(canon, width, height, fps, rotate):
                     return existing
                 initial_seq = existing.current_seq()
                 existing.stop()
-            worker = _StreamWorker(canon, width, height, fps, rotate, initial_seq=initial_seq)
+            worker = _StreamWorker(canon, width, height, fps, rotate, initial_seq=initial_seq, identity=device)
             self._workers[canon] = worker
             return worker
 
     def get_active_worker(self, device: str) -> _StreamWorker | None:
         canon = _canonical_device(device)
         with self._lock:
-            worker = self._workers.get(canon)
+            worker = self._worker_for_canon_locked(canon)
             if worker is not None and not worker.is_closed():
                 return worker
             return None
