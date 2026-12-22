@@ -245,12 +245,6 @@
               <UploadOutlined />
               <span>{{ uploadingGlobalVideo ? '上传中...' : '上传全局视角' }}</span>
             </button>
-            <a-tooltip :title="activeDataset.path">
-              <button type="button" class="ghost-btn" @click="copyDatasetPath">
-                <CopyOutlined />
-                <span>{{ activeDataset.path.startsWith('oss://') ? '复制路径' : '复制目录' }}</span>
-              </button>
-            </a-tooltip>
             <button
               type="button"
               class="ghost-btn"
@@ -727,7 +721,6 @@ import {
   Tooltip as ATooltip,
 } from 'ant-design-vue'
 import {
-  CopyOutlined,
   DeleteOutlined,
   DownloadOutlined,
   EditOutlined,
@@ -963,16 +956,6 @@ function formatShortTime(ts: string): string {
   // "2026-12-01 15:28:33" -> "12-01 15:28"
   const m = ts.match(/\d{4}-(\d{2}-\d{2})\s+(\d{2}:\d{2})/)
   return m ? `${m[1]} ${m[2]}` : ts
-}
-
-async function copyDatasetPath() {
-  if (!activeDataset.value?.path) return
-  try {
-    await navigator.clipboard.writeText(activeDataset.value.path)
-    message.success('已复制数据集目录路径')
-  } catch {
-    message.info(activeDataset.value.path)
-  }
 }
 
 async function loadDatasets() {
