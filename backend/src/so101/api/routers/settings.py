@@ -522,6 +522,14 @@ def activate_llm_profile(profile_id: str) -> dict[str, Any]:
     return res
 
 
+@router.post("/api/llm/profiles/{profile_id}/duplicate")
+def duplicate_llm_profile(profile_id: str) -> dict[str, Any]:
+    res = llm_profiles.duplicate_profile(profile_id)
+    if res is None:
+        raise HTTPException(status_code=404, detail="未找到对应的大模型配置")
+    return res
+
+
 @router.delete("/api/llm/profiles/{profile_id}")
 def delete_llm_profile(profile_id: str) -> dict[str, Any]:
     res = llm_profiles.delete_profile(profile_id)

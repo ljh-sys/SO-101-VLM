@@ -1805,24 +1805,26 @@ onMounted(async () => {
 
 .canvas-header {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 16px;
-  padding: 24px 0 18px;
+  gap: 20px;
+  padding: 22px 0 18px;
   border-bottom: 1px solid rgba(15, 23, 42, 0.07);
 }
 
 .header-identity {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 8px;
+  flex: 1;
   min-width: 0;
 }
 
 .title-line {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 10px;
 }
 
 .ds-title {
@@ -1900,6 +1902,7 @@ onMounted(async () => {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+  padding-top: 2px;
 }
 
 .ghost-btn {
@@ -1976,26 +1979,33 @@ onMounted(async () => {
 
 .task-pill-row {
   display: flex;
-  align-items: center;
-  gap: 10px;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
 }
 
 .task-tag {
   flex-shrink: 0;
+  margin-top: 2px;
   font-size: 11px;
-  font-weight: 600;
-  color: #475569;
-  background: #f1f5f9;
-  padding: 2px 8px;
-  border-radius: 6px;
+  font-weight: 500;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  color: #64748b;
+  background: rgba(15, 23, 42, 0.045);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  padding: 1px 7px;
+  border-radius: 5px;
 }
 
 .task-text {
   margin: 0;
-  font-size: 15.5px;
-  font-weight: 550;
-  color: #0f172a;
-  line-height: 1.45;
+  font-size: 13.5px;
+  font-weight: 400;
+  color: #64748b;
+  line-height: 1.6;
+  word-break: break-word;
+  min-width: 0;
 }
 
 .kpi-row {
@@ -2719,6 +2729,7 @@ onMounted(async () => {
     flex-wrap: wrap;
   }
   .header-actions {
+    padding-top: 0;
     width: 100%;
     flex-wrap: wrap;
   }

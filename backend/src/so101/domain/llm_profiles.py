@@ -247,6 +247,50 @@ def activate_profile(profile_id: str) -> dict[str, Any] | None:
     }
 
 
+def _duplicate_name(base_name: str, existing_names: set[str]) -> str:
+    clean = (base_name or "").strip() or "模型配置"
+    candidate = f"{clean} (副本)"
+    if candidate not in existing_names:
+        return candidate
+    idx = 2
+    while True:
+        candidate = f"{clean} (副本 {idx})"
+        if candidate not in existing_names:
+            return candidate
+        idx += 1
+
+
+def duplicate_profile(profile_id: str) -> dict[str, Any] | None:
+    store = _load_store()
+    profiles = store["profiles"]
+    src_idx = next((i for i, p in enumerate(profiles) if p["id"] == profile_id), None)
+    if src_idx is None:
+        return None
+    target = profiles[src_idx]
+    existing_names = {str(p.get("name") or "").strip() for p in profiles}
+    base_name = str(target.get("name") or _default_name(target.get("provider", ""), target.get("model", "")))
+    cloned = {
+        "id": f"llm_{uuid.uuid4().hex[:8]}",
+        "name": _duplicate_name(base_name, existing_names),
+        "provider": str(target.get("provider") or "openai"),
+        "model": str(target.get("model") or ""),
+        "base_url": str(target.get("base_url") or ""),
+        "api_key": str(target.get("api_key") or ""),
+        "temperature": float(target.get("temperature", 0.7)),
+        "max_tokens": int(target.get("max_tokens", 4096)),
+        "system_prompt": str(target.get("system_prompt") or ""),
+        "enabled": bool(target.get("enabled", True)),
+    }
+    profiles.insert(src_idx + 1, cloned)
+    _save_store(store)
+    return {
+        "ok": True,
+        "active_id": store["active_id"],
+        "profile": _public_profile(cloned, store["active_id"]),
+        "profiles": [_public_profile(p, store["active_id"]) for p in profiles],
+    }
+
+
 def get_profile_secret(profile_id: str) -> dict[str, Any] | None:
     """内部查询完整配置（含明文 api_key），仅供后端测试连通性与拉取模型使用。"""
     if not profile_id:

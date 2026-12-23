@@ -193,6 +193,19 @@
                   shape="circle"
                   size="small"
                   class="action-icon-btn"
+                  title="复制配置到下一栏"
+                  aria-label="复制配置到下一栏"
+                  :loading="duplicatingId === item.id"
+                  @click="duplicateProfile(item)"
+                >
+                  <template #icon><CopyOutlined /></template>
+                </a-button>
+
+                <a-button
+                  type="text"
+                  shape="circle"
+                  size="small"
+                  class="action-icon-btn"
                   aria-label="编辑"
                   @click="openEditModal(item)"
                 >
@@ -323,6 +336,7 @@ import {
   ApiOutlined,
   CheckCircleFilled,
   CheckCircleOutlined,
+  CopyOutlined,
   DeleteOutlined,
   DisconnectOutlined,
   EditOutlined,
@@ -567,6 +581,7 @@ const profiles = ref<LlmProfile[]>([])
 const profilesLoaded = ref(false)
 const loadingProfiles = ref(false)
 const activatingId = ref<string | null>(null)
+const duplicatingId = ref<string | null>(null)
 const testingProfileId = ref<string | null>(null)
 const profileTestResults = reactive<Record<string, LlmTestResult>>({})
 const modalOpen = ref(false)
@@ -787,6 +802,23 @@ async function activateProfile(id: string): Promise<void> {
     message.error(`切换失败: ${errorMessage(err)}`)
   } finally {
     activatingId.value = null
+  }
+}
+
+async function duplicateProfile(item: LlmProfile): Promise<void> {
+  duplicatingId.value = item.id
+  try {
+    const res = await api<LlmProfilesResponse>(
+      `/api/llm/profiles/${encodeURIComponent(item.id)}/duplicate`,
+      'POST',
+      {},
+    )
+    profiles.value = res.profiles || []
+    message.success('已复制配置到下一栏')
+  } catch (err) {
+    message.error(`复制失败: ${errorMessage(err)}`)
+  } finally {
+    duplicatingId.value = null
   }
 }
 
