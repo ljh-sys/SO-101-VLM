@@ -616,6 +616,93 @@ def test_no_trim_trajectory_waits_for_gripper_open():
     assert abs(mr.achieved_ticks[6] - 3054) <= 55
 
 
+def test_no_trim_settled_gravity_sag_exits_early_without_timeout():
+    """enable_gravity_trim=False 高空过渡段停稳且静差 62 ticks（45 < 62 <= 95）时，应提前退出而非干等 7s 超时。"""
+    pos = {sid: 2048 for sid in range(1, 7)}
+    target = {**pos, 2: 2200, 3: 1900}
+
+    class SagTransitBus:
+        def __init__(self):
+            self.goal = dict(pos)
+
+        def sync_set_torque(self, ids, en):
+            pass
+
+        def sync_set_acceleration(self, ids, accel):
+            pass
+
+        def sync_set_goal_speeds(self, speeds):
+            pass
+
+        def sync_set_goals(self, goals):
+            self.goal.update(goals)
+
+        def read_status(self, sid):
+            # 模拟承重俯仰轴 J2/J3 快速到位后稳定停在 62 ticks 重力静差处
+            if sid == 2:
+                pos[sid] = self.goal[sid] - 62
+            elif sid == 3:
+                pos[sid] = self.goal[sid] + 58
+            else:
+                pos[sid] = self.goal[sid]
+            return SimpleNamespace(position=pos[sid], load=180)
+
+    mr = execute_safe_trajectory(
+        SagTransitBus(),
+        dict(pos),
+        target,
+        timeout_s=7.0,
+        keep_vertical=False,
+        settle_after_s=0.0,
+        enable_gravity_trim=False,
+    )
+    assert mr.aborted is False
+    assert mr.blocked is False
+    assert mr.elapsed_s < 2.0
+
+
+def test_no_trim_settled_large_obstruction_flags_blocked_early():
+    """enable_gravity_trim=False 过渡段发生真实阻挡（静差 140 ticks > 95）时，停稳后应快速退出并标记 blocked=True。"""
+    pos = {sid: 2048 for sid in range(1, 7)}
+    target = {**pos, 2: 2250}
+
+    class BlockedTransitBus:
+        def __init__(self):
+            self.goal = dict(pos)
+
+        def sync_set_torque(self, ids, en):
+            pass
+
+        def sync_set_acceleration(self, ids, accel):
+            pass
+
+        def sync_set_goal_speeds(self, speeds):
+            pass
+
+        def sync_set_goals(self, goals):
+            self.goal.update(goals)
+
+        def read_status(self, sid):
+            if sid == 2:
+                pos[sid] = self.goal[sid] - 140
+            else:
+                pos[sid] = self.goal[sid]
+            return SimpleNamespace(position=pos[sid], load=200)
+
+    mr = execute_safe_trajectory(
+        BlockedTransitBus(),
+        dict(pos),
+        target,
+        timeout_s=7.0,
+        keep_vertical=False,
+        settle_after_s=0.0,
+        enable_gravity_trim=False,
+    )
+    assert mr.aborted is False
+    assert mr.blocked is True
+    assert mr.elapsed_s < 2.0
+
+
 def test_cartesian_linear_clamps_fk_edge_overshoot(monkeypatch):
     """起点 FK 略超 X_MAX_MM=325 时，直线路点应自动钳制至工作区内而非抛出不可达异常。"""
     sol_edge, _, _ = kinematics.solve_ik_flexible_pitch(320.0, 40.0, 110.0, 80.0, -90.0)

@@ -285,7 +285,7 @@ def execute_place_xy(
             return {"ok": False, "aborted": True, "placed": False, "holding": True, "achieved": _cp().kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
 
     transit_targets: list[tuple[float, float, float, float]] = []
-    if not need_vertical_lift_first and curr_pose["z_mm"] < clear_z - 10.0:
+    if not need_vertical_lift_first and curr_pose["z_mm"] < clear_z - 22.0:
         transit_targets.append((cur_x_c, cur_y_c, clear_z, 82.0))
     transit_targets.append((dx, dy, clear_z, 82.0))
 

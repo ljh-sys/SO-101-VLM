@@ -23,9 +23,9 @@ GRIPPER_CLOSE_TOL_TICKS = 8
 GRIPPER_SAFE_ACCEL = 24
 GRIPPER_OPEN_SPEED = 900
 GRIPPER_CLOSE_SPEED = 550
-# 智能体放物松爪专用全速参数：最大速度全速弹开，同时保留高响应非零加减速（严禁 Accel=0 冲击 J6 限位）
+# 智能体放物松爪专用全速参数：仅 fast_release=True 全速弹开（254=25400 ticks/s² 非零最大加速度，严禁 Accel=0 冲击 J6 限位）；普通张爪保留原始速度
 GRIPPER_RELEASE_SPEED = GOAL_SPEED_MAX
-GRIPPER_RELEASE_ACCEL = 160
+GRIPPER_RELEASE_ACCEL = 254
 
 # J6 闭环稳力夹持目标区（STS3215 J6 EEPROM Overload_Torque=25%=250）：
 # 保持在 150~225 之间：既能牢牢夹紧细小/光滑物体不掉落，又严格低于 250 过载阈值，永不触发 2s 过载卸力也不伤齿轮
@@ -280,7 +280,7 @@ def execute_gripper(
             if len(hist) >= stall_window and max(abs(hist[-1] - x) for x in hist[-stall_window:]) <= 6:
                 converged = True
                 break
-        time.sleep(0.020 if use_fast_release else 0.030)
+        time.sleep(0.010 if use_fast_release else 0.030)
 
     settled_load = (
         int(round(sum(load_hist[-3:]) / len(load_hist[-3:])))

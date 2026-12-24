@@ -529,10 +529,12 @@ def execute_cartesian_path(
             ):
                 break
 
+            eff_settle_window_s = 0.16 if (not enable_gravity_trim and settle_after_s <= 0.0) else settle_window_s
+            min_settle_t = 0.42 if (not enable_gravity_trim and settle_after_s <= 0.0) else 0.50
             settled = False
-            if step_start - t0 >= 0.50:
+            if step_start - t0 >= min_settle_t:
                 past_ref = next(
-                    (p for ts, p in reversed(history) if step_start - ts >= settle_window_s),
+                    (p for ts, p in reversed(history) if step_start - ts >= eff_settle_window_s),
                     None,
                 )
                 if past_ref is not None:
@@ -540,19 +542,26 @@ def execute_cartesian_path(
 
             trim_saturated = all(
                 abs(tgt[sid] - present[sid]) <= (10 if sid == 1 else (8 if trim_moved_once[sid] else 7))
-                or (sid == 5 and stopped_streak[sid] >= 4 and abs(tgt[sid] - present[sid]) <= 32)
+                or (sid == 5 and stopped_streak[sid] >= 4 and abs(tgt[sid] - present[sid]) <= (55 if settled else 32))
                 or abs(trim[sid]) >= ((J1_TRIM_MAX_TICKS if sid == 1 else TRIM_MAX_TICKS) - 4)
                 or loads[sid] >= 620
                 for sid in range(1, 6)
             )
             grip_settled = arm_only or grip_gap <= 55 or (stopped_streak[6] >= 4 and grip_gap <= 95)
+            no_trim_min_t = 0.45 if settle_after_s <= 0.0 else 0.65
+            no_trim_streak = 3 if settle_after_s <= 0.0 else 4
+            no_trim_settled = (
+                not enable_gravity_trim
+                and step_start - t0 >= no_trim_min_t
+                and all(stopped_streak[sid] >= no_trim_streak for sid in range(1, 6))
+            )
             if (
                 settled
                 and cmd_at_target
                 and grip_settled
-                and ((not enable_gravity_trim and max(arm_gaps) <= 16) or trim_saturated)
+                and (no_trim_settled or trim_saturated)
             ):
-                if max(arm_gaps) > 55:
+                if max(arm_gaps) > (95 if not enable_gravity_trim else 55):
                     blocked = True
                 break
 

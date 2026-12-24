@@ -700,9 +700,14 @@ def test_trajectory_open_stop_in_place_lock_prevents_idle_gripper_heat(monkeypat
 
 
 def test_fast_release_uses_full_speed_with_safe_accel():
-    """智能体放物松爪启用 fast_release=True 时应以全速(GOAL_SPEED_MAX)松爪且保持非零安全加速度。"""
+    """智能体放物松爪(fast_release=True)应以全速(GOAL_SPEED_MAX)及最大非零加速度(254)松爪；普通张爪与闭爪保持原速度。"""
     from so101.domain.servo import GOAL_SPEED_MAX
-    from so101.motion.gripper import GRIPPER_CLOSE_SPEED, GRIPPER_RELEASE_ACCEL, GRIPPER_SAFE_ACCEL
+    from so101.motion.gripper import (
+        GRIPPER_CLOSE_SPEED,
+        GRIPPER_OPEN_SPEED,
+        GRIPPER_RELEASE_ACCEL,
+        GRIPPER_SAFE_ACCEL,
+    )
 
     seen_speeds: list[int] = []
     seen_accels: list[int] = []
@@ -719,8 +724,18 @@ def test_fast_release_uses_full_speed_with_safe_accel():
 
     res_rel = execute_gripper(FastReleaseBus(), open_gripper=True, timeout_s=0.5, fast_release=True)
     assert res_rel["open"] is True
+    assert GRIPPER_RELEASE_ACCEL == 254
     assert seen_speeds and seen_speeds[0] == GOAL_SPEED_MAX
     assert seen_accels and seen_accels[0] == GRIPPER_RELEASE_ACCEL and seen_accels[0] > 0
+
+    seen_speeds.clear()
+    seen_accels.clear()
+
+    res_open = execute_gripper(FastReleaseBus(), open_gripper=True, timeout_s=0.5, fast_release=False)
+    assert res_open["open"] is True
+    assert GRIPPER_OPEN_SPEED == 900
+    assert seen_speeds and seen_speeds[0] == GRIPPER_OPEN_SPEED
+    assert seen_accels and seen_accels[0] == GRIPPER_SAFE_ACCEL
 
     seen_speeds.clear()
     seen_accels.clear()

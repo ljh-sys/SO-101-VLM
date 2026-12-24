@@ -183,12 +183,29 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
         }, 0.9, False, False, True
     if ctx.bus is None:
         return {"ok": False, "error": "descend_and_pick 需要已连接机械臂"}, 0.0, False, False, ctx.last_holding
-    # 抓放无缝接力时一次直爬至越障净空高度，避免先停在 95mm 再二次爬升到 160mm 导致停顿
+    # 抓放无缝接力时一次直爬至容器口沿+悬垂+桌面坡差安全净空高度，避免先停在低位再二次爬升导致明显停顿
     chain_lift_clearance = 95.0
-    if can_chain_place and place_h_opt is not None:
+    pre_depth_rim_meta: dict[str, Any] | None = None
+    if can_chain_place and place_h_opt is not None and ctx.saved_place_uv is not None and ctx.handeye_calib is not None:
         est_w = float(ctx.held_object_width_mm or 25.0)
         est_prot = max(15.0, est_w * 0.50, eff_obj_h * 0.58)
-        chain_lift_clearance = min(180.0, max(95.0, float(place_h_opt) + est_prot + 42.0))
+        pre_eff_place_h = float(place_h_opt)
+        u_pre, v_pre = ctx.saved_place_uv
+        if ctx.scan_depth_frame is not None and ctx.dry_arm is None:
+            pre_depth_rim_meta = _dp().measure_container_rim_3d(ctx.scan_depth_frame, ctx.handeye_calib, u_pre, v_pre)
+            if pre_depth_rim_meta.get("reliable") and pre_depth_rim_meta.get("is_elevated"):
+                rim_h_pre = float(pre_depth_rim_meta["rim_height_mm"])
+                min_safe_drop_pre = round(rim_h_pre + max(15.0, min(35.0, est_w * 0.45)), 1)
+                if pre_eff_place_h < min_safe_drop_pre:
+                    pre_eff_place_h = min_safe_drop_pre
+        _, _, local_z_pl_pre = norm_pixel_to_robot_xyz(ctx.handeye_calib, u_pre, v_pre)
+        local_z_pick_pre = (
+            float(hover_table_z)
+            if hover_table_z is not None
+            else eval_table_z(ctx.table_plane, float(curr_pose["x_mm"]), float(curr_pose["y_mm"]), surface_z_val)
+        )
+        z_delta = max(0.0, float(local_z_pl_pre) - local_z_pick_pre)
+        chain_lift_clearance = min(195.0, max(95.0, pre_eff_place_h + est_prot + z_delta + 55.0))
     res_dp = _dp().execute_descend_and_pick(
         ctx.bus,
         curr_ticks,
@@ -266,26 +283,26 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
         else:
             place_target_h = 0.0
 
-        depth_rim_meta: dict[str, Any] | None = None
+        depth_rim_meta: dict[str, Any] | None = pre_depth_rim_meta
         eff_place_h_chain = float(place_h_opt)
-        if ctx.scan_depth_frame is not None and ctx.dry_arm is None:
+        if depth_rim_meta is None and ctx.scan_depth_frame is not None and ctx.dry_arm is None:
             depth_rim_meta = _dp().measure_container_rim_3d(ctx.scan_depth_frame, ctx.handeye_calib, u_init, v_init)
-            if depth_rim_meta.get("reliable"):
-                if depth_rim_meta.get("is_elevated"):
-                    rim_h = float(depth_rim_meta["rim_height_mm"])
-                    if (
-                        args.get("place_target_height_mm") is None
-                        and ctx.saved_place_target_height_mm is None
-                    ) or (
-                        float(depth_rim_meta.get("valid_ratio", 0.0)) >= 0.45
-                        and abs(place_target_h - rim_h) > 12.0
-                    ):
-                        place_target_h = rim_h
-                    min_safe_drop = round(rim_h + max(15.0, min(35.0, eff_w_est * 0.45)), 1)
-                    if eff_place_h_chain < min_safe_drop:
-                        eff_place_h_chain = min_safe_drop
-                elif not is_container_instr and float(depth_rim_meta.get("valid_ratio", 0.0)) >= 0.55:
-                    place_target_h = 0.0
+        if depth_rim_meta is not None and depth_rim_meta.get("reliable"):
+            if depth_rim_meta.get("is_elevated"):
+                rim_h = float(depth_rim_meta["rim_height_mm"])
+                if (
+                    args.get("place_target_height_mm") is None
+                    and ctx.saved_place_target_height_mm is None
+                ) or (
+                    float(depth_rim_meta.get("valid_ratio", 0.0)) >= 0.45
+                    and abs(place_target_h - rim_h) > 12.0
+                ):
+                    place_target_h = rim_h
+                min_safe_drop = round(rim_h + max(15.0, min(35.0, eff_w_est * 0.45)), 1)
+                if eff_place_h_chain < min_safe_drop:
+                    eff_place_h_chain = min_safe_drop
+            elif not is_container_instr and float(depth_rim_meta.get("valid_ratio", 0.0)) >= 0.55:
+                place_target_h = 0.0
 
         # 非阻塞检查精读是否已就绪；若尚未完成不原地发呆，立即向初估点起飞，高空抵达后再收口精读结果
         ready_now, refine_meta = ctx.peek_place_pixel(u_init, v_init, target_height_mm=place_target_h)

@@ -798,15 +798,14 @@ def execute_descend_and_pick(
     post_lift_load: int | None = None
     post_lift_samples: list[tuple[int, int | None]] = []
     if holding_pre_lift and not aborted:
-        if settle_after_lift_s <= 0.0:
-            _cp().time.sleep(0.03)
         ticks = _cp().motion.read_arm_ticks(bus, ticks)
         post_lift_tick = ticks.get(6, post_lift_tick)
+        sample_gap_s = 0.015 if settle_after_lift_s <= 0.0 else 0.035
         for idx_s in range(3):
             if abort():
                 break
             if idx_s > 0:
-                _cp().time.sleep(0.035)
+                _cp().time.sleep(sample_gap_s)
             try:
                 r6 = bus.read_status(6)
             except Exception:
