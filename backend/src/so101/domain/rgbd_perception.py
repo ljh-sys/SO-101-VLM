@@ -1354,18 +1354,38 @@ def analyze_hover_target_3d(
                 major_vec, minor_vec = b_maj, b_min
 
     fg_cnt = int(fg_xyz.shape[0])
-    # 物理高度一致性护栏：悬停时物体顶部绝不可能高于当前指尖高度
+    # 物理高度一致性护栏：悬停时物体顶部绝不可能高于当前指尖高度；
+    # 若混入指尖以上爪影/近距噪点，先裁掉指尖以上高度带并尝试重新聚类恢复下方真实物体。
     try:
         from so101.kinematics.fk import fk_ticks
 
         tip_h_above_table = float(fk_ticks(curr_ticks)["z_mm"]) - float(geom.z_table)
         if tip_h_above_table > 15.0 and height_mm > tip_h_above_table - 4.0:
-            return {
-                "reliable": False,
-                "reason": "height_exceeds_tip_z",
-                "height_mm": round(height_mm, 1),
-                "tip_h_above_table_mm": round(tip_h_above_table, 1),
-            }
+            tip_ceil = max(8.0, tip_h_above_table - 6.0)
+            below_tip_mask = h_rel <= tip_ceil
+            recovered = False
+            if int(np.count_nonzero(below_tip_mask)) >= 60:
+                err_t, t_xyz, t_h, t_hmm, t_wmm, t_lmm, t_el, t_maj, t_min = _extract_cluster(
+                    xyz[below_tip_mask], h_rel[below_tip_mask]
+                )
+                if (
+                    err_t is None
+                    and t_xyz is not None
+                    and t_h is not None
+                    and t_hmm <= tip_h_above_table - 4.0
+                ):
+                    fg_xyz, fg_h = t_xyz, t_h
+                    height_mm, width_mm, length_mm, elongation = t_hmm, t_wmm, t_lmm, t_el
+                    major_vec, minor_vec = t_maj, t_min
+                    fg_cnt = int(fg_xyz.shape[0])
+                    recovered = True
+            if not recovered:
+                return {
+                    "reliable": False,
+                    "reason": "height_exceeds_tip_z",
+                    "height_mm": round(height_mm, 1),
+                    "tip_h_above_table_mm": round(tip_h_above_table, 1),
+                }
     except Exception:
         pass
 

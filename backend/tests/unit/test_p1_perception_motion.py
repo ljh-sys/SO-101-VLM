@@ -703,6 +703,55 @@ def test_no_trim_settled_large_obstruction_flags_blocked_early():
     assert mr.elapsed_s < 2.0
 
 
+def test_gravity_trim_stiction_oscillation_exits_without_timeout():
+    """enable_gravity_trim=True 时 J2 在粘滑死区内围绕目标 ±11 ticks 来回反转震荡，应冻结 trim 并在超时前退出。"""
+    pos = {sid: 2048 for sid in range(1, 7)}
+    target = {**pos, 2: 2148}
+
+    class HuntingBus:
+        def __init__(self):
+            self.goal = dict(pos)
+            self.sent_j2 = 2048
+
+        def sync_set_torque(self, ids, en):
+            pass
+
+        def sync_set_acceleration(self, ids, accel):
+            pass
+
+        def sync_set_goal_speeds(self, speeds):
+            pass
+
+        def sync_set_goals(self, goals):
+            self.goal.update(goals)
+            if 2 in goals:
+                self.sent_j2 = int(goals[2])
+
+        def read_status(self, sid):
+            if sid == 2:
+                # 模拟粘滑：下发目标一旦高于 2148 就跳到 +11，低于或等于 2148 就落回 -11
+                if self.sent_j2 > 2148:
+                    pos[2] = 2148 + 11
+                else:
+                    pos[2] = 2148 - 11
+            else:
+                pos[sid] = self.goal[sid]
+            return SimpleNamespace(position=pos[sid], load=120)
+
+    mr = execute_safe_trajectory(
+        HuntingBus(),
+        dict(pos),
+        target,
+        timeout_s=5.0,
+        keep_vertical=False,
+        settle_after_s=0.0,
+        enable_gravity_trim=True,
+    )
+    assert mr.aborted is False
+    assert mr.blocked is False
+    assert mr.elapsed_s < 2.8
+
+
 def test_cartesian_linear_clamps_fk_edge_overshoot(monkeypatch):
     """起点 FK 略超 X_MAX_MM=325 时，直线路点应自动钳制至工作区内而非抛出不可达异常。"""
     sol_edge, _, _ = kinematics.solve_ik_flexible_pitch(320.0, 40.0, 110.0, 80.0, -90.0)

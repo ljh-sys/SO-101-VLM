@@ -23,7 +23,7 @@ from so101.core.auth import (
 )
 from so101.core.errors import AppError
 from so101.hardware.runtime import runtime
-from so101.repositories import database, user_repo
+from so101.repositories import agent_repo, database, user_repo
 
 SPA_ROUTES = ("/", "/login", "/teach", "/settings", "/camera", "/agent", "/dataset", "/policy", "/arm", "/calibration")
 _PUBLIC_API_PATHS = frozenset(
@@ -71,7 +71,15 @@ def _prewarm_background(cancel_event: Any) -> None:
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """管理串口自动连接、主相机后台常驻预热与关闭清理（不阻塞 8000 端口监听）。"""
+    import logging
     import threading
+    log = logging.getLogger(__name__)
+    try:
+        recovered = agent_repo.recover_stale_running_sessions()
+        if recovered > 0:
+            log.info("启动自检已收敛 %d 条异常遗留的 running 智能体会话", recovered)
+    except Exception as exc:
+        log.warning("启动清理遗留 running 会话失败: %s", exc)
     cancel_prewarm = threading.Event()
     threading.Thread(target=_prewarm_background, args=(cancel_prewarm,), daemon=True, name="prewarm").start()
     try:

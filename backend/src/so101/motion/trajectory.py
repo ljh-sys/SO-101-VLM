@@ -307,6 +307,7 @@ def execute_cartesian_path(
     history: list[tuple[float, dict[int, int]]] = []
     trim = {sid: 0 for sid in range(1, 7)}
     trim_moved_once = {sid: False for sid in range(1, 7)}
+    trim_reversals = {sid: 0 for sid in range(1, 7)}
     trim_anchor_pos = dict(start_ref)
     trim_anchor_bias = {sid: 0 for sid in range(1, 7)}
     trim_stuck_since: dict[int, float | None] = {sid: None for sid in range(1, 7)}
@@ -421,10 +422,13 @@ def execute_cartesian_path(
                     and stopped_streak[sid] >= trim_streak_req
                     and abs(err) > trim_err_thresh
                 ):
-                    # 抗积分饱和/防反向过冲：一旦误差与已有补偿异号，仅做 1~2 tick 阻尼微收（严禁砍半跳变引发回弹抽动）
+                    # 抗积分饱和/防反向过冲：一旦误差与已有补偿异号，仅做 1~2 tick 阻尼微收（严禁砍半跳变引发回弹抽动）；
+                    # 连续反向反转超过 2 次说明已落入粘滑死区，立即冻结 trim 停止来回抽动
                     if trim[sid] != 0 and (err * trim[sid]) < 0:
-                        back = 2 if abs(err) > 16 else 1
-                        trim[sid] = trim[sid] - back if trim[sid] > 0 else trim[sid] + back
+                        trim_reversals[sid] += 1
+                        if trim_reversals[sid] <= 2:
+                            back = 2 if abs(err) > 16 else 1
+                            trim[sid] = trim[sid] - back if trim[sid] > 0 else trim[sid] + back
                         trim_moved_once[sid] = True
                         trim_stuck_since[sid] = None
                     else:
@@ -543,10 +547,12 @@ def execute_cartesian_path(
             trim_saturated = all(
                 abs(tgt[sid] - present[sid]) <= (10 if sid == 1 else (8 if trim_moved_once[sid] else 7))
                 or (sid == 5 and stopped_streak[sid] >= 4 and abs(tgt[sid] - present[sid]) <= (55 if settled else 32))
+                or (trim_reversals[sid] >= 2 and abs(tgt[sid] - present[sid]) <= 18)
                 or abs(trim[sid]) >= ((J1_TRIM_MAX_TICKS if sid == 1 else TRIM_MAX_TICKS) - 4)
                 or loads[sid] >= 620
                 for sid in range(1, 6)
             )
+            trim_polish_done = enable_gravity_trim and step_start - t0 >= 1.8 and max(arm_gaps) <= 18
             grip_settled = arm_only or grip_gap <= 55 or (stopped_streak[6] >= 4 and grip_gap <= 95)
             no_trim_min_t = 0.45 if settle_after_s <= 0.0 else 0.65
             no_trim_streak = 3 if settle_after_s <= 0.0 else 4
@@ -559,7 +565,7 @@ def execute_cartesian_path(
                 settled
                 and cmd_at_target
                 and grip_settled
-                and (no_trim_settled or trim_saturated)
+                and (no_trim_settled or trim_saturated or trim_polish_done)
             ):
                 if max(arm_gaps) > (95 if not enable_gravity_trim else 55):
                     blocked = True

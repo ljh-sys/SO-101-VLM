@@ -187,6 +187,7 @@ def plan_complex_task(
     ]
 
     caller = llm_caller or call_llm_step
+    planner_thinking = 512 if inventory_sort else 384
     try:
         res = caller(
             cfg,
@@ -195,7 +196,7 @@ def plan_complex_task(
             max_tokens=2560,
             timeout_s=35.0,
             max_retries=1,
-            thinking_budget=1024,
+            thinking_budget=planner_thinking,
             tool_choice={"type": "function", "function": {"name": "submit_task_plan"}},
         )
     except Exception as exc:

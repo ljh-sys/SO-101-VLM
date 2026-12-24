@@ -151,6 +151,8 @@ def create_router(agent_service: AgentService) -> APIRouter:
         snap = dataset_collector.snapshot()
         if snap.get("active") and snap.get("slug") == slug:
             raise HTTPException(status_code=409, detail="该数据集正在采集中，请先停止采集再删除")
+        if dataset_collector.has_pending_saves(slug):
+            raise HTTPException(status_code=409, detail="该数据集尚有轨迹正在后台编码上传，请稍候几秒完成后再操作")
         try:
             dataset_store.delete_dataset(slug)
             return {"ok": True}
@@ -234,6 +236,8 @@ def create_router(agent_service: AgentService) -> APIRouter:
         snap = dataset_collector.snapshot()
         if snap.get("active") and snap.get("slug") == slug:
             raise HTTPException(status_code=409, detail="正在采集该数据集，请等待当前条完成后再删除")
+        if dataset_collector.has_pending_saves(slug):
+            raise HTTPException(status_code=409, detail="该数据集尚有轨迹正在后台编码上传，请稍候几秒完成后再操作")
         try:
             ds = dataset_store.delete_episode(slug, episode_index)
             return {"ok": True, "dataset": ds}
@@ -307,6 +311,9 @@ def create_router(agent_service: AgentService) -> APIRouter:
 
     @router.post("/{slug}/validate")
     def validate_dataset(slug: str) -> dict[str, Any]:
+        if dataset_collector.has_pending_saves(slug):
+            if not dataset_collector.wait_pending_saves(slug, timeout_s=30.0):
+                raise HTTPException(status_code=409, detail="该数据集尚有轨迹正在后台入库，请稍候片刻重试")
         try:
             return dataset_store.validate_dataset(slug)
         except FileNotFoundError as exc:
@@ -397,6 +404,9 @@ def create_router(agent_service: AgentService) -> APIRouter:
     @router.get("/{slug}/export")
     def export_dataset(slug: str, version: str = "v2.1") -> FileResponse:
         fmt = "v3.0" if version.strip().lower() in ("v3.0", "3.0", "v30") else "v2.1"
+        if dataset_collector.has_pending_saves(slug):
+            if not dataset_collector.wait_pending_saves(slug, timeout_s=30.0):
+                raise HTTPException(status_code=409, detail="该数据集尚有轨迹正在后台入库，请稍候片刻重试")
         try:
             archive_path = dataset_store.build_export_tar_gz(slug, version=version)
         except FileNotFoundError as exc:

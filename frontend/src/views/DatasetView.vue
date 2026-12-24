@@ -299,12 +299,20 @@
           </div>
 
           <div class="hero-right">
-            <a-tooltip :title="!connected && !isCollecting ? '请先在顶栏或主页连接机械臂串口' : ''">
+            <a-tooltip
+              :title="
+                !connected && !isCollecting
+                  ? '请先在顶栏或主页连接机械臂串口'
+                  : (collector.pending_saves ?? 0) >= 2
+                    ? '后台编码队列已满，请稍候几秒'
+                    : ''
+              "
+            >
               <button
                 v-if="!isCollecting"
                 type="button"
                 class="cta-btn start"
-                :disabled="starting || collector.replaying || !connected"
+                :disabled="starting || collector.replaying || !connected || (collector.pending_saves ?? 0) >= 2"
                 @click="startCollectOne"
               >
                 <PlayCircleOutlined />
@@ -331,6 +339,9 @@
             <span class="status-detail">{{ statusMessage }}</span>
           </div>
           <div class="status-strip-metrics">
+            <span v-if="(collector.pending_saves ?? 0) > 0" class="metric-mono">
+              后台入库中 ({{ collector.pending_saves }})
+            </span>
             <span v-if="collector.active || collector.frame_count > 0" class="metric-mono">
               {{ collector.frame_count }} 帧 · {{ formatDurationMs(collector.duration_s) }}
             </span>
@@ -790,6 +801,9 @@ const collector = ref<DatasetCollectorStatus>({
   last_episode: null,
   replaying: false,
   replay_info: null,
+  pending_saves: 0,
+  save_seq: 0,
+  last_save_error: '',
 })
 
 const modalOpen = ref(false)
@@ -852,6 +866,7 @@ const videoPreviewUrl = ref('')
 
 let prevCollectorActive = false
 let prevReplaying = false
+let prevSaveSeq = 0
 
 const isCollecting = computed(() => Boolean(collector.value.active))
 const canConfirmDeleteDataset = computed(() => {
@@ -894,6 +909,7 @@ const canNextVideo = computed(() => {
 
 const showStatusStrip = computed(() => {
   if (collector.value.active) return true
+  if ((collector.value.pending_saves ?? 0) > 0) return true
   if (collector.value.slug && collector.value.slug === activeSlug.value && collector.value.last_outcome) return true
   return false
 })
@@ -914,7 +930,7 @@ const phaseLabel = computed(() => {
     preparing_scan: '归扫描位',
     waiting_vlm: '规划中 · 暂停录帧',
     recording_motion: '30Hz 录制中',
-    saving: '保存入库',
+    saving: '后台入库',
     returning_scan: '回扫描位',
     committed: '已收录',
     discarded: '已丢弃',
@@ -1156,8 +1172,21 @@ async function pollCollectStatus() {
     if (prevCollectorActive && !res.collector.active) {
       if (res.collector.last_outcome === 'committed') {
         message.success(res.collector.last_reason || '新轨迹已收录')
+        await loadDatasets()
       } else if (res.collector.last_outcome === 'discarded') {
         message.warning(res.collector.last_reason || '未达标，已自动丢弃')
+        await loadDatasets()
+      } else if (res.collector.last_outcome === 'saving') {
+        message.info('已采集完成，正在后台编码入库，可直接开始下一条')
+      }
+    }
+    const nextSaveSeq = Number(res.collector.save_seq || 0)
+    if (nextSaveSeq > prevSaveSeq) {
+      prevSaveSeq = nextSaveSeq
+      if (res.collector.last_save_error) {
+        message.error(res.collector.last_save_error)
+      } else if (res.collector.last_reason) {
+        message.success(res.collector.last_reason)
       }
       await loadDatasets()
     }
@@ -1262,7 +1291,10 @@ function downloadExport(version: 'v2.1' | 'v3.0' = 'v3.0') {
 }
 
 const collectPoller = useSmartPoll(pollCollectStatus, {
-  getIntervalMs: () => (collector.value.active || collector.value.replaying || starting.value ? 700 : 2500),
+  getIntervalMs: () =>
+    collector.value.active || collector.value.replaying || starting.value || (collector.value.pending_saves ?? 0) > 0
+      ? 700
+      : 2500,
 })
 
 const globalVideoInput = ref<HTMLInputElement | null>(null)
@@ -1380,6 +1412,7 @@ onMounted(async () => {
   await Promise.all([refreshSharedRobotStatus(false), loadDatasets()])
   prevCollectorActive = Boolean(collector.value.active)
   prevReplaying = Boolean(collector.value.replaying)
+  prevSaveSeq = Number(collector.value.save_seq || 0)
   collectPoller.start(false)
 })
 </script>

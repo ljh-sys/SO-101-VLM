@@ -178,7 +178,7 @@ def execute_hover_xy(
         bus,
         ticks,
         hover_wps,
-        timeout_s=7.0 if len(hover_wps) > 1 else 5.0,
+        timeout_s=5.5 if len(hover_wps) > 1 else 3.5,
         keep_vertical=False,
         abort_fn=abort,
         settle_after_s=0.04,

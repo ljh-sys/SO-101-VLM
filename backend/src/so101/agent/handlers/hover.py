@@ -147,6 +147,24 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
         ctx.handeye_calib, raw_tx0, raw_ty0, local_z0, object_center_height_mm=center_h
     )
     off_center_grasp = _is_off_center_grasp(args, ctx.handeye_calib, tx0, ty0, center_h)
+    # 抑制 VLM 在小型近圆对称物体（如 ~3cm 圆果）上无轴线误标的 off_center_grasp，避免误关 3D 纠偏与自动垂降
+    if (
+        off_center_grasp
+        and not has_axis_arg
+        and isinstance(depth_target_meta, dict)
+        and depth_target_meta.get("reliable")
+        and int(depth_target_meta.get("fg_points", 0)) >= 200
+    ):
+        sc_w = float(depth_target_meta.get("width_mm", 0.0) or 0.0)
+        sc_l = float(depth_target_meta.get("length_mm", sc_w) or sc_w)
+        sc_max = float(depth_target_meta.get("max_span_mm", sc_l) or sc_l)
+        sc_elong = float(depth_target_meta.get("elongation", sc_l / max(1.0, sc_w)) or (sc_l / max(1.0, sc_w)))
+        if sc_max <= 48.0 and sc_l <= 48.0 and sc_elong < 1.25:
+            off_center_grasp = False
+            explicit_off_center = False
+            if sc_w >= 6.0:
+                obj_w = round(max(6.0, min(100.0, sc_w)), 1)
+            depth_target_meta = {**depth_target_meta, "off_center_suppressed": "compact_isotropic"}
     # 局部 4x 放大精读触发条件（全通用，无物体硬编码）：
     # 1) 抓空后重定位（consecutive_empty_grasps >= 1）；
     # 2) 首抓但扫描位 3D 深度未检出前景且目标较细小（<=22mm，如透明/细矮件，全图读数易偏 10~18mm 吃掉定爪退让）。
@@ -939,7 +957,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
             and 8.0 <= float(obj_w) <= 82.0
             and isinstance(h3_fallback, dict)
             and (
-                h3_fallback.get("reason") in ("no_hover_foreground", "inside_min_stereo_range")
+                h3_fallback.get("reason") in ("no_hover_foreground", "inside_min_stereo_range", "height_exceeds_tip_z")
                 or (
                     h3_fallback.get("reason") == "height_conflicts_with_footprint"
                     and int(h3_fallback.get("fg_points", 0)) >= 200

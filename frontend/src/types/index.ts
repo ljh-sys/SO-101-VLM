@@ -551,6 +551,9 @@ export interface DatasetCollectorStatus {
     raw_video_url?: string
   } | null
   replaying: boolean
+  pending_saves?: number
+  save_seq?: number
+  last_save_error?: string
   replay_info: {
     slug: string
     episode_index: number

@@ -62,6 +62,23 @@ from so101.repositories import agent_repo, settings_repo
 logger = logging.getLogger(__name__)
 
 
+def _is_at_scan_pose(
+    curr_ticks: dict[int, int] | None,
+    scan_ticks_map: dict[int, int] | None,
+    *,
+    tol_ticks: int = 14,
+) -> bool:
+    """判断当前 J1~J5 关节是否已在标定扫描位容差内（忽略夹爪 J6）。"""
+    if not curr_ticks or not scan_ticks_map:
+        return False
+    for sid in (1, 2, 3, 4, 5):
+        if sid not in curr_ticks or sid not in scan_ticks_map:
+            return False
+        if abs(int(curr_ticks[sid]) - int(scan_ticks_map[sid])) > tol_ticks:
+            return False
+    return True
+
+
 def _is_hover_edge_confirmed(ctx: SessionContext) -> bool:
     """仅当悬停 3D/RGB 真实测得安全外缘且未出现 >16mm 大偏差时，才允许隐藏红线并关闭悬停思考直下。"""
     if isinstance(ctx.hover_3d_refinement, dict):
@@ -183,7 +200,10 @@ def run_closed_loop(
                             pass
                     scan_target = dict(scan_ticks_map)
                     scan_target[6] = init_g_tick
-                    if bus is not None:
+                    if _is_at_scan_pose(init_ticks, scan_ticks_map):
+                        logger.debug("启动时机械臂已在扫描位附近，跳过重复回扫")
+                        at_scan_pose = True
+                    elif bus is not None:
                         _, mr_scan = safe_move_to_preset(
                             bus,
                             init_ticks,
@@ -230,6 +250,12 @@ def run_closed_loop(
             primary_camera=primary_camera,
             abort_event=abort_event,
             active_instruction=spec.instruction,
+            auto_return_scan_on_finish=bool(
+                recorder_hook is not None
+                and getattr(recorder_hook, "auto_return_scan", True)
+                and not spec.dry_run
+                and not wants_home
+            ),
             refine_pixel_fn=(
                 None
                 if spec.dry_run
@@ -264,6 +290,13 @@ def run_closed_loop(
             ),
         )
         loop_guard = LoopGuard()
+
+        def _should_fuse_post_release_scan() -> bool:
+            if subtask_runner.next_needs_rescan():
+                return True
+            if not ctx.auto_return_scan_on_finish:
+                return False
+            return not (subtask_runner.active and subtask_runner.has_next)
 
         if recorder_hook is not None:
             recorder_hook._read_ticks_fallback = ctx.read_ticks_now
@@ -628,7 +661,7 @@ def run_closed_loop(
                     active_is_place = subtask_runner.current_is_place_phase(is_place_task)
                     active_wants_home = wants_home and not (subtask_runner.active and subtask_runner.has_next)
                     ctx.active_instruction = active_instruction
-                    ctx.next_subtask_needs_rescan = subtask_runner.next_needs_rescan()
+                    ctx.next_subtask_needs_rescan = _should_fuse_post_release_scan()
                     messages[0] = {"role": "system", "content": _make_system_prompt()}
                     if isinstance(obs.content, list) and obs.content and isinstance(obs.content[0], dict):
                         combined_depth_note = "\n".join(
@@ -705,7 +738,7 @@ def run_closed_loop(
             )
             is_quick_step = bool(is_quick_hover_check or is_quick_saved_place or ctx.placed_ok)
             step_thinking_budget = 0 if is_quick_step else (384 if is_hover_check else 768)
-            ctx.next_subtask_needs_rescan = subtask_runner.next_needs_rescan()
+            ctx.next_subtask_needs_rescan = _should_fuse_post_release_scan()
             llm_res = _call_llm_with_format_retry(
                 cfg,
                 messages,
@@ -959,7 +992,7 @@ def run_closed_loop(
                                     recorder_hook.on_tool_end("scan_tabletop", rescan_move_s)
                         ctx.has_initial_empty_scan = bool(ctx.at_scan_pose and not holding_now)
                     ctx.active_instruction = subtask_runner.current_instruction()
-                    ctx.next_subtask_needs_rescan = subtask_runner.next_needs_rescan()
+                    ctx.next_subtask_needs_rescan = _should_fuse_post_release_scan()
                     messages = [{"role": "system", "content": _make_system_prompt()}]
                     inject_initial_scan_once = bool(
                         first_empty_scan_b64
@@ -1098,15 +1131,21 @@ def run_closed_loop(
                 # 任务成功时将「回到扫描位」纳入本条数采视频与关节轨迹，形成 扫描位 -> 抓取/投放 -> 回到扫描位 的完整闭环
                 if final_status == "success" and can_return_scan:
                     try:
-                        dataset_collector.set_returning_scan()
-                        recorder_hook.on_tool_start("scan_tabletop")
-                        try:
-                            cur_t = get_ticks()
-                            ret_target = dict(scan_ticks_map)
-                            ret_target[6] = cur_t.get(6, kinematics.gripper_open_tick())
-                            safe_move_to_preset(bus, cur_t, ret_target, abort_fn=abort_event.is_set)
-                        finally:
-                            recorder_hook.on_tool_end("scan_tabletop", 0.0)
+                        cur_t = get_ticks()
+                        already_at_scan = ("ctx" in locals() and bool(ctx.at_scan_pose)) or _is_at_scan_pose(
+                            cur_t, scan_ticks_map
+                        )
+                        if already_at_scan:
+                            logger.debug("任务成功结束时已在扫描位附近，跳过重复回扫")
+                        else:
+                            dataset_collector.set_returning_scan()
+                            recorder_hook.on_tool_start("scan_tabletop")
+                            try:
+                                ret_target = dict(scan_ticks_map)
+                                ret_target[6] = cur_t.get(6, kinematics.gripper_open_tick())
+                                safe_move_to_preset(bus, cur_t, ret_target, abort_fn=abort_event.is_set)
+                            finally:
+                                recorder_hook.on_tool_end("scan_tabletop", 0.0)
                     except Exception as ret_exc:
                         logger.warning("数采闭环自动回扫描位失败（已忽略）: %s", ret_exc)
 
@@ -1116,16 +1155,20 @@ def run_closed_loop(
                     final_status=final_status,
                     final_summary=final_summary,
                     steps=recorded_steps,
+                    async_commit=not spec.dry_run,
                 )
 
                 # 任务失败/未完成但未急停时，仍于丢弃后自动安全回扫描位方便直接重采
                 if final_status != "success" and can_return_scan:
                     try:
-                        dataset_collector.set_returning_scan()
                         cur_t = get_ticks()
-                        ret_target = dict(scan_ticks_map)
-                        ret_target[6] = cur_t.get(6, kinematics.gripper_open_tick())
-                        safe_move_to_preset(bus, cur_t, ret_target, abort_fn=abort_event.is_set)
+                        if _is_at_scan_pose(cur_t, scan_ticks_map):
+                            logger.debug("任务未成功结束时已在扫描位附近，跳过重复回扫")
+                        else:
+                            dataset_collector.set_returning_scan()
+                            ret_target = dict(scan_ticks_map)
+                            ret_target[6] = cur_t.get(6, kinematics.gripper_open_tick())
+                            safe_move_to_preset(bus, cur_t, ret_target, abort_fn=abort_event.is_set)
                     except Exception as ret_exc:
                         logger.warning("数采后自动回扫描位失败（已忽略）: %s", ret_exc)
 

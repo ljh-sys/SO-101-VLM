@@ -1179,3 +1179,156 @@ def test_scan_depth_geometry_and_scale_caches_and_delta_tail_resistance() -> Non
     assert delta["after_h90_mm"] <= 8.0
     assert delta["confirmed_removed"] is True
 
+
+def test_hover_3d_strips_above_tip_glare_and_recovers_object() -> None:
+    """悬停深度图混入高于指尖的爪影噪点时，应先裁掉指尖以上高度带并重聚恢复下方真实物体（不误报 height_exceeds_tip_z）。"""
+    from so101 import kinematics
+    from so101.domain.rgbd_perception import analyze_hover_target_3d, camera_pose_at_ticks
+
+    scan_ticks = {1: 2048, 2: 1700, 3: 2150, 4: 3000, 5: 2048, 6: 3054}
+    calib = _make_vertical_scan_calib(zc_mm=220.0, z_table_mm=-6.0)
+    calib["scan_ticks"] = {str(k): v for k, v in scan_ticks.items()}
+    g_scan = camera_pose_at_ticks(calib, scan_ticks)
+    assert g_scan is not None
+    zc_eff = float(g_scan.c_base[2])
+    tip_h = float(kinematics.fk_ticks(scan_ticks)["z_mm"]) - (-6.0)
+
+    h_map = np.zeros((480, 640), dtype=np.float64)
+    # 真实 30mm 水果（中心略偏）
+    h_map[210:270, 290:350] = 30.0
+    # 混入指尖以上爪影噪点（覆盖区域大到足以把 p93 拉过 tip_h）
+    h_map[190:225, 295:345] = max(85.0, tip_h + 10.0)
+
+    res = analyze_hover_target_3d(
+        _make_depth_frame(h_map, zc_mm=zc_eff, z_table_mm=-6.0),
+        scan_ticks,
+        calib,
+        expected_obj_xy_mm=(205.0, 0.0),
+        preferred_roll_deg=0.0,
+    )
+    assert res["reliable"] is True, f"应裁剪爪影并恢复真实物体，实际返回: {res}"
+    assert 24.0 <= float(res["height_mm"]) <= 36.0
+
+
+def test_hover_suppresses_hallucinated_off_center_grasp_on_compact_round_object(monkeypatch) -> None:
+    """小型近圆对称物体（无 axis 参数）被 VLM 误标 off_center_grasp=True 时，应抑制并正常触发自动垂降。"""
+    from unittest.mock import MagicMock
+    from so101.agent.dispatch import SessionContext, dispatch_tool_call
+    from so101.domain.agent import AgentRunSpec
+
+    calib = _make_vertical_scan_calib(zc_mm=220.0, z_table_mm=-6.0)
+    scan_ticks = {1: 1969, 2: 1631, 3: 2113, 4: 3153, 5: 918, 6: 3054}
+    d_frame = _make_depth_frame(np.zeros((480, 640), dtype=np.float64), zc_mm=220.0)
+
+    monkeypatch.setattr(
+        "so101.agent.dispatch.measure_scan_target_3d",
+        lambda *a, **kw: {
+            "reliable": True,
+            "width_mm": 31.5,
+            "length_mm": 33.6,
+            "max_span_mm": 34.3,
+            "elongation": 1.07,
+            "height_mm": 29.1,
+            "fg_points": 1728,
+            "valid_ratio": 1.0,
+            "center_xy_mm": [205.2, 53.2],
+        },
+    )
+    monkeypatch.setattr(
+        "so101.agent.dispatch.execute_hover_xy",
+        lambda *a, **kw: {
+            "ok": True,
+            "blocked": False,
+            "aborted": False,
+            "target_xy_mm": [kw["target_x_mm"], kw["target_y_mm"]],
+            "hover_z_mm": kw["surface_z_mm"] + kw["hover_clearance_mm"],
+            "achieved": {
+                "x_mm": kw["target_x_mm"],
+                "y_mm": kw["target_y_mm"],
+                "z_mm": 70.0,
+                "pitch_deg": 90.0,
+                "roll_deg": 0.0,
+                "gripper_pct": 100.0,
+            },
+            "elapsed_s": 1.2,
+        },
+    )
+    monkeypatch.setattr(
+        "so101.agent.dispatch.execute_descend_and_pick",
+        lambda *a, **kw: {
+            "ok": True,
+            "holding": True,
+            "gripper_tick": 2050,
+            "slipped_after_lift": False,
+            "grasp_z_mm": -4.5,
+            "achieved": {
+                "x_mm": 205.0,
+                "y_mm": 53.0,
+                "z_mm": 120.0,
+                "pitch_deg": 90.0,
+                "roll_deg": 0.0,
+                "gripper_pct": 35.0,
+            },
+            "elapsed_s": 2.8,
+        },
+    )
+    monkeypatch.setattr(
+        "so101.hardware.camera_hub.camera_hub.get_camera_params_for_device",
+        lambda dev: (dev, 640, 480, 180),
+    )
+    monkeypatch.setattr("so101.hardware.depth_cam.depth_hub.capture_for_rgb", lambda *a, **kw: d_frame)
+    monkeypatch.setattr(
+        "so101.agent.dispatch.analyze_hover_target_3d",
+        lambda *a, **kw: {
+            "reliable": True,
+            "center_xy_mm": [205.0, 53.0],
+            "delta_xy_mm": [-4.0, -5.0],
+            "delta_norm_mm": 6.4,
+            "height_mm": 29.7,
+            "width_mm": 30.1,
+            "length_mm": 32.0,
+            "elongation": 1.06,
+            "table_bias_mm": 0.0,
+            "recommended_roll_deg": None,
+            "is_hollow_container": False,
+            "valid_ratio": 0.92,
+            "fg_points": 4100,
+        },
+    )
+
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="抓起红草莓"),
+        init_ticks=dict(scan_ticks),
+        bus=MagicMock(),
+        dry_arm=None,
+        handeye_calib=calib,
+        surface_z_mm=-6.0,
+        table_plane=None,
+        scan_ticks_map=scan_ticks,
+        cruise_z=120.0,
+        grasp_z=0.0,
+        get_home_ticks=lambda: dict(scan_ticks),
+        at_scan_pose=True,
+        has_initial_empty_scan=True,
+        primary_camera="/dev/video0",
+        scan_depth_frame=d_frame,
+    )
+    ctx.read_ticks_now = lambda: dict(scan_ticks)  # type: ignore[method-assign]
+    out, _, _, _, holding = dispatch_tool_call(
+        ctx,
+        "hover_pixel",
+        {
+            "u": 500,
+            "v": 500,
+            "object_width_mm": 32,
+            "object_height_mm": 28,
+            "off_center_grasp": True,
+            "why": "抓取圆草莓",
+        },
+        scan_ticks,
+    )
+    assert out["ok"] is True
+    assert out["depth_3d_measure"].get("off_center_suppressed") == "compact_isotropic"
+    assert out.get("auto_descend") is True
+    assert holding is True
+

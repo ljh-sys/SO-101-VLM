@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import logging
+import queue
 import threading
 import time
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ from typing import Any, Callable
 from PIL import Image
 
 from so101 import kinematics
+from so101.core.auth import get_current_user_id, get_current_username, run_in_user_context
 from so101.dataset.schema import (
     DEFAULT_FPS,
     IMAGE_HEIGHT,
@@ -367,6 +369,7 @@ class EpisodeRecorderHook:
         final_status: str,
         final_summary: str,
         steps: list[dict[str, Any]],
+        async_commit: bool = False,
     ) -> dict[str, Any]:
         """会话结束：停止采样线程 → 直接编码保存入库（仅在任务失败或无有效帧时丢弃）。"""
         if self._finished:
@@ -419,6 +422,28 @@ class EpisodeRecorderHook:
                 "episode": None,
             }
 
+        if async_commit:
+            self.outcome = "saving"
+            self.outcome_reason = f"轨迹已采集（{len(frames)} 帧），正在后台编码上传..."
+            self._set_phase("saving", self.outcome_reason)
+            return {
+                "outcome": "saving",
+                "reason": self.outcome_reason,
+                "frame_count": len(frames),
+                "episode": None,
+                "_commit_job": {
+                    "slug": self.slug,
+                    "session_id": self.session_id,
+                    "frames": frames,
+                    "raw_jpegs": raw_jpegs,
+                    "steps": len(steps),
+                    "summary": final_summary,
+                    "store": self._store,
+                    "user_id": get_current_user_id(),
+                    "username": get_current_username(),
+                },
+            }
+
         self._set_phase("saving", f"正在保存轨迹与视频（共 {len(frames)} 帧）...")
 
         try:
@@ -461,8 +486,16 @@ class EpisodeRecorderHook:
 class DatasetCollector:
     """全局单例数采协调器：保存实时采集状态，确保同一时刻仅运行一条采集任务。"""
 
+    MAX_PENDING_SAVES = 2
+
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._save_done_cond = threading.Condition(self._lock)
+        self._save_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._save_worker: threading.Thread | None = None
+        self._pending_jobs = 0
+        self._pending_by_slug: dict[str, int] = {}
+        self._save_seq = 0
         self._active_hook: EpisodeRecorderHook | None = None
         self._state: dict[str, Any] = {
             "active": False,
@@ -479,6 +512,9 @@ class DatasetCollector:
             "started_at": 0.0,
             "replaying": False,
             "replay_info": None,
+            "pending_saves": 0,
+            "save_seq": 0,
+            "last_save_error": "",
         }
 
     def begin_session(
@@ -496,6 +532,10 @@ class DatasetCollector:
                 raise RuntimeError("已有数据采集任务正在进行，请等待当前条完成或先停止")
             if self._state["replaying"]:
                 raise RuntimeError("正在执行真机开环回放验收，请等待回放完成")
+            if self._pending_jobs >= self.MAX_PENDING_SAVES:
+                raise RuntimeError(
+                    f"后台尚有 {self._pending_jobs} 条轨迹正在编码上传，请稍候几秒再采集下一条"
+                )
 
             def _on_phase(phase: str, frames: int, detail: str) -> None:
                 with self._lock:
@@ -535,11 +575,131 @@ class DatasetCollector:
                 self._state["phase"] = "returning_scan"
                 self._state["detail"] = detail
 
+    def _ensure_save_worker_locked(self) -> None:
+        if self._save_worker is not None and self._save_worker.is_alive():
+            return
+        self._save_worker = threading.Thread(
+            target=self._save_worker_loop,
+            daemon=True,
+            name="dataset-commit-worker",
+        )
+        self._save_worker.start()
+
+    def _save_worker_loop(self) -> None:
+        while True:
+            job = self._save_queue.get()
+            slug = str(job["slug"])
+            try:
+                store: DatasetStore = job["store"]
+                committed = run_in_user_context(
+                    job.get("user_id"),
+                    job.get("username"),
+                    lambda: store.commit_episode(
+                        slug,
+                        job["frames"],
+                        raw_jpegs=job["raw_jpegs"],
+                        session_id=str(job["session_id"]),
+                        steps=int(job["steps"]),
+                        summary=str(job["summary"]),
+                    ),
+                )
+                raw_dur = committed.get("raw_duration_s", committed["duration_s"])
+                reason = (
+                    f"已入库 Episode #{committed['episode_index'] + 1:03d}"
+                    f"（原始 {raw_dur}s / 处理后 {committed['duration_s']}s）"
+                )
+                logger.info("数采 Episode 后台成功入库 [%s]: %s", slug, reason)
+                with self._lock:
+                    self._pending_jobs = max(0, self._pending_jobs - 1)
+                    rem = max(0, self._pending_by_slug.get(slug, 0) - 1)
+                    if rem:
+                        self._pending_by_slug[slug] = rem
+                    else:
+                        self._pending_by_slug.pop(slug, None)
+                    self._save_seq += 1
+                    self._state["pending_saves"] = self._pending_jobs
+                    self._state["save_seq"] = self._save_seq
+                    self._state["last_episode"] = committed
+                    self._state["last_outcome"] = "committed"
+                    self._state["last_reason"] = reason
+                    self._state["last_save_error"] = ""
+                    if not self._state["active"] and self._pending_jobs == 0:
+                        self._state["phase"] = "committed"
+                        self._state["detail"] = reason
+            except Exception as exc:
+                err_str = f"后台入库失败: {exc}"
+                logger.exception("数采 Episode 后台写入 LeRobot 数据集失败 [%s]", slug)
+                with self._lock:
+                    self._pending_jobs = max(0, self._pending_jobs - 1)
+                    rem = max(0, self._pending_by_slug.get(slug, 0) - 1)
+                    if rem:
+                        self._pending_by_slug[slug] = rem
+                    else:
+                        self._pending_by_slug.pop(slug, None)
+                    self._save_seq += 1
+                    self._state["pending_saves"] = self._pending_jobs
+                    self._state["save_seq"] = self._save_seq
+                    self._state["last_save_error"] = err_str
+                    if not self._state["active"]:
+                        self._state["last_outcome"] = "error"
+                        self._state["last_reason"] = err_str
+                        self._state["phase"] = "error"
+                        self._state["detail"] = err_str
+            finally:
+                with self._lock:
+                    self._save_done_cond.notify_all()
+                self._save_queue.task_done()
+
+    def has_pending_saves(self, slug: str | None = None) -> bool:
+        with self._lock:
+            if slug is not None:
+                return self._pending_by_slug.get(slug, 0) > 0
+            return self._pending_jobs > 0
+
+    def wait_pending_saves(self, slug: str | None = None, timeout_s: float = 60.0) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        with self._lock:
+            while True:
+                pending = (
+                    self._pending_by_slug.get(slug, 0)
+                    if slug is not None
+                    else self._pending_jobs
+                )
+                if pending <= 0:
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                self._save_done_cond.wait(timeout=remaining)
+
     def finish_session(self, result: dict[str, Any]) -> None:
         with self._lock:
             self._active_hook = None
             fps = int(self._state.get("fps") or DEFAULT_FPS)
             fc = int(result.get("frame_count", self._state.get("frame_count", 0)))
+            commit_job = result.pop("_commit_job", None)
+            if commit_job is not None:
+                slug_j = str(commit_job["slug"])
+                self._pending_jobs += 1
+                self._pending_by_slug[slug_j] = self._pending_by_slug.get(slug_j, 0) + 1
+                reason = str(result.get("reason") or "正在后台编码上传...")
+                self._state.update(
+                    {
+                        "active": False,
+                        "phase": "saving",
+                        "detail": reason,
+                        "frame_count": fc,
+                        "duration_s": round(fc / max(fps, 1), 2),
+                        "last_outcome": "saving",
+                        "last_reason": reason,
+                        "pending_saves": self._pending_jobs,
+                        "save_seq": self._save_seq,
+                        "last_save_error": "",
+                    }
+                )
+                self._ensure_save_worker_locked()
+                self._save_queue.put(commit_job)
+                return
             self._state.update(
                 {
                     "active": False,
@@ -550,6 +710,8 @@ class DatasetCollector:
                     "last_outcome": result.get("outcome") or "",
                     "last_reason": result.get("reason") or "",
                     "last_episode": result.get("episode"),
+                    "pending_saves": self._pending_jobs,
+                    "save_seq": self._save_seq,
                 }
             )
 

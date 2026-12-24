@@ -62,6 +62,26 @@ class AgentRepository:
                 (status, summary or "", max(0, int(total_steps)), session_id),
             )
 
+    def recover_stale_running_sessions(
+        self,
+        *,
+        reason: str = "服务重启或异常中断，会话已自动收敛",
+    ) -> int:
+        with self._db.connection() as conn:
+            cur = conn.execute(
+                "UPDATE agent_sessions AS s "
+                "SET status = 'aborted', "
+                "    summary = CASE WHEN COALESCE(TRIM(s.summary), '') = '' THEN ? ELSE s.summary END, "
+                "    total_steps = GREATEST("
+                "        s.total_steps, "
+                "        COALESCE((SELECT COUNT(*) FROM agent_steps st WHERE st.session_id = s.id), 0)"
+                "    ), "
+                "    ended_at = COALESCE(s.ended_at, NOW()) "
+                "WHERE s.status = 'running'",
+                (reason,),
+            )
+            return int(cur.rowcount or 0)
+
     def add_step(
         self,
         session_id: str,

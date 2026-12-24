@@ -247,3 +247,110 @@ def test_dataset_single_scene_tag_create_update_and_validation(tmp_path: Path) -
             raise AssertionError(f"应拒绝非法标签: {bad}")
         except ValueError:
             pass
+
+
+def test_dataset_collector_async_background_commit_and_guards(tmp_path: Path) -> None:
+    import threading
+    import time as _t
+    from so101.core.auth import get_current_user_id, reset_request_user, set_request_user
+    from so101.dataset.recorder import DatasetCollector
+
+    store = DatasetStore(root=tmp_path)
+    store.create_dataset(name="异步入库验证", task="抓放物体", slug="async_commit_test")
+
+    gate_ev = threading.Event()
+    entered_ev = threading.Event()
+    observed_users: list[str] = []
+    orig_commit = store.commit_episode
+
+    def _slow_commit(*args, **kwargs):
+        observed_users.append(get_current_user_id())
+        entered_ev.set()
+        gate_ev.wait(timeout=5.0)
+        return orig_commit(*args, **kwargs)
+
+    store.commit_episode = _slow_commit  # type: ignore[method-assign]
+
+    collector = DatasetCollector()
+    tok = set_request_user("user-alice", "alice")
+    try:
+        hook1 = collector.begin_session(
+            slug="async_commit_test",
+            session_id="async_1",
+            fps=30,
+            dry_run=True,
+            auto_return_scan=True,
+            store=store,
+        )
+        hook1.start()
+        hook1.on_tool_start("hover_pixel")
+        hook1.on_tool_end("hover_pixel", move_s=0.6)
+        res1 = hook1.finish(
+            final_status="success",
+            final_summary="完成1",
+            steps=[{"step": 1, "tool": "hover_pixel"}],
+            async_commit=True,
+        )
+        assert res1["outcome"] == "saving"
+        assert "_commit_job" in res1
+        collector.finish_session(res1)
+
+        # 主线程立即释放 active=False，后台队列进入 pending_saves=1
+        snap_mid = collector.snapshot()
+        assert snap_mid["active"] is False
+        assert snap_mid["pending_saves"] == 1
+        assert collector.has_pending_saves("async_commit_test") is True
+        assert collector.has_pending_saves("other_slug") is False
+        assert entered_ev.wait(timeout=2.0)
+
+        # pending_saves=1 < MAX_PENDING_SAVES(2)，允许立即采集第 2 条
+        hook2 = collector.begin_session(
+            slug="async_commit_test",
+            session_id="async_2",
+            fps=30,
+            dry_run=True,
+            auto_return_scan=True,
+            store=store,
+        )
+        hook2.start()
+        hook2.on_tool_start("hover_pixel")
+        hook2.on_tool_end("hover_pixel", move_s=0.6)
+        res2 = hook2.finish(
+            final_status="success",
+            final_summary="完成2",
+            steps=[{"step": 1, "tool": "hover_pixel"}],
+            async_commit=True,
+        )
+        collector.finish_session(res2)
+        assert collector.snapshot()["pending_saves"] == 2
+
+        # 队列达到 MAX_PENDING_SAVES(2) 时拒绝启动第 3 条
+        try:
+            collector.begin_session(
+                slug="async_commit_test",
+                session_id="async_3",
+                fps=30,
+                dry_run=True,
+                auto_return_scan=True,
+                store=store,
+            )
+            raise AssertionError("队列已满时应拒绝启动新采集")
+        except RuntimeError:
+            pass
+
+        # 放行后台线程并等待全部排空
+        gate_ev.set()
+        assert collector.wait_pending_saves("async_commit_test", timeout_s=10.0) is True
+        snap_end = collector.snapshot()
+        assert snap_end["pending_saves"] == 0
+        assert snap_end["save_seq"] == 2
+        assert snap_end["last_outcome"] == "committed"
+        assert snap_end["last_save_error"] == ""
+        assert collector.has_pending_saves("async_commit_test") is False
+        assert observed_users == ["user-alice", "user-alice"]
+        ds = store.get_dataset("async_commit_test")
+        assert ds["total_episodes"] == 2
+    finally:
+        reset_request_user(tok)
+        gate_ev.set()
+        _t.sleep(0.02)
