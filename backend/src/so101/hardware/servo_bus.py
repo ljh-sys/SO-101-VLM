@@ -350,11 +350,40 @@ class ServoBus:
     def set_goal_with_speed(
         self, sid: int, position: int, speed: int, ignore_status: bool = False
     ) -> None:
-        """指定独立速度写入目标位置，避免被全局 _goal_speed 覆盖。"""
+        """单帧带 ACK 写入 0x2A..0x2F（Goal_Position+Goal_Time=0+Goal_Speed），避免掉力矩期间先写 0x2E 丢失速度。"""
         pos = max(POSITION_MIN, min(POSITION_MAX, int(position)))
         spd = max(0, min(GOAL_SPEED_MAX, int(speed)))
-        self.write_u16(sid, REG_GOAL_SPEED, spd, ignore_status)
-        self.write_u16(sid, REG_GOAL_POSITION, pos, ignore_status)
+        payload = bytes(
+            [
+                pos & 0xFF,
+                (pos >> 8) & 0xFF,
+                0,
+                0,
+                spd & 0xFF,
+                (spd >> 8) & 0xFF,
+            ]
+        )
+        self.write(sid, REG_GOAL_POSITION, payload, ignore_status)
+
+    def set_goal_pos_ex(
+        self, sid: int, position: int, speed: int, accel: int, ignore_status: bool = False
+    ) -> None:
+        """单舵机带 ACK 原子扩展写 0x29..0x2F（Accel+Goal_Position+Goal_Time=0+Goal_Speed）。"""
+        acc = max(0, min(254, int(accel)))
+        pos = max(POSITION_MIN, min(POSITION_MAX, int(position)))
+        spd = max(0, min(GOAL_SPEED_MAX, int(speed)))
+        payload = bytes(
+            [
+                acc,
+                pos & 0xFF,
+                (pos >> 8) & 0xFF,
+                0,
+                0,
+                spd & 0xFF,
+                (spd >> 8) & 0xFF,
+            ]
+        )
+        self.write(sid, REG_ACCELERATION, payload, ignore_status)
 
     def read_torque_limit(self, sid: int) -> int | None:
         try:

@@ -205,9 +205,10 @@ def execute_hover_xy(
         timeout_s=5.5 if len(hover_wps) > 1 else 3.5,
         keep_vertical=False,
         abort_fn=abort,
-        settle_after_s=0.04,
-        blend_ticks=85,
-        enable_gravity_trim=True,
+        settle_after_s=0.02,
+        blend_ticks=100,
+        max_speed_rad_s=2.25,
+        enable_gravity_trim=False,
     )
     ticks = dict(mr_hover.achieved_ticks)
     total_s += mr_hover.elapsed_s
@@ -390,7 +391,10 @@ def execute_descend_and_pick(
             open_span_gap = effective_open_span_mm()
             base_clear = compute_fixed_jaw_clearance_mm(w_gap, open_span_gap)
             droop_pad = max(0.0, min(1.5, (math.hypot(px, py) - 250.0) * 0.025))
-            need_fixed = round(min(13.0, max(5.0, base_clear + droop_pad)), 1)
+            # 已有悬停 3D 实测外缘（object_jaw_edges_xy_mm）时，净隙已扣除指身斜度 inward，
+            # 目标门槛收紧至 <=6.8mm+下垂余量，与悬停贴边目标口径对齐，杜绝「悬停拉近 → 下探再推远」
+            clear_cap = 6.8 + droop_pad if object_jaw_edges_xy_mm is not None else 13.0
+            need_fixed = round(min(clear_cap, max(5.0, base_clear + droop_pad)), 1)
             # 用真实物高算肩部高度，避免高窄物体低估指腹斜率侵占
             shoulder_z = local_z + max(12.0, float(object_height_mm) * 0.85, w_gap * 0.65)
             grip_probe = compute_pre_grasp_tick(w_gap, base_clear, object_height_mm=object_height_mm)
@@ -577,14 +581,22 @@ def execute_descend_and_pick(
                     ticks[6] = pre_tick
             except Exception:
                 pass
-    # 收紧下探前高空水平对齐死区至 1.5mm（配合悬停实时 3D/RGB 贴边伺服），在下探前先消除微米级悬停欠程，避免斜擦物体边缘
-    if (align_xy_err > 1.5 or align_roll_err > 8.0) and float(curr_pose["z_mm"]) > grasp_z + 25.0 and not abort():
+    # 中间过渡段（水平对齐与两段高空逼近）统一关闭重力积分微调：
+    # 当启用两段逼近且水平偏差 <=20mm 时，直接在安全高空 (approach_z >= 物顶+20mm) 将对齐与逼近合并为单段融合运动，消除空中二次刹停
+    merge_align_into_approach = bool(use_two_stage and align_xy_err <= 20.0)
+    if (
+        (not merge_align_into_approach)
+        and (align_xy_err > 1.5 or align_roll_err > 8.0)
+        and float(curr_pose["z_mm"]) > grasp_z + 25.0
+        and not abort()
+    ):
         try:
             ticks, dt_al, ab_al, _, _ = _cp()._move_cartesian_linear(
                 bus, ticks,
                 tx=px, ty=py, tz=float(curr_pose["z_mm"]),
                 pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
                 timeout_s=3.5, settle_after_s=0.0 if use_two_stage else 0.03, max_speed_rad_s=2.05 if fast_approach else 1.65,
+                enable_gravity_trim=False,
             )
             total_s += dt_al
             if ab_al:
@@ -599,7 +611,8 @@ def execute_descend_and_pick(
                 bus, ticks,
                 tx=px, ty=py, tz=approach_z,
                 pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
-                timeout_s=3.5, settle_after_s=0.0, max_speed_rad_s=2.0,
+                timeout_s=3.5, settle_after_s=0.0, max_speed_rad_s=2.15 if merge_align_into_approach else 2.0,
+                enable_gravity_trim=False,
             )
             total_s += dt_fast
             if ab_fast:

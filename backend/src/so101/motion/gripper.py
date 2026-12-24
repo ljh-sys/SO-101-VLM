@@ -6,7 +6,7 @@ import time
 from typing import Any, Callable
 
 from so101.domain.servo import GOAL_SPEED_MAX
-from so101.hardware.servo_bus import ServoBus, ServoError
+from so101.hardware.servo_bus import REG_GOAL_SPEED, ServoBus, ServoError
 from so101.kinematics.gripper import (
     gripper_close_tick,
     gripper_open_tick,
@@ -26,6 +26,7 @@ GRIPPER_CLOSE_SPEED = 550
 # 智能体放物松爪专用全速参数：仅 fast_release=True 全速弹开（254=25400 ticks/s² 非零最大加速度，严禁 Accel=0 冲击 J6 限位）；普通张爪保留原始速度
 GRIPPER_RELEASE_SPEED = GOAL_SPEED_MAX
 GRIPPER_RELEASE_ACCEL = 254
+OVERLOAD_STATUS_BIT = 0x20
 
 # J6 闭环稳力夹持目标区（STS3215 J6 EEPROM Overload_Torque=25%=250）：
 # 保持在 150~225 之间：既能牢牢夹紧细小/光滑物体不掉落，又严格低于 250 过载阈值，永不触发 2s 过载卸力也不伤齿轮
@@ -40,8 +41,27 @@ def _clamp_gripper_target_to_hw(target_tick: int, open_tick: int, close_tick: in
     return clamp_joint_tick_to_limits(6, int(target_tick))
 
 
-def _send_gripper_goal(bus: ServoBus, target_tick: int, speed: int) -> None:
-    # 写 Goal_Position 会由 STS3215 原子上力矩并直接朝 target_tick 运动，绝不先空写 Torque_Enable=1 触发 Goal=0 撞限位
+def _send_gripper_goal(
+    bus: ServoBus,
+    target_tick: int,
+    speed: int,
+    *,
+    accel: int | None = None,
+    after_torque_reset: bool = False,
+) -> None:
+    # 写 0x29..0x2F 原子帧（Accel + Goal_Position + Goal_Time=0 + Goal_Speed）并由 STS3215 自动上力矩，
+    # 绝不先空写 Torque_Enable=1 触发 Goal=0 撞限位，也避免掉力矩期间单独写 0x2E 失效。
+    if accel is not None and hasattr(bus, "set_goal_pos_ex"):
+        bus.set_goal_pos_ex(6, target_tick, speed, accel, ignore_status=True)
+        if after_torque_reset and hasattr(bus, "write_u16"):
+            # 过载复位后在 Torque_Enable=1 确认态二次锁死目标速度，杜绝残留闭爪稳力 400 ticks/s
+            bus.write_u16(6, REG_GOAL_SPEED, max(0, min(GOAL_SPEED_MAX, int(speed))), ignore_status=True)
+        return
+    if accel is not None and hasattr(bus, "sync_set_acceleration"):
+        try:
+            bus.sync_set_acceleration([6], accel)
+        except ServoError:
+            pass
     if hasattr(bus, "set_goal_with_speed"):
         bus.set_goal_with_speed(6, target_tick, speed, ignore_status=True)
     else:
@@ -144,11 +164,13 @@ def execute_gripper(
 
     start_pos = safe_close_bound if open_gripper else open_tick
     initial_error: str | None = None
+    initial_status_bits = 0
     try:
         r0 = bus.read_status(6)
         if r0.position is not None:
             start_pos = int(r0.position)
         initial_error = getattr(r0, "error", None)
+        initial_status_bits = int(getattr(r0, "status_bits", 0) or 0)
     except ServoError:
         pass
 
@@ -159,21 +181,18 @@ def execute_gripper(
         elif open_tick < close_tick and start_pos >= target_tick:
             target_tick = start_pos
 
-    # 始终保持柔顺加减速，绝不使用 Accel=0 猛击机械限位
-    if hasattr(bus, "sync_set_acceleration"):
-        try:
-            bus.sync_set_acceleration([6], cmd_accel)
-        except ServoError:
-            pass
-
-    if initial_error:
+    need_initial_reset = bool(initial_error) or bool(initial_status_bits & OVERLOAD_STATUS_BIT)
+    did_torque_reset = False
+    if need_initial_reset:
         try:
             bus.set_torque(6, False, ignore_status=True)
-            time.sleep(0.05)
+            time.sleep(0.04)
+            did_torque_reset = True
         except ServoError:
             pass
 
-    _send_gripper_goal(bus, target_tick, cmd_speed)
+    # 始终保持非零加速度并在复位之后原子下发加速度、目标位置、Goal_Time=0 与速度，绝不使用 Accel=0 猛击机械限位
+    _send_gripper_goal(bus, target_tick, cmd_speed, accel=cmd_accel, after_torque_reset=did_torque_reset)
     try:
         from so101.hardware.runtime import runtime as _rt
         _rt.note_live_motion({6: start_pos}, gripper_goal_tick=target_tick)
@@ -182,6 +201,7 @@ def execute_gripper(
 
     t0 = time.monotonic()
     hist: list[int] = []
+    pos_hist: list[tuple[float, int]] = []
     load_hist: list[int] = []
     last_pos = start_pos
     last_load = 0
@@ -189,8 +209,17 @@ def execute_gripper(
     aborted = False
     converged = False
     reset_attempted = False
-    reset_at_len = 0
-    high_load_stall_ticks = 0
+    reset_at_t = 0.0
+    high_load_stall_since: float | None = None
+
+    def _settled_within(now_t: float, window_s: float, min_samples: int, max_delta: int) -> bool:
+        if len(pos_hist) < min_samples or pos_hist[0][0] > now_t - window_s:
+            return False
+        cutoff = now_t - window_s
+        window_vals = [p for ts, p in pos_hist if ts >= cutoff]
+        if len(window_vals) < min_samples:
+            return False
+        return max(abs(window_vals[-1] - x) for x in window_vals) <= max_delta
 
     while time.monotonic() - t0 < timeout_s:
         if abort_fn is not None and abort_fn():
@@ -206,12 +235,14 @@ def execute_gripper(
             last_error = getattr(r, "error", None)
         except ServoError:
             pass
+        now = time.monotonic()
         try:
             from so101.hardware.runtime import runtime as _rt
             _rt.note_live_motion({6: last_pos}, gripper_goal_tick=target_tick)
         except Exception:
             pass
         hist.append(last_pos)
+        pos_hist.append((now, last_pos))
         tol = GRIPPER_OPEN_TOL_TICKS if open_gripper else GRIPPER_CLOSE_TOL_TICKS
         if abs(last_pos - target_tick) <= tol:
             converged = True
@@ -219,16 +250,18 @@ def execute_gripper(
 
         moved_far = abs(last_pos - start_pos) > 12
 
-        # 轻度过载复位：仅在额定力矩内复位过载重试一次，绝不超 EEPROM Max_Torque(500)
+        # 轻度过载复位：按真实时间窗口（>=0.22s）判定起步受阻，避免 10ms 轮询误触发卡顿
         if (
             open_gripper
             and not moved_far
             and not reset_attempted
-            and len(hist) >= 8
+            and len(hist) >= 5
+            and (now - t0) >= 0.22
             and abs(last_pos - target_tick) > GRIPPER_OPEN_TOL_TICKS
         ):
             reset_attempted = True
-            reset_at_len = len(hist)
+            reset_at_t = now
+            high_load_stall_since = None
             logger.warning(
                 "J6 张爪起步受阻（pos=%d, target=%d, load=%d），在额定力矩内复位过载重试一次",
                 last_pos,
@@ -237,11 +270,11 @@ def execute_gripper(
             )
             try:
                 bus.set_torque(6, False, ignore_status=True)
-                time.sleep(0.05)
-                _send_gripper_goal(bus, target_tick, cmd_speed)
+                time.sleep(0.04)
+                _send_gripper_goal(bus, target_tick, cmd_speed, accel=cmd_accel, after_torque_reset=True)
             except ServoError:
                 pass
-            time.sleep(0.04)
+            time.sleep(0.03)
             continue
 
         # 闭爪接触物体快速收敛：连续 3 拍负载 >= 180 且位移 <= 4 tick，立即转入闭环稳力夹持，不等撞死
@@ -254,26 +287,28 @@ def execute_gripper(
             converged = True
             break
 
-        # 高负载连续堵转保护：连续 >= 10 拍（约 0.35s）高负载且几乎不动，立即中止防止扫齿/烧电机
-        if last_load >= GRIPPER_HIGH_LOAD_THRESHOLD and len(hist) >= 4 and max(abs(hist[-1] - x) for x in hist[-4:]) <= 4:
-            high_load_stall_ticks += 1
+        # 高负载连续堵转保护：按真实时间窗口持续 >=0.30s 高负载且几乎不动才中止，防止 10ms 轮询缩水误停
+        if last_load >= GRIPPER_HIGH_LOAD_THRESHOLD and _settled_within(now, 0.09, min_samples=3, max_delta=4):
+            if high_load_stall_since is None:
+                high_load_stall_since = now
         else:
-            high_load_stall_ticks = 0
+            high_load_stall_since = None
 
-        if high_load_stall_ticks >= 10:
+        if high_load_stall_since is not None and (now - high_load_stall_since) >= 0.30:
             if not open_gripper and moved_far:
                 converged = True
             break
 
         if open_gripper:
-            if moved_far and len(hist) >= 5 and max(abs(hist[-1] - x) for x in hist[-5:]) <= 6:
-                converged = True
-                break
-            if (
-                reset_attempted
-                and (len(hist) - reset_at_len) >= 12
-                and max(abs(hist[-1] - x) for x in hist[-10:]) <= 6
-            ):
+            if moved_far and (not reset_attempted or (now - reset_at_t) >= 0.22):
+                if use_fast_release and abs(last_pos - target_tick) > 200:
+                    if _settled_within(now, 0.22, min_samples=8, max_delta=6):
+                        converged = True
+                        break
+                elif _settled_within(now, 0.15, min_samples=5, max_delta=6):
+                    converged = True
+                    break
+            if reset_attempted and (now - reset_at_t) >= 0.35 and _settled_within(now, 0.28, min_samples=6, max_delta=6):
                 break
         else:
             stall_window = 4 if moved_far else 10
@@ -366,8 +401,9 @@ def execute_gripper(
         except Exception:
             pass
 
+    elapsed_s = round(time.monotonic() - t0, 2)
     logger.info(
-        "J6 %s position=%s goal=%s load=%s holding=%s aborted=%s warning=%s",
+        "J6 %s position=%s goal=%s load=%s holding=%s aborted=%s warning=%s elapsed=%.2fs fast=%s",
         "open" if open_gripper else "close",
         last_pos,
         final_goal,
@@ -375,6 +411,8 @@ def execute_gripper(
         holding,
         aborted,
         limit_warning,
+        elapsed_s,
+        use_fast_release,
     )
     return {
         "open": open_gripper,
@@ -387,5 +425,5 @@ def execute_gripper(
         "gripper_pct": gripper_tick_to_pct(last_pos),
         "holding": holding,
         "load": settled_load,
-        "elapsed_s": round(time.monotonic() - t0, 2),
+        "elapsed_s": elapsed_s,
     }

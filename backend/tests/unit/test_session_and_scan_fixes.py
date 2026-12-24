@@ -320,6 +320,273 @@ class TestSessionAndScanFixes(unittest.TestCase):
             self.assertGreater(t_rev, 1450)
             self.assertLess(t_rev, 2850)
 
+    def test_descend_midair_moves_disable_gravity_trim_and_merge_small_align(self) -> None:
+        from unittest.mock import patch
+        from so101 import kinematics
+        from so101.motion import calibrated_pick as cp
+
+        sol_h, _, _ = kinematics.solve_ik_flexible_pitch(220.0, 20.0, 0.0, preferred_pitch_deg=90.0, roll_deg=0.0)
+        assert sol_h is not None
+        hover_ticks = {**sol_h, 6: kinematics.gripper_open_tick()}
+        pose_h = kinematics.fk_ticks(hover_ticks)
+
+        linear_calls: list[dict[str, Any]] = []
+
+        def _fake_linear(bus, ticks, *, tx, ty, tz, **kw):
+            linear_calls.append(
+                {
+                    "tx": round(float(tx), 1),
+                    "ty": round(float(ty), 1),
+                    "tz": round(float(tz), 1),
+                    "trim": bool(kw.get("enable_gravity_trim", True)),
+                }
+            )
+            sol, _, _ = kinematics.solve_ik_flexible_pitch(
+                tx, ty, tz, preferred_pitch_deg=kw.get("pitch_deg", 90.0), roll_deg=0.0, seed_ticks=ticks
+            )
+            nxt = dict(ticks)
+            if sol:
+                nxt.update(sol)
+            return nxt, 0.25, False, False, 0.0
+
+        with (
+            patch.object(cp, "_move_cartesian_linear", side_effect=_fake_linear),
+            patch.object(cp.motion, "read_arm_ticks", side_effect=lambda b, fb: dict(fb)),
+            patch.object(
+                cp.motion,
+                "execute_gripper",
+                return_value={"elapsed_s": 0.1, "aborted": False, "holding": True, "gripper_tick": 1800, "load": 180},
+            ),
+            patch.object(cp.time, "sleep", return_value=None),
+        ):
+            cp.execute_descend_and_pick(
+                object(),  # type: ignore[arg-type]
+                hover_ticks,
+                surface_z_mm=-85.0,
+                object_height_mm=25.0,
+                object_width_mm=28.0,
+                target_xy_mm=(pose_h["x_mm"] + 6.0, pose_h["y_mm"]),
+                fast_approach=True,
+            )
+
+        # 合并小水平对齐与高空逼近后：共 3 段线性运动（高空融合逼近 + 慢速落位 + 持物抬升），无额外水平刹停段
+        self.assertEqual(len(linear_calls), 3)
+        self.assertEqual(linear_calls[0]["tx"], round(pose_h["x_mm"] + 6.0, 1))
+        self.assertFalse(linear_calls[0]["trim"])
+        self.assertFalse(linear_calls[1]["trim"])
+        self.assertFalse(linear_calls[2]["trim"])
+
+    def test_place_xy_container_drop_disables_gravity_trim_for_fast_release(self) -> None:
+        from unittest.mock import patch
+        from so101 import kinematics
+        from so101.domain.pose import MotionResult
+        from so101.motion.calibrated_pick import execute_place_xy
+
+        sol_s, _, _ = kinematics.solve_ik_flexible_pitch(210.0, 20.0, 120.0, preferred_pitch_deg=82.0, roll_deg=0.0)
+        assert sol_s is not None
+        start_ticks = {**sol_s, 6: 1650}
+
+        def _fake_path(bus, ticks, wps, **kw):
+            last = dict(wps[-1])
+            return MotionResult(
+                achieved_ticks=last, achieved_pose=kinematics.fk_ticks(last), elapsed_s=0.4, blocked=False, aborted=False
+            )
+
+        def _run(target_h: float, place_h: float) -> list[dict[str, Any]]:
+            calls: list[dict[str, Any]] = []
+
+            def _fake_linear(bus, ticks, *, tx, ty, tz, **kw):
+                calls.append(
+                    {
+                        "tz": round(float(tz), 1),
+                        "trim": bool(kw.get("enable_gravity_trim", True)),
+                        "settle": float(kw.get("settle_after_s", 0.14)),
+                    }
+                )
+                sol, _, _ = kinematics.solve_ik_flexible_pitch(
+                    tx, ty, tz, preferred_pitch_deg=kw.get("pitch_deg", 90.0), roll_deg=0.0, seed_ticks=ticks
+                )
+                nxt = dict(ticks)
+                if sol:
+                    nxt.update(sol)
+                return nxt, 0.25, False, False, 0.0
+
+            with (
+                patch("so101.motion.calibrated_pick._move_cartesian_linear", side_effect=_fake_linear),
+                patch("so101.motion.calibrated_pick.motion.execute_cartesian_path", side_effect=_fake_path),
+                patch(
+                    "so101.motion.calibrated_pick.motion.execute_gripper",
+                    return_value={"elapsed_s": 0.1, "aborted": False, "holding": False},
+                ),
+                patch("so101.motion.calibrated_pick.motion.read_arm_ticks", side_effect=lambda b, fb: dict(fb)),
+            ):
+                execute_place_xy(
+                    object(),  # type: ignore[arg-type]
+                    start_ticks,
+                    place_x_mm=240.0,
+                    place_y_mm=-10.0,
+                    surface_z_mm=-80.0,
+                    place_height_mm=place_h,
+                    held_width_mm=25.0,
+                    held_height_mm=25.0,
+                    target_height_mm=target_h,
+                )
+            return calls
+
+        box_calls = _run(target_h=45.0, place_h=70.0)
+        self.assertFalse(box_calls[0]["trim"])
+        self.assertEqual(box_calls[0]["settle"], 0.0)
+
+        flat_calls = _run(target_h=0.0, place_h=20.0)
+        self.assertTrue(flat_calls[0]["trim"])
+
+    def test_fast_ik_accuracy_and_far_reach_speed(self) -> None:
+        import time
+        from so101 import kinematics
+        from so101.kinematics import ik
+
+        tip_flat = ik._flatten_se3(ik.get_tcp_tip_tf())
+        for q in (
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+            [15.0, 30.0, -45.0, 60.0, 25.0],
+            [-40.0, 55.0, -30.0, 80.0, -90.0],
+            [70.0, -20.0, 75.0, 15.0, 120.0],
+            [-8.5, 48.2, -37.9, 77.1, -0.4],
+        ):
+            r5 = q[4] * ik._DEG2RAD
+            end_tf = ik._compose_se3(ik._mul_rz(ik._S4, ik.math.cos(r5), ik.math.sin(r5)), tip_flat)
+            fx, fy, fz, fp = ik._fk_fast(q[0], q[1], q[2], q[3], end_tf)
+            rx, ry, rz, rp, _ = kinematics.fk_deg(q)
+            self.assertLess(max(abs(fx - rx), abs(fy - ry), abs(fz - rz)), 1e-6)
+            self.assertLess(abs(fp - rp), 1e-6)
+
+        seed = {1: 2048, 2: 1852, 3: 2261, 4: 3054, 5: 2048, 6: 2600}
+        # 预热一次消除首次配置/缓存读取开销
+        kinematics.solve_ik_flexible_pitch(240.0, 40.0, -100.0, preferred_pitch_deg=90.0, roll_deg=0.0, seed_ticks=seed)
+        t0 = time.monotonic()
+        sol, err, _ = kinematics.solve_ik_flexible_pitch(
+            327.3, -29.5, -102.0, preferred_pitch_deg=90.0, roll_deg=0.0, seed_ticks=seed
+        )
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self.assertIsNotNone(sol)
+        self.assertLessEqual(err, 1.0)
+        self.assertLess(elapsed_ms, 40.0)
+
+    def test_hover_high_conf_3d_shift_auto_descends_up_to_22mm(self) -> None:
+        from unittest.mock import patch
+        from so101 import kinematics
+        from so101.agent.context import SessionContext
+        from so101.agent.handlers.hover import handle_hover_pixel
+        from so101.domain.agent import AgentRunSpec
+
+        calib = {
+            "calibrated": True,
+            "homography": [[0.0, -0.35, 310.0], [-0.35, 0.0, 110.0], [0.0, 0.0, 1.0]],
+            "image_width": 640,
+            "image_height": 480,
+            "surface_z_mm": -90.0,
+            "scan_ticks": dict(kinematics.SAFE_HOME_TICKS),
+        }
+        sol_h, _, _ = kinematics.solve_ik_flexible_pitch(210.0, 40.0, -10.0, preferred_pitch_deg=90.0, roll_deg=0.0)
+        assert sol_h is not None
+        hover_ticks = {**sol_h, 6: kinematics.gripper_open_tick()}
+        tip_h = kinematics.fk_ticks(hover_ticks)
+
+        def _run_case(delta_norm: float, fg_pts: int, valid_ratio: float) -> tuple[dict[str, Any], int]:
+            ctx = SessionContext(
+                spec=AgentRunSpec(instruction="抓取红色小果", dry_run=False),
+                bus=object(),
+                dry_arm=None,
+                init_ticks=dict(kinematics.SAFE_HOME_TICKS),
+                handeye_calib=calib,
+                surface_z_mm=-90.0,
+                table_plane=None,
+                scan_ticks_map=dict(kinematics.SAFE_HOME_TICKS),
+                cruise_z=120.0,
+                grasp_z=-86.0,
+                at_scan_pose=True,
+                has_initial_empty_scan=True,
+                primary_camera="/dev/video4",
+                scan_depth_frame=object(),
+            )
+            with (
+                patch("so101.agent.handlers.hover._dp") as dp_mock,
+                patch("so101.hardware.camera_hub.camera_hub.get_camera_params_for_device", return_value=(30, 640, 480, 0)),
+                patch("so101.hardware.depth_cam.depth_hub.capture_for_rgb", return_value=object()),
+                patch.object(ctx, "read_ticks_now", return_value=hover_ticks),
+            ):
+                dp_inst = dp_mock.return_value
+                dp_inst.measure_scan_target_3d.return_value = {
+                    "reliable": True, "height_mm": 34.5, "width_mm": 27.3, "length_mm": 31.1,
+                    "valid_ratio": 0.997, "fg_points": 1470, "center_xy_mm": [213.3, 40.0],
+                }
+                dp_inst.execute_hover_xy.return_value = {
+                    "ok": True, "aborted": False, "blocked": False,
+                    "target_xy_mm": [round(tip_h["x_mm"], 1), round(tip_h["y_mm"], 1)],
+                    "hover_z_mm": -10.5, "achieved": tip_h, "elapsed_s": 1.2,
+                }
+                dp_inst.analyze_hover_target_3d.return_value = {
+                    "reliable": True,
+                    "fg_points": fg_pts,
+                    "valid_ratio": valid_ratio,
+                    "delta_norm_mm": delta_norm,
+                    "width_mm": 26.9,
+                    "length_mm": 28.0,
+                    "height_mm": 34.3,
+                    "table_bias_mm": -0.6,
+                    "center_xy_mm": [210.0, 40.0],
+                    "is_hollow_container": False,
+                }
+                dp_inst.dispatch_tool_call.return_value = ({"ok": True, "holding": True}, 1.5, False, False, True)
+                out, _, _, _, _ = handle_hover_pixel(
+                    ctx,
+                    {"u": 200, "v": 285, "object_width_mm": 30, "object_height_mm": 32, "why": "抓取小果"},
+                    hover_ticks,
+                )
+                return out, dp_inst.dispatch_tool_call.call_count
+
+        out_ok, calls_ok = _run_case(delta_norm=16.3, fg_pts=3450, valid_ratio=0.803)
+        self.assertTrue(out_ok.get("auto_descend"))
+        self.assertEqual(calls_ok, 1)
+
+        out_far, calls_far = _run_case(delta_norm=23.5, fg_pts=3450, valid_ratio=0.803)
+        self.assertIsNot(out_far.get("auto_descend"), True)
+        self.assertEqual(calls_far, 0)
+
+        out_sparse, calls_sparse = _run_case(delta_norm=16.3, fg_pts=180, valid_ratio=0.803)
+        self.assertIsNot(out_sparse.get("auto_descend"), True)
+        self.assertEqual(calls_sparse, 0)
+
+    def test_execute_hover_xy_disables_gravity_trim(self) -> None:
+        from unittest.mock import patch
+        from so101 import kinematics
+        from so101.domain.pose import MotionResult
+        from so101.motion.calibrated_pick import execute_hover_xy
+
+        captured_kw: dict[str, Any] = {}
+
+        def _fake_path(bus, ticks, wps, **kw):
+            captured_kw.update(kw)
+            last = dict(wps[-1])
+            return MotionResult(
+                achieved_ticks=last, achieved_pose=kinematics.fk_ticks(last), elapsed_s=0.4, blocked=False, aborted=False
+            )
+
+        with patch("so101.motion.calibrated_pick.motion.execute_cartesian_path", side_effect=_fake_path):
+            res = execute_hover_xy(
+                object(),  # type: ignore[arg-type]
+                dict(kinematics.SAFE_HOME_TICKS),
+                target_x_mm=210.0,
+                target_y_mm=30.0,
+                surface_z_mm=-85.0,
+                hover_clearance_mm=75.0,
+                object_width_mm=28.0,
+            )
+
+        self.assertTrue(res["ok"])
+        self.assertIs(captured_kw.get("enable_gravity_trim"), False)
+        self.assertEqual(captured_kw.get("settle_after_s"), 0.02)
+
 
 if __name__ == "__main__":
     unittest.main()

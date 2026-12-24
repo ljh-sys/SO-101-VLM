@@ -397,7 +397,7 @@ async function finalizeGripper(): Promise<void> {
     formDirty.value = false
     emitStatus()
     if (res.warning) {
-      message.warning(res.warning, 5)
+      message.warning(res.warning)
     } else {
       message.success('夹爪标定已锁定生效')
     }

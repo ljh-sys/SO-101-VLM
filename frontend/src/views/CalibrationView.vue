@@ -1644,7 +1644,7 @@ async function saveScanPose(): Promise<void> {
     const res = await api<{ warning?: string }>('/api/calibration/scan-pose/save', 'POST')
     await fetchState()
     if (res.warning) {
-      message.warning(res.warning, 5)
+      message.warning(res.warning)
     } else {
       message.success('已保存扫描位')
     }
@@ -1689,7 +1689,7 @@ async function captureSnapshot(): Promise<void> {
       await fetchState()
     }
     if (res.warning) {
-      message.warning(res.warning, 6)
+      message.warning(res.warning)
     } else {
       message.success(`标定图拍摄成功 (${res.width}×${res.height})，请按顺序重新点选 P1~P4 与 P0`)
       goHandeyeStep(1)
@@ -1831,7 +1831,7 @@ async function recordRobotPoint(pid: PointId): Promise<void> {
     Object.assign(calib, res.calibration)
     const modeLabel = res.mode === 'servo' ? '（通电同态）' : ''
     if (res.warning) {
-      message.warning(res.warning, 5)
+      message.warning(res.warning)
     } else {
       message.success(`已记录 ${pid} 爪尖坐标${modeLabel}`)
     }
@@ -1849,7 +1849,7 @@ async function solveAndAdvance(): Promise<void> {
     Object.assign(calib, res.calibration)
     const warns = res.calibration.diagnostics?.warnings
     if (warns && warns.length > 0) {
-      message.warning(`解算完成，检测到 ${warns.length} 项精度提示，请在验收页查看`, 5)
+      message.warning(`解算完成，检测到 ${warns.length} 项精度提示，请在验收页查看`)
     } else {
       message.success('手眼标定解算完成，可开始飞往验收')
     }
@@ -1876,7 +1876,7 @@ async function verifyGoto(u: number, v: number): Promise<void> {
     verifyPin.value = { u, v, x_mm: res.predicted.x_mm, y_mm: res.predicted.y_mm }
     const trackInfo = res.achieved_err_mm != null ? `（伺服到位差 ${res.achieved_err_mm} mm）` : ''
     if (res.warning) {
-      message.warning(res.warning, 5)
+      message.warning(res.warning)
     } else {
       message.success(`已飞往 (${res.predicted.x_mm}, ${res.predicted.y_mm}, ${res.predicted.z_mm}) mm${trackInfo}`)
     }

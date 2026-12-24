@@ -146,6 +146,80 @@ def clamp_joint_targets(
     return target
 
 
+_DEG2RAD = math.pi / 180.0
+
+
+def _flatten_se3(m: list[list[float]]) -> tuple[float, ...]:
+    return (
+        float(m[0][0]), float(m[0][1]), float(m[0][2]), float(m[0][3]),
+        float(m[1][0]), float(m[1][1]), float(m[1][2]), float(m[1][3]),
+        float(m[2][0]), float(m[2][1]), float(m[2][2]), float(m[2][3]),
+    )
+
+
+def _compose_se3(a: tuple[float, ...], b: tuple[float, ...]) -> tuple[float, ...]:
+    a00, a01, a02, a03, a10, a11, a12, a13, a20, a21, a22, a23 = a
+    b00, b01, b02, b03, b10, b11, b12, b13, b20, b21, b22, b23 = b
+    return (
+        a00 * b00 + a01 * b10 + a02 * b20,
+        a00 * b01 + a01 * b11 + a02 * b21,
+        a00 * b02 + a01 * b12 + a02 * b22,
+        a00 * b03 + a01 * b13 + a02 * b23 + a03,
+        a10 * b00 + a11 * b10 + a12 * b20,
+        a10 * b01 + a11 * b11 + a12 * b21,
+        a10 * b02 + a11 * b12 + a12 * b22,
+        a10 * b03 + a11 * b13 + a12 * b23 + a13,
+        a20 * b00 + a21 * b10 + a22 * b20,
+        a20 * b01 + a21 * b11 + a22 * b21,
+        a20 * b02 + a21 * b12 + a22 * b22,
+        a20 * b03 + a21 * b13 + a22 * b23 + a23,
+    )
+
+
+def _mul_rz(a: tuple[float, ...], c: float, s: float) -> tuple[float, ...]:
+    a00, a01, a02, a03, a10, a11, a12, a13, a20, a21, a22, a23 = a
+    return (
+        a00 * c + a01 * s, -a00 * s + a01 * c, a02, a03,
+        a10 * c + a11 * s, -a10 * s + a11 * c, a12, a13,
+        a20 * c + a21 * s, -a20 * s + a21 * c, a22, a23,
+    )
+
+
+def _compose_se3_rz(a: tuple[float, ...], b: tuple[float, ...], c: float, s: float) -> tuple[float, ...]:
+    return _mul_rz(_compose_se3(a, b), c, s)
+
+
+_S0 = _flatten_se3(STATIC_TFS[0])
+_S1 = _flatten_se3(STATIC_TFS[1])
+_S2 = _flatten_se3(STATIC_TFS[2])
+_S3 = _flatten_se3(STATIC_TFS[3])
+_S4 = _flatten_se3(STATIC_TFS[4])
+
+
+def _fk_fast(
+    q0: float, q1: float, q2: float, q3: float, end_tf: tuple[float, ...]
+) -> tuple[float, float, float, float]:
+    """零锁零列表分配的 4-DOF SE(3) 正解（与 fk_deg 误差 <1e-9mm）。"""
+    r0 = q0 * _DEG2RAD
+    r1 = q1 * _DEG2RAD
+    r2 = q2 * _DEG2RAD
+    r3 = q3 * _DEG2RAD
+    t = _mul_rz(_S0, math.cos(r0), math.sin(r0))
+    t = _compose_se3_rz(t, _S1, math.cos(r1), math.sin(r1))
+    t = _compose_se3_rz(t, _S2, math.cos(r2), math.sin(r2))
+    t = _compose_se3_rz(t, _S3, math.cos(r3), math.sin(r3))
+    e03, e13, e23 = end_tf[3], end_tf[7], end_tf[11]
+    x_mm = (t[0] * e03 + t[1] * e13 + t[2] * e23 + t[3]) * 1000.0
+    y_mm = (t[4] * e03 + t[5] * e13 + t[6] * e23 + t[7]) * 1000.0
+    z_mm = (t[8] * e03 + t[9] * e13 + t[10] * e23 + t[11]) * 1000.0
+    r22 = t[8] * end_tf[2] + t[9] * end_tf[6] + t[10] * end_tf[10]
+    if r22 > 1.0:
+        r22 = 1.0
+    elif r22 < -1.0:
+        r22 = -1.0
+    return x_mm, y_mm, z_mm, math.degrees(math.asin(-r22))
+
+
 def solve_ik(
     target_x_mm: float,
     target_y_mm: float,
@@ -153,6 +227,8 @@ def solve_ik(
     pitch_deg: float = 90.0,
     roll_deg: float = 0.0,
     seed_ticks: dict[int, int] | None = None,
+    *,
+    _tip_tf: list[list[float]] | None = None,
 ) -> tuple[dict[int, int] | None, float, str]:
     """解指尖 (x, y, z, pitch) 逆解（采用动态三维球形外包络粗筛，由真实 URDF 限位与逆解精度最终裁决可达性）。"""
     ok_env, env_msg = check_spherical_reach(target_x_mm, target_y_mm, target_z_mm)
@@ -163,6 +239,10 @@ def solve_ik(
     t_pitch = max(25.0, min(105.0, float(pitch_deg)))
     signed_roll = math.remainder(float(roll_deg), 360.0)
     q5_clamped = max(JOINT_LIMITS_DEG[4][0], min(JOINT_LIMITS_DEG[4][1], signed_roll))
+    # 入口仅取 1 次 TCP 变换并预合成常数末端矩阵，消除循环内 800 次加锁与嵌套列表分配
+    tip_tf_flat = _flatten_se3(_tip_tf if _tip_tf is not None else get_tcp_tip_tf())
+    r5 = q5_clamped * _DEG2RAD
+    end_tf = _compose_se3(_mul_rz(_S4, math.cos(r5), math.sin(r5)), tip_tf_flat)
 
     q1_init = -math.degrees(math.atan2(target_y_mm, target_x_mm)) if r_target > 10.0 else 0.0
     seeds: list[list[float]] = []
@@ -184,34 +264,46 @@ def solve_ik(
 
     eps = 0.05
     lam = 0.015
+    inv_eps = 1.0 / eps
+    lim0, lim1, lim2, lim3 = JOINT_LIMITS_DEG[0], JOINT_LIMITS_DEG[1], JOINT_LIMITS_DEG[2], JOINT_LIMITS_DEG[3]
+    lims = (lim0, lim1, lim2, lim3)
 
     for seed_idx, seed in enumerate(seeds):
-        q = [max(JOINT_LIMITS_DEG[i][0], min(JOINT_LIMITS_DEG[i][1], seed[i])) for i in range(4)]
+        q0 = max(lim0[0], min(lim0[1], seed[0]))
+        q1 = max(lim1[0], min(lim1[1], seed[1]))
+        q2 = max(lim2[0], min(lim2[1], seed[2]))
+        q3 = max(lim3[0], min(lim3[1], seed[3]))
+        q = [q0, q1, q2, q3]
         for _ in range(40):
-            x, y, z, p, _ = fk_deg(q + [q5_clamped])
-            pos_err = math.sqrt((target_x_mm - x) ** 2 + (target_y_mm - y) ** 2 + (target_z_mm - z) ** 2)
-            ang_err = abs(t_pitch - p)
+            x, y, z, p = _fk_fast(q[0], q[1], q[2], q[3], end_tf)
+            ex = target_x_mm - x
+            ey = target_y_mm - y
+            ez = target_z_mm - z
+            ep = t_pitch - p
+            pos_err = math.sqrt(ex * ex + ey * ey + ez * ez)
+            ang_err = abs(ep)
             if pos_err < 0.25 and ang_err < 0.3:
                 break
 
-            e = [target_x_mm - x, target_y_mm - y, target_z_mm - z, (t_pitch - p) * 2.0]
+            e = (ex, ey, ez, ep * 2.0)
             J = [[0.0] * 4 for _ in range(4)]
             for j in range(4):
-                qp = list(q)
-                qp[j] += eps
-                xp, yp, zp, pp, _ = fk_deg(qp + [q5_clamped])
-                J[0][j] = (xp - x) / eps
-                J[1][j] = (yp - y) / eps
-                J[2][j] = (zp - z) / eps
-                J[3][j] = ((pp - p) * 2.0) / eps
+                orig_qj = q[j]
+                q[j] = orig_qj + eps
+                xp, yp, zp, pp = _fk_fast(q[0], q[1], q[2], q[3], end_tf)
+                q[j] = orig_qj
+                J[0][j] = (xp - x) * inv_eps
+                J[1][j] = (yp - y) * inv_eps
+                J[2][j] = (zp - z) * inv_eps
+                J[3][j] = ((pp - p) * 2.0) * inv_eps
 
             # 解 (J^T J + lam I) dq = J^T e
             A = [
                 [
-                    sum(J[k][r] * J[k][c] for k in range(4)) + (lam if r == c else 0.0)
+                    J[0][r] * J[0][c] + J[1][r] * J[1][c] + J[2][r] * J[2][c] + J[3][r] * J[3][c] + (lam if r == c else 0.0)
                     for c in range(4)
                 ]
-                + [sum(J[k][r] * e[k] for k in range(4))]
+                + [J[0][r] * e[0] + J[1][r] * e[1] + J[2][r] * e[2] + J[3][r] * e[3]]
                 for r in range(4)
             ]
             for i in range(4):
@@ -227,10 +319,23 @@ def solve_ik(
             dq = [A[i][4] / A[i][i] if abs(A[i][i]) > 1e-12 else 0.0 for i in range(4)]
             max_step = max(abs(d) for d in dq)
             scale = min(1.0, 15.0 / max_step) if max_step > 1e-9 else 1.0
+            actual_step = 0.0
             for j in range(4):
-                q[j] = max(JOINT_LIMITS_DEG[j][0], min(JOINT_LIMITS_DEG[j][1], q[j] + dq[j] * scale))
+                lo_j, hi_j = lims[j]
+                nq = q[j] + dq[j] * scale
+                if nq < lo_j:
+                    nq = lo_j
+                elif nq > hi_j:
+                    nq = hi_j
+                diff = abs(nq - q[j])
+                if diff > actual_step:
+                    actual_step = diff
+                q[j] = nq
+            # 已收敛或被关节限位卡住无法继续改进时早停，避免空转剩余 30+ 轮
+            if actual_step < 1e-3:
+                break
 
-        x, y, z, p, _ = fk_deg(q + [q5_clamped])
+        x, y, z, p = _fk_fast(q[0], q[1], q[2], q[3], end_tf)
         pos_err = math.sqrt((target_x_mm - x) ** 2 + (target_y_mm - y) ** 2 + (target_z_mm - z) ** 2)
         ang_err = abs(t_pitch - p)
         # 若提供了连续路点初值，加入轻微关节连续性偏好，避免多解区域在中途突然翻枝抽动
@@ -281,9 +386,17 @@ def solve_ik_flexible_pitch(
         if seed_ticks is not None
         else None
     )
+    tip_tf = get_tcp_tip_tf()
+    worse_streak = 0
     for p in candidates:
         sol, err, msg = solve_ik(
-            target_x_mm, target_y_mm, target_z_mm, pitch_deg=p, roll_deg=roll_deg, seed_ticks=seed_ticks
+            target_x_mm,
+            target_y_mm,
+            target_z_mm,
+            pitch_deg=p,
+            roll_deg=roll_deg,
+            seed_ticks=seed_ticks,
+            _tip_tf=tip_tf,
         )
         if sol is not None:
             wf_abs = abs(joint_tick_to_deg(4, sol[4]))
@@ -300,6 +413,11 @@ def solve_ik_flexible_pitch(
             if score < best_score:
                 best_score = score
                 best_sol, best_err, best_msg = sol, err, msg
+                worse_streak = 0
+            elif best_sol is not None and best_err <= 2.5 and score > best_score + 0.5:
+                worse_streak += 1
+                if worse_streak >= 3:
+                    break
         elif not best_msg:
             best_msg = msg
     if best_sol is not None:

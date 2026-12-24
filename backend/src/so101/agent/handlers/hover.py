@@ -22,7 +22,7 @@ from so101.agent.handlers.helpers import (
 from so101.agent.tool_registry import ToolReturn, tool_registry
 from so101.domain.vision import correct_ray_height_parallax, norm_pixel_to_robot_xyz
 from so101.motion.calibrated_pick import compute_fixed_jaw_clearance_mm
-from so101.motion.cartesian_primitives import effective_open_span_mm
+from so101.motion.cartesian_primitives import _fixed_jaw_inward_mm, effective_open_span_mm
 
 logger = logging.getLogger(__name__)
 
@@ -476,9 +476,9 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                 width=cw,
                 height=ch,
                 rotate=crot,
-                min_timestamp=time.monotonic(),
+                min_timestamp=time.monotonic() - 0.03,
                 timeout_s=0.8,
-                temporal_frames=2,
+                temporal_frames=1,
             )
             if h_dframe is not None:
                 ctx.hover_depth_frame = h_dframe
@@ -793,6 +793,23 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                         reach_r = math.hypot(float(tip_live["x_mm"]), float(tip_live["y_mm"]))
                         droop_pad = max(0.0, min(1.5, (reach_r - 250.0) * 0.025))
                         g_target = round(compute_graze_margin_mm(max(live_span, ref_w), open_span_now) + droop_pad, 1)
+                        # 与下探阶段净隙口径保持一致（计入指身斜度 inward_h），杜绝「悬停拉近 → 下探又推远」
+                        try:
+                            wrist_live = kinematics.fk_wrist_tf_ticks(hover_ticks_now)
+                            inward_h = _fixed_jaw_inward_mm(
+                                tip_live,
+                                wrist_live,
+                                local_z + max(12.0, ref_h * 0.85, max(live_span, ref_w) * 0.65),
+                            )
+                        except Exception:
+                            inward_h = 0.0
+                        min_tip_clear = min(
+                            11.5,
+                            min(6.8, compute_fixed_jaw_clearance_mm(max(live_span, ref_w), open_span_now))
+                            + droop_pad
+                            + inward_h,
+                        )
+                        g_target = round(max(g_target, min_tip_clear), 1)
                         jdir = jedge.get("jaw_dir_xy") or [0.0, 0.0]
                         jx, jy = float(jdir[0]), float(jdir[1])
                         fe_3d = jedge.get("fixed_edge_xy_mm")
@@ -876,6 +893,13 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                             and (
                                 delta_norm_h3 <= 12.0
                                 or (bool(h3d.get("xy_shift_applied")) and delta_norm_h3 <= 16.0)
+                                or (
+                                    bool(h3d.get("xy_shift_applied"))
+                                    and h3_height_matches_scan
+                                    and int(h3d.get("fg_points", 0)) >= 400
+                                    and float(h3d.get("valid_ratio", 0.0)) >= 0.65
+                                    and delta_norm_h3 <= 22.0
+                                )
                             )
                             and 8.0 <= ref_h <= 115.0
                             and 8.0 <= ref_w <= 82.0

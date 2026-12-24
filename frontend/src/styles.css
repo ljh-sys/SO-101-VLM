@@ -381,3 +381,7 @@ canvas {
     padding: 4px 0 8px !important;
   }
 }
+
+.ant-message-move-up-leave-active {
+  animation-duration: 0.1s !important;
+}

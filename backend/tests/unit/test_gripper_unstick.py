@@ -123,7 +123,7 @@ def test_gripper_open_timeout_relieves_safely_within_rated_torque() -> None:
     bus = _MockGripperBus(1443, reset_breaks_free=False)
     res = execute_gripper(bus, open_gripper=True, timeout_s=1.0)  # type: ignore[arg-type]
     assert res["timed_out"] is True
-    assert "超时或受阻" in res["warning"]
+    assert "超时受阻" in res["warning"]
     assert bus.torque_limit == 500
     assert bus.torque_limit_history == []
     assert res["gripper_goal_tick"] <= 1443
@@ -183,3 +183,149 @@ def test_arm_only_transport_never_overwrites_j6_grip_preload() -> None:
     execute_cartesian_path(_TransportBus(), start, [wp], timeout_s=0.4)  # type: ignore[arg-type]
     # arm_only 搬运过程严禁触碰 J6 的 Goal_Position 或 Torque_Enable
     assert j6_touched == []
+
+
+def test_servo_bus_set_goal_pos_ex_atomic_frame() -> None:
+    from so101.domain.servo import GOAL_SPEED_MAX
+    from so101.hardware.servo_bus import REG_ACCELERATION, REG_GOAL_POSITION, ServoBus
+
+    writes: list[tuple[int, int, bytes, bool]] = []
+    bus = ServoBus.__new__(ServoBus)
+
+    def _fake_write(sid: int, address: int, data: bytes, ignore_status: bool = False) -> None:
+        writes.append((sid, address, bytes(data), ignore_status))
+
+    bus.write = _fake_write  # type: ignore[method-assign]
+
+    bus.set_goal_pos_ex(6, 2618, GOAL_SPEED_MAX, 254, ignore_status=True)
+    assert len(writes) == 1
+    assert writes[0] == (
+        6,
+        REG_ACCELERATION,
+        bytes(
+            [
+                254,
+                2618 & 0xFF,
+                (2618 >> 8) & 0xFF,
+                0,
+                0,
+                GOAL_SPEED_MAX & 0xFF,
+                (GOAL_SPEED_MAX >> 8) & 0xFF,
+            ]
+        ),
+        True,
+    )
+
+    writes.clear()
+    bus.set_goal_with_speed(6, 2618, GOAL_SPEED_MAX, ignore_status=True)
+    assert len(writes) == 1
+    assert writes[0] == (
+        6,
+        REG_GOAL_POSITION,
+        bytes(
+            [
+                2618 & 0xFF,
+                (2618 >> 8) & 0xFF,
+                0,
+                0,
+                GOAL_SPEED_MAX & 0xFF,
+                (GOAL_SPEED_MAX >> 8) & 0xFF,
+            ]
+        ),
+        True,
+    )
+
+    writes.clear()
+    bus.set_goal_pos_ex(6, 9999, 9999, 300, ignore_status=False)
+    assert writes[0][2] == bytes([254, 0xFF, 0x0F, 0, 0, 0xFF, 0x0F])
+    assert writes[0][3] is False
+
+
+def test_fast_release_after_overload_applies_atomic_speed_and_accel() -> None:
+    from so101.domain.servo import GOAL_SPEED_MAX
+    from so101.hardware.servo_bus import REG_GOAL_SPEED
+    from so101.kinematics.gripper import gripper_open_tick
+    from so101.motion.gripper import GRIPPER_RELEASE_ACCEL
+
+    clear_hardware_joint_limits()
+    target_expected = gripper_open_tick()
+    events: list[tuple] = []
+
+    @dataclass
+    class _StatusReading:
+        position: int
+        load: int = 0
+        error: str | None = None
+        status_bits: int = 0
+
+    class _AtomicOverloadBus:
+        def __init__(self) -> None:
+            self.reads = 0
+
+        def read_status(self, sid: int) -> _StatusReading:
+            self.reads += 1
+            if self.reads == 1:
+                # 含过热位 0x04 + 过载位 0x20 时上层 error 为 None，仍必须触发复位
+                return _StatusReading(position=1340, load=500, error=None, status_bits=0x24)
+            return _StatusReading(position=target_expected, load=20, error=None, status_bits=0)
+
+        def set_torque(self, sid: int, enable: bool, ignore_status: bool = False) -> None:
+            events.append(("torque", sid, bool(enable)))
+
+        def set_goal_pos_ex(
+            self, sid: int, position: int, speed: int, accel: int, ignore_status: bool = False
+        ) -> None:
+            events.append(("pos_ex", sid, int(position), int(speed), int(accel)))
+
+        def write_u16(self, sid: int, address: int, value: int, ignore_status: bool = False) -> None:
+            events.append(("u16", sid, int(address), int(value)))
+
+    res = execute_gripper(_AtomicOverloadBus(), open_gripper=True, timeout_s=1.0, fast_release=True)  # type: ignore[arg-type]
+    assert res["timed_out"] is False
+    assert res["warning"] == ""
+    assert res["gripper_tick"] >= target_expected - 55
+    assert events[0] == ("torque", 6, False)
+    assert events[1] == ("pos_ex", 6, target_expected, GOAL_SPEED_MAX, GRIPPER_RELEASE_ACCEL)
+    assert events[2] == ("u16", 6, REG_GOAL_SPEED, GOAL_SPEED_MAX)
+
+
+def test_fast_release_10ms_poll_does_not_false_reset_or_early_abort() -> None:
+    import time
+
+    from so101.kinematics.gripper import gripper_open_tick
+
+    clear_hardware_joint_limits()
+    target_expected = gripper_open_tick()
+    torque_resets: list[bool] = []
+
+    class _SlowStartPauseOpenBus:
+        def __init__(self) -> None:
+            self.t_start: float | None = None
+
+        def read_status(self, sid: int) -> _Reading:
+            if self.t_start is None:
+                self.t_start = time.monotonic()
+                return _Reading(position=1340, load=120, error=None)
+            dt = time.monotonic() - self.t_start
+            if dt < 0.12:
+                # 120ms 内仅动 8 tick，旧逻辑 8 次*10ms=80ms 会误判起步受阻复位
+                return _Reading(position=1348, load=120, error=None)
+            if dt < 0.18:
+                # 60ms 短暂滞留半开位置 1600，旧逻辑 moved_far 且 5 次*10ms=50ms 会误判到位提前退出
+                return _Reading(position=1600, load=110, error=None)
+            return _Reading(position=target_expected, load=20, error=None)
+
+        def set_torque(self, sid: int, enable: bool, ignore_status: bool = False) -> None:
+            torque_resets.append(bool(enable))
+
+        def set_goal_pos_ex(
+            self, sid: int, position: int, speed: int, accel: int, ignore_status: bool = False
+        ) -> None:
+            pass
+
+    res = execute_gripper(_SlowStartPauseOpenBus(), open_gripper=True, timeout_s=1.0, fast_release=True)  # type: ignore[arg-type]
+    assert torque_resets == []
+    assert res["open"] is True
+    assert res["timed_out"] is False
+    assert res["warning"] == ""
+    assert res["gripper_tick"] >= target_expected - 55

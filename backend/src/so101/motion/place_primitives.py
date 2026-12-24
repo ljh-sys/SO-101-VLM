@@ -323,6 +323,7 @@ def execute_place_xy(
         abort_fn=abort,
         settle_after_s=0.0,
         blend_ticks=80,
+        max_speed_rad_s=2.05,
         enable_gravity_trim=False,
     )
     ticks = dict(mr_transit.achieved_ticks)
@@ -409,6 +410,8 @@ def execute_place_xy(
                             return {"ok": False, "aborted": True, "placed": False, "holding": True, "achieved": _cp().kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
 
     # 3. 到达正上方后再纯垂直直线降到释放高度（零水平横扫，绝不侧撞杯沿）
+    # 敞口容器高空投放关闭终点重力积分微调，到位即全速松爪，省去 0.5~1.0s 悬空微调顿挫
+    is_container_drop = float(target_height_mm) >= 15.0 or rel_h >= 35.0
     try:
         ticks, dt, aborted, blk, _ = _cp()._move_cartesian_linear(
             bus,
@@ -421,7 +424,9 @@ def execute_place_xy(
             keep_grip=True,
             abort=abort,
             timeout_s=5.0,
-            settle_after_s=0.02,
+            settle_after_s=0.0 if is_container_drop else 0.02,
+            max_speed_rad_s=2.05 if is_container_drop else 1.55,
+            enable_gravity_trim=(not is_container_drop),
         )
     except RuntimeError as exc:
         return {

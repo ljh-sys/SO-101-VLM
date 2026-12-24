@@ -15,7 +15,7 @@
 import { App as AApp, ConfigProvider as AConfigProvider } from 'ant-design-vue'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
 
-const messageConfig = { top: '68px', duration: 2.5, maxCount: 2 }
+const messageConfig = { top: '68px', duration: 1, maxCount: 2 }
 
 const theme = {
   token: {

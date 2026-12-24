@@ -198,14 +198,30 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
                 min_safe_drop_pre = round(rim_h_pre + max(15.0, min(35.0, est_w * 0.45)), 1)
                 if pre_eff_place_h < min_safe_drop_pre:
                     pre_eff_place_h = min_safe_drop_pre
-        _, _, local_z_pl_pre = norm_pixel_to_robot_xyz(ctx.handeye_calib, u_pre, v_pre)
+        dx_pre, dy_pre, local_z_pl_pre = norm_pixel_to_robot_xyz(ctx.handeye_calib, u_pre, v_pre)
+        pre_corridor_obs = 0.0
+        if ctx.elevation_map is not None:
+            try:
+                pre_corridor_obs = float(
+                    ctx.elevation_map.query_corridor_max_z(
+                        (curr_pose["x_mm"], curr_pose["y_mm"]),
+                        (dx_pre, dy_pre),
+                        half_width_mm=max(36.0, est_w * 0.65 + 14.0),
+                    )
+                )
+            except Exception:
+                pre_corridor_obs = 0.0
+        corridor_clear_pre = (pre_corridor_obs + est_prot + 24.0) if pre_corridor_obs > 15.0 else 0.0
         local_z_pick_pre = (
             float(hover_table_z)
             if hover_table_z is not None
             else eval_table_z(ctx.table_plane, float(curr_pose["x_mm"]), float(curr_pose["y_mm"]), surface_z_val)
         )
         z_delta = max(0.0, float(local_z_pl_pre) - local_z_pick_pre)
-        chain_lift_clearance = min(195.0, max(95.0, pre_eff_place_h + est_prot + z_delta + 55.0))
+        chain_lift_clearance = min(
+            195.0,
+            max(95.0, pre_eff_place_h + est_prot + z_delta + 55.0, corridor_clear_pre + z_delta),
+        )
     res_dp = _dp().execute_descend_and_pick(
         ctx.bus,
         curr_ticks,

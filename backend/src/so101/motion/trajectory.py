@@ -552,7 +552,10 @@ def execute_cartesian_path(
                 or loads[sid] >= 620
                 for sid in range(1, 6)
             )
-            trim_polish_done = enable_gravity_trim and step_start - t0 >= 1.8 and max(arm_gaps) <= 18
+            trim_polish_done = enable_gravity_trim and (
+                (step_start - t0 >= 1.8 and max(arm_gaps) <= 18)
+                or (step_start - t0 >= 2.4 and max(arm_gaps) <= 28)
+            )
             grip_settled = arm_only or grip_gap <= 55 or (stopped_streak[6] >= 4 and grip_gap <= 95)
             no_trim_min_t = 0.45 if settle_after_s <= 0.0 else 0.65
             no_trim_streak = 3 if settle_after_s <= 0.0 else 4

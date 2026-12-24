@@ -759,7 +759,7 @@ async function recordSag(slot: 'near' | 'far'): Promise<void> {
       use_commanded: true,
     })
     emit('refresh')
-    if (res.warning) message.warning(res.warning, 5)
+    if (res.warning) message.warning(res.warning)
     if (res.fitted) {
       message.success('近/远两点采集完成，机身下垂补偿曲线已生效')
     } else {
@@ -838,7 +838,7 @@ async function verifySelectedPin(): Promise<void> {
     verifyPin.value = null
     emit('refresh')
     if (res.warning) {
-      message.warning(res.warning, 5)
+      message.warning(res.warning)
     } else {
       message.success(`已闭合爪尖并抵达选中点上方 +${verifyHoverMm.value}mm`)
     }
