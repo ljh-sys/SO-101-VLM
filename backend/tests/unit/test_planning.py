@@ -378,6 +378,112 @@ def test_multi_object_pick_place_handover_and_six_subtask_cap() -> None:
     assert "[当前] 2." in runner.build_subtask_prompt_note()
 
 
+def test_multi_object_handover_reuses_cached_scan_without_rescan() -> None:
+    """有缓存首帧全景扫描图时，多物体交接直接复用首帧直飞下一目标而不回扫。"""
+    plan = plan_complex_task(
+        instruction="把熟番茄放到框里，把生的放到杯子里",
+        scan_image_b64="AAAA",
+        cfg={"llm_model": "qwen3.8-flash"},
+        llm_caller=lambda *a, **k: {
+            "tool_name": "submit_task_plan",
+            "tool_args": {
+                "feasible": True,
+                "subtasks": [
+                    {"title": "熟番茄入木框", "instruction": "抓红果放木框", "goal_type": "pick_place"},
+                    {"title": "生番茄入纸杯", "instruction": "抓青果放纸杯", "goal_type": "pick_place"},
+                ],
+            },
+            "latency_ms": 500,
+        },
+    )
+    runner = SubtaskRunner("把熟番茄放到框里，把生的放到杯子里")
+    assert runner.activate(plan) is True
+    assert runner.next_needs_rescan(has_cached_scan=False) is True
+    assert runner.next_needs_rescan(has_cached_scan=True) is False
+    h = runner.evaluate_handover(
+        tool_name="hover_pixel",
+        tool_out={"ok": True, "placed": True, "holding": False},
+        holding_now=False,
+        z_mm=80.0,
+        grasp_z=10.0,
+        blocked=False,
+        placed_ok=True,
+        is_done_called=False,
+        done_ok=False,
+        has_cached_scan=True,
+    )
+    assert h.advanced is True
+    assert h.need_rescan is False
+    assert h.reuse_initial_scan is True
+    assert h.reset_place_flags is True
+
+
+def test_observe_text_reusing_cached_scan_not_hover_overhead() -> None:
+    """复用首帧全景扫描图时，观测文本不得误标为悬停俯拍。"""
+    from so101.agent.observe import build_observation_text
+
+    txt = build_observation_text(
+        step_idx=1,
+        instruction="抓青果放纸杯",
+        curr_ticks={1: 2048, 2: 1800, 3: 2200, 4: 1950, 5: 2048, 6: 2400},
+        curr_pose={"x_mm": 220.0, "y_mm": -30.0, "z_mm": 80.0, "pitch_deg": 85.0, "roll_deg": 0.0, "gripper_pct": 100.0},
+        holding_est=False,
+        at_scan_pose=False,
+        held_object_width_mm=None,
+        surface_z_mm=-90.0,
+        table_plane=None,
+        is_place_task=True,
+        placed_ok=False,
+        ever_held=False,
+        wants_home=False,
+        at_home_after_task=False,
+        grasp_z=-72.0,
+        max_motion_s=60.0,
+        motion_used=15.0,
+        recent_steps=[],
+        last_motion_alert="",
+        has_initial_empty_scan=True,
+        reusing_cached_scan=True,
+    )
+    assert "正上方悬停俯拍" not in txt
+    assert "已复用初始空爪全景扫描图" in txt
+    assert "hover_pixel" in txt
+
+
+def test_subtask_runner_peek_next_and_prompt_note_for_index() -> None:
+    """peek_next 与 build_subtask_prompt_note_for_index 准确生成未来阶段提示且不改变当前进度。"""
+    plan = plan_complex_task(
+        instruction="把三颗水果分类放到盒子里",
+        scan_image_b64="AAAA",
+        cfg={"llm_model": "qwen3.8-flash"},
+        llm_caller=lambda *a, **k: {
+            "tool_name": "submit_task_plan",
+            "tool_args": {
+                "feasible": True,
+                "subtasks": [
+                    {"title": "红果1入熟盒", "instruction": "抓红果1放熟盒", "goal_type": "pick_place"},
+                    {"title": "青果1入生盒", "instruction": "抓青果1放生盒", "goal_type": "pick_place"},
+                    {"title": "红果2入熟盒", "instruction": "抓红果2放熟盒", "goal_type": "pick_place"},
+                ],
+            },
+            "latency_ms": 400,
+        },
+    )
+    runner = SubtaskRunner("把三颗水果分类放到盒子里")
+    assert runner.activate(plan) is True
+    assert runner.current is not None and runner.current.index == 1
+    nxt = runner.peek_next()
+    assert nxt is not None and nxt.index == 2 and nxt.title == "青果1入生盒"
+    note2 = runner.build_subtask_prompt_note_for_index(1)
+    assert "[已完成] 1." in note2
+    assert "[当前] 2." in note2
+    assert "[待执行] 3." in note2
+    assert "抓青果1放生盒" in note2
+    # 不得修改内部当前阶段索引
+    assert runner.current.index == 1
+    assert runner.build_subtask_prompt_note_for_index(99) == ""
+
+
 def test_planner_budget_bool_tolerance_and_no_xy_mismatch() -> None:
     """Planner 具备充足 max_tokens、容忍字符串布尔值、不再向用户提示塞入错位基座 (X, Y) 坐标。"""
     captured_kwargs: dict = {}

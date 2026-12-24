@@ -21,7 +21,7 @@ def test_done_rejects_empty_close() -> None:
     check = _check(last_holding=False, ever_held=False)
 
     assert not check.ok
-    assert "holding=false" in check.reason
+    assert "未检测到夹持物体" in check.reason
 
 
 def test_done_rejects_pick_without_ever_held() -> None:
@@ -42,7 +42,7 @@ def test_done_rejects_blocked_motion() -> None:
     check = _check(blocked=True)
 
     assert not check.ok
-    assert "blocked=true" in check.reason
+    assert "运动受阻" in check.reason
 
 
 def test_done_allows_failure_claim() -> None:

@@ -60,11 +60,11 @@ def verify_done(
     if placed_ok and ever_held and not last_holding:
         return DoneCheck(True, "通过标定抓放闭环校验", evidence)
     if blocked:
-        return DoneCheck(False, "最近一次运动受阻（blocked=true），请先抬高并重新定位", evidence)
+        return DoneCheck(False, "最近一次运动受阻，请先抬高并重新定位", evidence)
     if is_place_task and not placed_ok:
-        return DoneCheck(False, "任务要求放置到目标位置，但尚未完成放置动作（placed_ok=false）", evidence)
+        return DoneCheck(False, "尚未完成放置动作，不能声明完成", evidence)
     if close_commanded and not last_holding:
-        return DoneCheck(False, "闭爪后未检测到夹持物体（holding=false），请重新对准并闭爪", evidence)
+        return DoneCheck(False, "未检测到夹持物体，请重新对准抓取", evidence)
     if _PICK_PATTERN.search(instruction) and not ever_held:
         return DoneCheck(False, "任务要求抓取，但全程未检测到夹持物体，不能声明成功", evidence)
     # 仅对“抓取抬起”类任务强制要求当前仍在抓持且高于安全净空；若是抓放任务且已松爪释放则允许

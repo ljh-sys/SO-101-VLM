@@ -37,9 +37,10 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
         return {
             "ok": False,
             "guardrail_blocked": True,
-            "error": "当前未处于标定扫描位且缺少本阶段空爪扫描图，严禁直接对非扫描位画面做单应投影！请先调用 `scan_tabletop` 回到标定扫描位后再调用 `hover_pixel`。",
+            "error": "当前不在扫描位，需先回到扫描位再定位目标",
             "achieved": curr_pose,
         }, 0.0, False, False, ctx.last_holding
+    from_cached_scan = bool((not ctx.at_scan_pose) and ctx.has_initial_empty_scan)
     clearance = float(args.get("height_above_table_mm", 95.0))
     obj_w = float(args.get("object_width_mm", 25.0))
     vlm_h_orig = float(args["object_height_mm"]) if args.get("object_height_mm") is not None else None
@@ -254,7 +255,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                     "object_center_xy_mm": [tx, ty],
                     "target_xy_mm": [round(pre_x, 1), round(pre_y, 1)],
                     "roll_deg": roll_val,
-                    "error": f"悬停前置预检未通过[桌面抓取深度] ({pre_x:.1f}, {pre_y:.1f}, {est_grasp_z:.1f})mm: {pre_msg}；请改选物体更靠近基座的一段抓取。",
+                    "error": "目标位置超出机械臂可达范围，请改选更靠近基座的位置",
                     "achieved": curr_pose,
                 }, 0.0, False, False, False
         except Exception:
@@ -321,6 +322,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
         except Exception:
             pass
     ctx.at_scan_pose = False
+    ctx.last_pick_scan_uv = (round(u_use, 1), round(v_use, 1))
     ctx.placed_ok = False
     ctx.close_commanded = False
     ctx.last_holding = False
@@ -391,9 +393,8 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
             )
         except Exception:
             hover_corridor_obs = 0.0
-    res_h = _dp().execute_hover_xy(
-        ctx.bus,
-        curr_ticks,
+    hover_fn = _dp().execute_hover_xy
+    hover_kw = dict(
         target_x_mm=hover_obj_x,
         target_y_mm=hover_obj_y,
         surface_z_mm=float(ctx.surface_z_mm) if ctx.surface_z_mm is not None else 0.0,
@@ -405,6 +406,10 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
         corridor_obstacle_z_mm=hover_corridor_obs if hover_corridor_obs > 15.0 else None,
         abort_fn=ctx.abort_fn(),
     )
+    try:
+        res_h = hover_fn(ctx.bus, curr_ticks, object_height_mm=obj_h_opt, **hover_kw)
+    except TypeError:
+        res_h = hover_fn(ctx.bus, curr_ticks, **hover_kw)
     if hover_corridor_obs > 15.0:
         res_h["corridor_obstacle_z_mm"] = hover_corridor_obs
     if scan_jaw_edge_meta is not None:
@@ -940,6 +945,11 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
             and float(vlm_h_orig) <= 35.0
             and float(obj_h_opt) > float(vlm_h_orig) * 1.9
         )
+        fb_allowed_reasons = (
+            ("inside_min_stereo_range", "height_exceeds_tip_z")
+            if from_cached_scan
+            else ("no_hover_foreground", "inside_min_stereo_range", "height_exceeds_tip_z")
+        )
         if (
             args.get("auto_descend", True) is not False
             and not off_center_grasp
@@ -957,7 +967,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
             and 8.0 <= float(obj_w) <= 82.0
             and isinstance(h3_fallback, dict)
             and (
-                h3_fallback.get("reason") in ("no_hover_foreground", "inside_min_stereo_range", "height_exceeds_tip_z")
+                h3_fallback.get("reason") in fb_allowed_reasons
                 or (
                     h3_fallback.get("reason") == "height_conflicts_with_footprint"
                     and int(h3_fallback.get("fg_points", 0)) >= 200

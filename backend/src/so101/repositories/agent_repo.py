@@ -65,8 +65,10 @@ class AgentRepository:
     def recover_stale_running_sessions(
         self,
         *,
+        stale_minutes: int = 15,
         reason: str = "服务重启或异常中断，会话已自动收敛",
     ) -> int:
+        mins = max(1, int(stale_minutes))
         with self._db.connection() as conn:
             cur = conn.execute(
                 "UPDATE agent_sessions AS s "
@@ -77,8 +79,12 @@ class AgentRepository:
                 "        COALESCE((SELECT COUNT(*) FROM agent_steps st WHERE st.session_id = s.id), 0)"
                 "    ), "
                 "    ended_at = COALESCE(s.ended_at, NOW()) "
-                "WHERE s.status = 'running'",
-                (reason,),
+                "WHERE s.status = 'running' "
+                "  AND COALESCE("
+                "      (SELECT MAX(st.created_at) FROM agent_steps st WHERE st.session_id = s.id), "
+                "      s.started_at"
+                "  ) < NOW() - (? * INTERVAL '1 minute')",
+                (reason, mins),
             )
             return int(cur.rowcount or 0)
 

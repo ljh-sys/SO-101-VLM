@@ -419,7 +419,7 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
                     res_pl["depth_rim_3d"] = depth_rim_meta
                 res_pl["elapsed_s"] = total_elapsed
                 if res_pl.get("ok"):
-                    res_pl["reason"] = "已稳稳夹起物体并无缝接力投放到目标位置（placed=true，松爪抬离后当前为空爪状态，请确认画面落位后立即调用 done）"
+                    res_pl["reason"] = "已完成抓取并投放至目标位置"
                 if isinstance(refine_meta, dict) and refine_meta.get("ok"):
                     res_pl["initial_uv"] = [round(u_init, 1), round(v_init, 1)]
                     res_pl["refine_delta_uv"] = [round(u_use - u_init, 1), round(v_use - v_init, 1)]
@@ -533,6 +533,7 @@ def handle_pick_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: dic
         curr_ticks=curr_ticks,
     )
     ctx.at_scan_pose = False
+    ctx.last_pick_scan_uv = (round(float(args["u"]), 1), round(float(args["v"]), 1))
     ctx.placed_ok = False
     ctx.clear_hover_state()
     ctx.last_pick_obj_xy_mm = (px, py)
@@ -634,7 +635,7 @@ def handle_pick_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: dic
             if ret_ok:
                 res_ppix["returned_to_scan"] = True
                 res_ppix["at_scan_pose"] = True
-                res_ppix["reason"] = "闭爪后未检测到夹持物体（holding=false），已迅速回到初始扫描位，请重新识别目标继续抓取"
+                res_ppix["reason"] = "未抓到物体，已回扫描位重试"
             else:
                 res_ppix["blocked"] = bool(res_ppix.get("blocked") or mr_ret.blocked)
     ctx.ever_held = ctx.ever_held or ctx.last_holding

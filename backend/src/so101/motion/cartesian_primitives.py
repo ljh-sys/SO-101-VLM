@@ -337,13 +337,66 @@ def _projected_grasp_gaps(
     return round(sym_fixed, 2), round(sym_moving, 2)
 
 
-def compute_pre_grasp_tick(object_width_mm: float, fixed_jaw_clearance_mm: float) -> int:
-    """按物体宽度动态计算预抓取张口刻度（小物体紧凑张口防撞邻物与减少动爪扫距，中大物体全张开）。"""
+_DEFAULT_VERTICAL_WRIST_TF: list[list[float]] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+]
+
+
+def tick_for_moving_pad_span(
+    need_span_mm: float,
+    depth_mm: float,
+    wrist_tf: list[list[float]] | None = None,
+) -> int:
+    """二分求解满足指定高度处单铰链动爪内侧指腹净跨度（mm）所需的最小张口刻度（兼容正反向标定）。"""
+    from so101.domain.servo import DEG_PER_TICK
+
     open_tick = _cp().kinematics.gripper_open_tick()
+    close_tick = _cp().kinematics.gripper_close_tick()
+    tf = wrist_tf if wrist_tf is not None else _DEFAULT_VERTICAL_WRIST_TF
+    sign = 1 if open_tick >= close_tick else -1
+    max_delta = abs(int(open_tick) - int(close_tick))
+    if max_delta <= 0:
+        return int(open_tick)
+    max_ang = math.radians(max_delta * DEG_PER_TICK)
+    if _moving_pad_span(max_ang, float(depth_mm), tf) <= float(need_span_mm):
+        return int(open_tick)
+    lo, hi = 0, max_delta
+    for _ in range(14):
+        mid = (lo + hi) // 2
+        ang = math.radians(mid * DEG_PER_TICK)
+        if _moving_pad_span(ang, float(depth_mm), tf) >= float(need_span_mm):
+            hi = mid
+        else:
+            lo = mid + 1
+    cand = int(close_tick) + sign * hi
+    lo_b, hi_b = (int(close_tick), int(open_tick)) if sign > 0 else (int(open_tick), int(close_tick))
+    return max(lo_b, min(hi_b, cand))
+
+
+def compute_pre_grasp_tick(
+    object_width_mm: float,
+    fixed_jaw_clearance_mm: float,
+    *,
+    object_height_mm: float | None = None,
+    wrist_tf: list[list[float]] | None = None,
+) -> int:
+    """按物体宽度与真实单铰链动爪圆弧净跨度计算预抓取张口刻度（小物体紧凑张口防撞邻物，避免悬停收窄后下探再猛张）。"""
+    open_tick = _cp().kinematics.gripper_open_tick()
+    close_tick = _cp().kinematics.gripper_close_tick()
     open_span_mm = _cp().kinematics.estimate_jaw_opening_mm(open_tick)
     w = max(0.0, float(object_width_mm))
     # 两侧各留足 >= clearance + 12mm 余量（至少 54mm 总开口），避免小物体下探撞碰又能把密集区碰撞包络缩小 35%
     desired_open_mm = min(open_span_mm, max(54.0, w + float(fixed_jaw_clearance_mm) * 2.0 + 24.0))
     if w >= 52.0 or desired_open_mm >= open_span_mm - 12.0:
         return open_tick
-    return _cp().kinematics.gripper_tick_for_opening_mm(desired_open_mm)
+    lin_tick = _cp().kinematics.gripper_tick_for_opening_mm(desired_open_mm)
+    h_eff = float(object_height_mm) if object_height_mm is not None else w
+    shoulder_depth = max(12.0, h_eff * 0.85, w * 0.65)
+    need_pad_mm = w + float(fixed_jaw_clearance_mm) + max(14.0, float(fixed_jaw_clearance_mm) + 6.0)
+    arc_tick = tick_for_moving_pad_span(need_pad_mm, shoulder_depth, wrist_tf)
+    if open_tick >= close_tick:
+        return min(int(open_tick), max(int(lin_tick), int(arc_tick)))
+    return max(int(open_tick), min(int(lin_tick), int(arc_tick)))

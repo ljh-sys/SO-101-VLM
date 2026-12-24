@@ -13,11 +13,13 @@ from so101.motion.cartesian_primitives import (
     _compute_grasp_z,
     _fixed_jaw_inward_mm,
     _move_cart_step,
+    _moving_pad_span,
     _projected_grasp_gaps,
     _target_on_closing_line,
     compute_fixed_jaw_clearance_mm,
     compute_pre_grasp_tick,
     effective_open_span_mm,
+    tick_for_moving_pad_span,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,6 +42,7 @@ def execute_hover_xy(
     table_plane: list[float] | None = None,
     hover_clearance_mm: float = 95.0,
     object_width_mm: float = 25.0,
+    object_height_mm: float | None = None,
     roll_deg: float = 0.0,
     open_gripper: bool = True,
     corridor_obstacle_z_mm: float | None = None,
@@ -117,7 +120,7 @@ def execute_hover_xy(
     xy_dist = math.hypot(tx - curr_pose["x_mm"], ty - curr_pose["y_mm"])
     hover_wps: list[dict[int, int]] = []
     seed_h = dict(ticks)
-    pre_grasp_tick = compute_pre_grasp_tick(object_width_mm, fixed_jaw_clear)
+    pre_grasp_tick = compute_pre_grasp_tick(object_width_mm, fixed_jaw_clear, object_height_mm=object_height_mm)
     grip_val = ticks.get(6, _cp().kinematics.gripper_open_tick()) if not open_gripper else pre_grasp_tick
     corridor_obs = float(corridor_obstacle_z_mm) if (corridor_obstacle_z_mm is not None and float(corridor_obstacle_z_mm) > 15.0) else 0.0
     transit_z = min(_cp().kinematics.Z_MAX_MM, max(hover_z, local_z + corridor_obs + 26.0)) if corridor_obs > 0.0 else hover_z
@@ -160,15 +163,36 @@ def execute_hover_xy(
     wp_hover = dict(seed_h)
     wp_hover.update(sol_hover)
     if open_gripper and grip_val != _cp().kinematics.gripper_open_tick():
-        # 按 URDF 单动爪圆弧与当前悬停腕姿校核动爪侧净隙，不足时自动加宽至全张防止动爪刮顶
+        # 在真实下探抓取姿态与肩部高度处按 URDF 单动爪圆弧校核动爪侧净隙，不足时按缺口增量加宽，避免悬停收窄后下探再猛张到最大
+        h_chk = float(object_height_mm) if object_height_mm is not None else max(18.0, float(object_width_mm))
+        shoulder_depth_chk = max(12.0, h_chk * 0.85, float(object_width_mm) * 0.65)
+        grasp_z_chk = _compute_grasp_z(local_z, h_chk)
+        sol_grasp_chk, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
+            tx, ty, grasp_z_chk, preferred_pitch_deg=90.0, roll_deg=roll_deg, seed_ticks=wp_hover
+        )
+        probe_h_ticks = {**wp_hover, **(sol_grasp_chk or {}), 6: grip_val}
         gaps = _projected_grasp_gaps(
-            {**wp_hover, 6: grip_val},
+            probe_h_ticks,
             (obj_x, obj_y),
             object_width_mm,
-            local_z + max(12.0, float(object_width_mm) * 0.65),
+            local_z + shoulder_depth_chk,
         )
-        if gaps is None or gaps[1] < max(4.0, fixed_jaw_clear):
-            grip_val = _cp().kinematics.gripper_open_tick()
+        need_mov_h = max(7.5, fixed_jaw_clear)
+        if gaps is None or gaps[1] < need_mov_h:
+            open_t_h = _cp().kinematics.gripper_open_tick()
+            close_t_h = _cp().kinematics.gripper_close_tick()
+            if gaps is None:
+                grip_val = open_t_h
+            else:
+                from so101.domain.servo import DEG_PER_TICK
+
+                wrist_h = _cp().kinematics.fk_wrist_tf_ticks(probe_h_ticks)
+                depth_h = max(0.0, (local_z + shoulder_depth_chk) - float(_cp().kinematics.fk_ticks(probe_h_ticks)["z_mm"]))
+                cur_ang_h = math.radians(max(0.0, (grip_val - close_t_h) * (1.0 if open_t_h >= close_t_h else -1.0)) * DEG_PER_TICK)
+                cur_pad_h = _moving_pad_span(cur_ang_h, depth_h, wrist_h)
+                deficit_h = max(4.0, (need_mov_h - float(gaps[1])) + 8.0)
+                wider_h = tick_for_moving_pad_span(cur_pad_h + deficit_h, depth_h, wrist_h)
+                grip_val = open_t_h if wider_h == grip_val else wider_h
             for prev_wp in hover_wps:
                 prev_wp[6] = grip_val
     wp_hover[6] = grip_val
@@ -369,7 +393,7 @@ def execute_descend_and_pick(
             need_fixed = round(min(13.0, max(5.0, base_clear + droop_pad)), 1)
             # 用真实物高算肩部高度，避免高窄物体低估指腹斜率侵占
             shoulder_z = local_z + max(12.0, float(object_height_mm) * 0.85, w_gap * 0.65)
-            grip_probe = compute_pre_grasp_tick(w_gap, base_clear)
+            grip_probe = compute_pre_grasp_tick(w_gap, base_clear, object_height_mm=object_height_mm)
             any_gap_solved = False
             for _ in range(4):
                 sol_gap, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
@@ -425,9 +449,23 @@ def execute_descend_and_pick(
                 far_mov_pad = max(0.0, min(3.0, (reach_r_gap - 275.0) * 0.08))
                 # 宽物（如网球/大果）动爪侧留 5~7mm 即可可靠包夹，避免动爪门槛过高反向把定爪钳死在 12mm 撞球
                 need_moving = round(min(7.5 + far_mov_pad, max(3.5, open_span_gap - w_gap - need_fixed - 2.0)), 1)
-                # 动爪侧不足：先加到全张（动爪弧线外扩不影响定爪侧净隙）
+                # 动爪侧不足：按真实圆弧净跨度缺口增量加宽（不再一棍子猛张到最大开度）
                 if moving_gap < need_moving - 0.5 and grip_probe != _cp().kinematics.gripper_open_tick():
-                    grip_probe = _cp().kinematics.gripper_open_tick()
+                    open_t_g = _cp().kinematics.gripper_open_tick()
+                    close_t_g = _cp().kinematics.gripper_close_tick()
+                    wrist_g = _cp().kinematics.fk_wrist_tf_ticks(probe)
+                    depth_g = max(0.0, shoulder_z - float(_cp().kinematics.fk_ticks(probe)["z_mm"]))
+                    from so101.domain.servo import DEG_PER_TICK
+
+                    cur_ang_g = math.radians(
+                        max(0.0, (grip_probe - close_t_g) * (1.0 if open_t_g >= close_t_g else -1.0)) * DEG_PER_TICK
+                    )
+                    cur_pad_g = _moving_pad_span(cur_ang_g, depth_g, wrist_g)
+                    deficit_g = max(4.0, (need_moving - moving_gap) + 8.0)
+                    wider_t = tick_for_moving_pad_span(cur_pad_g + deficit_g, depth_g, wrist_g)
+                    if wider_t == grip_probe:
+                        wider_t = open_t_g
+                    grip_probe = wider_t
                     gap_meta["widened_gripper"] = True
                     continue
                 if fixed_gap >= need_fixed - 0.3:
@@ -503,7 +541,11 @@ def execute_descend_and_pick(
         pre_tick = resolved_pre_tick
     elif object_width_mm is not None:
         open_span_mm = effective_open_span_mm()
-        pre_tick = compute_pre_grasp_tick(float(object_width_mm), compute_fixed_jaw_clearance_mm(float(object_width_mm), open_span_mm))
+        pre_tick = compute_pre_grasp_tick(
+            float(object_width_mm),
+            compute_fixed_jaw_clearance_mm(float(object_width_mm), open_span_mm),
+            object_height_mm=object_height_mm,
+        )
     else:
         pre_tick = open_tick
     align_xy_err = math.hypot(px - float(curr_pose["x_mm"]), py - float(curr_pose["y_mm"]))
@@ -896,13 +938,13 @@ def execute_descend_and_pick(
     if holding:
         reason = "已稳稳夹起物体并垂直抬升（抬起后二次复核通过）"
     elif slipped_after_lift and returned_to_scan:
-        reason = f"抬升过程中物体滑落（tick={post_lift_tick}, holding=false），已迅速回到初始扫描位，请重新识别目标继续抓取"
+        reason = "抬升中物体滑落，已回扫描位重试"
     elif slipped_after_lift:
-        reason = f"闭爪时曾夹住但抬升过程中物体滑落（抬起后二次复核 tick={post_lift_tick}, holding=false），请重新对准抓取"
+        reason = "抬升中物体滑落，需重新对准抓取"
     elif returned_to_scan:
-        reason = "闭爪后未检测到夹持物体（holding=false），已迅速回到初始扫描位，请重新识别目标继续抓取"
+        reason = "未抓到物体，已回扫描位重试"
     else:
-        reason = "闭爪后未检测到夹持物体（holding=false），已安全抬回悬停位"
+        reason = "未抓到物体，已抬回悬停位"
     reported_tick = post_lift_tick if holding_pre_lift else g_close.get("gripper_tick")
     reported_pct = (
         _cp().kinematics.gripper_tick_to_pct(reported_tick)

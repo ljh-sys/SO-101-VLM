@@ -26,6 +26,7 @@ from so101.agent.llm_caller import (
 )
 from so101.agent.harness import HarnessMetrics, LoopGuard, validate_tool_call
 from so101.agent.observe import (
+    ObservationFrame,
     build_observation,
     build_observation_text,
     format_depth_context_note,
@@ -226,6 +227,10 @@ def run_closed_loop(
         needs_planner = is_complex_instruction(spec.instruction)
         planner_checked = False
         first_empty_scan_b64: str | None = None
+        first_empty_scan_img_bytes: bytes | None = None
+        scan_epoch = 0
+        next_subtask_prefetch: dict[str, Any] | None = None
+        completed_scan_picks: list[tuple[str, tuple[float, float]]] = []
         effective_max_motion_s = float(spec.max_motion_s)
 
         ctx = SessionContext(
@@ -292,11 +297,181 @@ def run_closed_loop(
         loop_guard = LoopGuard()
 
         def _should_fuse_post_release_scan() -> bool:
-            if subtask_runner.next_needs_rescan():
+            has_cached = bool(first_empty_scan_b64 and ctx.has_initial_empty_scan)
+            if subtask_runner.next_needs_rescan(has_cached_scan=has_cached):
                 return True
             if not ctx.auto_return_scan_on_finish:
                 return False
             return not (subtask_runner.active and subtask_runner.has_next)
+
+        def _build_cached_scan_user_content(
+            *,
+            step_no: int,
+            instruction: str,
+            is_place: bool,
+            wants_home_flag: bool,
+            curr_ticks: dict[int, int],
+            curr_pose: dict[str, Any],
+            picked_markers: list[tuple[str, tuple[float, float]]],
+            scan_b64: str,
+            stage_steps: list[dict[str, Any]] | None = None,
+        ) -> list[dict[str, Any]]:
+            obs_text = build_observation_text(
+                step_idx=step_no,
+                instruction=instruction,
+                curr_ticks=curr_ticks,
+                curr_pose=curr_pose,
+                holding_est=False,
+                at_scan_pose=False,
+                held_object_width_mm=None,
+                surface_z_mm=ctx.surface_z_mm,
+                table_plane=ctx.table_plane,
+                is_place_task=is_place,
+                placed_ok=False,
+                ever_held=False,
+                wants_home=wants_home_flag,
+                at_home_after_task=False,
+                grasp_z=ctx.grasp_z,
+                max_motion_s=effective_max_motion_s,
+                motion_used=motion_used,
+                recent_steps=stage_steps or [],
+                last_motion_alert="",
+                has_initial_empty_scan=True,
+                saved_place_uv=None,
+                reusing_cached_scan=True,
+            )
+            picked_note = ""
+            if picked_markers:
+                picked_items = "、".join(
+                    f"{t}@({uv[0]:.0f},{uv[1]:.0f})" for t, uv in picked_markers
+                )
+                picked_note = f"【已搬走标记：以下位置对应物体已在前序阶段搬走，严禁重复抓取：{picked_items}】\n"
+            return [
+                {"type": "text", "text": obs_text},
+                {
+                    "type": "text",
+                    "text": (
+                        picked_note
+                        + "【初始空爪扫描位全景图（无遮挡，已标定 0..1000 网格；请直接从此图读取本阶段待抓目标的 (u, v) 与对应目的地 (place_u, place_v)，直接调用 hover_pixel 飞往下一目标，无需回扫描位）】"
+                    ),
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{scan_b64}"},
+                },
+            ]
+
+        def _maybe_start_next_subtask_prefetch(
+            *,
+            cur_tool: str,
+            cur_args: dict[str, Any],
+            cur_step_idx: int,
+            cur_ticks: dict[int, int],
+            cur_pose: dict[str, Any],
+            existing: dict[str, Any] | None,
+            cur_epoch: int,
+        ) -> dict[str, Any] | None:
+            if (
+                spec.dry_run
+                or abort_event.is_set()
+                or not (subtask_runner.active and subtask_runner.has_next)
+                or not first_empty_scan_b64
+                or not ctx.has_initial_empty_scan
+                or cur_tool not in ("hover_pixel", "descend_and_pick", "pick_pixel", "place_pixel")
+            ):
+                return existing
+            nxt = subtask_runner.peek_next()
+            if nxt is None or nxt.goal_type not in ("pick", "pick_place", "move"):
+                return existing
+            next_idx = subtask_runner._idx + 1
+            if (
+                isinstance(existing, dict)
+                and existing.get("subtask_idx") == next_idx
+                and existing.get("scan_epoch") == cur_epoch
+            ):
+                return existing
+            cur_title = subtask_runner.current.title if subtask_runner.current else ""
+            cur_uv: tuple[float, float] | None = None
+            if cur_tool in ("hover_pixel", "pick_pixel") and "u" in cur_args and "v" in cur_args:
+                try:
+                    cur_uv = (round(float(cur_args["u"]), 1), round(float(cur_args["v"]), 1))
+                except (TypeError, ValueError):
+                    cur_uv = ctx.last_pick_scan_uv
+            else:
+                cur_uv = ctx.last_pick_scan_uv
+            projected_picks = list(completed_scan_picks) + (
+                [(cur_title or f"阶段{next_idx}", cur_uv)] if cur_uv is not None else []
+            )
+            next_sys_prompt = build_system_prompt(
+                nxt.instruction,
+                camera_view="wrist_eye_in_hand",
+                dry_run=False,
+                camera_rotation=primary_rotation,
+                cruise_z_mm=cruise_z,
+                grasp_z_mm=grasp_z,
+                handeye_calibrated=ctx.handeye_calib is not None,
+                surface_z_mm=ctx.surface_z_mm,
+                subtask_note=subtask_runner.build_subtask_prompt_note_for_index(next_idx),
+                depth_available=bool(depth_pair_available or ctx.scan_depth_frame is not None),
+            )
+            next_user_content = _build_cached_scan_user_content(
+                step_no=cur_step_idx,
+                instruction=nxt.instruction,
+                is_place=(nxt.goal_type in ("place", "pick_place", "cover", "move")),
+                wants_home_flag=(wants_home and (next_idx + 1 >= len(subtask_runner._subtasks))),
+                curr_ticks=dict(cur_ticks),
+                curr_pose=dict(cur_pose),
+                picked_markers=projected_picks,
+                scan_b64=first_empty_scan_b64,
+            )
+            pref_messages: list[dict[str, Any]] = [
+                {"role": "system", "content": next_sys_prompt},
+                {"role": "user", "content": next_user_content},
+            ]
+            done_ev = threading.Event()
+            entry: dict[str, Any] = {
+                "subtask_idx": next_idx,
+                "scan_epoch": cur_epoch,
+                "done": done_ev,
+                "result": None,
+            }
+            surface_z_snap = ctx.surface_z_mm
+
+            def _run_next_prefetch() -> None:
+                try:
+                    # 错开 0.25s 并等待本件的 3x 局部精读先完成，避免抢占专属 VLM 并发槽
+                    if abort_event.wait(0.25):
+                        return
+                    wait_deadline = time.monotonic() + 3.5
+                    while time.monotonic() < wait_deadline and not abort_event.is_set():
+                        pp = ctx._place_prefetch
+                        pp_done = pp.get("done") if isinstance(pp, dict) else None
+                        if pp_done is None or (isinstance(pp_done, threading.Event) and pp_done.is_set()):
+                            break
+                        abort_event.wait(0.1)
+                    if abort_event.is_set():
+                        return
+                    res_p = _call_llm_with_format_retry(
+                        cfg,
+                        pref_messages,
+                        surface_z_mm=surface_z_snap,
+                        keep_first_image=False,
+                        keep_last_images=1,
+                        thinking_budget=768,
+                        abort_event=abort_event,
+                    )
+                    entry["result"] = res_p
+                except Exception as exc:
+                    logger.debug("下一子任务后台预取跳过（回退主循环直调）: %s", exc)
+                finally:
+                    done_ev.set()
+
+            threading.Thread(
+                target=_run_next_prefetch,
+                daemon=True,
+                name=f"next-subtask-{next_idx + 1}",
+            ).start()
+            return entry
 
         if recorder_hook is not None:
             recorder_hook._read_ticks_fallback = ctx.read_ticks_now
@@ -365,7 +540,12 @@ def run_closed_loop(
                 final_summary = f"达到总运动时间预算上限 ({effective_max_motion_s:.0f}s)"
                 break
 
-            if step_idx > 0 and not spec.dry_run:
+            use_cached_scan_fastpath = bool(
+                ctx.awaiting_next_pick_from_cached_scan
+                and first_empty_scan_b64
+                and first_empty_scan_img_bytes is not None
+            )
+            if step_idx > 0 and not spec.dry_run and not use_cached_scan_fastpath:
                 # 各运动原语末尾已包含 0.22s 静置，无需再串行 sleep(0.18)；仅推进帧序确保取到动作完成后的新帧
                 last_seq_primary = max(last_seq_primary, camera_hub.current_seq(primary_camera))
 
@@ -380,67 +560,104 @@ def run_closed_loop(
                 if (not ctx.at_scan_pose) and ctx.hover_3d_refinement
                 else ""
             )
-            # 在标定扫描位时，提前与 RGB 观测并行拉起配对深度帧采集，消除 RGB -> Depth 串行等待
             parallel_depth_fut = None
             parallel_depth_pool: ThreadPoolExecutor | None = None
-            if (
-                ctx.at_scan_pose
-                and depth_pair_available
-                and not spec.dry_run
-                and primary_camera
-                and (not ctx.last_holding or ctx.scan_depth_frame is None)
-            ):
+            if use_cached_scan_fastpath:
+                # 复用首帧全景图直飞下一件：零等待直接构造观测对象，跳过相机取帧与网格重绘
+                assert first_empty_scan_b64 is not None and first_empty_scan_img_bytes is not None
+                fast_ticks = ctx.read_ticks_now()
+                fast_pose = kinematics.fk_ticks(fast_ticks)
+                live_thumb = first_empty_scan_img_bytes
+                if not spec.dry_run and primary_camera:
+                    try:
+                        _, _, latest_jpg = camera_hub.latest_jpeg(primary_camera, ensure_running=False)
+                        if latest_jpg:
+                            live_thumb = latest_jpg
+                    except Exception:
+                        pass
+                fast_content = _build_cached_scan_user_content(
+                    step_no=step_idx,
+                    instruction=active_instruction,
+                    is_place=active_is_place,
+                    wants_home_flag=active_wants_home,
+                    curr_ticks=fast_ticks,
+                    curr_pose=fast_pose,
+                    picked_markers=completed_scan_picks,
+                    scan_b64=first_empty_scan_b64,
+                    stage_steps=stage_recent_steps,
+                )
+                obs = ObservationFrame(
+                    curr_ticks=fast_ticks,
+                    curr_pose=fast_pose,
+                    holding_est=False,
+                    img_primary=live_thumb,
+                    img_secondary=None,
+                    content=fast_content,
+                    seq_primary=last_seq_primary,
+                    seq_secondary=0,
+                    raw_primary=b"",
+                )
+            else:
+                # 在标定扫描位时，提前与 RGB 观测并行拉起配对深度帧采集，消除 RGB -> Depth 串行等待
+                if (
+                    ctx.at_scan_pose
+                    and depth_pair_available
+                    and not spec.dry_run
+                    and primary_camera
+                    and (not ctx.last_holding or ctx.scan_depth_frame is None)
+                ):
+                    try:
+                        _, _cam_w, _cam_h, _cam_rot = camera_hub.get_camera_params_for_device(primary_camera)
+                        _scan_min_ts = time.monotonic()
+                        parallel_depth_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="scan-depth")
+                        parallel_depth_fut = parallel_depth_pool.submit(
+                            depth_hub.capture_for_rgb,
+                            primary_camera,
+                            width=_cam_w,
+                            height=_cam_h,
+                            rotate=_cam_rot,
+                            min_timestamp=_scan_min_ts,
+                            timeout_s=1.0,
+                            temporal_frames=2,
+                        )
+                    except Exception:
+                        parallel_depth_fut = None
+                        if parallel_depth_pool is not None:
+                            parallel_depth_pool.shutdown(wait=False)
+                            parallel_depth_pool = None
                 try:
-                    _, _cam_w, _cam_h, _cam_rot = camera_hub.get_camera_params_for_device(primary_camera)
-                    _scan_min_ts = time.monotonic()
-                    parallel_depth_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="scan-depth")
-                    parallel_depth_fut = parallel_depth_pool.submit(
-                        depth_hub.capture_for_rgb,
-                        primary_camera,
-                        width=_cam_w,
-                        height=_cam_h,
-                        rotate=_cam_rot,
-                        min_timestamp=_scan_min_ts,
-                        timeout_s=1.0,
-                        temporal_frames=2,
+                    obs = build_observation(
+                        step_idx=step_idx,
+                        instruction=active_instruction,
+                        primary_camera=primary_camera,
+                        last_seq_primary=last_seq_primary,
+                        dry_run=spec.dry_run,
+                        curr_ticks=ctx.read_ticks_now(),
+                        at_scan_pose=ctx.at_scan_pose,
+                        close_commanded=ctx.close_commanded,
+                        held_object_width_mm=ctx.held_object_width_mm,
+                        surface_z_mm=ctx.surface_z_mm,
+                        table_plane=ctx.table_plane,
+                        is_place_task=active_is_place,
+                        placed_ok=ctx.placed_ok,
+                        ever_held=ctx.ever_held,
+                        wants_home=active_wants_home,
+                        at_home_after_task=ctx.at_home_after_task,
+                        grasp_z=ctx.grasp_z,
+                        max_motion_s=effective_max_motion_s,
+                        motion_used=motion_used,
+                        recent_steps=stage_recent_steps,
+                        last_motion_alert=last_motion_alert,
+                        has_initial_empty_scan=ctx.has_initial_empty_scan,
+                        saved_place_uv=ctx.saved_place_uv,
+                        last_holding=ctx.last_holding,
+                        depth_context_note=hover_depth_note,
+                        hover_edge_confirmed=_is_hover_edge_confirmed(ctx),
+                        reusing_cached_scan=ctx.awaiting_next_pick_from_cached_scan,
                     )
-                except Exception:
-                    parallel_depth_fut = None
+                finally:
                     if parallel_depth_pool is not None:
                         parallel_depth_pool.shutdown(wait=False)
-                        parallel_depth_pool = None
-            try:
-                obs = build_observation(
-                    step_idx=step_idx,
-                    instruction=active_instruction,
-                    primary_camera=primary_camera,
-                    last_seq_primary=last_seq_primary,
-                    dry_run=spec.dry_run,
-                    curr_ticks=ctx.read_ticks_now(),
-                    at_scan_pose=ctx.at_scan_pose,
-                    close_commanded=ctx.close_commanded,
-                    held_object_width_mm=ctx.held_object_width_mm,
-                    surface_z_mm=ctx.surface_z_mm,
-                    table_plane=ctx.table_plane,
-                    is_place_task=active_is_place,
-                    placed_ok=ctx.placed_ok,
-                    ever_held=ctx.ever_held,
-                    wants_home=active_wants_home,
-                    at_home_after_task=ctx.at_home_after_task,
-                    grasp_z=ctx.grasp_z,
-                    max_motion_s=effective_max_motion_s,
-                    motion_used=motion_used,
-                    recent_steps=stage_recent_steps,
-                    last_motion_alert=last_motion_alert,
-                    has_initial_empty_scan=ctx.has_initial_empty_scan,
-                    saved_place_uv=ctx.saved_place_uv,
-                    last_holding=ctx.last_holding,
-                    depth_context_note=hover_depth_note,
-                    hover_edge_confirmed=_is_hover_edge_confirmed(ctx),
-                )
-            finally:
-                if parallel_depth_pool is not None:
-                    parallel_depth_pool.shutdown(wait=False)
             last_seq_primary = obs.seq_primary
             # 缓存最新标定扫描位原图供 place_pixel 局部 3x 放大精读，并接住已并行采集完成的配对深度帧
             scan_scene_3d: list[dict[str, float]] | None = None
@@ -450,8 +667,12 @@ def run_closed_loop(
                 if not obs.holding_est:
                     ctx.scan_raw_primary = obs.raw_primary
                     need_scan_depth = True
-                    if first_empty_scan_b64 is None and obs.img_primary:
+                    if obs.img_primary:
+                        first_empty_scan_img_bytes = obs.img_primary
                         first_empty_scan_b64 = base64.b64encode(obs.img_primary).decode("ascii")
+                    scan_epoch += 1
+                    next_subtask_prefetch = None
+                    completed_scan_picks.clear()
                     # 首次空爪扫描位执行 <5ms 腕部相机防碰撞漂移自检（仅温和提示，不打断任务）
                     if not watchdog_checked_session and is_6dof_calib(ctx.handeye_calib):
                         watchdog_checked_session = True
@@ -693,10 +914,32 @@ def run_closed_loop(
                                 saved_place_uv=ctx.saved_place_uv,
                                 depth_context_note=combined_depth_note,
                                 hover_edge_confirmed=_is_hover_edge_confirmed(ctx),
+                    reusing_cached_scan=ctx.awaiting_next_pick_from_cached_scan,
                             ),
                         }
 
-            if inject_initial_scan_once and first_empty_scan_b64 and isinstance(obs.content, list):
+            if ctx.awaiting_next_pick_from_cached_scan and first_empty_scan_b64 and isinstance(obs.content, list):
+                inject_initial_scan_once = False
+                picked_note = ""
+                if completed_scan_picks:
+                    picked_items = "、".join(
+                        f"{t}@({uv[0]:.0f},{uv[1]:.0f})" for t, uv in completed_scan_picks
+                    )
+                    picked_note = f"【已搬走标记：以下位置对应物体已在前序阶段搬走，严禁重复抓取：{picked_items}】\n"
+                obs.content[1:] = [
+                    {
+                        "type": "text",
+                        "text": (
+                            picked_note
+                            + "【初始空爪扫描位全景图（无遮挡，已标定 0..1000 网格；请直接从此图读取本阶段待抓目标的 (u, v) 与对应目的地 (place_u, place_v)，直接调用 hover_pixel 飞往下一目标，无需回扫描位）】"
+                        ),
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{first_empty_scan_b64}"},
+                    },
+                ]
+            elif inject_initial_scan_once and first_empty_scan_b64 and isinstance(obs.content, list):
                 inject_initial_scan_once = False
                 obs.content.insert(
                     1,
@@ -726,7 +969,12 @@ def run_closed_loop(
                 and not ctx.placed_ok
                 and ctx.saved_place_uv is None
             )
-            is_hover_check = bool((not ctx.at_scan_pose) and (not obs.holding_est) and (not ctx.placed_ok))
+            is_hover_check = bool(
+                (not ctx.at_scan_pose)
+                and (not ctx.awaiting_next_pick_from_cached_scan)
+                and (not obs.holding_est)
+                and (not ctx.placed_ok)
+            )
             has_hover_edge_sensor = _is_hover_edge_confirmed(ctx)
             is_quick_hover_check = bool(is_hover_check and has_hover_edge_sensor)
             is_quick_saved_place = bool(
@@ -739,16 +987,46 @@ def run_closed_loop(
             is_quick_step = bool(is_quick_hover_check or is_quick_saved_place or ctx.placed_ok)
             step_thinking_budget = 0 if is_quick_step else (384 if is_hover_check else 768)
             ctx.next_subtask_needs_rescan = _should_fuse_post_release_scan()
-            llm_res = _call_llm_with_format_retry(
-                cfg,
-                messages,
-                surface_z_mm=ctx.surface_z_mm,
-                keep_first_image=need_first_scan,
-                keep_last_images=1,
-                thinking_budget=step_thinking_budget,
-                enable_thinking=False if is_quick_step else None,
-                abort_event=abort_event,
-            )
+            llm_res: dict[str, Any] | None = None
+            if (
+                ctx.awaiting_next_pick_from_cached_scan
+                and isinstance(next_subtask_prefetch, dict)
+                and next_subtask_prefetch.get("subtask_idx") == subtask_runner._idx
+                and next_subtask_prefetch.get("scan_epoch") == scan_epoch
+            ):
+                t_pref_wait = time.monotonic()
+                pref_done = next_subtask_prefetch.get("done")
+                if isinstance(pref_done, threading.Event):
+                    wait_end = t_pref_wait + 25.0
+                    while not pref_done.is_set() and not abort_event.is_set() and time.monotonic() < wait_end:
+                        pref_done.wait(timeout=0.05)
+                pref_res = next_subtask_prefetch.get("result")
+                next_subtask_prefetch = None
+                pref_wait_ms = int((time.monotonic() - t_pref_wait) * 1000)
+                if (
+                    isinstance(pref_res, dict)
+                    and not pref_res.get("aborted")
+                    and pref_res.get("tool_name") in ("hover_pixel", "pick_pixel")
+                ):
+                    llm_res = pref_res
+                    logger.info(
+                        "多物品流水线预取命中: 阶段 %d 直接出发 (%s, wait=%dms, orig_lat=%dms)",
+                        subtask_runner._idx + 1,
+                        pref_res.get("tool_name"),
+                        pref_wait_ms,
+                        int(pref_res.get("latency_ms", 0)),
+                    )
+            if llm_res is None:
+                llm_res = _call_llm_with_format_retry(
+                    cfg,
+                    messages,
+                    surface_z_mm=ctx.surface_z_mm,
+                    keep_first_image=need_first_scan,
+                    keep_last_images=1,
+                    thinking_budget=step_thinking_budget,
+                    enable_thinking=False if is_quick_step else None,
+                    abort_event=abort_event,
+                )
 
             step_idx += 1
             tool_name = llm_res["tool_name"]
@@ -792,6 +1070,16 @@ def run_closed_loop(
 
             no_tool_strikes = 0
             ctx.metrics.record_llm(latency_ms, llm_res.get("usage"))
+            # 流水线并行：在本件抓放物理运动期间后台预推理下一件目标坐标，实现放下即直飞
+            next_subtask_prefetch = _maybe_start_next_subtask_prefetch(
+                cur_tool=tool_name,
+                cur_args=tool_args,
+                cur_step_idx=step_idx,
+                cur_ticks=obs.curr_ticks,
+                cur_pose=obs.curr_pose,
+                existing=next_subtask_prefetch,
+                cur_epoch=scan_epoch,
+            )
             if recorder_hook is not None:
                 recorder_hook.on_tool_start(tool_name)
             try:
@@ -803,6 +1091,7 @@ def run_closed_loop(
                     recorder_hook.on_tool_end(tool_name, 0.0)
             if recorder_hook is not None and spec.dry_run and move_s > 0.0:
                 recorder_hook.on_tool_end(tool_name, move_s)
+            ctx.awaiting_next_pick_from_cached_scan = False
             ctx.metrics.record_tool(tool_name, move_s)
 
             after_pose = tool_out.get("achieved") or kinematics.fk_ticks(ctx.read_ticks_now())
@@ -923,6 +1212,8 @@ def run_closed_loop(
 
             # 复杂任务子阶段物理自动交接：当前子任务达成后清空冗余对话历史、切换到下一原子子指令
             if subtask_runner.active and subtask_runner.has_next:
+                finished_subtask_title = subtask_runner.current.title if subtask_runner.current else ""
+                has_cached_now = bool(first_empty_scan_b64 and ctx.has_initial_empty_scan)
                 handover = subtask_runner.evaluate_handover(
                     tool_name=tool_name,
                     tool_out=tool_out,
@@ -933,18 +1224,24 @@ def run_closed_loop(
                     placed_ok=ctx.placed_ok,
                     is_done_called=is_done,
                     done_ok=done_ok,
+                    has_cached_scan=has_cached_now,
                 )
                 if handover.advanced:
                     state.set_plan(subtask_runner.ui_plan())
                     subtask_start_step = step_idx
                     done_rejects = 0
                     last_motion_alert = ""
+                    if handover.reuse_initial_scan and ctx.last_pick_scan_uv is not None:
+                        completed_scan_picks.append(
+                            (finished_subtask_title or f"阶段{subtask_runner._idx}", ctx.last_pick_scan_uv)
+                        )
                     if handover.reset_place_flags:
                         ctx.placed_ok = False
                         ctx.ever_held = False
                         ctx.saved_place_uv = None
                         ctx.saved_place_target_height_mm = None
                         ctx.saved_place_axis_uv = None
+                        ctx.last_pick_scan_uv = None
                         ctx._place_prefetch = None
                         ctx.clear_hover_state()
                         ctx.clear_held_object_state()
@@ -952,11 +1249,22 @@ def run_closed_loop(
                         ctx.consecutive_empty_grasps = 0
                         ctx.last_grasp_height_mm = None
                         ctx.last_descent_contact = False
-                        ctx.clear_place_cache(clear_prefetch=True)
+                        if handover.reuse_initial_scan:
+                            # 同场景多物品复用首帧扫描图时保留容器精读缓存，避免下一件重复精读同一盒子
+                            ctx._place_prefetch = None
+                        else:
+                            ctx.clear_place_cache(clear_prefetch=True)
                         loop_guard = LoopGuard()
-                        first_empty_scan_b64 = None
+                        if not handover.reuse_initial_scan:
+                            first_empty_scan_b64 = None
+                            first_empty_scan_img_bytes = None
+                            scan_epoch += 1
+                            next_subtask_prefetch = None
                         inject_initial_scan_once = False
-                    if handover.need_rescan and ctx.scan_ticks_map is not None and not abort_event.is_set():
+                    ctx.awaiting_next_pick_from_cached_scan = bool(handover.reuse_initial_scan)
+                    if handover.reuse_initial_scan:
+                        ctx.has_initial_empty_scan = True
+                    elif handover.need_rescan and ctx.scan_ticks_map is not None and not abort_event.is_set():
                         ctx.scan_raw_primary = None
                         ctx.scan_depth_frame = None
                         ctx.elevation_map = None

@@ -311,9 +311,9 @@ def execute_gripper(
         except Exception:
             pass
         if timed_out:
-            limit_warning = f"张爪超时或受阻（load={settled_load}, tick={last_pos}），已自动泄压保护舵机"
+            limit_warning = "张爪超时受阻，已自动泄压保护"
         else:
-            limit_warning = f"张爪高负载硬顶限位（load={settled_load}, tick={last_pos}），已微退泄压"
+            limit_warning = "张爪触及限位，已自动泄压"
         logger.warning(limit_warning)
     elif timed_out:
         # 闭爪超时绝不向张开方向反向弹回（防松脱或误判），仅原地保持卸压
@@ -324,7 +324,7 @@ def execute_gripper(
             _rt.note_live_motion({6: last_pos}, gripper_goal_tick=last_pos)
         except Exception:
             pass
-        limit_warning = f"夹爪动作超时未收敛（load={settled_load}, tick={last_pos}），已原地保持防反弹过热"
+        limit_warning = "夹爪动作超时，已原地保持"
         logger.warning(limit_warning)
 
     holding = False

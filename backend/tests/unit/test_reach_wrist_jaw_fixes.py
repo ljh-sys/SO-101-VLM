@@ -1928,7 +1928,7 @@ def test_empty_grasp_returns_rapidly_to_scan_pose_and_clears_hover_state(monkeyp
     assert res["holding"] is False
     assert res.get("returned_to_scan") is True
     assert res.get("at_scan_pose") is True
-    assert "初始扫描位" in res["reason"]
+    assert "扫描位" in res["reason"]
     assert len(linear_calls) == 1  # 仅下探 1 次，无多余悬停抬升
     assert len(preset_calls) == 1
     assert preset_calls[0]["enable_gravity_trim"] is True

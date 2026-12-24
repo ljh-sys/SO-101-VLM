@@ -304,7 +304,7 @@
                     class="turn-summary"
                     :class="displayedTurn.status"
                   >
-                    {{ displayedTurn.summary || displayedTurn.error }}
+                    {{ displayedTurn.summary || formatHumanError(displayedTurn.error) }}
                   </div>
                 </div>
               </div>
@@ -656,11 +656,13 @@ const FAILURE_TAG_MAP: Record<string, { label: string }> = {
   empty_grasp: { label: '空夹未抓到' },
   slip_after_lift: { label: '抬升滑落' },
   blocked: { label: '运动受阻' },
-  unreachable: { label: 'IK不可达' },
+  unreachable: { label: '超出可达范围' },
   timeout: { label: '动作超时' },
   guardrail: { label: '护栏拦截' },
   ungraspable: { label: '超夹持极限' },
   verify_rejected: { label: '验收未通过' },
+  infeasible: { label: '物理不可行' },
+  aborted: { label: '已急停' },
   error: { label: '执行异常' },
 }
 
@@ -722,16 +724,55 @@ function stepReason(step: AgentLoopStep): string {
   return step.thought || ''
 }
 
+const HUMAN_ERROR_TERM_MAP: Array<[RegExp, string]> = [
+  [/\bhover_pixel\b/gi, '悬停对准'],
+  [/\bdescend_and_pick\b/gi, '垂降抓取'],
+  [/\bpick_pixel\b/gi, '直接抓取'],
+  [/\bplace_pixel\b/gi, '精准投放'],
+  [/\bplace_here\b/gi, '原地轻放'],
+  [/\bscan_tabletop\b/gi, '回扫描位'],
+  [/\bgo_home\b/gi, '安全归位'],
+  [/\bclose_gripper\b/gi, '闭合夹爪'],
+  [/\bopen_gripper\b/gi, '张开夹爪'],
+  [/\bholding\s*=\s*false\b/gi, '未夹住'],
+  [/\bholding\s*=\s*true\b/gi, '已夹住'],
+  [/\bplaced\s*=\s*true\b/gi, '已放置'],
+  [/\btimed_out\b|\btimeout\b/gi, '超时'],
+  [/\bunreachable\b/gi, '超出可达范围'],
+  [/\bblocked\b/gi, '受阻'],
+  [/\baborted\b/gi, '已中断'],
+  [/\bdone\b/gi, '结束任务'],
+  [/\bIK\b/g, '逆解'],
+  [/\bmm\b/gi, '毫米'],
+]
+
+function formatHumanError(raw: string): string {
+  if (!raw) return ''
+  let text = raw.trim()
+  // 移除括号内包含英文键值的调试片段，如（holding=false）、（tick=600, holding=false）
+  text = text.replace(/（[^）]*[A-Za-z_]+\s*=[^）]*）/g, '')
+  text = text.replace(/\([^)]*[A-Za-z_]+\s*=[^)]*\)/g, '')
+  // 移除仅面向模型的引导尾句
+  text = text.replace(/[，,；;]?\s*请重新识别目标继续抓取/g, '')
+  text = text.replace(/[，,；;]?\s*请确认画面落位后立即调用.*$/g, '')
+  text = text.replace(/[，,；;]?\s*请重新对准并闭爪/g, '')
+  for (const [pattern, replacement] of HUMAN_ERROR_TERM_MAP) {
+    text = text.replace(pattern, replacement)
+  }
+  text = text.replace(/`/g, '').replace(/[，,；;]{2,}/g, '，').replace(/^[，,；;\s]+|[，,；;\s]+$/g, '')
+  return text.trim() || raw.trim()
+}
+
 function stepFailureDetail(step: AgentLoopStep): string {
   const explicitErr = typeof step.result?.error === 'string' ? step.result.error.trim() : ''
-  if (explicitErr) return explicitErr
+  if (explicitErr) return formatHumanError(explicitErr)
   const tag = failureTagOf(step)
   const failed = Boolean(tag) || step.result?.ok === false
   if (!failed) return ''
   // 若步骤本身已成功（ok=true）且无 error，不要把正常提示 reason 当作红色报错框渲染
   if (step.result?.ok === true && tag !== 'verify_rejected') return ''
   const reason = step.result?.reason
-  return typeof reason === 'string' ? reason.trim() : ''
+  return typeof reason === 'string' ? formatHumanError(reason) : ''
 }
 
 async function loadHandeyeStatus(): Promise<void> {

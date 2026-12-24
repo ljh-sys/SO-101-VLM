@@ -353,7 +353,7 @@ def execute_place_xy(
             "jaw_shift_mm": [place_shift[0], place_shift[1]],
             "drop_z_mm": round(drop_z, 1),
             "clear_z_mm": round(clear_z, 1),
-            "error": f"放置路径受阻未到位（水平偏差 {above_xy_err:.1f}mm），已保持夹紧防止半途掉落",
+            "error": f"放置平移受阻未到位（水平偏差 {above_xy_err:.0f} 毫米），已保持夹紧防掉落",
             "achieved": above_pose,
             "joints_deg": _cp().kinematics.joints_deg_from_ticks(ticks),
             "elapsed_s": round(total_s, 2),
@@ -442,11 +442,14 @@ def execute_place_xy(
 
     arrived_pose = _cp().kinematics.fk_ticks(ticks)
     xy_err_mm = math.hypot(arrived_pose["x_mm"] - dx, arrived_pose["y_mm"] - dy)
-    if blk or xy_err_mm > 25.0:
+    z_above_drop_mm = float(arrived_pose["z_mm"]) - float(drop_z)
+    stuck_high = bool(blk) and z_above_drop_mm > 35.0
+    if xy_err_mm > 25.0 or stuck_high:
         logger.warning(
-            "放置垂直下探受阻或偏离（blocked=%s, xy_err=%.1fmm），保持夹紧取消松爪",
+            "放置垂直下探受阻或偏离（blocked=%s, xy_err=%.1fmm, z_above_drop=%.1fmm），保持夹紧取消松爪",
             blk,
             xy_err_mm,
+            z_above_drop_mm,
         )
         return {
             "ok": False,
@@ -459,7 +462,7 @@ def execute_place_xy(
             "jaw_shift_mm": [place_shift[0], place_shift[1]],
             "drop_z_mm": round(drop_z, 1),
             "clear_z_mm": round(clear_z, 1),
-            "error": f"放置下探受阻未到位（水平偏差 {xy_err_mm:.1f}mm），已保持夹紧防止半途掉落",
+            "error": f"放置下探未到位（水平偏差 {xy_err_mm:.0f} 毫米），已保持夹紧防掉落",
             "achieved": arrived_pose,
             "joints_deg": _cp().kinematics.joints_deg_from_ticks(ticks),
             "elapsed_s": round(total_s, 2),
@@ -498,7 +501,8 @@ def execute_place_xy(
             keep_vertical=False,
             abort_fn=abort,
             settle_after_s=0.14,
-            blend_ticks=95,
+            blend_ticks=110,
+            max_speed_rad_s=2.25,
             enable_gravity_trim=True,
         )
         ticks = dict(mr_ret.achieved_ticks)

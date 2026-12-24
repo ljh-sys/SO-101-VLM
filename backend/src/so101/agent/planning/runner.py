@@ -15,6 +15,7 @@ class HandoverDecision:
     advanced: bool
     need_rescan: bool = False
     reset_place_flags: bool = False
+    reuse_initial_scan: bool = False
     message: str = ""
 
 
@@ -40,9 +41,15 @@ class SubtaskRunner:
     def has_next(self) -> bool:
         return self.active and (self._idx + 1 < len(self._subtasks))
 
-    def next_needs_rescan(self) -> bool:
-        """若存在下一阶段且下一阶段需要从标定扫描位重新读取目标，则返回 True（用于松爪即融合回扫）。"""
+    def peek_next(self) -> SubtaskItem | None:
+        """在不改变当前进度的前提下返回下一阶段子任务。"""
         if not self.has_next:
+            return None
+        return self._subtasks[self._idx + 1]
+
+    def next_needs_rescan(self, *, has_cached_scan: bool = False) -> bool:
+        """若存在下一阶段且缺少可复用的首帧全景扫描图，则返回 True（用于松爪即融合回扫）。"""
+        if not self.has_next or has_cached_scan:
             return False
         nxt = self._subtasks[self._idx + 1]
         return nxt.goal_type in ("pick", "pick_place", "move")
@@ -71,13 +78,17 @@ class SubtaskRunner:
 
     def build_subtask_prompt_note(self) -> str:
         """生成给底层视觉控制器的精简阶段聚焦提示与全局进度清单（简单任务返回空串）。"""
-        cur = self.current
-        if cur is None:
+        return self.build_subtask_prompt_note_for_index(self._idx)
+
+    def build_subtask_prompt_note_for_index(self, target_idx: int) -> str:
+        """按指定阶段索引生成精简阶段聚焦提示（不改变当前执行状态，供后台预取下一阶段指令）。"""
+        if not self.active or target_idx < 0 or target_idx >= len(self._subtasks):
             return ""
+        cur = self._subtasks[target_idx]
         total = len(self._subtasks)
         plan_lines: list[str] = []
-        for item in self._subtasks:
-            tag = "[已完成]" if item.status == "done" else ("[当前]" if item.index == cur.index else "[待执行]")
+        for i, item in enumerate(self._subtasks):
+            tag = "[已完成]" if i < target_idx else ("[当前]" if i == target_idx else "[待执行]")
             plan_lines.append(f"  {tag} {item.index}. [{item.goal_type}] {item.title}")
         lines = [
             f"【复杂任务全局规划（总目标：{self.root_instruction}）】",
@@ -85,8 +96,8 @@ class SubtaskRunner:
             f"【当前执行阶段 {cur.index}/{total}：{cur.title}】",
             f"- 本阶段 ONLY 专注完成：「{cur.instruction}」，切勿混淆或提前处理其他阶段的物体与容器。",
         ]
-        if self.has_next:
-            lines.append("- 本阶段完成后系统会自动切换下一阶段并重新扫描桌面，**切勿在此步提前宣布总任务完成**。")
+        if target_idx + 1 < total:
+            lines.append("- 本阶段完成后系统会自动切换下一阶段，**切勿在此步提前宣布总任务完成**。")
         if cur.goal_type == "pick_place":
             lines.append(
                 "- **抓放一体阶段提示**：在空爪扫描位调用 `hover_pixel` 时，请一并传入当前目标的 `(u, v)` 与其对应目的地的 `(place_u, place_v, place_target_height_mm)`，"
@@ -123,6 +134,7 @@ class SubtaskRunner:
         placed_ok: bool,
         is_done_called: bool,
         done_ok: bool,
+        has_cached_scan: bool = False,
     ) -> HandoverDecision:
         """根据物理执行证据判断是否自动交接到下一个子任务。"""
         cur = self.current
@@ -144,9 +156,12 @@ class SubtaskRunner:
             released_ok = (bool(tool_out.get("placed")) or (is_done_called and done_ok and placed_ok)) and not holding_now
             if released_ok:
                 nxt = self._subtasks[self._idx + 1]
+                wants_scan_view = nxt.goal_type in ("pick", "pick_place", "move")
+                reuse_scan = bool(wants_scan_view and has_cached_scan)
                 return self._advance(
-                    need_rescan=(nxt.goal_type in ("pick", "pick_place", "move")),
+                    need_rescan=(wants_scan_view and not reuse_scan),
                     reset_place_flags=True,
+                    reuse_initial_scan=reuse_scan,
                     msg=f"子任务 {cur.index}「{cur.title}」已放置释放，切入下一阶段「{nxt.title}」",
                 )
 
@@ -160,7 +175,14 @@ class SubtaskRunner:
 
         return HandoverDecision(advanced=False)
 
-    def _advance(self, *, need_rescan: bool, reset_place_flags: bool, msg: str) -> HandoverDecision:
+    def _advance(
+        self,
+        *,
+        need_rescan: bool,
+        reset_place_flags: bool,
+        reuse_initial_scan: bool = False,
+        msg: str,
+    ) -> HandoverDecision:
         self._subtasks[self._idx].status = "done"
         self._idx += 1
         self._subtasks[self._idx].status = "running"
@@ -169,6 +191,7 @@ class SubtaskRunner:
             advanced=True,
             need_rescan=need_rescan,
             reset_place_flags=reset_place_flags,
+            reuse_initial_scan=reuse_initial_scan,
             message=msg,
         )
 

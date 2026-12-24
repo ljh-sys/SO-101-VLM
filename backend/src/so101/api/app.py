@@ -86,6 +86,16 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         cancel_prewarm.set()
+        try:
+            from so101.dataset.recorder import dataset_collector
+
+            if dataset_collector.has_pending_saves():
+                log.info("正在等待后台数采轨迹编码上传完成后退出...")
+                drained = dataset_collector.wait_pending_saves(timeout_s=20.0)
+                if not drained:
+                    log.warning("停机等待后台数采入库超时（20s），部分未完成任务可能中断")
+        except Exception as exc:
+            log.warning("停机排空后台数采队列异常: %s", exc)
         await camera.shutdown_camera()
         runtime.shutdown()
         database.close()

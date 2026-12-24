@@ -110,10 +110,7 @@ def _dispatch_inner(
             "guardrail_blocked": True,
             "holding": False,
             "placed": False,
-            "error": (
-                f"安全拦截：当前夹爪为空（tick={curr_g_tick}, holding=false），并未夹起物体，严禁空爪调用 `{tool_name}` 飞向放置点！"
-                "请先观察最新画面，微调对准后重新调用 `descend_and_pick`（或调用 `scan_tabletop` 重新定位），确认 `holding=true` 后再放置。"
-            ),
+            "error": "当前未夹住物体，已拦截空爪投放",
             "achieved": curr_pose,
         }, 0.0, False, False, False
 

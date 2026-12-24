@@ -139,10 +139,11 @@ def build_observation_text(
     saved_place_uv: tuple[float, float] | None = None,
     depth_context_note: str = "",
     hover_edge_confirmed: bool = False,
+    reusing_cached_scan: bool = False,
 ) -> str:
     """组装发给 VLM 的结构化文本观测上下文（可在 Planner 激活子任务后零耗时重建首帧语义）。"""
     curr_joints = kinematics.joints_deg_from_ticks(curr_ticks)
-    hover_overhead = (not at_scan_pose) and (not holding_est) and float(curr_pose["pitch_deg"]) >= 68.0
+    hover_overhead = (not at_scan_pose) and (not reusing_cached_scan) and (not holding_est) and float(curr_pose["pitch_deg"]) >= 68.0
     local_table_z = (
         round(eval_table_z(table_plane, curr_pose["x_mm"], curr_pose["y_mm"], surface_z_mm), 1)
         if surface_z_mm is not None
@@ -187,12 +188,16 @@ def build_observation_text(
         "标定扫描位（已就位，无需重复调用 scan_tabletop；直接读取物体/目的地网格坐标 u,v 调用 hover_pixel / place_pixel）"
         if at_scan_pose
         else (
-            "持物悬空视角（当前已抓稳物体，严禁再次下抓或调用 scan_tabletop；请对照初始空爪扫描图直接调用 place_pixel，或调用 place_here 轻放）"
-            if holding_est
+            "已复用初始空爪全景扫描图（机械臂正停在上一投放点上方，无需调用 scan_tabletop 回扫描位；请直接从附带的【初始空爪扫描位全景图】读取当前阶段目标的 (u, v) 与目的地 (place_u, place_v)，直接调用 hover_pixel 飞往下一目标正上方）"
+            if reusing_cached_scan
             else (
-                hover_guide_desc
-                if hover_overhead
-                else "非扫描位视角（如需重新从全局读取像素坐标，先调用 scan_tabletop）"
+                "持物悬空视角（当前已抓稳物体，严禁再次下抓或调用 scan_tabletop；请对照初始空爪扫描图直接调用 place_pixel，或调用 place_here 轻放）"
+                if holding_est
+                else (
+                    hover_guide_desc
+                    if hover_overhead
+                    else "非扫描位视角（如需重新从全局读取像素坐标，先调用 scan_tabletop）"
+                )
             )
         )
     )
@@ -282,6 +287,7 @@ def build_observation(
     last_holding: bool = False,
     depth_context_note: str = "",
     hover_edge_confirmed: bool = False,
+    reusing_cached_scan: bool = False,
 ) -> ObservationFrame:
     """采集新鲜观测帧，叠加参考网格与压缩，并组装发给 VLM 的多模态上下文。"""
     raw_primary = capture_fresh_frame(
@@ -302,7 +308,7 @@ def build_observation(
             and kinematics.is_gripper_holding(g_tick, load=kinematics.GRIPPER_HOLD_LOAD_THRESHOLD)
         )
     )
-    hover_overhead = (not at_scan_pose) and (not holding_est) and float(curr_pose["pitch_deg"]) >= 68.0
+    hover_overhead = (not at_scan_pose) and (not reusing_cached_scan) and (not holding_est) and float(curr_pose["pitch_deg"]) >= 68.0
     img_primary = draw_vlm_coordinate_grid(
         raw_primary,
         show_center_cross=False,
@@ -337,6 +343,7 @@ def build_observation(
         saved_place_uv=saved_place_uv,
         depth_context_note=depth_context_note,
         hover_edge_confirmed=hover_edge_confirmed,
+        reusing_cached_scan=reusing_cached_scan,
     )
 
     content: list[dict[str, Any]] = [

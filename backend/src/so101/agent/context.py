@@ -80,6 +80,8 @@ class SessionContext:
     last_descent_contact: bool = False
     next_subtask_needs_rescan: bool = False
     auto_return_scan_on_finish: bool = False
+    awaiting_next_pick_from_cached_scan: bool = False
+    last_pick_scan_uv: tuple[float, float] | None = None
     _place_prefetch: dict[str, Any] | None = field(default=None, repr=False)
     _refined_place_cache: list[dict[str, Any]] = field(default_factory=list, repr=False)
     _place_cache_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)

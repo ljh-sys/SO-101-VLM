@@ -1169,25 +1169,34 @@ async function pollCollectStatus() {
     agentStatus.value = res.agent
     if (res.camera_lock) cameraLock.value = res.camera_lock
 
-    if (prevCollectorActive && !res.collector.active) {
-      if (res.collector.last_outcome === 'committed') {
-        message.success(res.collector.last_reason || '新轨迹已收录')
-        await loadDatasets()
-      } else if (res.collector.last_outcome === 'discarded') {
-        message.warning(res.collector.last_reason || '未达标，已自动丢弃')
-        await loadDatasets()
-      } else if (res.collector.last_outcome === 'saving') {
-        message.info('已采集完成，正在后台编码入库，可直接开始下一条')
-      }
-    }
     const nextSaveSeq = Number(res.collector.save_seq || 0)
-    if (nextSaveSeq > prevSaveSeq) {
+    const saveFinished = nextSaveSeq > prevSaveSeq
+    let needReload = false
+    if (saveFinished) {
       prevSaveSeq = nextSaveSeq
       if (res.collector.last_save_error) {
         message.error(res.collector.last_save_error)
       } else if (res.collector.last_reason) {
         message.success(res.collector.last_reason)
+      } else {
+        message.success('新轨迹已收录')
       }
+      needReload = true
+    }
+    if (prevCollectorActive && !res.collector.active) {
+      if (res.collector.last_outcome === 'committed') {
+        if (!saveFinished) {
+          message.success(res.collector.last_reason || '新轨迹已收录')
+          needReload = true
+        }
+      } else if (res.collector.last_outcome === 'discarded') {
+        message.warning(res.collector.last_reason || '未达标，已自动丢弃')
+        needReload = true
+      } else if (res.collector.last_outcome === 'saving') {
+        message.info('已采集完成，正在后台编码入库，可直接开始下一条')
+      }
+    }
+    if (needReload) {
       await loadDatasets()
     }
     if (prevReplaying && !res.collector.replaying && res.collector.replay_info) {

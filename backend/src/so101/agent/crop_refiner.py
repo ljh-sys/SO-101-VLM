@@ -141,17 +141,23 @@ def _refine_place_pixel_crop(
             raw_jpeg, u0, v0, half_span_norm=135.0, output_size=384, jpeg_quality=80
         )
         b64 = base64.b64encode(crop_jpg).decode("ascii")
-        is_elevated_opening = float(target_height_mm) > 15.0 or bool(
+        is_container_target = bool(
             re.search(
                 r"杯|盒|桶|碗|框|篮|盘|碟|槽|袋|罐|cup|box|bin|mug|bowl|basket|plate|tray|jar|container",
                 instruction,
                 re.IGNORECASE,
             )
         )
-        if is_elevated_opening:
+        is_elevated_surface = (not is_container_target) and float(target_height_mm) > 15.0
+        if is_container_target:
             target_rule = (
                 "- 当前放置目标为**敞口高容器（杯子/盒/碗等）**，后端会自动按 3D 相机射线扣除口沿高度视差！\n"
                 "- **切勿猜测被杯壁遮挡的底部！** 请直接量取画面中最清晰、无遮挡的**顶部开口（杯口/盒口最外侧完整亮白椭圆口沿）**的左/右/上/下 4 条切线中点 `( (u_left+u_right)/2, (v_top+v_bottom)/2 )` 作为精准中心。"
+            )
+        elif is_elevated_surface:
+            target_rule = (
+                "- 当前放置目标为**具有一定高度的实体顶面（如积木/物体上方）**，后端会自动扣除顶面高度视差！\n"
+                "- 请直接量取目标物体**顶部平坦表面**的左/右/上/下边缘中点作为精准中心，不要偏移到侧面阴影或底部桌面。"
             )
         else:
             target_rule = "- 请对准目标放置区域贴桌面的正中心，量取其左/右/上/下边缘中点。"

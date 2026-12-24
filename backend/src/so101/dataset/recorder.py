@@ -396,7 +396,7 @@ class EpisodeRecorderHook:
             motion_elapsed_s = 0.0 if self.dry_run else max(self._active_motion_s, 0.0)
 
         if final_status != "success":
-            reason = f"任务未成功（status={final_status}），已自动丢弃，不录入数据集"
+            reason = "任务未完成，本条轨迹已自动丢弃"
             self.outcome = "discarded"
             self.outcome_reason = reason
             self._set_phase("discarded", reason)

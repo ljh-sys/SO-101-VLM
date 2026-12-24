@@ -250,7 +250,12 @@ class ACTPolicyRunner:
         open_t = kinematics.gripper_open_tick()
         close_t = kinematics.gripper_close_tick()
         relief = kinematics.gripper_relief_ticks()
-        safe_goal = max(close_t, g_pos - relief) if open_t >= close_t else min(close_t, g_pos + relief)
+        open_dir = 1 if open_t >= close_t else -1
+        step = min(12, max(0, int(relief)))
+        if open_dir > 0:
+            safe_goal = min(open_t, g_pos + step)
+        else:
+            safe_goal = max(open_t, g_pos - step)
         try:
             bus.set_goal(6, safe_goal, ignore_status=True)
         except ServoError:
