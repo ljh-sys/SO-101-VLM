@@ -189,7 +189,7 @@ def _resolve_auto_grasp_roll(
 ) -> tuple[float, dict[str, Any] | None]:
     """根据扫描位 3D 旋转外接矩形（优先）或 VLM 提供的长轴端点 axis_u1..v2，自动求解沿物体短边抓取的腕角 roll_deg。
 
-    - 只要 3D 点云存在清晰短边（长宽比 >= 1.24 或旋转短边较最宽对角线收窄 >= 8mm 且 >= 15%），
+    - 只要 3D 点云存在清晰短边（长宽比 >= 1.24 或旋转短边较最宽对角线收窄 >= 8.5mm 且 >= 15%），
       即使 VLM 未手填 axis_u1..v2，也能在起飞前直接转腕对准短边（圆球各向跨度一致则保持 0° 不乱转）；
     - 对于靠近工作区外沿的目标，自动比较 180° 等效翻转角的可达性，必要时改向内退让防下探报 unreachable。
     """
@@ -219,7 +219,7 @@ def _resolve_auto_grasp_roll(
             el_s = sl / max(1.0, sw)
             saving_s = smax - sw
             has_short_side = (el_s >= 1.24 and (sl - sw) >= 6.0) or (
-                saving_s >= 8.0 and sw <= smax * 0.85
+                el_s >= 1.12 and (sl - sw) >= 5.0 and saving_s >= 8.5 and sw <= smax * 0.85
             )
             if has_short_side:
                 scan_axis_xy = (float(maj[0]) * sl, float(maj[1]) * sl)

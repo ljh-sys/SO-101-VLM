@@ -41,28 +41,96 @@ let pollTimer: ReturnType<typeof setInterval> | null = null
 let inflight: Promise<SharedStatusSnapshot | null> | null = null
 let lastPollAt = 0
 
+function computeBusOffline(connected: boolean, servos?: Record<string, ServoState>): boolean {
+  if (!connected || !servos) return false
+  let count = 0
+  for (const key in servos) {
+    const s = servos[key]
+    if (!s) continue
+    count += 1
+    if (s.position != null || !isServoCommError(s.error)) return false
+  }
+  return count > 0
+}
+
+function applyHealth(h: StatusHealth | undefined): void {
+  if (!h) return
+  const tele: string[] = []
+  if (typeof h.min_voltage === 'number') tele.push(`${h.min_voltage.toFixed(1)}V`)
+  if (typeof h.max_temperature === 'number') tele.push(`${h.max_temperature}°C`)
+  healthTelemetry.value = tele.join(' / ')
+  if (h.level && h.level !== 'ok' && Array.isArray(h.alerts) && h.alerts.length > 0) {
+    healthLevel.value = h.level
+    healthAlertText.value = h.alerts.join('；')
+  } else {
+    healthLevel.value = 'ok'
+    healthAlertText.value = ''
+  }
+}
+
+function sameHealth(a?: StatusHealth, b?: StatusHealth): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  if (
+    a.ok !== b.ok ||
+    a.level !== b.level ||
+    a.min_voltage !== b.min_voltage ||
+    a.max_temperature !== b.max_temperature
+  ) {
+    return false
+  }
+  const alertsA = a.alerts || []
+  const alertsB = b.alerts || []
+  if (alertsA.length !== alertsB.length) return false
+  for (let i = 0; i < alertsA.length; i += 1) {
+    if (alertsA[i] !== alertsB[i]) return false
+  }
+  return true
+}
+
 function applyStatus(st: SharedStatusSnapshot): void {
   snapshot.value = st
   statusLoaded.value = true
-  liveConnected.value = Boolean(st.connected)
-  const servoEntries = Object.values(st.servos || {})
-  const allLost =
-    Boolean(st.connected) &&
-    servoEntries.length > 0 &&
-    servoEntries.every((s) => s.position == null && isServoCommError(s.error))
-  busOffline.value = allLost
-  const h = st.health
-  if (h) {
-    const tele: string[] = []
-    if (typeof h.min_voltage === 'number') tele.push(`${h.min_voltage.toFixed(1)}V`)
-    if (typeof h.max_temperature === 'number') tele.push(`${h.max_temperature}°C`)
-    healthTelemetry.value = tele.join(' / ')
-    if (h.level && h.level !== 'ok' && Array.isArray(h.alerts) && h.alerts.length > 0) {
-      healthLevel.value = h.level
-      healthAlertText.value = h.alerts.join('；')
-    } else {
-      healthLevel.value = 'ok'
-      healthAlertText.value = ''
+  const isConnected = Boolean(st.connected)
+  liveConnected.value = isConnected
+  busOffline.value = computeBusOffline(isConnected, st.servos)
+  applyHealth(st.health)
+}
+
+export function applyRobotWsState(msg: Partial<SharedStatusSnapshot>): void {
+  const prev = snapshot.value
+  const nextConnected = msg.connected !== undefined ? Boolean(msg.connected) : Boolean(prev?.connected)
+  const nextPort = msg.port !== undefined ? msg.port : prev?.port
+  const nextBaud = msg.baud !== undefined ? msg.baud : prev?.baud
+  const nextTeachMode = msg.teach_mode !== undefined ? Boolean(msg.teach_mode) : prev?.teach_mode
+  const nextIds = msg.ids !== undefined ? msg.ids : prev?.ids
+  const nextServos = msg.servos !== undefined ? msg.servos : prev?.servos
+  const nextHealth = msg.health !== undefined ? msg.health : prev?.health
+
+  statusLoaded.value = true
+  liveConnected.value = nextConnected
+  busOffline.value = computeBusOffline(nextConnected, nextServos)
+  if (msg.health !== undefined) {
+    applyHealth(msg.health)
+  }
+
+  const metaChanged =
+    prev === null ||
+    prev.connected !== nextConnected ||
+    prev.port !== nextPort ||
+    prev.baud !== nextBaud ||
+    prev.teach_mode !== nextTeachMode ||
+    !sameHealth(prev.health, nextHealth)
+
+  if (metaChanged) {
+    snapshot.value = {
+      connected: nextConnected,
+      port: nextPort,
+      baud: nextBaud,
+      teach_mode: nextTeachMode,
+      ids: nextIds,
+      servos: nextServos,
+      health: nextHealth,
     }
   }
 }

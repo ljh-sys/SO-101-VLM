@@ -19,7 +19,7 @@ from so101.motion.calibrated_pick import (
     execute_hover_xy,
     preflight_cartesian_waypoints,
 )
-from so101.motion.trajectory import clamp_joint_tick_to_limits, execute_safe_trajectory
+from so101.motion.trajectory import DEFAULT_SERVO_ACCEL, clamp_joint_tick_to_limits, execute_safe_trajectory
 
 
 def test_handeye_reprojection_self_check_pass_and_fail():
@@ -190,7 +190,7 @@ def test_joint_limit_clamp_and_hardware_smooth_profile():
     )
     assert not mr.aborted and not mr.blocked
     assert abs(mr.achieved_ticks[1] - 2448) <= 9
-    assert accel_calls and accel_calls[0] == 24
+    assert accel_calls and accel_calls[0] == DEFAULT_SERVO_ACCEL
     assert speed_calls and speed_calls[0][1] > speed_calls[0][2] >= 240  # 长行程轴快、短行程轴同步且不低于下限
 
 

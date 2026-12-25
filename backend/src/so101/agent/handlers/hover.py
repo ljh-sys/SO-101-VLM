@@ -100,12 +100,17 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                 depth_target_meta = depth_res
             else:
                 # 若单应跨度与深度宽度同时存在且深度被斜视自遮挡显著压窄，避免把近圆立体物预张口与定爪退让误收窄；
-                # 但对于旋转卡壳已明确检出短边（长宽比 >=1.24 或短边较对角线收窄 >=8mm）的非圆物体，保留真实短边宽以配合短边转腕抓取
+                # 但对于旋转卡壳已明确检出短边（长宽比 >=1.24 或短边较对角线收窄 >=8.5mm）的非圆物体，保留真实短边宽以配合短边转腕抓取
                 d_l = float(depth_res.get("length_mm", d_w))
                 d_max = float(depth_res.get("max_span_mm", d_l) or d_l)
                 scan_has_clear_short_side = (
                     (d_l / max(1.0, d_w)) >= 1.24 and (d_l - d_w) >= 6.0
-                ) or ((d_max - d_w) >= 8.0 and d_w <= d_max * 0.85)
+                ) or (
+                    (d_l / max(1.0, d_w)) >= 1.12
+                    and (d_l - d_w) >= 5.0
+                    and (d_max - d_w) >= 8.5
+                    and d_w <= d_max * 0.85
+                )
                 if not (has_axis_arg or explicit_off_center or scan_has_clear_short_side):
                     # 近圆等轴立体物（如球/果）在斜视扫描下沿视线方向易自遮挡压扁短轴 d_w，
                     # 但横向主轴 d_l 不受遮挡；结合单应长边上限还原真实外径，确保定爪退到物体外侧而不压肩
@@ -160,7 +165,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
         sc_l = float(depth_target_meta.get("length_mm", sc_w) or sc_w)
         sc_max = float(depth_target_meta.get("max_span_mm", sc_l) or sc_l)
         sc_elong = float(depth_target_meta.get("elongation", sc_l / max(1.0, sc_w)) or (sc_l / max(1.0, sc_w)))
-        if sc_max <= 48.0 and sc_l <= 48.0 and sc_elong < 1.25:
+        if sc_max <= 62.0 and sc_l <= 62.0 and sc_elong < 1.32:
             off_center_grasp = False
             explicit_off_center = False
             if sc_w >= 6.0:
@@ -258,8 +263,8 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                     "error": "目标位置超出机械臂可达范围，请改选更靠近基座的位置",
                     "achieved": curr_pose,
                 }, 0.0, False, False, False
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("悬停可达性预检跳过: %s", exc)
     # 扫描位 3D 沿真实张合轴外缘贴边修正：只要扫描位有足够前景点云（哪怕外推桌面导致测高被拒），
     # 均直接投影点云到规划张合轴 e_x 实测固定爪侧真实外缘，消除 VLM 点击偏心或物体不对称
     scan_jaw_edge_meta: dict[str, Any] | None = None
@@ -319,8 +324,8 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                         if _workspace_reach_error(cand_x, cand_y, local_z) is None:
                             hover_obj_x, hover_obj_y, hover_obj_w = cand_x, cand_y, w_eff
                             obj_w = w_eff
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("扫描位 3D 外缘贴边修正跳过: %s", exc)
     ctx.at_scan_pose = False
     ctx.last_pick_scan_uv = (round(u_use, 1), round(v_use, 1))
     ctx.placed_ok = False
@@ -388,10 +393,11 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
         try:
             hover_corridor_obs = float(
                 ctx.elevation_map.query_corridor_max_z(
-                    (curr_pose["x_mm"], curr_pose["y_mm"]), (tx, ty), half_width_mm=34.0
+                    (curr_pose["x_mm"], curr_pose["y_mm"]), (tx, ty), half_width_mm=22.0
                 )
             )
-        except Exception:
+        except Exception as exc:
+            logger.debug("悬停走廊避障查询跳过: %s", exc)
             hover_corridor_obs = 0.0
     hover_fn = _dp().execute_hover_xy
     hover_kw = dict(
@@ -650,8 +656,8 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                                             "refined_target_xy_mm": [edge_tx_rgb, edge_ty_rgb],
                                             "refined_roll_deg": roll_val,
                                         }
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug("悬停 RGB 边缘检测跳过: %s", exc)
                 elif float(h3d.get("delta_norm_mm", 999.0)) <= 36.0:
                     delta_norm_h3 = float(h3d.get("delta_norm_mm", 999.0))
                     # 当悬停 3D 实测可靠（|table_bias_mm| <= 18mm）且非偏心抓点时，直接对齐正上方真实 3D 中心；
@@ -686,7 +692,10 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                         isinstance(auto_roll_meta, dict) and bool(auto_roll_meta.get("rotated"))
                     )
                     h3_has_short = ((ref_l / max(1.0, ref_w)) >= 1.24 and (ref_l - ref_w) >= 6.0) or (
-                        (ref_max - ref_w) >= 8.0 and ref_w <= ref_max * 0.85
+                        (ref_l / max(1.0, ref_w)) >= 1.12
+                        and (ref_l - ref_w) >= 5.0
+                        and (ref_max - ref_w) >= 8.5
+                        and ref_w <= ref_max * 0.85
                     )
                     if not (has_short_roll or off_center_grasp or h3_has_short) and ref_l > ref_w and (ref_l / max(1.0, ref_w)) <= 1.24:
                         cap_l = float(footprint_meta["long_mm"]) * 1.05 if footprint_meta is not None else ref_l
@@ -750,7 +759,8 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                             h3d["recommended_roll_deg"] = None
                             h3d["roll_suppressed_reason"] = "axis_or_off_center_locked"
                         else:
-                            # 仅对真正各向同性的近圆物（长宽比 <1.22 且全向跨度差 <7mm）或严重月牙遮挡才抑制转腕
+                            # 仅对真正各向同性的近圆物（长宽比 <1.22 且全向跨度差 <7mm）或严重月牙遮挡才抑制转腕；
+                            # 若近距高置信悬停 3D 已清晰检出强细长结构且当前未转腕跨度偏宽，信任近距 3D 不被远景模糊扫描误压制。
                             scan_is_isotropic = (
                                 isinstance(depth_target_meta, dict)
                                 and bool(depth_target_meta.get("reliable"))
@@ -761,12 +771,52 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                                 )
                                 and float(depth_target_meta.get("span_saving_mm", 0.0) or 0.0) < 7.0
                             )
-                            hover_width_clipped = has_scan_3d_width and raw_h3_w < obj_w * 0.72
+                            h3_jaw_span = (
+                                float(jedge_span_check.get("span_mm", 0.0) or 0.0)
+                                if isinstance(jedge_span_check, dict)
+                                else 0.0
+                            )
+                            hover_high_conf_elongated = (
+                                int(h3d.get("fg_points", 0) or 0) >= 1200
+                                and float(h3d.get("valid_ratio", 0.0) or 0.0) >= 0.70
+                                and float(h3d.get("elongation", ref_l / max(1.0, raw_h3_w)) or 1.0) >= 1.35
+                                and float(h3d.get("span_saving_mm", 0.0) or 0.0) >= 14.0
+                                and h3_jaw_span > 0.0
+                                and (h3_jaw_span >= 50.0 or raw_h3_w <= h3_jaw_span * 0.80)
+                            )
+                            if hover_high_conf_elongated:
+                                scan_is_isotropic = False
+                            scan_max_span = 0.0
+                            if isinstance(depth_target_meta, dict) and bool(depth_target_meta.get("reliable")):
+                                scan_max_span = float(
+                                    depth_target_meta.get("max_span_mm")
+                                    or depth_target_meta.get("length_mm")
+                                    or depth_target_meta.get("width_mm")
+                                    or 0.0
+                                )
+                            elif isinstance(scan_jaw_edge_meta, dict):
+                                scan_max_span = float(scan_jaw_edge_meta.get("span_mm", 0.0) or 0.0)
+                            hover_overall_span = max(ref_max, ref_l, raw_h3_w)
+                            hover_width_clipped = scan_max_span > 0.0 and hover_overall_span < scan_max_span * 0.72
                             if scan_is_isotropic or hover_width_clipped:
                                 rec_roll_cand = None
                                 h3d["recommended_roll_deg"] = None
                                 h3d["roll_suppressed_reason"] = "isotropic_or_clipped_hover"
+                            elif (
+                                abs(float(rec_roll_cand) - roll_val) < 22.0
+                                or (
+                                    float(h3d.get("elongation", ref_l / max(1.0, raw_h3_w)) or 1.0) < 1.28
+                                    and (h3_jaw_span <= 0.0 or h3_jaw_span < 54.0)
+                                )
+                            ):
+                                rec_roll_cand = None
+                                h3d["recommended_roll_deg"] = None
+                                h3d["roll_suppressed_reason"] = "small_hover_roll_delta"
                     ref_roll = float(rec_roll_cand) if rec_roll_cand is not None else roll_val
+                    if rec_roll_cand is not None and abs(ref_roll - roll_val) > 6.0 and 6.0 <= raw_h3_w <= 98.0:
+                        ref_w = round(raw_h3_w, 1)
+                        h3d["width_mm"] = ref_w
+                        ctx.hover_jaw_edges_xy_mm = None
                     open_span_now = effective_open_span_mm()
                     ref_clear = compute_fixed_jaw_clearance_mm(ref_w, open_span_now)
                     ref_tx, ref_ty, _ = kinematics.compensate_single_jaw_xy(
@@ -820,7 +870,8 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                             ref_edge_gap = (float(fe_3d[0]) - ref_tx) * jx + (float(fe_3d[1]) - ref_ty) * jy
                             if math.hypot(jx, jy) > 0.5 and (ref_edge_gap < g_target - 1.2 or ref_edge_gap > g_target + 2.5):
                                 shift_ref = ref_edge_gap - g_target  # 正=拉近物体，负=远离物体
-                                if abs(shift_ref) <= 24.0 and (open_span_now - (live_span + g_target)) >= 6.0:
+                                if abs(shift_ref) <= 40.0 and (open_span_now - (live_span + g_target)) >= 6.0:
+                                    shift_ref = max(-24.0, min(28.0, shift_ref))
                                     cand_tx = round(ref_tx + shift_ref * jx, 1)
                                     cand_ty = round(ref_ty + shift_ref * jy, 1)
                                     if _workspace_reach_error(cand_tx, cand_ty) is None:
@@ -885,7 +936,16 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                         auto_descend_ok = (
                             args.get("auto_descend", True) is not False
                             and not off_center_grasp
-                            and ctx.consecutive_empty_grasps == 0
+                            and (
+                                ctx.consecutive_empty_grasps == 0
+                                or (
+                                    ctx.consecutive_empty_grasps == 1
+                                    and delta_norm_h3 <= 10.0
+                                    and int(h3d.get("fg_points", 0)) >= 800
+                                    and float(h3d.get("valid_ratio", 0.0)) >= 0.70
+                                    and h3_height_matches_scan
+                                )
+                            )
                             and not res_h.get("blocked")
                             and not ctx.abort_fn()()
                             and float(h3d.get("valid_ratio", 0.0)) >= 0.45

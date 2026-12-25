@@ -318,6 +318,7 @@ class ArmRuntime:
                 "temperature": self._smooth_temperature(sid, reading.temperature),
                 "voltage": reading.voltage,
                 "speed": reading.speed,
+                "load": reading.load,
                 "torque": reading.torque,
                 "moving": reading.moving,
                 "error": reading.error,
@@ -350,6 +351,7 @@ class ArmRuntime:
             "temperature": reading.temperature,
             "voltage": reading.voltage,
             "speed": reading.speed,
+            "load": reading.load,
             "torque": reading.torque,
             "moving": reading.moving,
             "error": reading.error,
@@ -481,7 +483,8 @@ class ArmRuntime:
                             r = bus.read_status(sid)
                             if not r.error and r.position is not None:
                                 ensure_servo_eeprom_covers_position(bus, sid, int(r.position))
-                        except Exception:
+                        except Exception as exc:
+                            logger.debug("检测舵机 #%d EEPROM 限位范围跳过: %s", sid, exc)
                             continue
                     hw_limits = get_hardware_joint_limits()
         except Exception:
@@ -571,10 +574,13 @@ class ArmRuntime:
         return False
 
     def startup_autoconnect(self) -> None:
-        """启动时自动连接配置的串口。"""
+        """启动时自动连接配置的串口；未配置串口时静默跳过。"""
         with self.lock:
-            port = str(self.state["serial_port"])
+            port = str(self.state.get("serial_port") or "").strip()
             baud = int(self.state["serial_baud"])
+        if not port:
+            logger.debug("未配置默认串口，跳过启动自动连接")
+            return
         try:
             found = self.open_serial(port, baud)
         except Exception as exc:
@@ -588,18 +594,24 @@ class ArmRuntime:
 
     def shutdown(self) -> None:
         """退出时先安全中止智能体与冻结运动，再停止轮询并关闭串口。"""
-        with contextlib.suppress(Exception):
+        try:
             from so101.agent.state import state as agent_state
             agent_state.request_abort()
-        with contextlib.suppress(Exception):
+        except Exception as exc:
+            logger.debug("退出时请求中止智能体异常: %s", exc)
+        try:
             self.freeze_in_place()
+        except Exception as exc:
+            logger.debug("退出时冻结机械臂异常: %s", exc)
         self.stop_polling()
         with self.lock:
             bus: ServoBus | None = self.state["bus"]
             self.state["bus"] = None
         if bus is not None:
-            with contextlib.suppress(Exception):
+            try:
                 bus.close()
+            except Exception as exc:
+                logger.debug("退出时关闭串口异常: %s", exc)
 
 
 runtime = ArmRuntime()

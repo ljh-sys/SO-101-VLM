@@ -1,0 +1,894 @@
+"""放置松爪后口沿安全垂直撤离与桌面感知 move_relative 净空单元测试。"""
+from __future__ import annotations
+
+import math
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from so101 import kinematics
+from so101.agent.context import SessionContext
+from so101.agent.handlers.cartesian import handle_move_relative, handle_move_to
+from so101.domain.agent import AgentRunSpec
+from so101.domain.pose import MotionResult
+from so101.motion import calibrated_pick as cp
+
+
+def _make_start_ticks(x: float, y: float, z: float, *, pitch: float = 82.0, roll: float = 0.0, grip: int = 1750) -> dict[int, int]:
+    sol, _, msg = kinematics.solve_ik_flexible_pitch(x, y, z, preferred_pitch_deg=pitch, roll_deg=roll)
+    assert sol is not None, f"起始位 IK 求解失败: {msg}"
+    return {**sol, 6: grip}
+
+
+def test_container_drop_retreat_clears_rim_without_scan_ticks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """容器投放（target_height_mm=88, post_release_scan_ticks=None）空爪撤离须纯垂直越过 rim_z + 40mm，不虚爬 held clear_z 且无停顿。"""
+    surface_z = -104.0
+    target_h = 88.0
+    rim_z = surface_z + target_h  # -16.0mm
+    start_ticks = _make_start_ticks(200.0, 40.0, 60.0, pitch=82.0, roll=0.0)
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    released = {"done": False}
+
+    def fake_path(bus, ticks, wps, **kw):
+        last = dict(wps[-1])
+        end_pose = kinematics.fk_ticks(last)
+        # 模拟融合落位阶段轻微下垂 6mm（更贴近口沿），验证空爪撤离仍严格垂直抬高至 safe_rim_z
+        if not released["done"]:
+            sol_droop, _, _ = kinematics.solve_ik_flexible_pitch(
+                end_pose["x_mm"],
+                end_pose["y_mm"],
+                end_pose["z_mm"] - 6.0,
+                preferred_pitch_deg=90.0,
+                roll_deg=0.0,
+                seed_ticks=last,
+            )
+            if sol_droop is not None:
+                last = {**last, **sol_droop}
+                end_pose = kinematics.fk_ticks(last)
+        events.append(("path", {"n_wps": len(wps), "z": round(end_pose["z_mm"], 1), **kw}))
+        return MotionResult(achieved_ticks=last, achieved_pose=end_pose, elapsed_s=0.3, blocked=False, aborted=False)
+
+    def fake_linear(bus, ticks, *, tx, ty, tz, **kw):
+        sol, _, _ = kinematics.solve_ik_flexible_pitch(
+            tx, ty, tz, preferred_pitch_deg=kw.get("pitch_deg", 90.0), roll_deg=kw.get("roll_deg", 0.0), seed_ticks=ticks
+        )
+        assert sol is not None
+        nxt = {**ticks, **sol}
+        if not kw.get("keep_grip", True):
+            nxt[6] = kinematics.gripper_open_tick()
+        events.append((
+            "linear",
+            {
+                "phase": "retreat" if released["done"] else "descend",
+                "tx": round(tx, 1),
+                "ty": round(ty, 1),
+                "tz": round(tz, 1),
+                "keep_grip": kw.get("keep_grip"),
+                "trim": kw.get("enable_gravity_trim"),
+                "settle": kw.get("settle_after_s"),
+                "speed": kw.get("max_speed_rad_s"),
+            },
+        ))
+        return nxt, 0.25, False, False, 0.1
+
+    def fake_gripper(bus, open_gripper=True, **kw):
+        if open_gripper:
+            released["done"] = True
+            events.append(("release", {}))
+        return {"elapsed_s": 0.1, "aborted": False, "holding": False}
+
+    monkeypatch.setattr(cp.motion, "execute_cartesian_path", fake_path)
+    monkeypatch.setattr(cp, "_move_cartesian_linear", fake_linear)
+    monkeypatch.setattr(cp.motion, "execute_gripper", fake_gripper)
+    monkeypatch.setattr(cp.motion, "read_arm_ticks", lambda bus, fb: dict(fb))
+
+    res = cp.execute_place_xy(
+        MagicMock(),
+        start_ticks,
+        place_x_mm=235.0,
+        place_y_mm=-15.0,
+        surface_z_mm=surface_z,
+        place_height_mm=104.0,
+        held_width_mm=22.0,
+        held_height_mm=22.0,
+        target_height_mm=target_h,
+        roll_deg=0.0,
+        post_release_scan_ticks=None,
+    )
+
+    assert res["ok"] is True and res["placed"] is True
+    assert res["at_scan_pose"] is False
+    retreat_calls = [info for kind, info in events if kind == "linear" and info["phase"] == "retreat"]
+    assert len(retreat_calls) == 1
+    ret = retreat_calls[0]
+    # 必须纯垂直抬升（水平坐标与释放点一致），严格高于 rim_z + 40mm（不叠加 drop_z + 24mm，也不虚爬至持物 clear_z）
+    assert abs(ret["tx"] - res["placed_xy_mm"][0]) < 0.2
+    assert abs(ret["ty"] - res["placed_xy_mm"][1]) < 0.2
+    assert abs(ret["tz"] - (rim_z + 40.0)) < 0.2
+    assert ret["tz"] < res["clear_z_mm"] - 5.0
+    assert ret["keep_grip"] is False
+    assert ret["trim"] is False
+    assert ret["settle"] == 0.0
+    assert ret["speed"] == 2.85
+    assert res["retreat_z_mm"] == ret["tz"]
+    assert res["achieved"]["z_mm"] >= rim_z + 37.0
+
+
+def test_container_drop_with_scan_ticks_lifts_vertically_before_horizontal_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """容器投放带 post_release_scan_ticks 时，须以紧融合（blend_ticks<=30）单段执行 [ret_wp, scan_wp]，先垂直脱离口沿再无停顿回扫描位。"""
+    surface_z = -104.0
+    target_h = 88.0
+    rim_z = surface_z + target_h  # -16.0mm
+    start_ticks = _make_start_ticks(200.0, 40.0, 60.0, pitch=82.0, roll=0.0)
+    scan_ticks = _make_start_ticks(170.0, 0.0, 120.0, pitch=55.0, roll=0.0, grip=kinematics.gripper_open_tick())
+
+    timeline: list[tuple[str, dict[str, Any]]] = []
+    released = {"done": False}
+
+    def fake_path(bus, ticks, wps, **kw):
+        start_pose = kinematics.fk_ticks(ticks)
+        wp_poses = [kinematics.fk_ticks(w) for w in wps]
+        last = dict(wps[-1])
+        end_pose = wp_poses[-1]
+        timeline.append((
+            "path",
+            {
+                "after_release": released["done"],
+                "n_wps": len(wps),
+                "wp_poses": wp_poses,
+                "start_z": round(start_pose["z_mm"], 1),
+                "end_z": round(end_pose["z_mm"], 1),
+                "blend_ticks": kw.get("blend_ticks"),
+                "settle": kw.get("settle_after_s"),
+                "speed": kw.get("max_speed_rad_s"),
+                "trim": kw.get("enable_gravity_trim"),
+            },
+        ))
+        return MotionResult(achieved_ticks=last, achieved_pose=end_pose, elapsed_s=0.35, blocked=False, aborted=False)
+
+    def fake_linear(bus, ticks, *, tx, ty, tz, **kw):
+        sol, _, _ = kinematics.solve_ik_flexible_pitch(
+            tx, ty, tz, preferred_pitch_deg=kw.get("pitch_deg", 90.0), roll_deg=kw.get("roll_deg", 0.0), seed_ticks=ticks
+        )
+        assert sol is not None
+        nxt = {**ticks, **sol}
+        if not kw.get("keep_grip", True):
+            nxt[6] = kinematics.gripper_open_tick()
+        timeline.append((
+            "linear",
+            {
+                "after_release": released["done"],
+                "tx": round(tx, 1),
+                "ty": round(ty, 1),
+                "tz": round(tz, 1),
+                "settle": kw.get("settle_after_s"),
+                "trim": kw.get("enable_gravity_trim"),
+                "speed": kw.get("max_speed_rad_s"),
+            },
+        ))
+        return nxt, 0.25, False, False, 0.1
+
+    def fake_gripper(bus, open_gripper=True, **kw):
+        if open_gripper:
+            released["done"] = True
+            timeline.append(("release", {}))
+        return {"elapsed_s": 0.1, "aborted": False, "holding": False}
+
+    monkeypatch.setattr(cp.motion, "execute_cartesian_path", fake_path)
+    monkeypatch.setattr(cp, "_move_cartesian_linear", fake_linear)
+    monkeypatch.setattr(cp.motion, "execute_gripper", fake_gripper)
+    monkeypatch.setattr(cp.motion, "read_arm_ticks", lambda bus, fb: dict(fb))
+
+    res = cp.execute_place_xy(
+        MagicMock(),
+        start_ticks,
+        place_x_mm=235.0,
+        place_y_mm=-15.0,
+        surface_z_mm=surface_z,
+        place_height_mm=104.0,
+        held_width_mm=22.0,
+        held_height_mm=22.0,
+        target_height_mm=target_h,
+        roll_deg=0.0,
+        post_release_scan_ticks=scan_ticks,
+    )
+
+    assert res["ok"] is True and res["placed"] is True and res["at_scan_pose"] is True
+    rel_idx = next(i for i, (k, _) in enumerate(timeline) if k == "release")
+    post_events = timeline[rel_idx + 1 :]
+    # 松爪后无单独线性抬停，直接单次紧融合轨迹 [ret_wp, scan_wp]
+    assert len(post_events) == 1
+    assert post_events[0][0] == "path"
+    ret_info = post_events[0][1]
+    assert ret_info["n_wps"] == 2
+    assert ret_info["blend_ticks"] is not None and ret_info["blend_ticks"] <= 30
+    assert ret_info["speed"] == 2.90
+    assert ret_info["settle"] == 0.10
+    assert ret_info["trim"] is True
+    # 第一路点 ret_wp 必须位于释放点正上方空爪安全高度（rim_z + 40mm，且低于持物 clear_z）
+    ret_wp_pose = ret_info["wp_poses"][0]
+    assert abs(ret_wp_pose["x_mm"] - res["placed_xy_mm"][0]) < 1.5
+    assert abs(ret_wp_pose["y_mm"] - res["placed_xy_mm"][1]) < 1.5
+    assert ret_wp_pose["z_mm"] >= rim_z + 39.0
+    assert ret_wp_pose["z_mm"] < res["clear_z_mm"] - 5.0
+    assert res["retreat_z_mm"] >= rim_z + 40.0 - 0.1
+
+
+def test_container_retreat_falls_back_on_ik_failure_instead_of_skipping_vertical_lift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """最高 safe_rim_z 逆解失败时，必须阶梯降级到次高口沿安全高度完成垂直脱离并融合回扫描位，绝不静默跳过垂直抬升。"""
+    surface_z = -104.0
+    target_h = 88.0
+    rim_z = surface_z + target_h  # -16.0mm
+    start_ticks = _make_start_ticks(200.0, 40.0, 60.0, pitch=82.0, roll=0.0)
+    scan_ticks = _make_start_ticks(170.0, 0.0, 120.0, pitch=55.0, roll=0.0, grip=kinematics.gripper_open_tick())
+
+    released = {"done": False}
+    retreat_attempts: list[float] = []
+    post_path_calls: list[dict[str, Any]] = []
+    orig_solve_ik = kinematics.solve_ik_flexible_pitch
+
+    def fake_solve_ik(x, y, z, **kw):
+        if released["done"]:
+            retreat_attempts.append(round(float(z), 1))
+            if len(retreat_attempts) == 1:
+                return None, 99.0, "模拟最高撤离点不可达"
+        return orig_solve_ik(x, y, z, **kw)
+
+    def fake_path(bus, ticks, wps, **kw):
+        if released["done"]:
+            post_path_calls.append({
+                "n_wps": len(wps),
+                "ret_z": round(kinematics.fk_ticks(wps[0])["z_mm"], 1),
+                "blend_ticks": kw.get("blend_ticks"),
+            })
+        last = dict(wps[-1])
+        return MotionResult(achieved_ticks=last, achieved_pose=kinematics.fk_ticks(last), elapsed_s=0.3, blocked=False, aborted=False)
+
+    def fake_linear(bus, ticks, *, tx, ty, tz, **kw):
+        sol, _, _ = orig_solve_ik(
+            tx, ty, tz, preferred_pitch_deg=kw.get("pitch_deg", 90.0), roll_deg=kw.get("roll_deg", 0.0), seed_ticks=ticks
+        )
+        assert sol is not None
+        nxt = {**ticks, **sol}
+        return nxt, 0.2, False, False, 0.1
+
+    def fake_gripper(bus, open_gripper=True, **kw):
+        if open_gripper:
+            released["done"] = True
+        return {"elapsed_s": 0.1, "aborted": False, "holding": False}
+
+    monkeypatch.setattr(cp.kinematics, "solve_ik_flexible_pitch", fake_solve_ik)
+    monkeypatch.setattr(cp.motion, "execute_cartesian_path", fake_path)
+    monkeypatch.setattr(cp, "_move_cartesian_linear", fake_linear)
+    monkeypatch.setattr(cp.motion, "execute_gripper", fake_gripper)
+    monkeypatch.setattr(cp.motion, "read_arm_ticks", lambda bus, fb: dict(fb))
+
+    res = cp.execute_place_xy(
+        MagicMock(),
+        start_ticks,
+        place_x_mm=235.0,
+        place_y_mm=-15.0,
+        surface_z_mm=surface_z,
+        place_height_mm=104.0,
+        held_width_mm=22.0,
+        held_height_mm=22.0,
+        target_height_mm=target_h,
+        roll_deg=0.0,
+        post_release_scan_ticks=scan_ticks,
+    )
+
+    assert res["ok"] is True and res["at_scan_pose"] is True
+    assert len(retreat_attempts) == 2
+    assert retreat_attempts[1] < retreat_attempts[0]
+    assert retreat_attempts[1] >= rim_z + 22.0 - 0.1
+    assert len(post_path_calls) == 1
+    assert post_path_calls[0]["n_wps"] == 2
+    assert post_path_calls[0]["blend_ticks"] <= 30
+    assert post_path_calls[0]["ret_z"] >= rim_z + 21.0
+    assert res["retreat_z_mm"] == retreat_attempts[1]
+
+
+def test_flat_table_drop_retreats_safely_and_fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    """平桌放置（target_height_mm=0）保持两段精准轻放（开重力积分），松爪后无停顿快速垂直撤离（>= max(drop_z+24, local_z+32)）。"""
+    surface_z = -104.0
+    start_ticks = _make_start_ticks(200.0, 40.0, 30.0, pitch=82.0, roll=0.0)
+    released = {"done": False}
+    descent_calls: list[dict[str, Any]] = []
+    retreat_calls: list[dict[str, Any]] = []
+
+    def fake_path(bus, ticks, wps, **kw):
+        last = dict(wps[-1])
+        return MotionResult(achieved_ticks=last, achieved_pose=kinematics.fk_ticks(last), elapsed_s=0.3, blocked=False, aborted=False)
+
+    def fake_linear(bus, ticks, *, tx, ty, tz, **kw):
+        rec = {
+            "tz": round(tz, 1),
+            "trim": kw.get("enable_gravity_trim"),
+            "settle": kw.get("settle_after_s"),
+            "speed": kw.get("max_speed_rad_s"),
+        }
+        if released["done"]:
+            retreat_calls.append(rec)
+        else:
+            descent_calls.append(rec)
+        sol, _, _ = kinematics.solve_ik_flexible_pitch(
+            tx, ty, tz, preferred_pitch_deg=kw.get("pitch_deg", 90.0), roll_deg=kw.get("roll_deg", 0.0), seed_ticks=ticks
+        )
+        assert sol is not None
+        return {**ticks, **sol}, 0.2, False, False, 0.1
+
+    def fake_gripper(bus, open_gripper=True, **kw):
+        if open_gripper:
+            released["done"] = True
+        return {"elapsed_s": 0.1, "aborted": False, "holding": False}
+
+    monkeypatch.setattr(cp.motion, "execute_cartesian_path", fake_path)
+    monkeypatch.setattr(cp, "_move_cartesian_linear", fake_linear)
+    monkeypatch.setattr(cp.motion, "execute_gripper", fake_gripper)
+    monkeypatch.setattr(cp.motion, "read_arm_ticks", lambda bus, fb: dict(fb))
+
+    res = cp.execute_place_xy(
+        MagicMock(),
+        start_ticks,
+        place_x_mm=230.0,
+        place_y_mm=-10.0,
+        surface_z_mm=surface_z,
+        place_height_mm=20.0,
+        held_width_mm=24.0,
+        held_height_mm=24.0,
+        target_height_mm=0.0,
+        roll_deg=0.0,
+        post_release_scan_ticks=None,
+    )
+
+    assert res["ok"] is True and res["placed"] is True
+    # 精准平桌下探仍保持 enable_gravity_trim=True
+    assert any(c["trim"] is True and c["speed"] == 1.95 for c in descent_calls)
+    assert len(retreat_calls) == 1
+    expected_z = max(res["drop_z_mm"] + 24.0, surface_z + 32.0)
+    assert abs(retreat_calls[0]["tz"] - expected_z) <= 0.2
+    assert retreat_calls[0]["settle"] == 0.0
+    assert retreat_calls[0]["speed"] == 2.85
+    assert retreat_calls[0]["trim"] is False
+    assert res["retreat_z_mm"] == retreat_calls[0]["tz"]
+    # 平桌撤离不强行猛拉到过高的巡航高度
+    assert retreat_calls[0]["tz"] <= res["drop_z_mm"] + 34.0
+
+
+def test_far_container_drop_fuses_transit_and_drop_with_feedforward_no_trim(monkeypatch: pytest.MonkeyPatch) -> None:
+    """远端容器投放（r > 255mm, refine_xy_callback=None）须单次融合越障+前馈下探，禁用重力积分微调消除到位后二次蹭动。"""
+    surface_z = -80.0
+    target_h = 50.0
+    start_ticks = _make_start_ticks(200.0, 40.0, 120.0, pitch=82.0, roll=0.0)
+    place_x, place_y = 260.0, -130.0  # r ≈ 290.7mm > 255mm
+
+    released = {"done": False}
+    pre_release_paths: list[dict[str, Any]] = []
+    pre_release_linears: list[dict[str, Any]] = []
+
+    def fake_path(bus, ticks, wps, **kw):
+        poses = [kinematics.fk_ticks(w) for w in wps]
+        if not released["done"]:
+            pre_release_paths.append({
+                "n_wps": len(wps),
+                "poses": poses,
+                "blend_ticks": kw.get("blend_ticks"),
+                "speed": kw.get("max_speed_rad_s"),
+                "trim": kw.get("enable_gravity_trim"),
+                "settle": kw.get("settle_after_s"),
+            })
+        last = dict(wps[-1])
+        return MotionResult(achieved_ticks=last, achieved_pose=poses[-1], elapsed_s=0.35, blocked=False, aborted=False)
+
+    def fake_linear(bus, ticks, *, tx, ty, tz, **kw):
+        if not released["done"]:
+            pre_release_linears.append({
+                "tx": round(tx, 1),
+                "ty": round(ty, 1),
+                "tz": round(tz, 1),
+                "trim": kw.get("enable_gravity_trim"),
+                "speed": kw.get("max_speed_rad_s"),
+            })
+        sol, _, _ = kinematics.solve_ik_flexible_pitch(
+            tx, ty, tz, preferred_pitch_deg=kw.get("pitch_deg", 90.0), roll_deg=kw.get("roll_deg", 0.0), seed_ticks=ticks
+        )
+        assert sol is not None
+        return {**ticks, **sol}, 0.2, False, False, 0.1
+
+    def fake_gripper(bus, open_gripper=True, **kw):
+        if open_gripper:
+            released["done"] = True
+        return {"elapsed_s": 0.1, "aborted": False, "holding": False}
+
+    monkeypatch.setattr(cp.motion, "execute_cartesian_path", fake_path)
+    monkeypatch.setattr(cp, "_move_cartesian_linear", fake_linear)
+    monkeypatch.setattr(cp.motion, "execute_gripper", fake_gripper)
+    monkeypatch.setattr(cp.motion, "read_arm_ticks", lambda bus, fb: dict(fb))
+
+    res = cp.execute_place_xy(
+        MagicMock(),
+        start_ticks,
+        place_x_mm=place_x,
+        place_y_mm=place_y,
+        surface_z_mm=surface_z,
+        place_height_mm=85.0,
+        held_width_mm=24.0,
+        held_height_mm=24.0,
+        target_height_mm=target_h,
+        roll_deg=0.0,
+        refine_xy_callback=None,
+        post_release_scan_ticks=None,
+    )
+
+    assert res["ok"] is True and res["placed"] is True
+    # 起点已处于高空，无需额外爬升，越障+下探融合为单次 execute_cartesian_path（无独立线性下探）
+    assert pre_release_linears == []
+    assert len(pre_release_paths) == 1
+    fused = pre_release_paths[0]
+    assert fused["n_wps"] >= 2
+    assert fused["blend_ticks"] == 40
+    assert fused["speed"] == 2.75
+    assert fused["trim"] is False
+    assert fused["settle"] == 0.0
+
+    # 校验前馈补偿：drop_wp 相对标称 (dx, dy, drop_z) 沿径向适度外延且 Z 适度上抬
+    clear_pose = fused["poses"][-2]
+    drop_pose = fused["poses"][-1]
+    assert abs(clear_pose["z_mm"] - res["clear_z_mm"]) < 2.0
+    nom_dx, nom_dy, _ = kinematics.compensate_single_jaw_xy(
+        place_x,
+        place_y,
+        res["drop_z_mm"],
+        object_width_mm=24.0,
+        pitch_deg=90.0,
+        roll_deg=0.0,
+        seed_ticks=start_ticks,
+        clearance_mm=0.0,
+        grip_center_up_mm=min(18.0, 24.0 * 0.25),
+    )
+    r_nom = math.hypot(nom_dx, nom_dy)
+    r_drop = math.hypot(drop_pose["x_mm"], drop_pose["y_mm"])
+    assert r_nom > 255.0
+    assert r_drop > r_nom + 2.0
+    assert r_drop <= r_nom + 10.5
+    assert drop_pose["z_mm"] > res["drop_z_mm"] + 1.0
+    assert drop_pose["z_mm"] <= res["drop_z_mm"] + 4.5
+
+    # 带 refine_xy_callback 时走两段式，远端容器垂降仍应用前馈偏移且禁用重力积分
+    released["done"] = False
+    pre_release_paths.clear()
+    pre_release_linears.clear()
+    res_ref = cp.execute_place_xy(
+        MagicMock(),
+        start_ticks,
+        place_x_mm=place_x,
+        place_y_mm=place_y,
+        surface_z_mm=surface_z,
+        place_height_mm=85.0,
+        held_width_mm=24.0,
+        held_height_mm=24.0,
+        target_height_mm=target_h,
+        roll_deg=0.0,
+        refine_xy_callback=lambda: None,
+        post_release_scan_ticks=None,
+    )
+    assert res_ref["ok"] is True
+    assert len(pre_release_linears) == 1
+    assert pre_release_linears[0]["trim"] is False
+    assert pre_release_linears[0]["speed"] == 2.75
+    assert math.hypot(pre_release_linears[0]["tx"], pre_release_linears[0]["ty"]) > r_nom + 2.0
+    assert pre_release_linears[0]["tz"] > res_ref["drop_z_mm"] + 1.0
+
+
+def _make_session_ctx(
+    init_ticks: dict[int, int],
+    *,
+    surface_z_mm: float | None = -104.0,
+    table_plane: list[float] | None = None,
+    cruise_z: float = 70.0,
+    grasp_z: float = -94.0,
+    held_object_height_mm: float | None = None,
+) -> tuple[SessionContext, list[dict[str, float]]]:
+    moves: list[dict[str, float]] = []
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="抓起桌上的积木"),
+        bus=MagicMock(),
+        dry_arm=None,
+        init_ticks=dict(init_ticks),
+        handeye_calib=None,
+        surface_z_mm=surface_z_mm,
+        table_plane=table_plane,
+        scan_ticks_map=None,
+        cruise_z=cruise_z,
+        grasp_z=grasp_z,
+        held_object_height_mm=held_object_height_mm,
+    )
+
+    def fake_run_ticks(src_ticks: dict[int, int], dst_ticks: dict[int, int]) -> MotionResult:
+        pose = kinematics.fk_ticks(dst_ticks)
+        moves.append({
+            "x_mm": round(pose["x_mm"], 1),
+            "y_mm": round(pose["y_mm"], 1),
+            "z_mm": round(pose["z_mm"], 1),
+        })
+        return MotionResult(
+            achieved_ticks=dict(dst_ticks),
+            achieved_pose=pose,
+            elapsed_s=0.25,
+            blocked=False,
+            aborted=False,
+        )
+
+    ctx.run_ticks = fake_run_ticks  # type: ignore[method-assign]
+    return ctx, moves
+
+
+def test_move_relative_at_hover_height_does_not_yank_to_cruise_z() -> None:
+    """已处于标定桌面上方 ~80mm 悬停高度（Z=-24mm, surface_z=-104mm）时，move_relative 水平微调不得硬拉至 Z=70mm。"""
+    hover_ticks = _make_start_ticks(220.0, 0.0, -24.0, pitch=90.0, roll=0.0, grip=kinematics.gripper_open_tick())
+    hover_pose = kinematics.fk_ticks(hover_ticks)
+    ctx, moves = _make_session_ctx(hover_ticks, surface_z_mm=-104.0, cruise_z=70.0, grasp_z=-94.0)
+
+    out, _, _, _, _ = handle_move_relative(
+        ctx,
+        {"direction": "left", "distance_mm": 25.0, "why": "左移微调对准"},
+        dict(hover_ticks),
+    )
+
+    assert out["unreachable"] is False
+    assert "safety_note" not in out
+    # 仅执行 1 次水平平移，不先猛拉抬升到 Z=70mm
+    assert len(moves) == 1
+    assert abs(moves[0]["z_mm"] - hover_pose["z_mm"]) <= 3.0
+    assert moves[0]["z_mm"] < 0.0  # 绝不被拉到 Z=70mm
+    assert abs(moves[0]["y_mm"] - (hover_pose["y_mm"] + 25.0)) <= 3.0
+
+
+def test_move_relative_when_truly_low_still_lifts_safely_before_horizontal_move() -> None:
+    """处于极低空（Z=-85mm，仅高出桌面 19mm）时，move_relative 仍须先原地垂直抬升至安全桌面净空再平移。"""
+    low_ticks = _make_start_ticks(220.0, 0.0, -85.0, pitch=90.0, roll=0.0, grip=kinematics.gripper_open_tick())
+    low_pose = kinematics.fk_ticks(low_ticks)
+    ctx, moves = _make_session_ctx(low_ticks, surface_z_mm=-104.0, cruise_z=70.0, grasp_z=-94.0)
+
+    out, _, _, _, _ = handle_move_relative(
+        ctx,
+        {"direction": "left", "distance_mm": 25.0, "why": "低空横移测试"},
+        dict(low_ticks),
+    )
+
+    assert out["unreachable"] is False
+    assert "safety_note" in out
+    assert "毫米" in out["safety_note"] and "mm" not in out["safety_note"]
+    # 必须分两段：先在原水平位置垂直抬升至 table_safe_z (-104+65=-39mm)，再水平平移
+    assert len(moves) == 2
+    assert math.hypot(moves[0]["x_mm"] - low_pose["x_mm"], moves[0]["y_mm"] - low_pose["y_mm"]) <= 3.0
+    assert -44.0 <= moves[0]["z_mm"] <= -34.0  # 合理抬至桌面上方 65mm，而非猛拉至 +70mm
+    assert abs(moves[1]["y_mm"] - (low_pose["y_mm"] + 25.0)) <= 3.0
+    assert -44.0 <= moves[1]["z_mm"] <= -34.0
+
+
+def test_move_relative_respects_held_object_height_and_uncalibrated_fallback() -> None:
+    """验证已知较高物高（55mm）会相应提高桌面净空阈值，且未标定时回退至 cruise_z 护栏。"""
+    # 1) 标定桌面 -104mm，已知物高 55mm -> 安全净空 = -104 + (55+35) = -14mm
+    #    当前在 -28mm（高于普通 65mm，但低于 90mm），应触发抬升至 ~-14mm
+    mid_ticks = _make_start_ticks(220.0, 0.0, -28.0, pitch=90.0, roll=0.0, grip=kinematics.gripper_open_tick())
+    ctx_tall, moves_tall = _make_session_ctx(
+        mid_ticks, surface_z_mm=-104.0, cruise_z=70.0, grasp_z=-94.0, held_object_height_mm=55.0
+    )
+    out_tall, _, _, _, _ = handle_move_relative(
+        ctx_tall, {"direction": "left", "distance_mm": 25.0}, dict(mid_ticks)
+    )
+    assert out_tall["unreachable"] is False
+    assert "safety_note" in out_tall
+    assert len(moves_tall) == 2
+    assert -18.0 <= moves_tall[0]["z_mm"] <= -10.0
+
+    # 2) 未标定桌面（surface_z_mm=None）时仍沿用 cruise_z=70mm 护栏
+    uncal_ticks = _make_start_ticks(220.0, 0.0, 20.0, pitch=90.0, roll=0.0, grip=kinematics.gripper_open_tick())
+    ctx_uncal, moves_uncal = _make_session_ctx(
+        uncal_ticks, surface_z_mm=None, table_plane=None, cruise_z=70.0, grasp_z=10.0
+    )
+    out_uncal, _, _, _, _ = handle_move_relative(
+        ctx_uncal, {"direction": "left", "distance_mm": 25.0}, dict(uncal_ticks)
+    )
+    assert out_uncal["unreachable"] is False
+    assert "safety_note" in out_uncal
+    assert len(moves_uncal) == 2
+    assert moves_uncal[0]["z_mm"] >= 66.0
+
+
+def test_container_retreat_skips_horizontal_scan_when_all_vertical_ik_candidates_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """容器投放松爪后若所有垂直脱离候选高度均逆解失败，严禁直接横移回扫描位（防横向扫撞容器壁）。"""
+    surface_z = -104.0
+    target_h = 88.0
+    start_ticks = _make_start_ticks(200.0, 40.0, 60.0, pitch=82.0, roll=0.0)
+    scan_ticks = _make_start_ticks(170.0, 0.0, 120.0, pitch=55.0, roll=0.0, grip=kinematics.gripper_open_tick())
+
+    released = {"done": False}
+    retreat_attempts: list[float] = []
+    post_release_path_calls: list[int] = []
+    orig_solve_ik = kinematics.solve_ik_flexible_pitch
+
+    def fake_solve_ik(x, y, z, **kw):
+        if released["done"]:
+            retreat_attempts.append(round(float(z), 1))
+            return None, 99.0, "模拟所有垂直撤离候选点均不可达"
+        return orig_solve_ik(x, y, z, **kw)
+
+    def fake_path(bus, ticks, wps, **kw):
+        if released["done"]:
+            post_release_path_calls.append(len(wps))
+        last = dict(wps[-1])
+        return MotionResult(achieved_ticks=last, achieved_pose=kinematics.fk_ticks(last), elapsed_s=0.3, blocked=False, aborted=False)
+
+    def fake_linear(bus, ticks, *, tx, ty, tz, **kw):
+        sol, _, _ = orig_solve_ik(
+            tx, ty, tz, preferred_pitch_deg=kw.get("pitch_deg", 90.0), roll_deg=kw.get("roll_deg", 0.0), seed_ticks=ticks
+        )
+        assert sol is not None
+        return {**ticks, **sol}, 0.2, False, False, 0.1
+
+    def fake_gripper(bus, open_gripper=True, **kw):
+        if open_gripper:
+            released["done"] = True
+        return {"elapsed_s": 0.1, "aborted": False, "holding": False}
+
+    monkeypatch.setattr(cp.kinematics, "solve_ik_flexible_pitch", fake_solve_ik)
+    monkeypatch.setattr(cp.motion, "execute_cartesian_path", fake_path)
+    monkeypatch.setattr(cp, "_move_cartesian_linear", fake_linear)
+    monkeypatch.setattr(cp.motion, "execute_gripper", fake_gripper)
+    monkeypatch.setattr(cp.motion, "read_arm_ticks", lambda bus, fb: dict(fb))
+
+    res = cp.execute_place_xy(
+        MagicMock(),
+        start_ticks,
+        place_x_mm=235.0,
+        place_y_mm=-15.0,
+        surface_z_mm=surface_z,
+        place_height_mm=104.0,
+        held_width_mm=22.0,
+        held_height_mm=22.0,
+        target_height_mm=target_h,
+        roll_deg=0.0,
+        post_release_scan_ticks=scan_ticks,
+    )
+
+    assert res["ok"] is True and res["placed"] is True
+    assert len(retreat_attempts) >= 2
+    assert post_release_path_calls == []
+    assert res["at_scan_pose"] is False
+
+
+def test_move_to_from_low_height_to_high_tz_preserves_requested_z() -> None:
+    """标定桌面上从低空（Z=-85mm）调用 move_to 到高空（z_mm=60.0）时，须先脱离低空再到达 Z=60mm，不得被下压至 horiz_clear_z=-39mm。"""
+    low_ticks = _make_start_ticks(220.0, 0.0, -85.0, pitch=90.0, roll=0.0, grip=kinematics.gripper_open_tick())
+    low_pose = kinematics.fk_ticks(low_ticks)
+    ctx, moves = _make_session_ctx(low_ticks, surface_z_mm=-104.0, cruise_z=70.0, grasp_z=-94.0)
+
+    out, _, _, _, _ = handle_move_to(
+        ctx,
+        {"x_mm": 220.0, "y_mm": 40.0, "z_mm": 60.0, "pitch_deg": 82.0},
+        dict(low_ticks),
+    )
+
+    assert out["unreachable"] is False
+    assert out["target"]["z_mm"] == 60.0
+    assert len(moves) == 2
+    # 第一段在原水平位置垂直抬离低空至 horiz_clear_z (~-39mm)
+    assert math.hypot(moves[0]["x_mm"] - low_pose["x_mm"], moves[0]["y_mm"] - low_pose["y_mm"]) <= 3.0
+    assert -44.0 <= moves[0]["z_mm"] <= -34.0
+    # 第二段完整到达请求的高空目标 Z=60mm（绝不下压回 -39mm）
+    assert abs(moves[1]["y_mm"] - 40.0) <= 3.0
+    assert abs(moves[1]["z_mm"] - 60.0) <= 3.0
+
+
+def test_fused_waypoints_reset_settle_state_on_handoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """多路点融合轨迹切入末段时必须重置 settled/stopped_streak/wp_elapsed，避免把首段停稳误判为末段受阻。"""
+    from so101.hardware.servo_bus import ServoReading
+    from so101.motion import trajectory
+
+    start = {1: 2048, 2: 2000, 3: 2000, 4: 2600, 5: 2048, 6: 1500}
+    wp0 = {1: 2048, 2: 2020, 3: 2000, 4: 2600, 5: 2048, 6: 1500}
+    wp1 = {1: 2048, 2: 2220, 3: 1850, 4: 2450, 5: 2048, 6: 1500}
+
+    clock = {"t": 0.0}
+
+    class _FakeClock:
+        @staticmethod
+        def monotonic() -> float:
+            return clock["t"]
+
+        @staticmethod
+        def sleep(dt: float) -> None:
+            clock["t"] += float(dt)
+
+    class _HandoffBus:
+        def __init__(self) -> None:
+            self.pos = dict(start)
+            self.goal = dict(start)
+            self.reads = 0
+
+        def sync_set_goals(self, goals: dict[int, int]) -> None:
+            self.goal.update({int(k): int(v) for k, v in goals.items()})
+
+        def sync_set_torque(self, ids, enable: bool) -> None:
+            pass
+
+        def sync_set_acceleration(self, ids, accel: int) -> None:
+            pass
+
+        def sync_set_goal_speeds(self, speeds: dict[int, int]) -> None:
+            pass
+
+        def read_status(self, sid: int) -> ServoReading:
+            if sid == 1:
+                self.reads += 1
+                clock["t"] += 0.04
+                # 前 14 拍停留在 start（距 wp0=20 ticks <= blend_ticks=40 前先模拟稳态超过 0.5s），
+                # 直到切入 wp1 后才开始以每拍 35 ticks 向 wp1 移动
+                if self.goal[2] >= 2100:
+                    for k in (1, 2, 3, 4, 5):
+                        d = self.goal[k] - self.pos[k]
+                        step = max(-35, min(35, d))
+                        self.pos[k] += step
+                elif self.reads >= 14:
+                    self.pos[2] = wp0[2]
+            return ServoReading(id=sid, position=self.pos[sid], load=80)
+
+    monkeypatch.setattr(trajectory, "time", _FakeClock)
+    monkeypatch.setattr(trajectory, "clamp_joint_tick_to_limits", lambda sid, t: int(t))
+    monkeypatch.setattr(trajectory, "wrist_tick_ranges", lambda: [(0, 4095)])
+
+    bus = _HandoffBus()
+    mr = trajectory.execute_cartesian_path(
+        bus,  # type: ignore[arg-type]
+        start,
+        [wp0, wp1],
+        timeout_s=5.0,
+        keep_vertical=False,
+        settle_after_s=0.0,
+        blend_ticks=40,
+        max_speed_rad_s=2.75,
+        enable_gravity_trim=False,
+    )
+    assert mr.blocked is False
+    assert mr.aborted is False
+    assert max(abs(mr.achieved_ticks[sid] - wp1[sid]) for sid in range(1, 6)) <= 10
+
+
+def test_far_drop_ff_tapers_near_outer_reach_boundary() -> None:
+    """远端容器前馈偏移在 r=285mm 适度外延，接近工作空间外沿（r=314mm / r>=325mm）自动衰减归零。"""
+    from so101.motion.place_primitives import _compute_far_drop_ff
+
+    def _lead(r_val: float) -> tuple[float, float, bool]:
+        dx = r_val * 0.8
+        dy = -r_val * 0.6
+        fx, fy, fz, is_far = _compute_far_drop_ff(dx, dy, -10.0, 55.0, is_container_drop=True)
+        return math.hypot(fx - dx, fy - dy), fz - (-10.0), is_far
+
+    lead_285, z_285, far_285 = _lead(285.0)
+    assert far_285 is True
+    assert 3.0 <= lead_285 <= 4.0
+    assert 1.5 <= z_285 <= 3.5
+
+    lead_314, z_314, far_314 = _lead(314.0)
+    assert far_314 is True
+    assert 0.0 < lead_314 <= 4.0
+    assert lead_314 < lead_285
+    assert 0.0 < z_314 <= 3.5
+
+    lead_325, z_325, far_325 = _lead(325.0)
+    assert far_325 is True
+    assert lead_325 == pytest.approx(0.0, abs=1e-6)
+    assert z_325 == pytest.approx(3.5, abs=1e-6)
+
+
+def test_container_drop_skips_redundant_lift_when_already_safely_above_rim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """高容器投放时 place_height_mm=160 应受 max_rim_drop_h (+18mm) 限制；若松爪后已 >= rim_z+36mm，不再额外抬升。"""
+    surface_z = -104.0
+    target_h = 88.0
+    rim_z = surface_z + target_h  # -16.0mm
+    start_ticks = _make_start_ticks(200.0, 40.0, 60.0, pitch=82.0, roll=0.0)
+    released = {"done": False}
+    retreat_calls: list[dict[str, Any]] = []
+
+    def fake_path(bus, ticks, wps, **kw):
+        last = dict(wps[-1])
+        end_pose = kinematics.fk_ticks(last)
+        # 模拟实际停在 rim_z + 36.5mm（满足 safe_rim_z - 4.0）
+        sol_hi, _, _ = kinematics.solve_ik_flexible_pitch(
+            end_pose["x_mm"],
+            end_pose["y_mm"],
+            rim_z + 36.5,
+            preferred_pitch_deg=90.0,
+            roll_deg=0.0,
+            seed_ticks=last,
+        )
+        assert sol_hi is not None
+        last = {**last, **sol_hi}
+        return MotionResult(achieved_ticks=last, achieved_pose=kinematics.fk_ticks(last), elapsed_s=0.3, blocked=False, aborted=False)
+
+    def fake_linear(bus, ticks, *, tx, ty, tz, **kw):
+        if released["done"]:
+            retreat_calls.append({"tx": tx, "ty": ty, "tz": tz})
+        sol, _, _ = kinematics.solve_ik_flexible_pitch(
+            tx, ty, tz, preferred_pitch_deg=kw.get("pitch_deg", 90.0), roll_deg=kw.get("roll_deg", 0.0), seed_ticks=ticks
+        )
+        assert sol is not None
+        nxt = {**ticks, **sol}
+        return nxt, 0.2, False, False, 0.1
+
+    def fake_gripper(bus, open_gripper=True, **kw):
+        if open_gripper:
+            released["done"] = True
+        return {"elapsed_s": 0.1, "aborted": False, "holding": False}
+
+    monkeypatch.setattr(cp.motion, "execute_cartesian_path", fake_path)
+    monkeypatch.setattr(cp, "_move_cartesian_linear", fake_linear)
+    monkeypatch.setattr(cp.motion, "execute_gripper", fake_gripper)
+    monkeypatch.setattr(cp.motion, "read_arm_ticks", lambda bus, fb: dict(fb))
+
+    res = cp.execute_place_xy(
+        MagicMock(),
+        start_ticks,
+        place_x_mm=235.0,
+        place_y_mm=-15.0,
+        surface_z_mm=surface_z,
+        place_height_mm=160.0,
+        held_width_mm=22.0,
+        held_height_mm=22.0,
+        target_height_mm=target_h,
+        roll_deg=0.0,
+        post_release_scan_ticks=None,
+    )
+
+    assert res["ok"] is True and res["placed"] is True
+    # held_bottom_drop = max(8.0, 22*0.45, 22*0.45) = 9.9 -> max_rim_drop_h = 88.0 + 9.9 + 18.0 = 115.9
+    expected_drop_z = surface_z + target_h + 9.9 + 18.0
+    assert res["drop_z_mm"] == pytest.approx(expected_drop_z, abs=0.2)
+    assert retreat_calls == []
+
+
+def test_hover_xy_does_not_plunge_down_when_already_above_transit_z(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """离开高容器（curr_z=+60mm）飞向较低目标（transit_z<20mm, hover_z<0mm）时，execute_hover_xy 不得先原地垂降到 transit_z。"""
+    surface_z = -104.0
+    start_ticks = _make_start_ticks(235.0, -15.0, 60.0, pitch=85.0, roll=0.0, grip=kinematics.gripper_open_tick())
+    captured_wps: list[list[dict[str, float]]] = []
+
+    def fake_path(bus, ticks, wps, **kw):
+        captured_wps.append([kinematics.fk_ticks(w) for w in wps])
+        last = dict(wps[-1])
+        return MotionResult(achieved_ticks=last, achieved_pose=kinematics.fk_ticks(last), elapsed_s=0.3, blocked=False, aborted=False)
+
+    monkeypatch.setattr(cp.motion, "execute_cartesian_path", fake_path)
+    monkeypatch.setattr(cp.motion, "read_arm_ticks", lambda bus, fb: dict(fb))
+
+    res = cp.execute_hover_xy(
+        MagicMock(),
+        start_ticks,
+        target_x_mm=195.0,
+        target_y_mm=30.0,
+        surface_z_mm=surface_z,
+        hover_clearance_mm=80.0,
+        corridor_obstacle_z_mm=88.0,
+        object_width_mm=24.0,
+        roll_deg=0.0,
+    )
+
+    assert res["ok"] is True
+    assert len(captured_wps) == 1
+    wp_poses = captured_wps[0]
+    # 应仅有 wp_over (tx, ty, transit_z) 与 wp_hover (tx, ty, hover_z)，无原地垂降的 wp_lift
+    assert len(wp_poses) == 2
+    assert math.hypot(wp_poses[0]["x_mm"] - 235.0, wp_poses[0]["y_mm"] - (-15.0)) > 25.0
+    assert wp_poses[0]["z_mm"] > wp_poses[1]["z_mm"] + 10.0

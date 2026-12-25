@@ -406,6 +406,7 @@ import { clearAuthState } from '../composables/useAuth'
 const ManualJogDrawer = defineAsyncComponent(() => import('../components/ManualJogDrawer.vue'))
 const RobotViewer = defineAsyncComponent(() => import('../components/RobotViewer.vue'))
 import { useRobotStatus } from '../composables/useRobotStatus'
+import { reconnectRobotWs, useRobotWs } from '../composables/useRobotWs'
 import { useTeachMode } from '../composables/useTeachMode'
 import { useMobileSidebar } from '../composables/useMobileSidebar'
 import { api, errorMessage } from '../api'
@@ -433,7 +434,6 @@ import type {
 } from '../types'
 
 type ViewMode = 'iso' | 'front' | 'side' | 'top'
-type SocketState = 'connecting' | 'open' | 'closed'
 type DialogMode = 'record' | 'rename'
 
 interface CalibrationResponse {
@@ -466,7 +466,7 @@ const freeze = ref(false)
 const { snapshot: sharedStatus, statusLoaded: sharedStatusLoaded, refreshSharedRobotStatus } = useRobotStatus()
 const connected = ref(Boolean(sharedStatus.value?.connected))
 const statusLoaded = ref(Boolean(sharedStatusLoaded.value || sharedStatus.value))
-const socketState = ref<SocketState>('connecting')
+const { wsState: socketState, subscribeRobotWs } = useRobotWs()
 const port = ref('')
 const baud = ref<number | null>(1_000_000)
 const autoConnectAttempted = ref(false)
@@ -525,8 +525,7 @@ function isHomeAction(action: ActionRecord): boolean {
 
 const hasHomeAction = computed(() => actions.value.some((a) => isHomeAction(a)))
 
-let socket: WebSocket | null = null
-let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+let wsUnsub: (() => void) | null = null
 let playTimer: ReturnType<typeof setInterval> | null = null
 
 const headerStatus = computed(() => {
@@ -666,30 +665,22 @@ async function loadCalibration(): Promise<void> {
   }
 }
 
-// ── 串口连接与 WebSocket ─────────────────────────────────────────────────────
-function scheduleReconnect(): void {
-  if (reconnectTimer) return
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null
-    openSocket()
-  }, 1500)
-}
-
-function closeSocket(): void {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer)
-    reconnectTimer = null
-  }
-  if (socket) {
-    socket.onclose = null
-    socket.close()
-    socket = null
-  }
-}
-
+// ── 串口连接与共享 WebSocket ─────────────────────────────────────────────────
 let isPageActive = true
 let pendingWsMsg: SocketMessage | null = null
 let wsFlushRaf = 0
+
+function closeSocket(): void {
+  if (wsFlushRaf !== 0) {
+    cancelAnimationFrame(wsFlushRaf)
+    wsFlushRaf = 0
+  }
+  pendingWsMsg = null
+  if (wsUnsub) {
+    wsUnsub()
+    wsUnsub = null
+  }
+}
 
 function sameTicksMap(a: Record<string, number>, b: Record<string, number>): boolean {
   const keys = Object.keys(b)
@@ -773,39 +764,24 @@ function flushPendingWs(): void {
 }
 
 function openSocket(): void {
-  closeSocket()
-  socketState.value = 'connecting'
-  const protocol = location.protocol === 'https:' ? 'wss' : 'ws'
-  const ws = new WebSocket(`${protocol}://${location.host}/ws`)
-  socket = ws
-
-  ws.onopen = () => {
-    socketState.value = 'open'
-  }
-  ws.onmessage = (event: MessageEvent) => {
-    try {
-      const msg = JSON.parse(event.data as string) as SocketMessage
-      if (msg.type !== 'state') return
+  if (!isPageActive || wsUnsub) return
+  wsUnsub = subscribeRobotWs(
+    (msg) => {
       pendingWsMsg = msg
       // 页面切走或标签页隐藏时仅缓存最新一帧，跳过 DOM Diff 与 3D 更新
       if (!isPageActive || document.visibilityState === 'hidden') return
       if (wsFlushRaf === 0) {
         wsFlushRaf = requestAnimationFrame(flushPendingWs)
       }
-    } catch {
-      // ignore malformed frame
-    }
-  }
-  ws.onclose = (ev: CloseEvent) => {
-    if (socket === ws) socket = null
-    socketState.value = 'closed'
-    if (ev.code === 4401) {
-      clearAuthState()
-      void router.replace({ path: '/login', query: { redirect: router.currentRoute.value.fullPath } })
-      return
-    }
-    scheduleReconnect()
-  }
+    },
+    {
+      replayLatest: true,
+      onAuthExpired: () => {
+        clearAuthState()
+        void router.replace({ path: '/login', query: { redirect: router.currentRoute.value.fullPath } })
+      },
+    },
+  )
 }
 
 async function connect(silent = false): Promise<void> {
@@ -818,7 +794,10 @@ async function connect(silent = false): Promise<void> {
     })
     connected.value = true
     if (!silent) message.success(`已连接 ${targetPort}（${res.ids.length} 个舵机就绪）`)
-    openSocket()
+    if (isPageActive) {
+      openSocket()
+      reconnectRobotWs()
+    }
     await refreshStatus()
     await loadActions()
   } catch (err) {
@@ -855,7 +834,7 @@ function applySharedStatus(status: {
   if (!status.connected) {
     servos.value = {}
     tcp.value = null
-  } else if (!socket || socket.readyState === WebSocket.CLOSED) {
+  } else if (socketState.value !== 'open') {
     servos.value = status.servos || {}
   }
 }
@@ -1126,6 +1105,7 @@ onMounted(async () => {
 
 onActivated(() => {
   isPageActive = true
+  if (!wsUnsub) openSocket()
   void loadCalibration()
   if (pendingWsMsg && wsFlushRaf === 0) {
     wsFlushRaf = requestAnimationFrame(flushPendingWs)
@@ -1134,19 +1114,12 @@ onActivated(() => {
 
 onDeactivated(() => {
   isPageActive = false
-  if (wsFlushRaf !== 0) {
-    cancelAnimationFrame(wsFlushRaf)
-    wsFlushRaf = 0
-  }
+  closeSocket()
 })
 
 onBeforeUnmount(() => {
   isPageActive = false
   document.removeEventListener('visibilitychange', onPageVisibilityChange)
-  if (wsFlushRaf !== 0) {
-    cancelAnimationFrame(wsFlushRaf)
-    wsFlushRaf = 0
-  }
   stopPlayPolling()
   closeSocket()
 })

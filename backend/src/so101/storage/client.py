@@ -7,9 +7,10 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 import boto3
+from boto3.exceptions import Boto3Error, S3UploadFailedError
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -59,6 +60,61 @@ def _guess_content_type(path: str, explicit: str | None = None) -> str:
     return guessed or "application/octet-stream"
 
 
+_T = TypeVar("_T")
+_RETRY_BACKOFF_S: tuple[float, ...] = (0.8, 2.0, 4.0)
+
+
+_NON_RETRYABLE_BOTO3_MARKERS: tuple[str, ...] = (
+    "accessdenied",
+    "access denied",
+    "invalidaccesskeyid",
+    "signaturedoesnotmatch",
+    "nosuchbucket",
+    "nosuchkey",
+    "invalidbucketname",
+    "invalidargument",
+    "invalidsecurity",
+    "expiredtoken",
+    "forbidden",
+    "unauthorized",
+    "bad request",
+    "(400)",
+    "(401)",
+    "(403)",
+    "(404)",
+)
+_NON_RETRYABLE_HTTP_4XX_RE = re.compile(r"\b(?:http|status)\s*[:=]?\s*(4(?:0[0-79]|1\d|2[0-8]))\b")
+
+
+def _is_retryable_s3_error(exc: Exception) -> bool:
+    if isinstance(exc, ClientError):
+        status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) or 0)
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        return (
+            status >= 500
+            or status in (408, 429)
+            or code in ("InternalError", "ServiceUnavailable", "SlowDown", "RequestTimeout")
+        )
+    if isinstance(exc, BotoCoreError):
+        return True
+    if isinstance(exc, (S3UploadFailedError, Boto3Error)):
+        for linked in (exc.__cause__, exc.__context__):
+            if linked is not None and linked is not exc:
+                if isinstance(linked, (ClientError, BotoCoreError, Boto3Error)):
+                    return _is_retryable_s3_error(linked)
+                if isinstance(linked, (FileNotFoundError, PermissionError, IsADirectoryError)):
+                    return False
+                if isinstance(linked, (TimeoutError, ConnectionError)):
+                    return True
+        msg_low = str(exc).lower()
+        if any(marker in msg_low for marker in _NON_RETRYABLE_BOTO3_MARKERS):
+            return False
+        if _NON_RETRYABLE_HTTP_4XX_RE.search(msg_low):
+            return False
+        return True
+    return False
+
+
 class S3ObjectStorage:
     """线程安全的 S3 兼容对象存储客户端。"""
 
@@ -104,14 +160,49 @@ class S3ObjectStorage:
             return key[len(self.prefix) + 1 :]
         return key
 
+    def _run_with_retry(
+        self,
+        op_name: str,
+        key: str,
+        fn: Callable[[], _T],
+        *,
+        max_attempts: int = 4,
+    ) -> _T:
+        attempts = max(1, int(max_attempts))
+        last_exc: Exception | None = None
+        for idx in range(attempts):
+            try:
+                return fn()
+            except (ClientError, BotoCoreError, Boto3Error) as exc:
+                last_exc = exc
+                if idx + 1 >= attempts or not _is_retryable_s3_error(exc):
+                    raise
+                delay = _RETRY_BACKOFF_S[min(idx, len(_RETRY_BACKOFF_S) - 1)]
+                logger.warning(
+                    "云端存储 %s 瞬时异常 (%s)，第 %d/%d 次重试将在 %.1fs 后执行: %s",
+                    op_name,
+                    key,
+                    idx + 1,
+                    attempts - 1,
+                    delay,
+                    exc,
+                )
+                time.sleep(delay)
+        assert last_exc is not None
+        raise last_exc
+
     def put_bytes(self, rel_path: str, data: bytes, *, content_type: str | None = None) -> str:
         _assert_upload_allowed(rel_path)
         key = self.full_key(rel_path)
         ct = _guess_content_type(rel_path, content_type)
         try:
-            self._client.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=ct)
+            self._run_with_retry(
+                "put_bytes",
+                key,
+                lambda: self._client.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=ct),
+            )
             return key
-        except (ClientError, BotoCoreError) as exc:
+        except (ClientError, BotoCoreError, Boto3Error) as exc:
             raise ObjectStorageError(f"上传对象失败 ({key}): {exc}") from exc
 
     def put_text(self, rel_path: str, text: str, *, content_type: str | None = None) -> str:
@@ -122,14 +213,18 @@ class S3ObjectStorage:
         key = self.full_key(rel_path)
         ct = _guess_content_type(rel_path, content_type)
         try:
-            self._client.upload_file(
-                str(local_path),
-                self.bucket,
+            self._run_with_retry(
+                "put_file",
                 key,
-                ExtraArgs={"ContentType": ct},
+                lambda: self._client.upload_file(
+                    str(local_path),
+                    self.bucket,
+                    key,
+                    ExtraArgs={"ContentType": ct},
+                ),
             )
             return key
-        except (ClientError, BotoCoreError, OSError) as exc:
+        except (ClientError, BotoCoreError, Boto3Error, OSError) as exc:
             raise ObjectStorageError(f"上传文件失败 ({key}): {exc}") from exc
 
     def get_bytes(self, rel_path: str) -> bytes:
@@ -166,7 +261,7 @@ class S3ObjectStorage:
             if code in ("NoSuchKey", "404", "NotFound"):
                 raise FileNotFoundError(f"云端对象不存在: {key}") from exc
             raise ObjectStorageError(f"下载云端文件失败 ({key}): {exc}") from exc
-        except (BotoCoreError, OSError) as exc:
+        except (BotoCoreError, Boto3Error, OSError) as exc:
             tmp_path.unlink(missing_ok=True)
             raise ObjectStorageError(f"下载云端文件失败 ({key}): {exc}") from exc
 
@@ -204,13 +299,17 @@ class S3ObjectStorage:
         src_key = self.full_key(src_rel)
         dst_key = self.full_key(dst_rel)
         try:
-            self._client.copy_object(
-                Bucket=self.bucket,
-                Key=dst_key,
-                CopySource={"Bucket": self.bucket, "Key": src_key},
+            self._run_with_retry(
+                "copy_object",
+                dst_key,
+                lambda: self._client.copy_object(
+                    Bucket=self.bucket,
+                    Key=dst_key,
+                    CopySource={"Bucket": self.bucket, "Key": src_key},
+                ),
             )
             return dst_key
-        except (ClientError, BotoCoreError) as exc:
+        except (ClientError, BotoCoreError, Boto3Error) as exc:
             raise ObjectStorageError(f"复制云端对象失败 ({src_key} -> {dst_key}): {exc}") from exc
 
     def list_objects(self, rel_prefix: str = "") -> list[dict[str, Any]]:

@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
+import pickle
 import queue
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from PIL import Image
@@ -585,24 +588,86 @@ class DatasetCollector:
         )
         self._save_worker.start()
 
+    def _backup_failed_episode(self, store: DatasetStore, job: dict[str, Any], err: Exception) -> Path | None:
+        """云端连续上传失败时将原始帧与元数据备份到本地目录，杜绝辛苦采集的数据永久丢失。"""
+        try:
+            slug = str(job["slug"])
+            sid = str(job["session_id"])
+            ts = int(time.time())
+            base_root = getattr(store, "root", None)
+            if base_root is None:
+                from so101.core.config import DATASETS_ROOT
+                base_root = DATASETS_ROOT
+            backup_dir = Path(base_root) / "_failed_episodes" / f"{slug}_{sid}_{ts}"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            meta = {
+                "slug": slug,
+                "session_id": sid,
+                "user_id": job.get("user_id"),
+                "username": job.get("username"),
+                "steps": int(job["steps"]),
+                "summary": str(job["summary"]),
+                "frame_count": len(job.get("frames") or []),
+                "raw_frame_count": len(job.get("raw_jpegs") or []),
+                "error": str(err),
+                "saved_at_unix": ts,
+            }
+            (backup_dir / "meta.json").write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            with (backup_dir / "frames.pkl").open("wb") as fh:
+                pickle.dump(
+                    {
+                        "frames": job.get("frames") or [],
+                        "raw_jpegs": job.get("raw_jpegs") or [],
+                    },
+                    fh,
+                    protocol=pickle.HIGHEST_PROTOCOL,
+                )
+            return backup_dir
+        except Exception as bk_exc:
+            logger.exception("失败 Episode 本地备份也发生异常: %s", bk_exc)
+            return None
+
     def _save_worker_loop(self) -> None:
+        retry_delays = (3.0, 8.0)
         while True:
             job = self._save_queue.get()
             slug = str(job["slug"])
             try:
                 store: DatasetStore = job["store"]
-                committed = run_in_user_context(
-                    job.get("user_id"),
-                    job.get("username"),
-                    lambda: store.commit_episode(
-                        slug,
-                        job["frames"],
-                        raw_jpegs=job["raw_jpegs"],
-                        session_id=str(job["session_id"]),
-                        steps=int(job["steps"]),
-                        summary=str(job["summary"]),
-                    ),
-                )
+                committed = None
+                last_exc: Exception | None = None
+                for attempt in range(len(retry_delays) + 1):
+                    try:
+                        committed = run_in_user_context(
+                            job.get("user_id"),
+                            job.get("username"),
+                            lambda: store.commit_episode(
+                                slug,
+                                job["frames"],
+                                raw_jpegs=job["raw_jpegs"],
+                                session_id=str(job["session_id"]),
+                                steps=int(job["steps"]),
+                                summary=str(job["summary"]),
+                            ),
+                        )
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        if attempt >= len(retry_delays):
+                            raise
+                        delay = retry_delays[attempt]
+                        logger.warning(
+                            "数采 Episode 入库异常 [%s]，将在 %.1fs 后执行第 %d/%d 次整任务重试: %s",
+                            slug,
+                            delay,
+                            attempt + 1,
+                            len(retry_delays),
+                            exc,
+                        )
+                        time.sleep(delay)
+                assert committed is not None
                 raw_dur = committed.get("raw_duration_s", committed["duration_s"])
                 reason = (
                     f"已入库 Episode #{committed['episode_index'] + 1:03d}"
@@ -627,8 +692,18 @@ class DatasetCollector:
                         self._state["phase"] = "committed"
                         self._state["detail"] = reason
             except Exception as exc:
-                err_str = f"后台入库失败: {exc}"
-                logger.exception("数采 Episode 后台写入 LeRobot 数据集失败 [%s]", slug)
+                backup_dir = self._backup_failed_episode(job["store"], job, exc)
+                if backup_dir is not None:
+                    err_str = "云端上传失败，已暂存本地备份目录防止数据丢失"
+                    logger.error(
+                        "数采 Episode 连续重试失败 [%s]，已备份至本地防丢: %s (%s)",
+                        slug,
+                        backup_dir,
+                        exc,
+                    )
+                else:
+                    err_str = "云端上传失败，本地备份未成功，请检查存储配置与磁盘空间"
+                    logger.exception("数采 Episode 后台写入 LeRobot 数据集失败 [%s]", slug)
                 with self._lock:
                     self._pending_jobs = max(0, self._pending_jobs - 1)
                     rem = max(0, self._pending_by_slug.get(slug, 0) - 1)

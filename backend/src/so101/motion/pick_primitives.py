@@ -123,19 +123,20 @@ def execute_hover_xy(
     pre_grasp_tick = compute_pre_grasp_tick(object_width_mm, fixed_jaw_clear, object_height_mm=object_height_mm)
     grip_val = ticks.get(6, _cp().kinematics.gripper_open_tick()) if not open_gripper else pre_grasp_tick
     corridor_obs = float(corridor_obstacle_z_mm) if (corridor_obstacle_z_mm is not None and float(corridor_obstacle_z_mm) > 15.0) else 0.0
-    transit_z = min(_cp().kinematics.Z_MAX_MM, max(hover_z, local_z + corridor_obs + 26.0)) if corridor_obs > 0.0 else hover_z
+    transit_z = min(_cp().kinematics.Z_MAX_MM, max(hover_z, local_z + corridor_obs + 18.0)) if corridor_obs > 0.0 else hover_z
     if xy_dist > 20.0 and (curr_pose["z_mm"] < transit_z - 12.0 or transit_z > hover_z + 10.0):
-        sol_lift, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
-            curr_pose["x_mm"], curr_pose["y_mm"], transit_z,
-            preferred_pitch_deg=85.0 if transit_z > hover_z + 10.0 else 90.0,
-            roll_deg=roll_deg, seed_ticks=seed_h,
-        )
-        if sol_lift is not None:
-            wp_lift = dict(seed_h)
-            wp_lift.update(sol_lift)
-            wp_lift[6] = grip_val
-            hover_wps.append(wp_lift)
-            seed_h = wp_lift
+        if curr_pose["z_mm"] < transit_z - 12.0:
+            sol_lift, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
+                curr_pose["x_mm"], curr_pose["y_mm"], transit_z,
+                preferred_pitch_deg=85.0 if transit_z > hover_z + 10.0 else 90.0,
+                roll_deg=roll_deg, seed_ticks=seed_h,
+            )
+            if sol_lift is not None:
+                wp_lift = dict(seed_h)
+                wp_lift.update(sol_lift)
+                wp_lift[6] = grip_val
+                hover_wps.append(wp_lift)
+                seed_h = wp_lift
         if transit_z > hover_z + 10.0:
             sol_over, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
                 tx, ty, transit_z, preferred_pitch_deg=85.0, roll_deg=roll_deg, seed_ticks=seed_h,
@@ -207,7 +208,7 @@ def execute_hover_xy(
         abort_fn=abort,
         settle_after_s=0.02,
         blend_ticks=100,
-        max_speed_rad_s=2.25,
+        max_speed_rad_s=2.85,
         enable_gravity_trim=False,
     )
     ticks = dict(mr_hover.achieved_ticks)
@@ -365,6 +366,11 @@ def execute_descend_and_pick(
         if min_table_z_mm is not None and math.isfinite(float(min_table_z_mm)):
             local_z = max(local_z, float(min_table_z_mm))
     grasp_z = _compute_grasp_z(local_z, object_height_mm)
+    if not is_flush_grasp:
+        # 远端无重力微调下探存在 1~2.5mm 自然下垂，预抬微量补偿避免频繁沉入标定桌面触发轻退
+        reach_droop_z = max(0.0, min(2.5, (math.hypot(px, py) - 230.0) * 0.025))
+        if reach_droop_z > 0.05:
+            grasp_z = min(_cp().kinematics.Z_MAX_MM, round(grasp_z + reach_droop_z, 1))
     # 严格优先保持 J5 垂直于桌面（90°）下探与抬升；仅在远端 J2/J3 逼近硬限位时温和放宽
     descent_pitch = _select_descent_pitch(px, py, grasp_z, curr_pitch, use_roll, ticks)
     lift_pitch = descent_pitch
@@ -473,6 +479,21 @@ def execute_descend_and_pick(
                     gap_meta["widened_gripper"] = True
                     continue
                 if fixed_gap >= need_fixed - 0.3:
+                    # 已有悬停 3D 实测外缘且定爪侧净隙明显偏远时，沿 +e_x 主动拉近贴边防空夹
+                    if object_jaw_edges_xy_mm is not None and fixed_gap > need_fixed + 4.5:
+                        pull_used = float(gap_meta.get("fixed_gap_pull_mm", 0.0))
+                        pull_cap_total = max(0.0, 28.0 - pull_used)
+                        pull = min(22.0, pull_cap_total, fixed_gap - need_fixed)
+                        if pull > 0.5:
+                            ex_p2, ey_p2, _ = _cp().kinematics.jaw_opening_dir_world(sol_gap)
+                            exy_p2 = math.hypot(ex_p2, ey_p2)
+                            if exy_p2 >= 1e-6:
+                                nx_p, ny_p = _clamp_xy(px + (ex_p2 / exy_p2) * pull, py + (ey_p2 / exy_p2) * pull)
+                                actual_pull = math.hypot(nx_p - px, ny_p - py)
+                                if actual_pull >= pull * 0.5:
+                                    px, py = nx_p, ny_p
+                                    gap_meta["fixed_gap_pull_mm"] = round(pull_used + actual_pull, 1)
+                                    continue
                     break
                 # 定爪侧不足：沿 -e_x 整体平移补足，给出 1.0mm 安全余量。
                 # 总位移必须封顶：过度平移会把物体推出两爪包夹区，反而夹不住。
@@ -595,7 +616,7 @@ def execute_descend_and_pick(
                 bus, ticks,
                 tx=px, ty=py, tz=float(curr_pose["z_mm"]),
                 pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
-                timeout_s=3.5, settle_after_s=0.0 if use_two_stage else 0.03, max_speed_rad_s=2.05 if fast_approach else 1.65,
+                timeout_s=3.5, settle_after_s=0.0 if use_two_stage else 0.03, max_speed_rad_s=2.65 if fast_approach else 2.25,
                 enable_gravity_trim=False,
             )
             total_s += dt_al
@@ -611,7 +632,7 @@ def execute_descend_and_pick(
                 bus, ticks,
                 tx=px, ty=py, tz=approach_z,
                 pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
-                timeout_s=3.5, settle_after_s=0.0, max_speed_rad_s=2.15 if merge_align_into_approach else 2.0,
+                timeout_s=3.5, settle_after_s=0.0, max_speed_rad_s=2.80 if merge_align_into_approach else 2.60,
                 enable_gravity_trim=False,
             )
             total_s += dt_fast
@@ -622,12 +643,13 @@ def execute_descend_and_pick(
 
     # 末段下探低速平稳落至桌面 +1.5mm 以上，关闭重力积分微调并开启负载动态触停，杜绝惯性砸桌导致底盘/爪尖偏移
     descent_start_z = _safe_tip_z(ticks)
+    final_descent_speed = 0.85 if is_flush_grasp else (1.05 if fast_approach else 0.95)
     try:
         ticks, dt, aborted, blk_descend, _ = _cp()._move_cartesian_linear(
             bus, ticks,
             tx=px, ty=py, tz=grasp_z,
             pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
-            timeout_s=5.0, settle_after_s=0.05, max_speed_rad_s=0.85 if fast_approach else 0.80,
+            timeout_s=5.0, settle_after_s=0.05, max_speed_rad_s=final_descent_speed,
             enable_gravity_trim=False, contact_stop_on_load=True,
         )
     except RuntimeError as exc:
@@ -810,7 +832,7 @@ def execute_descend_and_pick(
             abort_fn=abort,
             enable_gravity_trim=True,
             settle_after_s=0.10,
-            max_speed_rad_s=2.2,
+            max_speed_rad_s=2.85,
         )
         ticks = dict(mr_ret.achieved_ticks)
         total_s += float(mr_ret.elapsed_s)
@@ -830,6 +852,7 @@ def execute_descend_and_pick(
                 tx=px, ty=py, tz=actual_lift_z,
                 pitch_deg=actual_lift_pitch, roll_deg=use_roll, keep_grip=holding_pre_lift, abort=abort, timeout_s=5.0,
                 settle_after_s=settle_after_lift_s if holding_pre_lift else max(0.10, settle_after_lift_s),
+                max_speed_rad_s=2.35 if holding_pre_lift else 2.65,
                 enable_gravity_trim=not holding_pre_lift,
             )
         except RuntimeError as exc:
@@ -936,7 +959,7 @@ def execute_descend_and_pick(
                     abort_fn=abort,
                     enable_gravity_trim=True,
                     settle_after_s=0.10,
-                    max_speed_rad_s=2.2,
+                    max_speed_rad_s=2.85,
                 )
                 ticks = dict(mr_slip_ret.achieved_ticks)
                 total_s += float(mr_slip_ret.elapsed_s)
@@ -1041,6 +1064,7 @@ def execute_pick_xy(
         object_width_mm=object_width_mm,
         roll_deg=roll_deg,
         target_xy_mm=hover_tgt_xy,
+        fast_approach=True,
         abort_fn=abort_fn,
     )
     pick_res["elapsed_s"] = round(total_s + float(pick_res.get("elapsed_s", 0.0)), 2)

@@ -531,6 +531,15 @@ class DatasetStore:
                     tmp_mp4 = Path(tmp_dir) / f"episode_{ep_idx:06d}.mp4"
                     tmp_raw_mp4 = Path(tmp_dir) / f"episode_{ep_idx:06d}_raw.mp4"
 
+                    uploaded_keys: list[str] = []
+                    upload_lock = threading.Lock()
+
+                    def _do_pq() -> str:
+                        res_k = cli.put_bytes(pq_rel, pq_bytes, content_type="application/octet-stream")
+                        with upload_lock:
+                            uploaded_keys.append(pq_rel)
+                        return res_k
+
                     def _do_proc() -> dict[str, Any]:
                         stats = _encode_mp4_from_jpegs(
                             proc_jpegs,
@@ -542,6 +551,8 @@ class DatasetStore:
                             compute_stats=True,
                         )
                         cli.put_file(vid_rel, tmp_mp4, content_type="video/mp4")
+                        with upload_lock:
+                            uploaded_keys.append(vid_rel)
                         return stats
 
                     def _do_raw() -> bool:
@@ -555,26 +566,47 @@ class DatasetStore:
                             compute_stats=False,
                         )
                         cli.put_file(raw_vid_rel, tmp_raw_mp4, content_type="video/mp4")
+                        with upload_lock:
+                            uploaded_keys.append(raw_vid_rel)
                         return True
 
                     with ThreadPoolExecutor(max_workers=3) as pool:
-                        fut_pq = pool.submit(
-                            cli.put_bytes, pq_rel, pq_bytes, content_type="application/octet-stream"
-                        )
+                        fut_pq = pool.submit(_do_pq)
                         fut_proc = pool.submit(_do_proc)
                         fut_raw = pool.submit(_do_raw) if valid_raw_jpegs else None
-
-                        img_stats = fut_proc.result()
-                        fut_pq.result()
-                        if fut_raw is not None:
-                            try:
-                                fut_raw.result()
-                            except Exception as raw_exc:
-                                logger.warning("原始视频编码/上传失败，回退拷贝处理后视频: %s", raw_exc)
+                        try:
+                            img_stats = fut_proc.result()
+                            fut_pq.result()
+                            if fut_raw is not None:
+                                try:
+                                    fut_raw.result()
+                                except Exception as raw_exc:
+                                    logger.warning("原始视频编码/上传失败，回退拷贝处理后视频: %s", raw_exc)
+                                    cli.copy_object(vid_rel, raw_vid_rel)
+                                    with upload_lock:
+                                        uploaded_keys.append(raw_vid_rel)
+                                    raw_duration_s = clean_duration_s
+                            else:
                                 cli.copy_object(vid_rel, raw_vid_rel)
-                                raw_duration_s = clean_duration_s
-                        else:
-                            cli.copy_object(vid_rel, raw_vid_rel)
+                                with upload_lock:
+                                    uploaded_keys.append(raw_vid_rel)
+                        except Exception:
+                            # 等待其余并行上传收尾后尽力清理孤儿云端对象，避免残留脏 parquet/mp4
+                            for f in (fut_pq, fut_proc, fut_raw):
+                                if f is None or f.done():
+                                    continue
+                                try:
+                                    f.result()
+                                except Exception:
+                                    pass
+                            with upload_lock:
+                                to_clean = list(dict.fromkeys(uploaded_keys))
+                            for orphan_rel in to_clean:
+                                try:
+                                    cli.delete(orphan_rel)
+                                except Exception as del_exc:
+                                    logger.debug("清理孤儿云端对象失败 (%s): %s", orphan_rel, del_exc)
+                            raise
             else:
                 video_path = self.episode_video_path(slug, ep_idx)
                 raw_video_path = self.episode_raw_video_path(slug, ep_idx)

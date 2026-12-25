@@ -8,8 +8,10 @@ from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from so101.core.app_config import get_app_config
+from so101.core.auth import get_current_user_id, get_current_username, run_in_user_context
 from so101.policy.registry import delete_model, inspect_model, list_local_models, upload_model_zip
 from so101.policy.runner import PolicyRunSpec, policy_runner
 from so101.storage import ObjectStorageError
@@ -79,7 +81,13 @@ async def upload_policy(
                     out.write(chunk)
             if written == 0:
                 raise HTTPException(status_code=400, detail="上传文件为空")
-            model = upload_model_zip(
+            req_uid = get_current_user_id()
+            req_uname = get_current_username()
+            model = await run_in_threadpool(
+                run_in_user_context,
+                req_uid,
+                req_uname,
+                upload_model_zip,
                 tmp_zip,
                 filename=filename,
                 model_id=model_id,

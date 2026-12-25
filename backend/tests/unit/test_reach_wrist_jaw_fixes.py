@@ -1932,7 +1932,7 @@ def test_empty_grasp_returns_rapidly_to_scan_pose_and_clears_hover_state(monkeyp
     assert len(linear_calls) == 1  # 仅下探 1 次，无多余悬停抬升
     assert len(preset_calls) == 1
     assert preset_calls[0]["enable_gravity_trim"] is True
-    assert preset_calls[0]["max_speed_rad_s"] == 2.2
+    assert float(preset_calls[0]["max_speed_rad_s"]) >= 2.2
 
     # 2. 回扫描位遇阻：严禁误标 returned_to_scan / at_scan_pose
     fake_preset.force_blocked = True

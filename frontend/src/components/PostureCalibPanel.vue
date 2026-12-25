@@ -276,6 +276,7 @@ import {
 } from '../utils/armCalibration'
 import type { ArmViewCalibration } from '../utils/armCalibration'
 import { useTeachMode } from '../composables/useTeachMode'
+import { useRobotWs } from '../composables/useRobotWs'
 import { api, errorMessage } from '../api'
 import type { CalibrationStateResponse, SocketMessage, TcpPose } from '../types'
 
@@ -356,8 +357,8 @@ const robotTicks = shallowRef<Record<string, number>>({})
 const robotPose = shallowRef<TcpPose | null>(null)
 
 const JOINT_IDS = [1, 2, 3, 4, 5, 6] as const
-let wsSocket: WebSocket | null = null
-let wsReconnectTimer: number | null = null
+const { subscribeRobotWs } = useRobotWs()
+let wsUnsub: (() => void) | null = null
 let wsFlushRaf = 0
 let pendingWsMsg: SocketMessage | null = null
 let isPanelActive = true
@@ -506,50 +507,29 @@ function flushWsFrame(): void {
 }
 
 function closeSocket(): void {
-  if (wsReconnectTimer !== null) {
-    window.clearTimeout(wsReconnectTimer)
-    wsReconnectTimer = null
-  }
   if (wsFlushRaf !== 0) {
     cancelAnimationFrame(wsFlushRaf)
     wsFlushRaf = 0
   }
   pendingWsMsg = null
-  if (wsSocket) {
-    wsSocket.onclose = null
-    wsSocket.onmessage = null
-    wsSocket.close()
-    wsSocket = null
+  if (wsUnsub) {
+    wsUnsub()
+    wsUnsub = null
   }
 }
 
 function openSocket(): void {
-  closeSocket()
-  if (isUnmounted || !isPanelActive || isSummaryMode.value) return
-  const protocol = location.protocol === 'https:' ? 'wss' : 'ws'
-  const ws = new WebSocket(`${protocol}://${location.host}/ws`)
-  wsSocket = ws
-  ws.onmessage = (event: MessageEvent) => {
-    try {
-      const msg = JSON.parse(event.data as string) as SocketMessage
-      if (msg.type !== 'state') return
+  if (isUnmounted || !isPanelActive || isSummaryMode.value || wsUnsub) return
+  wsUnsub = subscribeRobotWs(
+    (msg) => {
       pendingWsMsg = msg
       if (!isPanelActive || isSummaryMode.value || document.visibilityState === 'hidden') return
       if (wsFlushRaf === 0) {
         wsFlushRaf = requestAnimationFrame(flushWsFrame)
       }
-    } catch {
-      // 忽略异常帧
-    }
-  }
-  ws.onclose = (ev: CloseEvent) => {
-    if (wsSocket === ws) wsSocket = null
-    if (isUnmounted || !isPanelActive || isSummaryMode.value || ev.code === 4401) return
-    wsReconnectTimer = window.setTimeout(() => {
-      wsReconnectTimer = null
-      openSocket()
-    }, 1500)
-  }
+    },
+    { replayLatest: true },
+  )
 }
 
 function enterEditMode(): void {
@@ -765,7 +745,7 @@ onMounted(async () => {
 onActivated(() => {
   isPanelActive = true
   if (!isSummaryMode.value) {
-    if (!wsSocket) openSocket()
+    if (!wsUnsub) openSocket()
     if (pendingWsMsg && wsFlushRaf === 0) {
       wsFlushRaf = requestAnimationFrame(flushWsFrame)
     }

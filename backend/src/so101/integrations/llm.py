@@ -849,7 +849,7 @@ def _call_responses_step(
             ],
         }
         usage_info = extract_usage_telemetry(data)
-        return {
+        out: dict[str, Any] = {
             "latency_ms": latency_ms,
             "usage": usage_info,
             "assistant_message": assistant_message,
@@ -858,14 +858,18 @@ def _call_responses_step(
             "tool_name": tool_name,
             "tool_args": args,
             "parse_error": parse_err,
+            "content": content,
             "thought": str(args.get("why") or args.get("summary") or "").strip() or f"执行 {tool_name}",
         }
+        if reasoning:
+            out["reasoning"] = reasoning
+        return out
 
     usage_info = extract_usage_telemetry(data)
     parsed = extract_json_fallback(content)
     if parsed is not None:
         tool_name, args = parsed
-        return {
+        out = {
             "latency_ms": latency_ms,
             "usage": usage_info,
             "assistant_message": {"role": "assistant", "content": content},
@@ -873,10 +877,14 @@ def _call_responses_step(
             "has_native_tool_call": False,
             "tool_name": tool_name,
             "tool_args": args,
+            "content": content,
             "thought": str(args.get("why") or args.get("summary") or "").strip() or f"执行 {tool_name}",
         }
+        if reasoning:
+            out["reasoning"] = reasoning
+        return out
 
-    return {
+    out = {
         "latency_ms": latency_ms,
         "usage": usage_info,
         "assistant_message": {"role": "assistant", "content": content},
@@ -884,8 +892,12 @@ def _call_responses_step(
         "has_native_tool_call": False,
         "tool_name": "",
         "tool_args": {},
+        "content": content,
         "thought": (content[:160] if content and not content.isascii() else "模型未返回有效工具调用"),
     }
+    if reasoning:
+        out["reasoning"] = reasoning
+    return out
 
 
 def call_llm_step(
@@ -949,7 +961,7 @@ def call_llm_step(
     choice = (data.get("choices") or [{}])[0]
     message = choice.get("message") or {}
     content = (message.get("content") or "").strip()
-    reasoning = (message.get("reasoning_content") or "").strip()
+    reasoning = (message.get("reasoning_content") or message.get("reasoning") or "").strip()
     tool_calls = message.get("tool_calls") or []
 
     if tool_calls:
@@ -973,7 +985,7 @@ def call_llm_step(
                 }
             ],
         }
-        return {
+        out: dict[str, Any] = {
             "latency_ms": latency_ms,
             "usage": usage_info,
             "assistant_message": clean_assistant_msg,
@@ -982,14 +994,18 @@ def call_llm_step(
             "tool_name": tool_name,
             "tool_args": args,
             "parse_error": parse_err,
+            "content": content,
             "thought": str(args.get("why") or args.get("summary") or "").strip() or f"执行 {tool_name}",
         }
+        if reasoning:
+            out["reasoning"] = reasoning
+        return out
 
     # 没有原生 tool_call 时尝试解析 JSON 文本
     parsed = extract_json_fallback(content)
     if parsed is not None:
         tool_name, args = parsed
-        return {
+        out = {
             "latency_ms": latency_ms,
             "usage": usage_info,
             "assistant_message": {"role": "assistant", "content": content},
@@ -997,10 +1013,14 @@ def call_llm_step(
             "has_native_tool_call": False,
             "tool_name": tool_name,
             "tool_args": args,
+            "content": content,
             "thought": str(args.get("why") or args.get("summary") or "").strip() or f"执行 {tool_name}",
         }
+        if reasoning:
+            out["reasoning"] = reasoning
+        return out
 
-    return {
+    out = {
         "latency_ms": latency_ms,
         "usage": usage_info,
         "assistant_message": {"role": "assistant", "content": content},
@@ -1008,5 +1028,9 @@ def call_llm_step(
         "has_native_tool_call": False,
         "tool_name": "",
         "tool_args": {},
+        "content": content,
         "thought": (content[:160] if content and not content.isascii() else "模型未返回有效工具调用"),
     }
+    if reasoning:
+        out["reasoning"] = reasoning
+    return out

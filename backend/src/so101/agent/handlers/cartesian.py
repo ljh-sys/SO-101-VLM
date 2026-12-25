@@ -7,6 +7,7 @@ from typing import Any
 from so101 import kinematics
 from so101.agent.context import SessionContext
 from so101.agent.tool_registry import ToolReturn, tool_registry
+from so101.domain.handeye import eval_table_z
 
 
 def _run_cartesian_or_joint(
@@ -17,6 +18,9 @@ def _run_cartesian_or_joint(
 ) -> ToolReturn:
     curr_pose = kinematics.fk_ticks(curr_ticks)
     safe_clear_z = min(kinematics.Z_MAX_MM, max(ctx.cruise_z, ctx.grasp_z + 48.0))
+    known_obj_h = ctx.held_object_height_mm
+    if known_obj_h is None and ctx.depth_measured_height_mm is not None and ctx.depth_measured_height_mm > 0.0:
+        known_obj_h = ctx.depth_measured_height_mm
     target_xyz_meta: dict[str, float] | None = None
     ik_err = 0.0
     safety_note = ""
@@ -69,30 +73,45 @@ def _run_cartesian_or_joint(
             return {"error": f"未知工具: {tool_name}", "achieved": curr_pose}, 0.0, False, False, False
 
         xy_dist = math.hypot(tx - curr_pose["x_mm"], ty - curr_pose["y_mm"])
-        low_zone_z = safe_clear_z - 5.0
+        if ctx.surface_z_mm is not None or ctx.table_plane is not None:
+            fallback_table_z = float(ctx.surface_z_mm) if ctx.surface_z_mm is not None else float(ctx.grasp_z)
+            local_table_z = max(
+                eval_table_z(ctx.table_plane, curr_pose["x_mm"], curr_pose["y_mm"], fallback_table_z),
+                eval_table_z(ctx.table_plane, tx, ty, fallback_table_z),
+            )
+            obj_h = float(known_obj_h) if (known_obj_h is not None and float(known_obj_h) > 0.0) else 30.0
+            horiz_clear_z = max(
+                kinematics.Z_FLOOR_MM,
+                min(safe_clear_z, local_table_z + max(65.0, obj_h + 35.0)),
+            )
+        else:
+            horiz_clear_z = safe_clear_z
+        low_zone_z = horiz_clear_z - 5.0
         if not ctx.close_commanded and xy_dist > 15.0 and (curr_pose["z_mm"] < low_zone_z or tz < low_zone_z):
             step_ticks = dict(curr_ticks)
             if curr_pose["z_mm"] < low_zone_z:
                 sol_up, _, _ = kinematics.solve_ik_flexible_pitch(
-                    curr_pose["x_mm"], curr_pose["y_mm"], safe_clear_z, pitch, roll, step_ticks
+                    curr_pose["x_mm"], curr_pose["y_mm"], horiz_clear_z, pitch, roll, step_ticks
                 )
                 if sol_up is not None:
                     up_target = {**step_ticks, **sol_up, 6: kinematics.gripper_open_tick()}
                     mr_up = ctx.run_ticks(step_ticks, up_target)
                     total_elapsed += mr_up.elapsed_s
                     step_ticks = mr_up.achieved_ticks
-            travel_z = safe_clear_z if (tool_name == "move_relative" or tz >= low_zone_z) else tz
             if tool_name == "move_relative" and tz < low_zone_z:
-                tz = safe_clear_z
-                safety_note = f"为防低空横扫撞滚球体，已先抬升至安全净空高度 Z={safe_clear_z:.1f}mm 再平移，请观察新画面后垂直下探"
+                tz = horiz_clear_z
+                safety_note = (
+                    f"为防低空横扫碰倒桌面物体，已先抬升至安全净空高度 {horiz_clear_z:.1f} 毫米再平移，请观察新画面后垂直下探"
+                )
             if tz < low_zone_z:
-                sol_xy, _, _ = kinematics.solve_ik_flexible_pitch(tx, ty, safe_clear_z, pitch, roll, step_ticks)
+                transit_z = min(safe_clear_z, max(horiz_clear_z, curr_pose["z_mm"]))
+                sol_xy, _, _ = kinematics.solve_ik_flexible_pitch(tx, ty, transit_z, pitch, roll, step_ticks)
                 if sol_xy is not None:
                     mr_xy = ctx.run_ticks(step_ticks, {**step_ticks, **sol_xy, 6: kinematics.gripper_open_tick()})
                     total_elapsed += mr_xy.elapsed_s
                     step_ticks = mr_xy.achieved_ticks
             sol, ik_err, msg = kinematics.solve_ik_flexible_pitch(
-                tx, ty, travel_z if tz >= low_zone_z else tz, preferred_pitch_deg=pitch, roll_deg=roll, seed_ticks=step_ticks
+                tx, ty, tz, preferred_pitch_deg=pitch, roll_deg=roll, seed_ticks=step_ticks
             )
             if sol is None:
                 cur_after = kinematics.fk_ticks(step_ticks)

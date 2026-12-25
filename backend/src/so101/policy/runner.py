@@ -39,6 +39,16 @@ POLICY_HOLD_MAX_CMD_PCT = 55.0
 POLICY_CLOSE_DROP_PCT = 12.0
 
 
+def _decode_servo_load(raw: int | float | None) -> int | None:
+    """解码 Feetech STS3215 符号-幅值负载寄存器（bit10 为方向位，低 10 位为幅值）。"""
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        return None
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return None
+    val = int(raw)
+    return (val & 0x03FF) if val >= 1024 else abs(val)
+
+
 def _is_policy_holding(
     g_tick: int,
     *,
@@ -422,8 +432,7 @@ class ACTPolicyRunner:
                     elif g_cmd_pct >= g_cur_pct + 5.0 and g_cmd_pct >= 62.0:
                         close_commanded = False
                     s6_snap = runtime.servos().get("6") or {}
-                    g_load_raw = s6_snap.get("load")
-                    g_load = abs(int(g_load_raw)) if isinstance(g_load_raw, (int, float)) and not isinstance(g_load_raw, bool) else None
+                    g_load = _decode_servo_load(s6_snap.get("load"))
                     holding_now = _is_policy_holding(
                         g_tick,
                         g_cmd_pct=g_cmd_pct,
@@ -461,7 +470,7 @@ class ACTPolicyRunner:
                             try:
                                 r6 = bus.read_status(6)
                                 if not r6.error and r6.position is not None:
-                                    r6_load = (r6.load & 0x03FF) if (r6.load is not None and r6.load >= 1024) else (abs(r6.load) if r6.load is not None else None)
+                                    r6_load = _decode_servo_load(r6.load)
                                     verified_hold = _is_policy_holding(
                                         int(r6.position),
                                         g_cmd_pct=g_cmd_pct,

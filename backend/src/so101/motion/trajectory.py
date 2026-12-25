@@ -26,8 +26,8 @@ from so101.kinematics.vertical import compute_vertical_wrist_tick
 logger = logging.getLogger(__name__)
 
 # 显式关节角速度软上限（rad/s），通过舵机硬件 Goal_Speed + Acceleration 平滑执行，杜绝软件微步顿挫
-DEFAULT_MAX_JOINT_SPEED_RAD_S = 1.90
-DEFAULT_SERVO_ACCEL = 24  # 2400 ticks/s²，STS3215 内部 1kHz 柔顺 S 启停，消除 3D 打印臂启停弹性回弹
+DEFAULT_MAX_JOINT_SPEED_RAD_S = 2.45
+DEFAULT_SERVO_ACCEL = 36  # 3600 ticks/s²，STS3215 内部 1kHz 柔顺 S 启停，提速同时抑制 3D 打印臂启停弹性回弹
 WAYPOINT_BLEND_TICKS = 125  # 连续路径中间路点融合半径（约 11°），在舵机进入减速段前无缝切到下一路点
 TRIM_MAX_TICKS = 85  # 重力静差补偿上限（用于承重俯仰轴 J2/J3/J4）
 J1_TRIM_MAX_TICKS = 32  # 底座旋转轴 J1 停稳静摩擦/线缆扭力微补上限（严禁滑行中积分）
@@ -40,8 +40,8 @@ def _compute_proportional_speeds(
     max_speed_rad_s: float,
 ) -> dict[int, int]:
     """按各轴行程比例分配同步到达速度（多段路径下承重俯仰轴保底速度防止卡滞）。"""
-    eff_rad = max(0.45, min(2.8, float(max_speed_rad_s)))
-    peak_ticks_s = max(320, min(2200, int(round(eff_rad * TICKS_PER_RAD))))
+    eff_rad = max(0.45, min(3.4, float(max_speed_rad_s)))
+    peak_ticks_s = max(320, min(2650, int(round(eff_rad * TICKS_PER_RAD))))
     deltas = {sid: 0 for sid in range(1, 6)}
     prev = start_ticks
     for wp in waypoints_ticks:
@@ -53,7 +53,8 @@ def _compute_proportional_speeds(
     speeds: dict[int, int] = {}
     for sid in range(1, 6):
         if max_span > 20 and deltas[sid] > 0:
-            floor_spd = 420 if (is_multi_wp and sid in (2, 3, 4)) else 240
+            base_floor = 520 if (is_multi_wp and sid in (2, 3, 4)) else 300
+            floor_spd = min(peak_ticks_s, base_floor)
             speeds[sid] = max(floor_spd, int(round(peak_ticks_s * (deltas[sid] / float(max_span)))))
         else:
             speeds[sid] = peak_ticks_s
@@ -261,6 +262,7 @@ def execute_cartesian_path(
         )
 
     t0 = time.monotonic()
+    wp_entered_at = t0
     start_ref = {sid: int(start_ticks.get(sid, POSITION_CENTER)) for sid in range(1, 7)}
     norm_wps: list[dict[int, int]] = []
     prev_wp = start_ref
@@ -356,17 +358,22 @@ def execute_cartesian_path(
                 wp_advanced = True
             else:
                 break
-        if wp_advanced and hasattr(bus, "sync_set_goal_speeds"):
-            rem_span = max(abs(tgt[sid] - present[sid]) for sid in range(1, 6))
-            if rem_span > 80:
-                try:
-                    bus.sync_set_goal_speeds(
-                        _compute_proportional_speeds(present, norm_wps[wp_idx:], max_speed_rad_s)
-                    )
-                except ServoError:
-                    pass
+        if wp_advanced:
+            wp_entered_at = step_start
+            stopped_streak = {sid: 0 for sid in range(1, 7)}
+            history = [(step_start, dict(present))]
+            if hasattr(bus, "sync_set_goal_speeds"):
+                rem_span = max(abs(tgt[sid] - present[sid]) for sid in range(1, 6))
+                if rem_span > 80:
+                    try:
+                        bus.sync_set_goal_speeds(
+                            _compute_proportional_speeds(present, norm_wps[wp_idx:], max_speed_rad_s)
+                        )
+                    except ServoError:
+                        pass
 
         at_final_wp = wp_idx == len(norm_wps) - 1
+        wp_elapsed = step_start - wp_entered_at
         cmd_step: dict[int, int] = {}
         hard_blocked = False
         # arm_only=True（持物抬升/飞行/下探等 keep_grip=True 场景）绝不覆写 6 号夹爪 Goal_Position，
@@ -408,7 +415,7 @@ def execute_cartesian_path(
 
             # 仅在到达最终路点且该轴已真正停稳后，才对承重俯仰轴 J2/J3/J4（>=3 拍）与底座 J1（>=4 拍）做静差补偿或堵转判定
             # 绝不在正常滑行阶段积分，且绝不对腕翻轴 J5 积分（避免末端晃动/扭动）
-            if at_final_wp and sid <= 5 and abs(tgt[sid] - nxt) <= 4 and step_start - t0 >= 0.30:
+            if at_final_wp and sid <= 5 and abs(tgt[sid] - nxt) <= 4 and wp_elapsed >= 0.30:
                 err = tgt[sid] - present[sid]
                 trim_streak_req = 4 if sid == 1 else 3
                 # 承重俯仰轴 J2/J3/J4 受单向重力下拉，死区收紧至 6/7 ticks（约 0.5~0.6°），防止三轴同向滞后叠加成 10~12mm 远端短少
@@ -416,6 +423,14 @@ def execute_cartesian_path(
                 axis_trim_cap = J1_TRIM_MAX_TICKS if sid == 1 else TRIM_MAX_TICKS
                 if loads[sid] >= 620 and abs(err) > 25 and stopped_streak[sid] >= 2:
                     hard_blocked = True
+                    logger.warning(
+                        "轨迹高负载堵转中止: J%d load=%d err=%d streak=%d wp_elapsed=%.2fs",
+                        sid,
+                        loads[sid],
+                        err,
+                        stopped_streak[sid],
+                        wp_elapsed,
+                    )
                 elif (
                     enable_gravity_trim
                     and sid in (1, 2, 3, 4)
@@ -502,7 +517,7 @@ def execute_cartesian_path(
             if (
                 not enable_gravity_trim
                 and cmd_at_target
-                and step_start - t0 >= 0.14
+                and wp_elapsed >= 0.14
                 and (arm_only or grip_gap <= 55 or (stopped_streak[6] >= 4 and grip_gap <= 95))
                 and (
                     (max(arm_gaps) <= 16 and arm_delta <= 3)
@@ -510,12 +525,12 @@ def execute_cartesian_path(
                         all(stopped_streak[sid] >= 3 for sid in range(1, 6))
                         and (
                             max(arm_gaps) <= (22 if contact_stop_on_load else 28)
-                            or (not contact_stop_on_load and step_start - t0 >= 0.55 and max(arm_gaps) <= 45)
+                            or (not contact_stop_on_load and wp_elapsed >= 0.55 and max(arm_gaps) <= 45)
                         )
                     )
                     or (
                         contact_stop_on_load
-                        and step_start - t0 >= 0.75
+                        and wp_elapsed >= 0.75
                         and all(stopped_streak[sid] >= 6 for sid in range(1, 6))
                     )
                 )
@@ -525,7 +540,7 @@ def execute_cartesian_path(
             pitch_gap_ok = (not enable_gravity_trim) or all(abs(tgt[sid] - present[sid]) <= 6 for sid in (2, 3, 4))
             if (
                 cmd_at_target
-                and step_start - t0 >= 0.22
+                and wp_elapsed >= 0.22
                 and max(arm_gaps) <= 9
                 and pitch_gap_ok
                 and arm_delta <= 4
@@ -533,10 +548,12 @@ def execute_cartesian_path(
             ):
                 break
 
-            eff_settle_window_s = 0.16 if (not enable_gravity_trim and settle_after_s <= 0.0) else settle_window_s
-            min_settle_t = 0.42 if (not enable_gravity_trim and settle_after_s <= 0.0) else 0.50
+            near_final_no_trim = (not enable_gravity_trim) and max(arm_gaps) <= 65
+            fast_no_trim = near_final_no_trim and (not contact_stop_on_load) and settle_after_s <= 0.0
+            eff_settle_window_s = 0.12 if fast_no_trim else settle_window_s
+            min_settle_t = 0.32 if fast_no_trim else 0.50
             settled = False
-            if step_start - t0 >= min_settle_t:
+            if wp_elapsed >= min_settle_t:
                 past_ref = next(
                     (p for ts, p in reversed(history) if step_start - ts >= eff_settle_window_s),
                     None,
@@ -553,15 +570,15 @@ def execute_cartesian_path(
                 for sid in range(1, 6)
             )
             trim_polish_done = enable_gravity_trim and (
-                (step_start - t0 >= 1.8 and max(arm_gaps) <= 18)
-                or (step_start - t0 >= 2.4 and max(arm_gaps) <= 28)
+                (wp_elapsed >= 1.8 and max(arm_gaps) <= 18)
+                or (wp_elapsed >= 2.4 and max(arm_gaps) <= 28)
             )
             grip_settled = arm_only or grip_gap <= 55 or (stopped_streak[6] >= 4 and grip_gap <= 95)
-            no_trim_min_t = 0.45 if settle_after_s <= 0.0 else 0.65
-            no_trim_streak = 3 if settle_after_s <= 0.0 else 4
+            no_trim_min_t = 0.35 if fast_no_trim else 0.65
+            no_trim_streak = 3 if fast_no_trim else (6 if max(arm_gaps) > 65 else 4)
             no_trim_settled = (
                 not enable_gravity_trim
-                and step_start - t0 >= no_trim_min_t
+                and wp_elapsed >= no_trim_min_t
                 and all(stopped_streak[sid] >= no_trim_streak for sid in range(1, 6))
             )
             if (
@@ -572,6 +589,13 @@ def execute_cartesian_path(
             ):
                 if max(arm_gaps) > (95 if not enable_gravity_trim else 55):
                     blocked = True
+                    logger.warning(
+                        "轨迹未达终点提前停稳: max_gap=%d gaps=%s loads=%s wp_elapsed=%.2fs",
+                        max(arm_gaps),
+                        arm_gaps,
+                        [loads[s] for s in range(1, 6)],
+                        wp_elapsed,
+                    )
                 break
 
         if step_start - t0 >= timeout_s:

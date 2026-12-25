@@ -42,35 +42,149 @@ _REFINE_PLACE_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def _extract_refine_uv_fallback(res: dict[str, Any]) -> dict[str, Any] | None:
-    """当个别 VLM 在强制 tool_choice 下仍以纯文本 JSON 或键值输出 (u, v) 时，安全兜底解析避免浪费精读结果。"""
+_KEEP_CENTER_RE = re.compile(
+    r"保持(?:原(?:中心|点|位置|坐标)?|中心)?不变|维持原(?:中心|点|位置|坐标)|无需调整|已在(?:正)?中心|保持原坐标|居中无需修改"
+)
+_COORD_PAIR_RE = re.compile(
+    r"[\(\（\[【]\s*(\d+(?:\.\d+)?)\s*[,，]\s*(\d+(?:\.\d+)?)\s*[\)\）\]】]"
+)
+_KV_UV_RE = re.compile(
+    r'["\']?u["\']?\s*[:=]\s*["\']?(\d+(?:\.\d+)?)["\']?[^\d]{1,24}["\']?v["\']?\s*[:=]\s*["\']?(\d+(?:\.\d+)?)["\']?',
+    re.IGNORECASE,
+)
+
+
+def _extract_uv_from_text(
+    raw_txt: str,
+    *,
+    u0: float | None = None,
+    v0: float | None = None,
+    bounds: dict[str, float] | None = None,
+    allow_keep_center: bool = True,
+) -> dict[str, Any] | None:
+    if not raw_txt:
+        return None
+    kv_matches: list[tuple[float, float]] = [
+        (float(m.group(1)), float(m.group(2))) for m in _KV_UV_RE.finditer(raw_txt)
+    ]
+    if kv_matches:
+        if bounds is not None:
+            u_min = float(bounds.get("u_min", 0.0))
+            u_max = float(bounds.get("u_max", 1000.0))
+            v_min = float(bounds.get("v_min", 0.0))
+            v_max = float(bounds.get("v_max", 1000.0))
+            in_box = [(pu, pv) for pu, pv in kv_matches if u_min <= pu <= u_max and v_min <= pv <= v_max]
+            if in_box:
+                pu, pv = in_box[-1]
+                return {"u": pu, "v": pv, "why": "text_kv_fallback"}
+        pu, pv = kv_matches[-1]
+        return {"u": pu, "v": pv, "why": "text_kv_fallback"}
+
+    pairs: list[tuple[float, float]] = []
+    for m_pair in _COORD_PAIR_RE.finditer(raw_txt):
+        pu, pv = float(m_pair.group(1)), float(m_pair.group(2))
+        if 0.0 <= pu <= 1000.0 and 0.0 <= pv <= 1000.0:
+            pairs.append((pu, pv))
+    if pairs:
+        if bounds is not None:
+            u_min = float(bounds.get("u_min", 0.0))
+            u_max = float(bounds.get("u_max", 1000.0))
+            v_min = float(bounds.get("v_min", 0.0))
+            v_max = float(bounds.get("v_max", 1000.0))
+            in_box = [(pu, pv) for pu, pv in pairs if u_min <= pu <= u_max and v_min <= pv <= v_max]
+            if in_box:
+                pu, pv = in_box[-1]
+                return {"u": pu, "v": pv, "why": "text_pair_fallback"}
+        else:
+            pu, pv = pairs[-1]
+            return {"u": pu, "v": pv, "why": "text_pair_fallback"}
+
+    if allow_keep_center and u0 is not None and v0 is not None and _KEEP_CENTER_RE.search(raw_txt):
+        return {"u": float(u0), "v": float(v0), "why": "text_keep_center_fallback"}
+    return None
+
+
+def _extract_refine_uv_fallback(
+    res: dict[str, Any],
+    *,
+    u0: float | None = None,
+    v0: float | None = None,
+    bounds: dict[str, float] | None = None,
+) -> dict[str, Any] | None:
+    """当个别 VLM 在强制 tool_choice 下返回残缺工具参数、x/y 别名、推理文本、纯文本 JSON、坐标对或“保持不变”时安全兜底解析。"""
+    targs = res.get("tool_args")
+    if isinstance(targs, dict) and ("u" not in targs or "v" not in targs) and "x" in targs and "y" in targs:
+        try:
+            x_val = float(targs["x"])
+            y_val = float(targs["y"])
+            if math.isfinite(x_val) and math.isfinite(y_val) and bounds is not None:
+                u_min = float(bounds.get("u_min", 0.0))
+                u_max = float(bounds.get("u_max", 1000.0))
+                v_min = float(bounds.get("v_min", 0.0))
+                v_max = float(bounds.get("v_max", 1000.0))
+                if u_min <= x_val <= u_max and v_min <= y_val <= v_max:
+                    return {**targs, "u": x_val, "v": y_val, "why": str(targs.get("why") or "tool_args_xy_alias")}
+        except (TypeError, ValueError):
+            pass
+
+    assistant = res.get("assistant_message")
+    raw_tool_args_parts: list[str] = []
+    if isinstance(assistant, dict):
+        for tc in assistant.get("tool_calls") or []:
+            if isinstance(tc, dict):
+                fn = tc.get("function") or {}
+                if isinstance(fn, dict) and fn.get("arguments"):
+                    raw_tool_args_parts.append(str(fn.get("arguments")))
+    if raw_tool_args_parts:
+        parsed_raw_args = _extract_uv_from_text(
+            "\n".join(raw_tool_args_parts).strip(),
+            u0=u0,
+            v0=v0,
+            bounds=bounds,
+            allow_keep_center=False,
+        )
+        if parsed_raw_args is not None:
+            return parsed_raw_args
+
     text_candidates = [
         str(res.get("thought") or ""),
         str(res.get("content") or ""),
         str(res.get("text") or ""),
     ]
-    assistant = res.get("assistant_message")
     if isinstance(assistant, dict):
         text_candidates.append(str(assistant.get("content") or ""))
     raw_txt = "\n".join(t for t in text_candidates if t).strip()
-    if not raw_txt:
-        return None
-    m_kv = re.search(
-        r'["\']?u["\']?\s*[:=]\s*(\d+(?:\.\d+)?)[^\d]{1,24}["\']?v["\']?\s*[:=]\s*(\d+(?:\.\d+)?)',
-        raw_txt,
-        re.IGNORECASE,
-    )
-    if m_kv:
-        return {"u": float(m_kv.group(1)), "v": float(m_kv.group(2)), "why": "text_kv_fallback"}
+    parsed_main = _extract_uv_from_text(raw_txt, u0=u0, v0=v0, bounds=bounds)
+    if parsed_main is not None:
+        return parsed_main
+
+    reasoning_parts = [str(res.get("reasoning") or "")]
+    if isinstance(assistant, dict) and assistant.get("reasoning_content"):
+        reasoning_parts.append(str(assistant.get("reasoning_content") or ""))
+    reasoning_txt = "\n".join(t for t in reasoning_parts if t).strip()
+    if reasoning_txt:
+        return _extract_uv_from_text(reasoning_txt, u0=u0, v0=v0, bounds=bounds)
     return None
 
 
-def _extract_refine_uv(res: dict[str, Any]) -> dict[str, Any] | None:
-    """优先读取工具调用参数；个别网关返回空参数时再从文本/assistant 内容兜底解析，避免 KeyError `'u'`。"""
+def _extract_refine_uv(
+    res: dict[str, Any],
+    *,
+    u0: float | None = None,
+    v0: float | None = None,
+    bounds: dict[str, float] | None = None,
+) -> dict[str, Any] | None:
+    """优先读取工具调用参数（兼容字符串数值）；个别网关返回空参数时再从文本/assistant 内容兜底解析。"""
     targs = res.get("tool_args")
     if isinstance(targs, dict) and "u" in targs and "v" in targs:
-        return targs
-    return _extract_refine_uv_fallback(res)
+        try:
+            u_val = float(targs["u"])
+            v_val = float(targs["v"])
+            if math.isfinite(u_val) and math.isfinite(v_val):
+                return {**targs, "u": u_val, "v": v_val}
+        except (TypeError, ValueError):
+            pass
+    return _extract_refine_uv_fallback(res, u0=u0, v0=v0, bounds=bounds)
 
 
 def _call_refine_with_uv(
@@ -80,6 +194,9 @@ def _call_refine_with_uv(
     *,
     timeout_s: float,
     max_tokens: int,
+    u0: float | None = None,
+    v0: float | None = None,
+    bounds: dict[str, float] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """强制工具调用精读 (u, v)；个别网关返回空参数时追加一次明确数值要求的重试。"""
     res = _lp()._call_llm_abortable(
@@ -95,14 +212,17 @@ def _call_refine_with_uv(
     )
     if res.get("aborted"):
         return res, None
-    targs = _extract_refine_uv(res)
-    if targs is not None or res.get("tool_name") != "confirm_place_pixel":
+    targs = _extract_refine_uv(res, u0=u0, v0=v0, bounds=bounds)
+    if targs is not None:
         return res, targs
 
     retry_msgs = messages + [
         {
             "role": "user",
-            "content": "上一轮未返回有效 u/v 数值。请立即调用 confirm_place_pixel，u 和 v 必须是 0..1000 的数字，禁止空参数。",
+            "content": (
+                "上一轮未返回有效 u/v 数值。请重新输出目标中心的全局 [0..1000] 坐标："
+                '你可以调用 confirm_place_pixel(u, v, why)，或直接回复纯 JSON：{"u": <数字>, "v": <数字>, "why": "<简短说明>"}，禁止空参数。'
+            ),
         }
     ]
     retry_res = _lp()._call_llm_abortable(
@@ -114,12 +234,12 @@ def _call_refine_with_uv(
         timeout_s=timeout_s,
         max_retries=0,
         enable_thinking=False,
-        tool_choice={"type": "function", "function": {"name": "confirm_place_pixel"}},
+        tool_choice="auto",
     )
     if retry_res.get("aborted"):
         return retry_res, None
     retry_res["latency_ms"] = int(res.get("latency_ms", 0)) + int(retry_res.get("latency_ms", 0))
-    return retry_res, _extract_refine_uv(retry_res)
+    return retry_res, _extract_refine_uv(retry_res, u0=u0, v0=v0, bounds=bounds)
 
 
 def _refine_place_pixel_crop(
@@ -189,7 +309,9 @@ def _refine_place_pixel_crop(
         ]
         # 384px + SSE 流式 + 关闭冗长思考（enable_thinking=False）+ 10s 快速失败不重试：
         # 正常 1.5~3s 完成精读并命中缓存；若云节点拥塞立即放弃回退初估坐标，避免在后台重试占死专属实例并发拖慢主循环！
-        res, targs = _call_refine_with_uv(cfg, messages, abort_event, timeout_s=10.0, max_tokens=512)
+        res, targs = _call_refine_with_uv(
+            cfg, messages, abort_event, timeout_s=10.0, max_tokens=512, u0=u0, v0=v0, bounds=bounds
+        )
         if abort_event.is_set() or res.get("aborted"):
             return {"ok": False, "status": "aborted", "latency_ms": int(res.get("latency_ms", 0))}
         if targs is None:
@@ -272,7 +394,9 @@ def _refine_pick_pixel_crop(
                 ],
             },
         ]
-        res, targs = _call_refine_with_uv(cfg, messages, abort_event, timeout_s=12.0, max_tokens=512)
+        res, targs = _call_refine_with_uv(
+            cfg, messages, abort_event, timeout_s=12.0, max_tokens=512, u0=u0, v0=v0, bounds=bounds
+        )
         if abort_event.is_set() or res.get("aborted"):
             return {"ok": False, "status": "aborted", "latency_ms": int(res.get("latency_ms", 0))}
         if targs is None:

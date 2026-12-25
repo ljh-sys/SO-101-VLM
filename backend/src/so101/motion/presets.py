@@ -116,7 +116,7 @@ def safe_move_to_preset(
     waypoints.append(dict(preset_ticks))
     # 合并抬升 / pre-park / 最终预设位为单次连续融合轨迹（不中途刹停；标定扫描位允许末段精准重力补偿到位）
     total_timeout = max(float(timeout_s), 3.0 * len(waypoints))
-    speed_kw = {"max_speed_rad_s": float(max_speed_rad_s)} if max_speed_rad_s is not None else {}
+    eff_speed_rad_s = float(max_speed_rad_s) if max_speed_rad_s is not None else 2.65
     mr = execute_cartesian_path(
         bus,
         ticks,
@@ -127,6 +127,6 @@ def safe_move_to_preset(
         settle_after_s=settle_after_s,
         blend_ticks=85,
         enable_gravity_trim=enable_gravity_trim,
-        **speed_kw,
+        max_speed_rad_s=eff_speed_rad_s,
     )
     return False, mr

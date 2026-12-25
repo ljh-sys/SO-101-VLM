@@ -156,17 +156,17 @@ class TestSessionAndScanFixes(unittest.TestCase):
         start_ticks = dict(sol_start)
         start_ticks[6] = 1650
 
-        def _fake_path(bus, ticks, wps, **kwargs):
+        def _fake_path_near_blk(bus, ticks, wps, **kwargs):
             last = dict(wps[-1])
             return MotionResult(
                 achieved_ticks=last,
                 achieved_pose=kinematics.fk_ticks(last),
                 elapsed_s=0.5,
-                blocked=False,
+                blocked=True,
                 aborted=False,
             )
 
-        # 1) 垂直下探虽然 blk=True，但水平到位且已贴近释放高度 -> 正常松爪释放
+        # 1) 融合/垂直下探虽然 blk=True，但水平到位且已贴近释放高度 -> 正常松爪释放
         release_calls = {"n": 0}
 
         def _fake_grip(bus, open_gripper=True, **kwargs):
@@ -185,7 +185,7 @@ class TestSessionAndScanFixes(unittest.TestCase):
 
         with (
             patch("so101.motion.calibrated_pick._move_cartesian_linear", side_effect=_fake_linear_near),
-            patch("so101.motion.calibrated_pick.motion.execute_cartesian_path", side_effect=_fake_path),
+            patch("so101.motion.calibrated_pick.motion.execute_cartesian_path", side_effect=_fake_path_near_blk),
             patch("so101.motion.calibrated_pick.motion.execute_gripper", side_effect=_fake_grip),
             patch("so101.motion.calibrated_pick.motion.read_arm_ticks", side_effect=lambda b, fb: dict(fb)),
         ):
@@ -203,8 +203,29 @@ class TestSessionAndScanFixes(unittest.TestCase):
         self.assertTrue(res_ok["placed"])
         self.assertEqual(release_calls["n"], 1)
 
-        # 2) 垂直下探 blk=True 且高出释放高度 >35mm -> 保持夹紧拒绝松爪
+        # 2) 融合/垂直下探 blk=True 且高出释放高度 >35mm -> 保持夹紧拒绝松爪
         release_calls["n"] = 0
+
+        def _fake_path_stuck_high(bus, ticks, wps, **kwargs):
+            last_pose = kinematics.fk_ticks(wps[-1])
+            sol, _, _ = kinematics.solve_ik_flexible_pitch(
+                last_pose["x_mm"],
+                last_pose["y_mm"],
+                last_pose["z_mm"] + 50.0,
+                preferred_pitch_deg=90.0,
+                roll_deg=0.0,
+                seed_ticks=wps[-1],
+            )
+            nxt = dict(wps[-1])
+            if sol:
+                nxt.update(sol)
+            return MotionResult(
+                achieved_ticks=nxt,
+                achieved_pose=kinematics.fk_ticks(nxt),
+                elapsed_s=0.5,
+                blocked=True,
+                aborted=False,
+            )
 
         def _fake_linear_stuck_high(bus, ticks, *, tx, ty, tz, **kwargs):
             sol, _, _ = kinematics.solve_ik_flexible_pitch(
@@ -217,7 +238,7 @@ class TestSessionAndScanFixes(unittest.TestCase):
 
         with (
             patch("so101.motion.calibrated_pick._move_cartesian_linear", side_effect=_fake_linear_stuck_high),
-            patch("so101.motion.calibrated_pick.motion.execute_cartesian_path", side_effect=_fake_path),
+            patch("so101.motion.calibrated_pick.motion.execute_cartesian_path", side_effect=_fake_path_stuck_high),
             patch("so101.motion.calibrated_pick.motion.execute_gripper", side_effect=_fake_grip),
             patch("so101.motion.calibrated_pick.motion.read_arm_ticks", side_effect=lambda b, fb: dict(fb)),
         ):

@@ -280,6 +280,8 @@ class HandeyeRecalibrationTests(unittest.TestCase):
             self.assertEqual(he_after["record_roll_deg"], 5.0)
             self.assertEqual(he_after["updated_at"], "2026-12-11 10:20:00")
             self.assertEqual(ee_after["updated_at"], "2026-12-11 09:46:21")
+        kinematics.refresh_arm_calib()
+        kinematics.refresh_end_effector_calib()
 
     def test_j5_zero_is_left_fixed_right_moving_and_reachable_roll_rejects_clamped_overflow(self) -> None:
         from so101 import kinematics
@@ -305,6 +307,7 @@ class HandeyeRecalibrationTests(unittest.TestCase):
             safe = reachable_grasp_roll(2103, 104.8)
             self.assertIsNotNone(safe)
             self.assertAlmostEqual(float(safe), -75.2, places=1)
+        kinematics.refresh_arm_calib()
 
     def test_depth_height_plausibility_rejects_flat_pen_spike_even_with_diagonal_footprint(self) -> None:
         from so101.agent.handlers.helpers import _is_depth_height_plausible
