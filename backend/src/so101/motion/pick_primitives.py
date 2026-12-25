@@ -32,6 +32,21 @@ def _cp():
     return _facade
 
 
+def _compute_far_hover_ff(tx: float, ty: float, hover_z: float) -> tuple[float, float, float]:
+    """远端悬停（r > 240mm）重力下垂前馈补偿：消除 15~19mm 径向欠程与 9~13mm 下垂，避免无积分微调停太远。"""
+    r = math.hypot(tx, ty)
+    if r <= 240.0:
+        return tx, ty, hover_z
+    excess_r = r - 240.0
+    ff_r = min(12.0, excess_r * 0.22)
+    if r > 305.0:
+        ff_r *= max(0.0, (328.0 - r) / 23.0)
+    ff_z = min(10.0, excess_r * 0.16)
+    ff_tx, ff_ty = _clamp_xy(tx + ff_r * (tx / r), ty + ff_r * (ty / r))
+    ff_hz = min(_cp().kinematics.Z_MAX_MM, hover_z + ff_z)
+    return ff_tx, ff_ty, ff_hz
+
+
 def execute_hover_xy(
     bus: ServoBus,
     curr_ticks: dict[int, int],
@@ -148,9 +163,14 @@ def execute_hover_xy(
                 hover_wps.append(wp_over)
                 seed_h = wp_over
 
+    ff_tx, ff_ty, ff_hz = _compute_far_hover_ff(tx, ty, hover_z)
     sol_hover, ik_err_raw, msg_h = _cp().kinematics.solve_ik_flexible_pitch(
-        tx, ty, hover_z, preferred_pitch_deg=90.0, roll_deg=roll_deg, seed_ticks=seed_h
+        ff_tx, ff_ty, ff_hz, preferred_pitch_deg=90.0, roll_deg=roll_deg, seed_ticks=seed_h
     )
+    if sol_hover is None and (ff_tx, ff_ty, ff_hz) != (tx, ty, hover_z):
+        sol_hover, ik_err_raw, msg_h = _cp().kinematics.solve_ik_flexible_pitch(
+            tx, ty, hover_z, preferred_pitch_deg=90.0, roll_deg=roll_deg, seed_ticks=seed_h
+        )
     if sol_hover is None:
         return {
             "ok": False,
@@ -341,12 +361,32 @@ def execute_descend_and_pick(
     ticks = dict(curr_ticks)
     curr_pose = _cp().kinematics.fk_ticks(ticks)
     px, py = _clamp_xy(curr_pose["x_mm"], curr_pose["y_mm"])
+    curr_roll = float(curr_pose["roll_deg"])
+    req_roll = float(roll_deg) if roll_deg is not None else curr_roll
+    roll_delta = abs(req_roll - curr_roll)
+    # 发生悬停改角时单爪偏置绕物体中心旋转的弦长天然达 30~65mm，按旋转弦长动态放宽 XY 上限；
+    # 若目标 XY 仍超出上限被拒，必须同步取消改角，严禁“只拧腕不移 XY”导致偏轴空夹或撞飞物体。
+    roll_chord_allow = (
+        2.0 * 38.0 * math.sin(math.radians(min(180.0, roll_delta) * 0.5)) + 16.0
+        if roll_delta > 8.0
+        else 0.0
+    )
+    eff_xy_shift_cap = max(12.0, float(max_target_xy_shift_mm), min(78.0, roll_chord_allow))
+    use_roll = req_roll
     if target_xy_mm is not None:
         tx_cand, ty_cand = _clamp_xy(target_xy_mm[0], target_xy_mm[1])
-        # 常规模式仅补偿悬停欠程（<=12mm）；启用近距 3D 伺服精对准时放宽至 <=28mm
-        if math.hypot(tx_cand - px, ty_cand - py) <= max(12.0, float(max_target_xy_shift_mm)):
+        xy_shift_req = math.hypot(tx_cand - px, ty_cand - py)
+        if xy_shift_req <= eff_xy_shift_cap:
             px, py = tx_cand, ty_cand
-    use_roll = float(roll_deg) if roll_deg is not None else float(curr_pose["roll_deg"])
+        elif roll_delta > 8.0:
+            use_roll = curr_roll
+            logger.warning(
+                "descend_and_pick 目标 XY 偏移 %.1fmm 超限 %.1fmm，同步取消腕角改角 (%.1f° -> %.1f°)",
+                xy_shift_req,
+                eff_xy_shift_cap,
+                curr_roll,
+                req_roll,
+            )
     curr_pitch = float(curr_pose.get("pitch_deg", 90.0))
     is_flush_grasp = float(object_height_mm) <= 18.0
     tip_table_z = eval_table_z(table_plane, px, py, surface_z_mm)
@@ -405,6 +445,7 @@ def execute_descend_and_pick(
             shoulder_z = local_z + max(12.0, float(object_height_mm) * 0.85, w_gap * 0.65)
             grip_probe = compute_pre_grasp_tick(w_gap, base_clear, object_height_mm=object_height_mm)
             any_gap_solved = False
+            recentered_on_gap_unknown = False
             for _ in range(4):
                 sol_gap, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
                     px, py, grasp_z, preferred_pitch_deg=descent_pitch, roll_deg=use_roll, seed_ticks=ticks
@@ -429,6 +470,23 @@ def execute_descend_and_pick(
                     wrist_probe = _cp().kinematics.fk_wrist_tf_ticks(probe)
                     along_p, across_p = _target_on_closing_line((obj_cx, obj_cy), tip_probe, wrist_probe)
                     if across_p > w_gap * 0.5 + 8.0:
+                        if not recentered_on_gap_unknown:
+                            rx, ry, _ = _cp().kinematics.compensate_single_jaw_xy(
+                                obj_cx,
+                                obj_cy,
+                                grasp_z,
+                                object_width_mm=w_gap,
+                                pitch_deg=descent_pitch,
+                                roll_deg=use_roll,
+                                seed_ticks=ticks,
+                                clearance_mm=base_clear,
+                            )
+                            rx, ry = _clamp_xy(rx, ry)
+                            if math.hypot(rx - px, ry - py) <= 36.0:
+                                px, py = rx, ry
+                                recentered_on_gap_unknown = True
+                                gap_meta["gap_recentered"] = True
+                                continue
                         gap_meta["gap_unknown"] = True
                         break
                     ex_p, ey_p = wrist_probe[0][0], wrist_probe[1][0]

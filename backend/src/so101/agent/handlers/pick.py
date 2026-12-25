@@ -233,7 +233,7 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
         lift_clearance_mm=chain_lift_clearance,
         settle_after_lift_s=0.0 if can_chain_place else 0.14,
         target_xy_mm=hover_tgt_xy,
-        max_target_xy_shift_mm=28.0 if hover_ref_meta is not None else 12.0,
+        max_target_xy_shift_mm=38.0 if hover_ref_meta is not None else 18.0,
         min_table_z_mm=hover_table_z,
         fast_approach=bool(args.get("_fast_approach") or (depth_h_ref is not None)),
         object_center_xy_mm=obj_center_xy,
@@ -306,15 +306,22 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
         if depth_rim_meta is not None and depth_rim_meta.get("reliable"):
             if depth_rim_meta.get("is_elevated"):
                 rim_h = float(depth_rim_meta["rim_height_mm"])
-                if (
-                    args.get("place_target_height_mm") is None
-                    and ctx.saved_place_target_height_mm is None
-                ) or (
-                    float(depth_rim_meta.get("valid_ratio", 0.0)) >= 0.45
-                    and abs(place_target_h - rim_h) > 12.0
-                ):
-                    place_target_h = rim_h
-                min_safe_drop = round(rim_h + max(15.0, min(35.0, eff_w_est * 0.45)), 1)
+                explicit_target_h = (
+                    args.get("place_target_height_mm") is not None
+                    or ctx.saved_place_target_height_mm is not None
+                )
+                if not explicit_target_h:
+                    place_target_h = max(place_target_h, rim_h) if is_container_instr else rim_h
+                elif float(depth_rim_meta.get("valid_ratio", 0.0)) >= 0.45:
+                    # 上调口沿高度始终安全（防撞高筐沿）；下调仅允许小幅修正（<=20mm）或仍处于高容器合理区间（>=55mm 且 >=0.55x），
+                    # 严禁镂空筐内底深度把 80mm 框口腰斩成 35mm 导致夹爪探入筐内撞壁。
+                    if (
+                        rim_h >= place_target_h
+                        or (place_target_h - rim_h) <= 20.0
+                        or (rim_h >= 55.0 and rim_h >= place_target_h * 0.55)
+                    ):
+                        place_target_h = rim_h
+                min_safe_drop = round(place_target_h + max(15.0, min(35.0, eff_w_est * 0.45)), 1)
                 if eff_place_h_chain < min_safe_drop:
                     eff_place_h_chain = min_safe_drop
             elif not is_container_instr and float(depth_rim_meta.get("valid_ratio", 0.0)) >= 0.55:

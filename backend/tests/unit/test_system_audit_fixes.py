@@ -986,3 +986,156 @@ def test_crop_refiner_raw_args_reasoning_xy_alias_and_auto_retry() -> None:
     assert seen_calls_2[1]["tool_choice"] == "auto"
     assert uv_retry2 is not None and uv_retry2["u"] == 830.0 and uv_retry2["v"] == 260.0
     assert res_retry2["latency_ms"] == 1100
+
+
+def test_hover_clamps_cross_axis_roll_centroid_bias_and_suppresses_compact_off_center() -> None:
+    """复现 ba721faa288c #1 / cf00fb42376a #2 大腕角侧偏质心限幅，以及 65f2d0818c2c #1 紧凑件误标 off_center_grasp 抑制。"""
+    from so101.agent import dispatch as dp
+    from so101.domain.vision import correct_ray_height_parallax, norm_pixel_to_robot_xyz
+
+    # 1. roll≈+107.6°, delta_xy=[10.0, 22.5]：垂直于张合轴的侧偏 (~19mm) 须被限幅至 ±5mm，不再打断 auto_descend
+    ctx_b, scan_ticks_b, dummy_df_b = _make_hover_test_ctx()
+    raw_bx, raw_by, lz_b = norm_pixel_to_robot_xyz(ctx_b.handeye_calib, 500.0, 500.0)
+    tx_b, ty_b, _ = correct_ray_height_parallax(ctx_b.handeye_calib, raw_bx, raw_by, lz_b, object_center_height_mm=11.4)
+    scan_b = {
+        "reliable": True,
+        "height_mm": 22.8,
+        "width_mm": 38.3,
+        "length_mm": 52.4,
+        "max_span_mm": 56.6,
+        "span_saving_mm": 18.3,
+        "elongation": 1.37,
+        "major_axis_xy": [-0.2588, 0.9659],
+        "fg_points": 3094,
+        "valid_ratio": 1.0,
+    }
+    hover_b_res = {
+        "ok": True,
+        "aborted": False,
+        "blocked": False,
+        "object_center_xy_mm": [tx_b, ty_b],
+        "target_xy_mm": [tx_b - 25.0, ty_b - 5.0],
+        "hover_z_mm": 100.0,
+        "achieved": kinematics.fk_ticks(scan_ticks_b),
+        "elapsed_s": 0.8,
+    }
+    hover_b_3d = {
+        "reliable": True,
+        "reason": None,
+        "height_mm": 32.6,
+        "width_mm": 45.6,
+        "length_mm": 47.6,
+        "max_span_mm": 52.4,
+        "span_saving_mm": 15.4,
+        "elongation": 1.29,
+        "center_xy_mm": [round(tx_b + 10.0, 1), round(ty_b + 22.5, 1)],
+        "delta_xy_mm": [10.0, 22.5],
+        "delta_norm_mm": 24.6,
+        "recommended_roll_deg": None,
+        "valid_ratio": 0.922,
+        "fg_points": 11463,
+        "is_hollow_container": False,
+        "table_bias_mm": 10.6,
+        "jaw_edge_3d": {"span_mm": 45.6, "s_fixed_mm": 20.0, "s_moving_mm": 65.6, "jaw_dir_xy": [0.9675, 0.253]},
+    }
+    with (
+        patch.object(dp, "measure_scan_target_3d", return_value=dict(scan_b)),
+        patch.object(dp, "execute_hover_xy", return_value=dict(hover_b_res)),
+        patch.object(dp, "analyze_hover_target_3d", return_value=dict(hover_b_3d)),
+        patch("so101.domain.rgbd_perception.measure_scan_jaw_edges_3d", return_value=None),
+        patch("so101.hardware.camera_hub.camera_hub.get_camera_params_for_device", return_value=("/dev/video2", 640, 480, 0)),
+        patch("so101.hardware.depth_cam.depth_hub.capture_for_rgb", return_value=dummy_df_b),
+        patch.object(ctx_b, "read_ticks_now", return_value=dict(scan_ticks_b)),
+    ):
+        out_b, _, _, _, _ = dp.dispatch_tool_call(
+            ctx_b,
+            "hover_pixel",
+            {"u": 500, "v": 500, "object_width_mm": 35, "object_height_mm": 25, "auto_descend": False},
+            scan_ticks_b,
+        )
+    assert abs(float(out_b["roll_deg"])) >= 45.0
+    assert float(out_b["hover_3d_servo"]["roll_cross_bias_clamped_mm"]) > 10.0
+    assert out_b["hover_3d_servo"]["xy_shift_applied"] is True
+
+    # 2. 复现 65f2d0818c2c #1：50.2x36.9mm (max=54.7, el=1.36) 无轴线误标 off_center_grasp=True，须抑制为 compact_part
+    ctx_c, scan_ticks_c, dummy_df_c = _make_hover_test_ctx()
+    scan_c = {
+        "reliable": True,
+        "height_mm": 23.6,
+        "width_mm": 36.9,
+        "length_mm": 50.2,
+        "max_span_mm": 54.7,
+        "span_saving_mm": 17.7,
+        "elongation": 1.36,
+        "major_axis_xy": [0.1045, 0.9945],
+        "fg_points": 2775,
+        "valid_ratio": 1.0,
+    }
+    hover_c_3d = {
+        **hover_b_3d,
+        "delta_xy_mm": [2.0, 2.0],
+        "delta_norm_mm": 2.8,
+        "center_xy_mm": [round(tx_b + 2.0, 1), round(ty_b + 2.0, 1)],
+        "height_mm": 25.0,
+    }
+    with (
+        patch.object(dp, "measure_scan_target_3d", return_value=dict(scan_c)),
+        patch.object(dp, "execute_hover_xy", return_value=dict(hover_b_res)),
+        patch.object(dp, "analyze_hover_target_3d", return_value=dict(hover_c_3d)),
+        patch.object(dp, "execute_descend_and_pick", return_value={"ok": True, "holding": True, "elapsed_s": 1.0, "achieved": kinematics.fk_ticks(scan_ticks_c)}) as mock_dp,
+        patch("so101.domain.rgbd_perception.measure_scan_jaw_edges_3d", return_value=None),
+        patch("so101.hardware.camera_hub.camera_hub.get_camera_params_for_device", return_value=("/dev/video2", 640, 480, 0)),
+        patch("so101.hardware.depth_cam.depth_hub.capture_for_rgb", return_value=dummy_df_c),
+        patch.object(ctx_c, "read_ticks_now", return_value=dict(scan_ticks_c)),
+    ):
+        out_c, _, _, _, holding_c = dp.dispatch_tool_call(
+            ctx_c,
+            "hover_pixel",
+            {"u": 500, "v": 500, "object_width_mm": 45, "object_height_mm": 25, "off_center_grasp": True},
+            scan_ticks_c,
+        )
+    assert out_c["depth_3d_measure"]["off_center_suppressed"] == "compact_part"
+    assert out_c.get("auto_descend") is True
+    assert holding_c is True
+    mock_dp.assert_called_once()
+
+
+def test_pick_chain_depth_rim_does_not_slash_explicit_container_height() -> None:
+    """复现 cf00fb42376a #1：镂空筐误测 35.6mm 不得把 VLM 给出的 80mm 口沿高度腰斩；上调与高容器精修仍正常生效。"""
+    from unittest.mock import MagicMock
+
+    from so101.agent import dispatch as dp
+
+    def _run_case(vlm_rim_h: float, measured_rim_h: float) -> float:
+        ctx, scan_ticks, dummy_df = _make_hover_test_ctx()
+        ctx.bus = MagicMock()
+        ctx.saved_place_uv = (850.0, 200.0)
+        ctx.saved_place_target_height_mm = vlm_rim_h
+        ctx.scan_depth_frame = dummy_df
+        seen_target_h: list[float] = []
+
+        def _fake_place(bus, ticks, **kw):
+            seen_target_h.append(float(kw["target_height_mm"]))
+            return {"ok": True, "placed": True, "holding": False, "elapsed_s": 0.5, "achieved": kinematics.fk_ticks(ticks)}
+
+        with (
+            patch.object(dp, "measure_container_rim_3d", return_value={"reliable": True, "is_elevated": True, "valid_ratio": 0.92, "rim_height_mm": measured_rim_h}),
+            patch.object(dp, "execute_descend_and_pick", return_value={"ok": True, "holding": True, "gripper_tick": 1500, "elapsed_s": 0.5, "achieved": kinematics.fk_ticks(scan_ticks)}),
+            patch.object(dp, "execute_place_xy", side_effect=_fake_place),
+            patch.object(ctx, "read_ticks_now", return_value=dict(scan_ticks)),
+        ):
+            out, _, _, _, _ = dp.dispatch_tool_call(
+                ctx,
+                "descend_and_pick",
+                {"object_height_mm": 30.0, "place_height_mm": 100.0, "place_target_height_mm": vlm_rim_h},
+                scan_ticks,
+            )
+        assert out["ok"] is True and seen_target_h
+        return seen_target_h[0]
+
+    # 误测 35.6mm 不得腰斩 80mm 筐口
+    assert _run_case(80.0, 35.6) == 80.0
+    # 上调（50 -> 83.1）始终采纳
+    assert _run_case(50.0, 83.1) == 83.1
+    # 高容器合理精修（140 -> 86.5，>=55mm 且 >=0.55*140=77mm）正常采纳
+    assert _run_case(140.0, 86.5) == 86.5

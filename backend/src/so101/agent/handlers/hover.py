@@ -165,12 +165,15 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
         sc_l = float(depth_target_meta.get("length_mm", sc_w) or sc_w)
         sc_max = float(depth_target_meta.get("max_span_mm", sc_l) or sc_l)
         sc_elong = float(depth_target_meta.get("elongation", sc_l / max(1.0, sc_w)) or (sc_l / max(1.0, sc_w)))
-        if sc_max <= 62.0 and sc_l <= 62.0 and sc_elong < 1.32:
+        if sc_max <= 65.0 and sc_l <= 65.0 and sc_elong < 1.80:
             off_center_grasp = False
             explicit_off_center = False
             if sc_w >= 6.0:
                 obj_w = round(max(6.0, min(100.0, sc_w)), 1)
-            depth_target_meta = {**depth_target_meta, "off_center_suppressed": "compact_isotropic"}
+            depth_target_meta = {
+                **depth_target_meta,
+                "off_center_suppressed": "compact_isotropic" if sc_elong < 1.32 else "compact_part",
+            }
     # 局部 4x 放大精读触发条件（全通用，无物体硬编码）：
     # 1) 抓空后重定位（consecutive_empty_grasps >= 1）；
     # 2) 首抓但扫描位 3D 深度未检出前景且目标较细小（<=22mm，如透明/细矮件，全图读数易偏 10~18mm 吃掉定爪退让）。
@@ -664,6 +667,35 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                     # 若悬停物高与扫描位实测一致（确认锁在同一物体而非邻物），纠偏上限放宽至 24mm，否则保持保守的 16mm 上限。
                     abs_h3_bias = abs(float(h3d.get("table_bias_mm", 0.0) or 0.0))
                     c_h3 = h3d.get("center_xy_mm")
+                    eff_c_h3 = c_h3
+                    if (
+                        not off_center_grasp
+                        and abs(roll_val) >= 45.0
+                        and isinstance(depth_target_meta, dict)
+                        and bool(depth_target_meta.get("reliable"))
+                        and isinstance(c_h3, (list, tuple))
+                        and len(c_h3) == 2
+                    ):
+                        jedge_pre = h3d.get("jaw_edge_3d")
+                        jdir_pre = jedge_pre.get("jaw_dir_xy") if isinstance(jedge_pre, dict) else None
+                        if isinstance(jdir_pre, (list, tuple)) and len(jdir_pre) == 2:
+                            jx_pre, jy_pre = float(jdir_pre[0]), float(jdir_pre[1])
+                            jh_pre = math.hypot(jx_pre, jy_pre)
+                            if jh_pre > 0.5:
+                                ux_j, uy_j = jx_pre / jh_pre, jy_pre / jh_pre
+                                cx_j, cy_j = -uy_j, ux_j
+                                dx_c = float(c_h3[0]) - hover_obj_x
+                                dy_c = float(c_h3[1]) - hover_obj_y
+                                d_along = dx_c * ux_j + dy_c * uy_j
+                                d_cross = dx_c * cx_j + dy_c * cy_j
+                                if 6.0 < abs(d_cross) <= 28.0:
+                                    d_cross_eff = max(-5.0, min(5.0, d_cross))
+                                    eff_c_h3 = [
+                                        round(hover_obj_x + d_along * ux_j + d_cross_eff * cx_j, 1),
+                                        round(hover_obj_y + d_along * uy_j + d_cross_eff * cy_j, 1),
+                                    ]
+                                    delta_norm_h3 = math.hypot(d_along, d_cross_eff)
+                                    h3d["roll_cross_bias_clamped_mm"] = round(d_cross - d_cross_eff, 1)
                     h3_h_val = float(h3d.get("height_mm", 0.0) or 0.0)
                     h3_height_matches_scan = (
                         depth_measured_h is None
@@ -674,11 +706,11 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                         not off_center_grasp
                         and abs_h3_bias <= 18.0
                         and 3.0 <= delta_norm_h3 <= max_xy_shift_mm
-                        and isinstance(c_h3, (list, tuple))
-                        and len(c_h3) == 2
-                        and _workspace_reach_error(float(c_h3[0]), float(c_h3[1]), local_z) is None
+                        and isinstance(eff_c_h3, (list, tuple))
+                        and len(eff_c_h3) == 2
+                        and _workspace_reach_error(float(eff_c_h3[0]), float(eff_c_h3[1]), local_z) is None
                     ):
-                        ref_cx, ref_cy = round(float(c_h3[0]), 1), round(float(c_h3[1]), 1)
+                        ref_cx, ref_cy = round(float(eff_c_h3[0]), 1), round(float(eff_c_h3[1]), 1)
                         h3d["xy_shift_applied"] = True
                     else:
                         ref_cx, ref_cy = hover_obj_x, hover_obj_y
@@ -991,7 +1023,11 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                                             r_h = float(rim_auto["rim_height_mm"])
                                             if est_rim_h <= 5.0 and r_h >= 18.0:
                                                 est_rim_h = r_h
-                                            elif est_rim_h > 5.0 and abs(r_h - est_rim_h) <= 30.0:
+                                            elif est_rim_h > 5.0 and (
+                                                r_h >= est_rim_h
+                                                or (est_rim_h - r_h) <= 20.0
+                                                or (r_h >= 55.0 and r_h >= est_rim_h * 0.55)
+                                            ):
                                                 est_rim_h = r_h
                                     if est_rim_h >= 15.0:
                                         auto_place_h = round(min(170.0, max(est_rim_h + 26.0, est_rim_h + ref_h * 0.55)), 1)

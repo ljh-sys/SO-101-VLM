@@ -618,6 +618,9 @@ def execute_place_xy(
             min(_cp().kinematics.Z_MAX_MM, drop_z + 14.0),
         ]
 
+    r_ret = math.hypot(dx, dy)
+    ret_ff_z = min(22.0, max(0.0, (r_ret - 255.0) * 0.38)) if (is_elevated_target and r_ret > 255.0) else 0.0
+
     post_rel_pose = _cp().kinematics.fk_ticks(ticks)
     cur_z_after_rel = float(post_rel_pose["z_mm"])
     retreat_z_used = max(cur_z_after_rel, safe_rim_z)
@@ -627,8 +630,9 @@ def execute_place_xy(
 
     retreat_candidates: list[float] = []
     if not lifted_clear:
-        # 优先尝试 safe_rim_z；仅当最高撤离点逆解受限时，才按从高到低的降级高度阶梯回退
-        ordered_cands = [safe_rim_z] + sorted(
+        # 优先尝试远端下垂前馈抬高后的安全高度（r > 255mm 时），再回退 safe_rim_z 与降级高度阶梯
+        boosted_rim_z = min(_cp().kinematics.Z_MAX_MM, safe_rim_z + ret_ff_z) if ret_ff_z > 0.5 else safe_rim_z
+        ordered_cands = ([boosted_rim_z] if boosted_rim_z > safe_rim_z + 0.5 else []) + [safe_rim_z] + sorted(
             [float(fz) for fz in fallback_zs if float(fz) < safe_rim_z - 0.5],
             reverse=True,
         )
