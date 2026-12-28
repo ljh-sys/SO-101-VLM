@@ -998,7 +998,12 @@ def run_closed_loop(
                 and not ctx.last_blocked
             )
             is_quick_step = bool(is_quick_hover_check or is_quick_saved_place or ctx.placed_ok)
-            step_thinking_budget = 0 if is_quick_step else (384 if is_hover_check else 768)
+            is_simple_or_clear_scan = bool(
+                ctx.at_scan_pose
+                and ctx.consecutive_empty_grasps == 0
+                and (not needs_planner or subtask_runner.active)
+            )
+            step_thinking_budget = 0 if is_quick_step else (384 if (is_hover_check or is_simple_or_clear_scan) else 768)
             ctx.next_subtask_needs_rescan = _should_fuse_post_release_scan()
             llm_res: dict[str, Any] | None = None
             pref_entry = (

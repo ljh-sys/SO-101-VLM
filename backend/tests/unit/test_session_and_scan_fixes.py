@@ -103,9 +103,9 @@ class TestSessionAndScanFixes(unittest.TestCase):
             llm_caller=_fake_caller,
         )
         self.assertEqual(len(captured), 2)
-        self.assertEqual(captured[0]["thinking_budget"], 384)
+        self.assertEqual(captured[0]["thinking_budget"], 256)
         self.assertEqual(captured[0]["max_tokens"], 2560)
-        self.assertEqual(captured[1]["thinking_budget"], 512)
+        self.assertEqual(captured[1]["thinking_budget"], 384)
         self.assertEqual(captured[1]["max_tokens"], 2560)
 
     def test_policy_gripper_relief_moves_toward_open_tick(self) -> None:

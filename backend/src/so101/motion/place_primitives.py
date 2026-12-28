@@ -194,6 +194,8 @@ def execute_place_xy(
     refine_xy_callback: Callable[[], tuple[float, float, dict[str, Any] | None] | None] | None = None,
     post_release_scan_ticks: dict[int, int] | None = None,
     corridor_obstacle_z_mm: float | None = None,
+    post_pick_verify_fn: Callable[[], tuple[bool, int | None, int | None]] | None = None,
+    slip_return_scan_ticks: dict[int, int] | None = None,
 ) -> dict[str, Any]:
     """通用放置：自动按持物宽度补偿单动爪偏置，支持飞行与后台 3x 精读并行重叠，以及多子任务松爪后无缝融合回扫。"""
     abort = abort_fn or (lambda: False)
@@ -295,17 +297,73 @@ def execute_place_xy(
     fuse_transit_and_drop = (refine_xy_callback is None) and is_container_drop
     need_vertical_lift_first = curr_pose["z_mm"] < (clear_z - 42.0)
 
+    def _handle_post_pick_slip(cur_t: dict[int, int], elapsed_so_far: float, g_tick: int | None, g_load: int | None) -> dict[str, Any]:
+        ret_scan = False
+        ab_slip = False
+        t_now = dict(cur_t)
+        tot = float(elapsed_so_far)
+        if slip_return_scan_ticks is not None and not abort():
+            scan_tgt = {int(k): int(v) for k, v in slip_return_scan_ticks.items()}
+            scan_tgt[6] = int(slip_return_scan_ticks.get(6, _cp().kinematics.gripper_close_tick()))
+            _, mr_slip = _cp().motion.safe_move_to_preset(
+                bus,
+                t_now,
+                scan_tgt,
+                abort_fn=abort,
+                enable_gravity_trim=True,
+                settle_after_s=0.10,
+                max_speed_rad_s=2.85,
+            )
+            t_now = dict(mr_slip.achieved_ticks)
+            tot += float(mr_slip.elapsed_s)
+            ab_slip = bool(mr_slip.aborted)
+            ret_scan = (not ab_slip) and (not mr_slip.blocked)
+        rep_tick = g_tick if g_tick is not None else t_now.get(6)
+        return {
+            "ok": False,
+            "aborted": ab_slip,
+            "blocked": False,
+            "placed": False,
+            "holding": False,
+            "holding_pre_lift": True,
+            "slipped_after_lift": True,
+            "failure_tag": "empty_grasp",
+            "gripper_tick": rep_tick,
+            "gripper_pct": _cp().kinematics.gripper_tick_to_pct(rep_tick) if rep_tick is not None else None,
+            "gripper_load": g_load,
+            **({"returned_to_scan": True, "at_scan_pose": True} if ret_scan else {}),
+            "reason": "抬升中物体滑落，已回扫描位重试" if ret_scan else "抬升中物体滑落，需重新对准抓取",
+            "achieved": _cp().kinematics.fk_ticks(t_now),
+            "joints_deg": _cp().kinematics.joints_deg_from_ticks(t_now),
+            "elapsed_s": round(tot, 2),
+        }
+
     # 1~2. 高空越障段：
     # - 融合模式（fuse_transit_and_drop=True）：把低空垂直爬升直接作为首路点（保持当前 lift_roll + 紧融合半径 25 ticks），
     #   垂直脱离桌面/近旁物体后再在高空顺滑横飞、同步转腕至 use_roll 并下切至容器中心，彻底消除空中两次刹停；
+    #   若带 post_pick_verify_fn（来自抓放连续融合），则在离地 ~45mm 处插入纯垂直验证路点在线复核持物，滑落则当场中断投放；
     # - 非融合模式：若当前远低于 clear_z 仍先纯垂直爬升再平移。
     climb_fused = False
     transit_wps: list[dict[int, int]] = []
     transit_blends: list[int] = []
+    transit_speeds: list[float] = []
+    verify_wp_idx: int | None = None
     seed = dict(ticks)
     grip_val = ticks.get(6, _cp().kinematics.gripper_open_tick())
 
     if need_vertical_lift_first and fuse_transit_and_drop:
+        if post_pick_verify_fn is not None and float(curr_pose["z_mm"]) < clear_z - 55.0:
+            verify_z = min(clear_z - 12.0, float(curr_pose["z_mm"]) + 45.0)
+            sol_ver, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
+                cur_x_c, cur_y_c, verify_z, preferred_pitch_deg=85.0, roll_deg=lift_roll, seed_ticks=seed
+            )
+            if sol_ver is not None:
+                wp_ver = {**seed, **sol_ver, 6: grip_val}
+                transit_wps.append(wp_ver)
+                transit_blends.append(45)
+                transit_speeds.append(2.45)
+                verify_wp_idx = len(transit_wps) - 1
+                seed = wp_ver
         sol_climb, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
             cur_x_c, cur_y_c, clear_z, preferred_pitch_deg=82.0, roll_deg=lift_roll, seed_ticks=seed
         )
@@ -313,6 +371,9 @@ def execute_place_xy(
             wp_climb = {**seed, **sol_climb, 6: grip_val}
             transit_wps.append(wp_climb)
             transit_blends.append(25)
+            transit_speeds.append(2.75 if verify_wp_idx is not None else 2.55)
+            if post_pick_verify_fn is not None and verify_wp_idx is None:
+                verify_wp_idx = len(transit_wps) - 1
             seed = wp_climb
             climb_fused = True
 
@@ -350,6 +411,11 @@ def execute_place_xy(
         blocked = blocked or blk_up
         if ab_up:
             return {"ok": False, "aborted": True, "placed": False, "holding": True, "achieved": _cp().kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
+        if post_pick_verify_fn is not None:
+            ok_v, tick_v, load_v = post_pick_verify_fn()
+            if not ok_v:
+                return _handle_post_pick_slip(ticks, total_s, tick_v, load_v)
+            post_pick_verify_fn = None
         seed = dict(ticks)
         grip_val = ticks.get(6, _cp().kinematics.gripper_open_tick())
 
@@ -381,6 +447,9 @@ def execute_place_xy(
         wp_ticks[6] = grip_val
         transit_wps.append(wp_ticks)
         transit_blends.append(wblend)
+        transit_speeds.append(2.75)
+        if post_pick_verify_fn is not None and verify_wp_idx is None and not need_vertical_lift_first and wz == clear_z and wx == cur_x_c and wy == cur_y_c:
+            verify_wp_idx = len(transit_wps) - 1
         seed = wp_ticks
 
     late_refine_meta: dict[str, Any] | None = None
@@ -388,7 +457,7 @@ def execute_place_xy(
     ff_dx, ff_dy, ff_drop_z = dx, dy, drop_z
 
     if fuse_transit_and_drop:
-        # 无需等待后台精读的敞口容器投放：将垂直爬升/高空越障/转腕与前馈补偿垂降融合为单次连续轨迹，
+        # 无需等待后台精读的敞口容器投放：将垂直离地复核/越障爬升/高空横飞转腕与前馈补偿垂降融合为单次连续轨迹，
         # 低位垂直爬升与容器上方拐点使用紧融合半径保净空防碰沿，全程零空中刹停。
         ff_dx, ff_dy, ff_drop_z, far_container_drop = _compute_far_drop_ff(
             dx, dy, drop_z, clear_z, is_container_drop=True
@@ -426,27 +495,76 @@ def execute_place_xy(
         drop_wp[6] = grip_val
         fused_wps = [*transit_wps, drop_wp]
         fused_blends = [*transit_blends, 16]
-        mr_fused = _cp().motion.execute_cartesian_path(
-            bus,
-            ticks,
-            fused_wps,
-            timeout_s=7.5 if not climb_fused else 9.0,
-            keep_vertical=False,
-            abort_fn=abort,
-            settle_after_s=0.0,
-            blend_ticks=40,
-            max_speed_rad_s=2.75,
-            enable_gravity_trim=False,
-            maintain_grip=True,
-            waypoint_blends=fused_blends,
-        )
+        fused_speeds = [*transit_speeds, 2.75]
+        verify_state: dict[str, Any] = {"done": False, "slipped": False, "tick": None, "load": None}
+        if post_pick_verify_fn is not None and verify_wp_idx is None:
+            ok_v0, tick_v0, load_v0 = post_pick_verify_fn()
+            verify_state["done"] = True
+            if not ok_v0:
+                return _handle_post_pick_slip(ticks, total_s, tick_v0, load_v0)
+
+        def _on_wp_reached(reached_idx: int, _pos: dict[int, int]) -> bool:
+            if post_pick_verify_fn is None or verify_wp_idx is None or verify_state["done"]:
+                return True
+            if reached_idx == verify_wp_idx:
+                verify_state["done"] = True
+                ok_v, tick_v, load_v = post_pick_verify_fn()
+                verify_state["tick"] = tick_v
+                verify_state["load"] = load_v
+                if not ok_v:
+                    verify_state["slipped"] = True
+                    return False
+            return True
+
+        fused_extra_kw: dict[str, Any] = {
+            "waypoint_blends": fused_blends,
+        }
+        if post_pick_verify_fn is not None and verify_wp_idx is not None:
+            fused_extra_kw["waypoint_speeds"] = fused_speeds
+            fused_extra_kw["on_waypoint_reached"] = _on_wp_reached
+        try:
+            mr_fused = _cp().motion.execute_cartesian_path(
+                bus,
+                ticks,
+                fused_wps,
+                timeout_s=7.5 if not climb_fused else 9.5,
+                keep_vertical=False,
+                abort_fn=abort,
+                settle_after_s=0.0,
+                blend_ticks=40,
+                max_speed_rad_s=fused_speeds[0] if fused_speeds else 2.75,
+                enable_gravity_trim=False,
+                maintain_grip=True,
+                **fused_extra_kw,
+            )
+        except TypeError:
+            mr_fused = _cp().motion.execute_cartesian_path(
+                bus,
+                ticks,
+                fused_wps,
+                timeout_s=7.5 if not climb_fused else 9.5,
+                keep_vertical=False,
+                abort_fn=abort,
+                settle_after_s=0.0,
+                blend_ticks=40,
+                max_speed_rad_s=2.75,
+                enable_gravity_trim=False,
+                maintain_grip=True,
+                waypoint_blends=fused_blends,
+            )
         ticks = dict(mr_fused.achieved_ticks)
         total_s += mr_fused.elapsed_s
         blk = mr_fused.blocked
         blocked = blocked or blk
         if mr_fused.aborted:
             return {"ok": False, "aborted": True, "placed": False, "holding": True, "achieved": _cp().kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
+        if verify_state["slipped"]:
+            return _handle_post_pick_slip(ticks, total_s, verify_state["tick"], verify_state["load"])
     else:
+        if post_pick_verify_fn is not None:
+            ok_v_nf, tick_v_nf, load_v_nf = post_pick_verify_fn()
+            if not ok_v_nf:
+                return _handle_post_pick_slip(ticks, total_s, tick_v_nf, load_v_nf)
         transit_speed = 2.75 if is_container_drop else 1.95
         mr_transit = _cp().motion.execute_cartesian_path(
             bus,

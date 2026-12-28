@@ -246,3 +246,203 @@ def test_safe_move_to_preset_defaults_brisk_and_honors_override(monkeypatch) -> 
     assert len(captured_speeds) == 2
     assert captured_speeds[0] is not None and float(captured_speeds[0]) >= 2.5
     assert captured_speeds[1] == 1.25
+
+
+def test_place_xy_fused_post_pick_verify_and_slip_abort(monkeypatch) -> None:
+    """抓起后直接切入连续抬升+越障+落框单轨迹：离地 45mm 在线复核通过时一气呵成；滑落时立刻中止不飞去空放。"""
+    from so101.domain.pose import MotionResult
+    from so101.motion import calibrated_pick as cp
+
+    # 先求一个合法的桌面低位初始 ticks（高度接近桌面 -95mm）
+    start_sol, _, _ = kinematics.solve_ik_flexible_pitch(
+        180.0, 90.0, -90.0, preferred_pitch_deg=90.0, roll_deg=15.0, seed_ticks=kinematics.SAFE_HOME_TICKS
+    )
+    assert start_sol is not None
+    low_ticks = {**kinematics.SAFE_HOME_TICKS, **start_sol, 6: 1500}
+
+    captured_calls: list[dict] = []
+    grip_open_calls: list[bool] = []
+    scan_returns: list[dict] = []
+
+    def _fake_exec_path(bus, start_t, wps, **kw):
+        captured_calls.append({"wps": list(wps), "kw": dict(kw)})
+        cb = kw.get("on_waypoint_reached")
+        if cb is not None and len(wps) >= 2:
+            keep = cb(0, wps[0])
+            if not keep:
+                return MotionResult(wps[0], kinematics.fk_ticks(wps[0]), 0.35, False, False)
+        last = wps[-1]
+        return MotionResult(last, kinematics.fk_ticks(last), 1.4, False, False)
+
+    def _fake_exec_gripper(bus, open_gripper=True, **kw):
+        grip_open_calls.append(bool(open_gripper))
+        return {"open": open_gripper, "elapsed_s": 0.18, "gripper_tick": 2500, "holding": False}
+
+    def _fake_preset(bus, cur_t, tgt_t, **kw):
+        scan_returns.append(dict(tgt_t))
+        return True, MotionResult(tgt_t, kinematics.fk_ticks(tgt_t), 0.9, False, False)
+
+    monkeypatch.setattr(cp.motion, "execute_cartesian_path", _fake_exec_path)
+    monkeypatch.setattr(cp.motion, "execute_gripper", _fake_exec_gripper)
+    monkeypatch.setattr(cp.motion, "safe_move_to_preset", _fake_preset)
+    monkeypatch.setattr(cp.motion, "read_arm_ticks", lambda _bus, fb: dict(fb))
+
+    # 1) 离地校验通过：4 路点单次融合（wp_verify -> wp_climb -> wp_over -> wp_drop），零空中刹停
+    verify_calls = [0]
+
+    def _verify_ok():
+        verify_calls[0] += 1
+        return True, 1500, 210
+
+    res_ok = cp.execute_place_xy(
+        object(),  # type: ignore[arg-type]
+        low_ticks,
+        place_x_mm=200.0,
+        place_y_mm=-110.0,
+        surface_z_mm=-100.0,
+        place_height_mm=80.0,
+        held_width_mm=30.0,
+        target_height_mm=50.0,
+        roll_deg=-40.0,
+        post_pick_verify_fn=_verify_ok,
+        slip_return_scan_ticks=kinematics.SAFE_HOME_TICKS,
+    )
+    assert res_ok["ok"] is True
+    assert res_ok["placed"] is True
+    assert verify_calls[0] == 1
+    # 第 1 次轨迹调用即为 4 路点单次融合（wp_verify -> wp_climb -> wp_over -> wp_drop），零空中刹停；第 2 次为松爪后垂直撤离
+    assert len(captured_calls) == 2
+    assert len(captured_calls[0]["wps"]) == 4
+    # 前三路点（离地验证 + 垂直越障 + 容器口沿上方）均保持紧凑融合半径且绝不提前横飞或擦边
+    assert captured_calls[0]["kw"]["waypoint_blends"][:3] == [45, 25, 30]
+    assert grip_open_calls == [True]
+
+    # 2) 离地校验发现滑落：立刻中断后续横飞投放，不张爪并直接回扫描位
+    captured_calls.clear()
+    grip_open_calls.clear()
+    scan_returns.clear()
+
+    res_slip = cp.execute_place_xy(
+        object(),  # type: ignore[arg-type]
+        low_ticks,
+        place_x_mm=200.0,
+        place_y_mm=-110.0,
+        surface_z_mm=-100.0,
+        place_height_mm=80.0,
+        held_width_mm=30.0,
+        target_height_mm=50.0,
+        roll_deg=-40.0,
+        post_pick_verify_fn=lambda: (False, 1156, 40),
+        slip_return_scan_ticks=kinematics.SAFE_HOME_TICKS,
+    )
+    assert res_slip["ok"] is False
+    assert res_slip["placed"] is False
+    assert res_slip["slipped_after_lift"] is True
+    assert res_slip["returned_to_scan"] is True
+    assert grip_open_calls == []
+    assert len(scan_returns) == 1
+
+
+def test_hover_pixel_auto_descends_off_center_and_shallow_container_chain(monkeypatch) -> None:
+    """验证简单任务不断链：off_center_grasp 高置信 3D 对准放行自动垂降，且浅口框未检出高沿时自动补齐安全投放高度。"""
+    from so101.agent import dispatch as dp
+    from so101.agent.context import SessionContext
+    from so101.domain.agent import AgentRunSpec
+
+    dispatched: list[tuple[str, dict]] = []
+
+    def _fake_hover_xy(_bus, _ticks, **kw):
+        return {
+            "ok": True,
+            "aborted": False,
+            "blocked": False,
+            "target_xy_mm": [200.0, 40.0],
+            "hover_z_mm": -10.0,
+            "elapsed_s": 1.1,
+            "achieved": {"x_mm": 200.0, "y_mm": 40.0, "z_mm": -10.0, "roll_deg": 0.0, "pitch_deg": 90.0},
+        }
+
+    def _fake_dispatch(ctx, tool_name, tool_args, ticks):
+        dispatched.append((tool_name, dict(tool_args)))
+        return {"ok": True, "placed": True, "holding": False, "elapsed_s": 4.2}, 4.2, False, False, False
+
+    monkeypatch.setattr(dp, "execute_hover_xy", _fake_hover_xy)
+    monkeypatch.setattr(dp, "dispatch_tool_call", _fake_dispatch)
+    monkeypatch.setattr(
+        dp,
+        "measure_scan_target_3d",
+        lambda *a, **k: {"reliable": True, "height_mm": 45.0, "width_mm": 32.0, "length_mm": 55.0, "fg_points": 3200, "valid_ratio": 0.95},
+    )
+    monkeypatch.setattr(
+        dp,
+        "analyze_hover_target_3d",
+        lambda *a, **k: {
+            "reliable": True,
+            "height_mm": 48.0,
+            "width_mm": 34.0,
+            "length_mm": 56.0,
+            "delta_norm_mm": 8.5,
+            "center_xy_mm": [200.0, 40.0],
+            "fg_points": 5200,
+            "valid_ratio": 0.94,
+            "is_hollow_container": False,
+        },
+    )
+    monkeypatch.setattr(
+        dp,
+        "measure_container_rim_3d",
+        lambda *a, **k: {"reliable": True, "is_elevated": False, "rim_height_mm": 0.0, "valid_ratio": 0.9},
+    )
+    monkeypatch.setattr("so101.hardware.camera_hub.camera_hub.get_camera_params_for_device", lambda _d: (None, 640, 480, 0))
+    monkeypatch.setattr("so101.hardware.depth_cam.depth_hub.capture_for_rgb", lambda *a, **k: object())
+
+    import numpy as np
+    from so101.domain.vision import norm_pixel_to_robot_xyz
+
+    # 简单合成标定字典（由 monkeypatch 替换 norm_pixel_to_robot_xyz）
+    monkeypatch.setattr("so101.agent.handlers.hover.norm_pixel_to_robot_xyz", lambda _c, _u, _v: (200.0, 40.0, -100.0))
+    monkeypatch.setattr(
+        "so101.agent.handlers.hover.correct_ray_height_parallax",
+        lambda _c, x, y, z, **_k: (x, y, (0.0, 0.0)),
+    )
+
+    ctx = SessionContext(
+        spec=AgentRunSpec(instruction="把黑色打印件放到框里", dry_run=False),
+        bus=object(),  # type: ignore[arg-type]
+        dry_arm=None,
+        init_ticks=dict(kinematics.SAFE_HOME_TICKS),
+        handeye_calib={"version": "v2_6dof", "surface_z_mm": -100.0},
+        surface_z_mm=-100.0,
+        table_plane=None,
+        scan_ticks_map=dict(kinematics.SAFE_HOME_TICKS),
+        cruise_z=80.0,
+        grasp_z=-80.0,
+        at_scan_pose=True,
+        has_initial_empty_scan=True,
+        primary_camera="/dev/video4",
+    )
+    ctx.scan_depth_frame = object()
+    ctx.read_ticks_now = lambda: dict(kinematics.SAFE_HOME_TICKS)  # type: ignore[method-assign]
+
+    from so101.agent.handlers.hover import handle_hover_pixel
+
+    out, _, _, _, _ = handle_hover_pixel(
+        ctx,
+        {
+            "u": 450,
+            "v": 410,
+            "place_u": 800,
+            "place_v": 250,
+            "object_width_mm": 35,
+            "object_height_mm": 40,
+            "place_target_height_mm": 0,
+            "off_center_grasp": True,
+        },
+        dict(kinematics.SAFE_HOME_TICKS),
+    )
+    assert out["auto_descend"] is True
+    assert len(dispatched) == 1
+    assert dispatched[0][0] == "descend_and_pick"
+    # 即使 VLM 填了 place_target_height_mm=0 且 3D 未检出高沿，仍自动补齐浅框安全投放高度（不断链）
+    assert dispatched[0][1]["place_target_height_mm"] >= 35.0
+    assert dispatched[0][1]["place_height_mm"] >= 61.0

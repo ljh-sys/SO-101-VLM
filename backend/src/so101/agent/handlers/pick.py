@@ -223,9 +223,8 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
             195.0,
             max(95.0, pre_eff_place_h + est_prot + z_delta + 55.0, corridor_clear_pre + z_delta),
         )
-    res_dp = _dp().execute_descend_and_pick(
-        ctx.bus,
-        curr_ticks,
+    dp_fn = _dp().execute_descend_and_pick
+    dp_kwargs = dict(
         surface_z_mm=surface_z_val,
         table_plane=ctx.table_plane,
         object_height_mm=eff_obj_h,
@@ -242,6 +241,13 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
         empty_return_scan_ticks=ctx.scan_ticks_map,
         abort_fn=abort_ev.is_set,
     )
+    if can_chain_place:
+        try:
+            res_dp = dp_fn(ctx.bus, curr_ticks, skip_lift_for_chained_place=True, **dp_kwargs)
+        except TypeError:
+            res_dp = dp_fn(ctx.bus, curr_ticks, **dp_kwargs)
+    else:
+        res_dp = dp_fn(ctx.bus, curr_ticks, **dp_kwargs)
     if auto_lowered_h is not None:
         res_dp["auto_lowered_object_height_mm"] = auto_lowered_h
     if depth_guarded_h is not None:
@@ -282,7 +288,105 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
     ctx.last_blocked = bool(res_dp.get("blocked", False))
     total_elapsed = float(res_dp.get("elapsed_s", 0.0))
 
-    # 抓放无缝接力：抬升二次持物复核通过后零等待立即起飞，后台 3x 精读若仍在跑则与水平飞行完全并行重叠！
+    deferred_lift = bool(res_dp.get("deferred_lift_for_place") and ctx.last_holding and not res_dp.get("aborted"))
+    post_pick_contact_t = res_dp.get("contact_tick")
+    post_pick_goal_t = res_dp.get("gripper_goal_tick")
+
+    def _verify_holding_mid_lift() -> tuple[bool, int | None, int | None]:
+        """连续抬升离地瞬间在线复核持物并保压：不减速、不刹停，发现滑落立刻终止横飞投放。"""
+        assert ctx.bus is not None
+        try:
+            r6 = ctx.bus.read_status(6)
+        except Exception:
+            return True, res_dp.get("gripper_tick"), res_dp.get("gripper_load")
+        if getattr(r6, "error", None) or r6.position is None:
+            return True, res_dp.get("gripper_tick"), res_dp.get("gripper_load")
+        pos_val = int(r6.position)
+        raw_load = getattr(r6, "load", None)
+        load_val: int | None = None
+        if isinstance(raw_load, (int, float)) and not isinstance(raw_load, bool):
+            lv = int(raw_load)
+            load_val = (lv & 0x03FF) if lv >= 1024 else abs(lv)
+        reached_unloaded_goal = False
+        if isinstance(post_pick_contact_t, int) and isinstance(post_pick_goal_t, int):
+            close_t = kinematics.gripper_close_tick()
+            open_t = kinematics.gripper_open_tick()
+            close_dir = 1 if close_t > open_t else -1
+            if (post_pick_goal_t - post_pick_contact_t) * close_dir > 8:
+                reached_unloaded_goal = (
+                    (pos_val - post_pick_contact_t) * close_dir > 8
+                    and (pos_val - post_pick_goal_t) * close_dir >= -8
+                    and load_val is not None
+                    and load_val < kinematics.GRIPPER_LIGHT_CONTACT_LOAD
+                )
+        ok_hold = (not reached_unloaded_goal) and kinematics.is_gripper_holding(pos_val, load=load_val)
+        if ok_hold and load_val is not None:
+            try:
+                from so101.motion.gripper import GRIPPER_GRIP_LOAD_MIN, maintain_grip_force_step
+                if load_val < GRIPPER_GRIP_LOAD_MIN:
+                    g_pos_re, _ = maintain_grip_force_step(
+                        ctx.bus, current_goal=post_pick_goal_t if isinstance(post_pick_goal_t, int) else None
+                    )
+                    if g_pos_re is not None:
+                        pos_val = g_pos_re
+            except Exception:
+                pass
+        return ok_hold, pos_val, load_val
+
+    def _finish_deferred_lift_fallback() -> None:
+        """若接力投放未进入连续轨迹（如目标不可达或急停），兜底垂直抬离桌面并更新遥测，绝不把物体留在桌面。"""
+        nonlocal total_elapsed, deferred_lift
+        if not deferred_lift or ctx.bus is None or abort_ev.is_set():
+            return
+        deferred_lift = False
+        try:
+            from so101.motion import calibrated_pick as _cp_mod
+            t_cur = ctx.read_ticks_now()
+            p_cur = kinematics.fk_ticks(t_cur)
+            xy_def = res_dp.get("deferred_pick_xy_mm")
+            lx = float(xy_def[0]) if isinstance(xy_def, (list, tuple)) and len(xy_def) == 2 else float(p_cur["x_mm"])
+            ly = float(xy_def[1]) if isinstance(xy_def, (list, tuple)) and len(xy_def) == 2 else float(p_cur["y_mm"])
+            lz = float(res_dp.get("deferred_lift_z_mm") or max(float(p_cur["z_mm"]) + 75.0, surface_z_val + 95.0))
+            lp = float(res_dp.get("deferred_lift_pitch_deg") or 85.0)
+            lr = float(res_dp.get("deferred_lift_roll_deg") or p_cur["roll_deg"])
+            t_up, dt_up, ab_up, _, _ = _cp_mod._move_cartesian_linear(
+                ctx.bus,
+                t_cur,
+                tx=lx,
+                ty=ly,
+                tz=lz,
+                pitch_deg=lp,
+                roll_deg=lr,
+                keep_grip=True,
+                abort=abort_ev.is_set,
+                timeout_s=5.0,
+                settle_after_s=0.06,
+                max_speed_rad_s=2.35,
+                enable_gravity_trim=False,
+                maintain_grip=True,
+            )
+            total_elapsed = round(total_elapsed + float(dt_up), 2)
+            res_dp["elapsed_s"] = total_elapsed
+            res_dp["achieved"] = kinematics.fk_ticks(t_up)
+            res_dp["joints_deg"] = kinematics.joints_deg_from_ticks(t_up)
+            if not ab_up:
+                ok_v, tick_v, load_v = _verify_holding_mid_lift()
+                if not ok_v:
+                    ctx.last_holding = False
+                    ctx.close_commanded = False
+                    res_dp["ok"] = False
+                    res_dp["holding"] = False
+                    res_dp["slipped_after_lift"] = True
+                    res_dp["reason"] = "抬升中物体滑落，需重新对准抓取"
+                    if tick_v is not None:
+                        res_dp["gripper_tick"] = tick_v
+                        res_dp["gripper_pct"] = kinematics.gripper_tick_to_pct(tick_v)
+                    if load_v is not None:
+                        res_dp["gripper_load"] = load_v
+        except Exception:
+            pass
+
+    # 抓放无缝接力：闭爪后零等待直接起飞进入「垂直离地复核 → 越障爬升 → 高空横飞转腕 → 垂直落框」单条连续轨迹！
     if can_chain_place and ctx.last_holding and not res_dp.get("aborted") and not abort_ev.is_set():
         assert ctx.saved_place_uv is not None and ctx.handeye_calib is not None and place_h_opt is not None
         u_init, v_init = ctx.saved_place_uv
@@ -416,9 +520,8 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
                     place_target_height_mm=place_target_h,
                     curr_ticks=post_pick_ticks,
                 )
-                res_pl = _dp().execute_place_xy(
-                    ctx.bus,
-                    post_pick_ticks,
+                pl_fn = _dp().execute_place_xy
+                pl_kwargs = dict(
                     place_x_mm=dx,
                     place_y_mm=dy,
                     surface_z_mm=surface_z_val,
@@ -434,6 +537,29 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
                     post_release_scan_ticks=fuse_scan,
                     corridor_obstacle_z_mm=chain_corridor_obs if chain_corridor_obs > 15.0 else None,
                 )
+                if deferred_lift:
+                    try:
+                        res_pl = pl_fn(
+                            ctx.bus,
+                            post_pick_ticks,
+                            post_pick_verify_fn=_verify_holding_mid_lift,
+                            slip_return_scan_ticks=ctx.scan_ticks_map,
+                            **pl_kwargs,
+                        )
+                        if not res_pl.get("unreachable"):
+                            deferred_lift = False
+                    except TypeError:
+                        _finish_deferred_lift_fallback()
+                        if not ctx.last_holding:
+                            return res_dp, total_elapsed, False, False, False
+                        post_pick_ticks = ctx.read_ticks_now()
+                        res_pl = pl_fn(ctx.bus, post_pick_ticks, **pl_kwargs)
+                else:
+                    res_pl = pl_fn(ctx.bus, post_pick_ticks, **pl_kwargs)
+                if deferred_lift and res_pl.get("unreachable"):
+                    _finish_deferred_lift_fallback()
+                    res_pl["achieved"] = res_dp.get("achieved", res_pl.get("achieved"))
+                    res_pl["holding"] = ctx.last_holding
                 if chain_place_align is not None:
                     res_pl["place_align"] = chain_place_align
                 if chain_corridor_obs > 15.0:
@@ -489,12 +615,25 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
                     if res_pl.get("at_scan_pose"):
                         ctx.at_scan_pose = True
                         ctx.has_initial_empty_scan = True
+                elif res_pl.get("slipped_after_lift"):
+                    ctx.last_holding = False
+                    ctx.close_commanded = False
+                    ctx.held_object_height_mm = None
+                    ctx.consecutive_empty_grasps += 1
+                    ctx.last_grasp_height_mm = eff_obj_h
+                    ctx.last_descent_contact = bool(res_dp.get("descent_contact", False))
+                    if res_pl.get("returned_to_scan"):
+                        ctx.clear_hover_state()
+                        ctx.size_measured_by_homography = False
+                        ctx.at_scan_pose = True
                 else:
                     ctx.last_blocked = ctx.last_blocked or bool(res_pl.get("blocked", False))
                     ctx.last_holding = bool(res_pl.get("holding", True))
                     ctx.close_commanded = ctx.last_holding
                 return res_pl, total_elapsed, False, False, ctx.last_holding
 
+    if deferred_lift:
+        _finish_deferred_lift_fallback()
     return res_dp, total_elapsed, False, False, ctx.last_holding
 
 

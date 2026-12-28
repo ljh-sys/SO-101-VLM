@@ -369,6 +369,7 @@ def execute_descend_and_pick(
     object_center_xy_mm: tuple[float, float] | None = None,
     object_jaw_edges_xy_mm: tuple[tuple[float, float], tuple[float, float]] | None = None,
     empty_return_scan_ticks: dict[int, int] | None = None,
+    skip_lift_for_chained_place: bool = False,
     abort_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """保持当前悬停 (x, y)（或融合近距 3D 悬停精对准目标点）：张爪 → 悬停对齐 → 纯垂直下探 → 闭爪复核 → 垂直抬升。"""
@@ -421,11 +422,15 @@ def execute_descend_and_pick(
         if min_table_z_mm is not None and math.isfinite(float(min_table_z_mm)):
             local_z = max(local_z, float(min_table_z_mm))
     grasp_z = _compute_grasp_z(local_z, object_height_mm)
-    if not is_flush_grasp:
-        # 远端无重力微调下探存在 1~2.5mm 自然下垂，预抬微量补偿避免频繁沉入标定桌面触发轻退
-        reach_droop_z = max(0.0, min(2.5, (math.hypot(px, py) - 230.0) * 0.025))
-        if reach_droop_z > 0.05:
-            grasp_z = min(_cp().kinematics.Z_MAX_MM, round(grasp_z + reach_droop_z, 1))
+    # 下探关闭重力积分微调后，SO-101 悬伸自重在全工作区存在约 1.5~4.2mm 自然下垂；
+    # 按悬伸半径预抬温和前馈补偿，既保持爪尖贴桌 +1~2mm，又避免落点沉入桌面以下反复触发“轻退抽动”。
+    reach_r_desc = math.hypot(px, py)
+    if is_flush_grasp:
+        reach_droop_z = min(2.2, 0.8 + max(0.0, reach_r_desc - 180.0) * 0.015)
+    else:
+        reach_droop_z = min(4.2, 1.5 + max(0.0, reach_r_desc - 180.0) * 0.025)
+    if reach_droop_z > 0.05:
+        grasp_z = min(_cp().kinematics.Z_MAX_MM, round(grasp_z + reach_droop_z, 1))
     # 严格优先保持 J5 垂直于桌面（90°）下探与抬升；仅在远端 J2/J3 逼近硬限位时温和放宽
     descent_pitch = _select_descent_pitch(px, py, grasp_z, curr_pitch, use_roll, ticks)
     lift_pitch = descent_pitch
@@ -681,24 +686,23 @@ def execute_descend_and_pick(
     cur_g = ticks.get(6, close_tick)
     need_pre_open = (cur_g < pre_tick - 45) if open_tick >= close_tick else (cur_g > pre_tick + 45)
     if need_pre_open:
-        if abs(pre_tick - open_tick) <= 20 and not use_two_stage:
-            g_open = _cp().motion.execute_gripper(bus, open_gripper=True, abort_fn=abort)
-            total_s += float(g_open["elapsed_s"])
-            ticks = _cp().motion.read_arm_ticks(bus, ticks)
-        else:
-            try:
-                if hasattr(bus, "sync_set_goal_speeds"):
-                    bus.sync_set_goal_speeds({6: 1650})
+        # 直接高速异步张至预抓口度并与高空下探并行完成，严禁调用慢速阻塞 execute_gripper 导致物体上方卡停 1.1~1.9s
+        try:
+            if hasattr(bus, "sync_set_goal_speeds"):
+                bus.sync_set_goal_speeds({6: 2200})
+            if hasattr(bus, "set_goal_pos_ex"):
+                bus.set_goal_pos_ex(6, pre_tick, 2200, 120, ignore_status=True)
+            else:
                 bus.set_goal(6, pre_tick, ignore_status=True)
-                # 若马上进入两段高速高空逼近，J6 张开与 J1-J5 高空下探完全并行，无需串行 sleep(0.32)
-                if not use_two_stage:
-                    _cp().time.sleep(0.24)
-                    ticks = _cp().motion.read_arm_ticks(bus, ticks)
-                else:
-                    ticks = dict(ticks)
-                    ticks[6] = pre_tick
-            except Exception:
-                pass
+            g_delta_pre = abs(int(pre_tick) - int(cur_g))
+            if not use_two_stage and g_delta_pre > 260:
+                _cp().time.sleep(0.14)
+                ticks = _cp().motion.read_arm_ticks(bus, ticks)
+            else:
+                ticks = dict(ticks)
+                ticks[6] = pre_tick
+        except Exception:
+            pass
     # 中间过渡段与末段轻柔触桌下探融合（快慢变速连续轨迹）：
     # - 高空对齐+逼近段使用 2.75 rad/s 全速下压，过 approach_z 融合半径后不停顿、在运动中平滑切速至 final_descent_speed
     #   并动态激活末段负载触停保护（contact_stop_from_wp_idx），彻底消除物顶上方刹停顿挫且不砸桌偏移。
@@ -891,9 +895,9 @@ def execute_descend_and_pick(
             except RuntimeError:
                 pass
     else:
-        # 仅当实测指尖已实际压入标定桌面以下（< local_z - 2.0mm）时才轻退至贴桌安全位（local_z + 0.5mm）；
-        # 若指尖仍在桌面上方，严禁反向拉高离开桌面导致闭爪悬空抓不到。
-        if not abort() and descent_final_z is not None and float(descent_final_z) < float(local_z) - 2.0:
+        # 仅当实测指尖显著压入标定桌面以下（< local_z - 2.8mm，排除 ±1.5mm RANSAC 平面拟合噪点）时才轻退至贴桌安全位；
+        # 若指尖仍在桌面附近，严禁反向拉高离开桌面导致闭爪悬空抓不到或落地抽动。
+        if not abort() and descent_final_z is not None and float(descent_final_z) < float(local_z) - 2.8:
             logger.warning(
                 "下探落点低于桌面: tip=%.1fmm table=%.1fmm，已轻退至贴桌安全位",
                 float(descent_final_z), float(local_z),
@@ -901,7 +905,7 @@ def execute_descend_and_pick(
             try:
                 ticks, dt_fix, ab_fix, _, _ = _cp()._move_cartesian_linear(
                     bus, ticks,
-                    tx=px, ty=py, tz=float(local_z) + 0.5,
+                    tx=px, ty=py, tz=float(local_z) + 1.0,
                     pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
                     timeout_s=1.5, settle_after_s=0.02, max_speed_rad_s=1.2,
                     enable_gravity_trim=False,
@@ -993,6 +997,44 @@ def execute_descend_and_pick(
         return {"ok": False, "aborted": True, "holding": False, "achieved": _cp().kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
     holding_pre_lift = bool(g_close.get("holding", False))
     ticks = _cp().motion.read_arm_ticks(bus, ticks)
+
+    # 3.5 无缝接力融合快速通道：闭爪已初步确认持物且即将直接进入连续「垂直离地复核 + 越障飞放」轨迹时，
+    # 跳过独立抬升与空中刹停，由随后的融合轨迹垂直拔起并在离地 ~45mm 处在线完成二次持物复核。
+    if skip_lift_for_chained_place and holding_pre_lift and not abort():
+        achieved_now = _cp().kinematics.fk_ticks(ticks)
+        return {
+            "ok": True,
+            "aborted": False,
+            "blocked": False,
+            "descent_contact": bool(blk_descend),
+            "holding": True,
+            "holding_pre_lift": True,
+            "slipped_after_lift": False,
+            "deferred_lift_for_place": True,
+            "gripper_tick": g_close.get("gripper_tick"),
+            "gripper_pct": g_close.get("gripper_pct"),
+            "gripper_load": g_close.get("load"),
+            "contact_tick": g_close.get("contact_tick"),
+            "gripper_goal_tick": g_close.get("gripper_goal_tick"),
+            "grasp_z_mm": grasp_z,
+            "grasp_height_above_table_mm": round(grasp_z - local_z, 1),
+            "local_table_z_mm": round(local_z, 1),
+            "descent_start_z_mm": descent_start_z,
+            "descent_target_z_mm": round(float(grasp_z), 1),
+            "descent_final_z_mm": descent_final_z,
+            "descent_shortfall_mm": descent_shortfall,
+            "descent_stop_reason": descent_stop_reason,
+            "deferred_lift_z_mm": lift_z,
+            "deferred_lift_pitch_deg": lift_pitch,
+            "deferred_lift_roll_deg": use_roll,
+            "deferred_pick_xy_mm": [px, py],
+            **({"descent_underreach_recovered": True} if underreach_recovered else {}),
+            **gap_meta,
+            "reason": "已闭爪夹住物体，直接切入连续抬升投放轨迹",
+            "achieved": achieved_now,
+            "joints_deg": _cp().kinematics.joints_deg_from_ticks(ticks),
+            "elapsed_s": round(total_s, 2),
+        }
 
     # 4. 抬升或空爪迅速回初始扫描位：
     # - 持物抬升（holding_pre_lift=True）：按目标越障高度 lift_z 一次直爬，关闭重力积分微调杜绝二次抽动晃落物体；

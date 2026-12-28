@@ -253,6 +253,7 @@ def execute_cartesian_path(
     waypoint_speeds: list[float] | None = None,
     waypoint_blends: list[int] | None = None,
     contact_stop_from_wp_idx: int | None = None,
+    on_waypoint_reached: Callable[[int, dict[int, int]], bool] | None = None,
 ) -> MotionResult:
     """连续平滑轨迹执行器：利用舵机硬件 1kHz 加减速 + 多轴同步速度 + 中间路点无停顿融合，彻底消除步进顿挫。"""
     if not waypoints_ticks:
@@ -384,16 +385,27 @@ def execute_cartesian_path(
         eff_blend = wp_blend_list[wp_idx] if wp_blend_list is not None else max(12, int(blend_ticks))
         arm_settled_mid = all(stopped_streak[sid] >= 4 for sid in range(1, 6))
         wp_advanced = False
+        callback_stopped = False
         while wp_idx < len(norm_wps) - 1:
             cur_blend = wp_blend_list[wp_idx] if wp_blend_list is not None else eff_blend
             wp_gap = max(abs(tgt[sid] - present[sid]) for sid in range(1, 6))
             if wp_gap <= cur_blend or (arm_settled_mid and wp_gap <= max(cur_blend, 95)):
+                reached_idx = wp_idx
+                if on_waypoint_reached is not None:
+                    try:
+                        if not on_waypoint_reached(reached_idx, dict(present)):
+                            callback_stopped = True
+                            break
+                    except Exception:
+                        pass
                 wp_idx += 1
                 tgt = norm_wps[wp_idx]
                 arm_settled_mid = False
                 wp_advanced = True
             else:
                 break
+        if callback_stopped:
+            break
         if wp_advanced:
             wp_entered_at = step_start
             stopped_streak = {sid: 0 for sid in range(1, 7)}
@@ -720,6 +732,7 @@ def execute_safe_trajectory(
     waypoint_speeds: list[float] | None = None,
     waypoint_blends: list[int] | None = None,
     contact_stop_from_wp_idx: int | None = None,
+    on_waypoint_reached: Callable[[int, dict[int, int]], bool] | None = None,
 ) -> MotionResult:
     """单目标平滑轨迹（基于舵机硬件加减速 + 多轴同步速度 + 关节限位双重裁剪）。"""
     return execute_cartesian_path(

@@ -517,4 +517,52 @@ def test_gripper_fast_release_early_handover_keeps_open_goal() -> None:
     assert res["elapsed_s"] < 0.40
     # 舵机内保持完整 open_tick 目标（绝未改写为半开位置），由 MCU 在抬升期间后台完成剩余张爪
     assert res["gripper_goal_tick"] == open_t
+    assert res["early_released"] is True
+    assert goal_writes == [open_t]
+
+
+def test_fast_release_early_handoff_triggers_under_real_high_pwm_load() -> None:
+    """复现真机全速张爪高速 PWM 负载 390~440：已顺利张过脱物行程必须立即提前交接，且绝不误报限位泄压或回写目标。"""
+    import time
+    from so101.kinematics.gripper import gripper_open_tick
+
+    clear_hardware_joint_limits()
+    open_t = gripper_open_tick()
+    start_t = open_t - 1150
+    goal_writes: list[int] = []
+
+    class _RealLoadOpenBus:
+        def __init__(self) -> None:
+            self.t0: float | None = None
+
+        def read_status(self, sid: int) -> _Reading:
+            if self.t0 is None:
+                self.t0 = time.monotonic()
+                return _Reading(position=start_t, load=160, error=None)
+            dt = time.monotonic() - self.t0
+            pos = min(open_t, int(start_t + dt * 2400))
+            return _Reading(position=pos, load=440, error=None)
+
+        def set_torque(self, sid: int, enable: bool, ignore_status: bool = False) -> None:
+            pass
+
+        def set_goal_pos_ex(
+            self, sid: int, position: int, speed: int, accel: int, ignore_status: bool = False
+        ) -> None:
+            goal_writes.append(int(position))
+
+        def set_goal(self, sid: int, position: int, ignore_status: bool = False) -> None:
+            goal_writes.append(int(position))
+
+    res = execute_gripper(
+        _RealLoadOpenBus(),  # type: ignore[arg-type]
+        open_gripper=True,
+        timeout_s=2.0,
+        fast_release=True,
+        early_release_ticks=320,
+    )
+    assert res["early_released"] is True
+    assert res["warning"] == ""
+    assert res["elapsed_s"] < 0.35
+    assert res["gripper_goal_tick"] == open_t
     assert goal_writes == [open_t]

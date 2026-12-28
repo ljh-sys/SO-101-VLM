@@ -214,7 +214,7 @@ def plan_complex_task(
     ]
 
     caller = llm_caller or call_llm_step
-    planner_thinking = 512 if inventory_sort else 384
+    planner_thinking = 384 if inventory_sort else 256
     try:
         res = caller(
             cfg,

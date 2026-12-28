@@ -20,9 +20,9 @@ logger = logging.getLogger(__name__)
 GRIPPER_HIGH_LOAD_THRESHOLD = 380
 GRIPPER_OPEN_TOL_TICKS = 55
 GRIPPER_CLOSE_TOL_TICKS = 8
-GRIPPER_SAFE_ACCEL = 24
+GRIPPER_SAFE_ACCEL = 68
 GRIPPER_OPEN_SPEED = 900
-GRIPPER_CLOSE_SPEED = 550
+GRIPPER_CLOSE_SPEED = 1350
 # 智能体放物松爪专用全速参数：仅 fast_release=True 全速弹开（254=25400 ticks/s² 非零最大加速度，严禁 Accel=0 冲击 J6 限位）；普通张爪保留原始速度
 GRIPPER_RELEASE_SPEED = GOAL_SPEED_MAX
 GRIPPER_RELEASE_ACCEL = 254
@@ -148,8 +148,8 @@ def _regulate_grip_force(
             sent_goal = goal
         except ServoError:
             break
-        # 首次从高负载回拉到闭合侧预紧位时多等 40ms，让 STS3215 内部斜坡完整退回到 goal 再测稳态负载
-        time.sleep(0.085 if (step == 0 and unwinding_high_load) else 0.045)
+        # 首次从高负载回拉到闭合侧预紧位时多等 25ms，让 STS3215 内部斜坡完整退回到 goal 再测稳态负载
+        time.sleep(0.055 if (step == 0 and unwinding_high_load) else 0.030)
         try:
             r = bus.read_status(6)
             if r.position is not None:
@@ -166,10 +166,10 @@ def _regulate_grip_force(
         if GRIPPER_GRIP_LOAD_MIN <= cur_load <= GRIPPER_GRIP_LOAD_MAX and clamped_cur == sent_goal:
             break
         if cur_load < GRIPPER_GRIP_LOAD_MIN:
-            # 负载不足：以当前已发目标和当前位置中更靠闭合侧者为基准，再往闭合侧加深 10 tick
+            # 负载不足：以当前已发目标和当前位置中更靠闭合侧者为基准，再往闭合侧加深 14 tick
             base = min(sent_goal, cur_pos) if close_dir < 0 else max(sent_goal, cur_pos)
             next_goal = _clamp_closing_preload_goal(
-                base + 10 * close_dir, cur_pos, open_tick, close_tick, safe_close_bound
+                base + 14 * close_dir, cur_pos, open_tick, close_tick, safe_close_bound
             )
             if next_goal == sent_goal:
                 break
@@ -370,16 +370,19 @@ def execute_gripper(
             converged = True
             break
 
-        # 敞口容器高速松爪重叠释放：张开位移已超过安全脱物行程且无卡阻时立即交接给后续垂直抬升，
-        # 舵机 1kHz MCU 在后台继续平滑张至 target_tick（绝不把目标回写成 last_pos），消除 0.5s 干等
+        # 敞口容器高速松爪重叠释放：张开位移已超过安全脱物行程且未堵转报错时立即交接给后续垂直抬升，
+        # 舵机 1kHz MCU 在后台继续平滑张至 target_tick（绝不把目标回写成 last_pos），消除 0.5~0.6s 干等；
+        # 注意 STS3215 全速空载张爪（speed=3400, accel=254）正常驱动 PWM 负载就在 380~480，
+        # 已顺利走过 >= early_release_ticks 位移本身即证明无卡阻，绝不可拿瞬时 PWM 负载拦截提前交接。
         if (
             use_fast_release
             and early_release_ticks is not None
             and int(early_release_ticks) >= 180
             and abs(target_tick - start_pos) > int(early_release_ticks) + 60
             and (last_pos - start_pos) * open_dir >= int(early_release_ticks)
-            and (now - t0) >= 0.14
-            and last_load < 260
+            and (now - t0) >= 0.12
+            and high_load_stall_since is None
+            and not last_error
         ):
             converged = True
             early_released = True
@@ -414,12 +417,11 @@ def execute_gripper(
             time.sleep(0.03)
             continue
 
-        # 闭爪接触物体快速收敛：连续 3 拍负载 >= 180 且位移 <= 4 tick，立即转入闭环稳力夹持，不等撞死
+        # 闭爪接触物体快速收敛：真实时间窗 45ms 内连续 3 拍负载 >= 180 且位移 <= 4 tick，立即转入闭环稳力夹持，不等撞死
         if (
             not open_gripper
             and last_load >= 180
-            and len(hist) >= 3
-            and max(abs(hist[-1] - x) for x in hist[-3:]) <= 4
+            and _settled_within(now, 0.045, min_samples=3, max_delta=4)
         ):
             converged = True
             break
@@ -442,17 +444,20 @@ def execute_gripper(
                     if _settled_within(now, 0.22, min_samples=8, max_delta=6):
                         converged = True
                         break
+                elif use_fast_release and abs(last_pos - target_tick) <= 120:
+                    if _settled_within(now, 0.10, min_samples=4, max_delta=6):
+                        converged = True
+                        break
                 elif _settled_within(now, 0.15, min_samples=5, max_delta=6):
                     converged = True
                     break
             if reset_attempted and (now - reset_at_t) >= 0.35 and _settled_within(now, 0.28, min_samples=6, max_delta=6):
                 break
         else:
-            stall_window = 4 if moved_far else 10
-            if len(hist) >= stall_window and max(abs(hist[-1] - x) for x in hist[-stall_window:]) <= 6:
+            if _settled_within(now, 0.12 if moved_far else 0.28, min_samples=5 if moved_far else 8, max_delta=6):
                 converged = True
                 break
-        time.sleep(0.010 if use_fast_release else 0.030)
+        time.sleep(0.010 if use_fast_release else (0.015 if not open_gripper else 0.030))
 
     settled_load = (
         int(round(sum(load_hist[-3:]) / len(load_hist[-3:])))
@@ -468,6 +473,7 @@ def execute_gripper(
     if (
         not aborted
         and open_gripper
+        and not early_released
         and (
             timed_out
             or (settled_load >= GRIPPER_HIGH_LOAD_THRESHOLD and abs(last_pos - target_tick) > 25)
@@ -540,7 +546,7 @@ def execute_gripper(
 
     elapsed_s = round(time.monotonic() - t0, 2)
     logger.info(
-        "J6 %s position=%s goal=%s load=%s holding=%s aborted=%s warning=%s elapsed=%.2fs fast=%s",
+        "J6 %s position=%s goal=%s load=%s holding=%s aborted=%s warning=%s elapsed=%.2fs fast=%s early=%s",
         "open" if open_gripper else "close",
         last_pos,
         final_goal,
@@ -550,6 +556,7 @@ def execute_gripper(
         limit_warning,
         elapsed_s,
         use_fast_release,
+        early_released,
     )
     return {
         "open": open_gripper,
@@ -562,5 +569,6 @@ def execute_gripper(
         "gripper_pct": gripper_tick_to_pct(last_pos),
         "holding": holding,
         "load": settled_load,
+        "early_released": early_released,
         "elapsed_s": elapsed_s,
     }

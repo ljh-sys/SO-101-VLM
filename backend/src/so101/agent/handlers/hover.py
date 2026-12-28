@@ -473,6 +473,50 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
     else:
         ctx.hover_jaw_edges_xy_mm = None
 
+    def _attach_auto_place_args(dp_args: dict[str, Any], obj_h_for_place: float) -> None:
+        """为自动垂降补齐接力投放高度：覆盖浅口框/3D漏检低沿场景，杜绝抓起后悬空发呆调 place_pixel。"""
+        if args.get("place_height_mm") is not None:
+            dp_args["place_height_mm"] = float(args["place_height_mm"])
+            if args.get("place_target_height_mm") is not None:
+                dp_args["place_target_height_mm"] = float(args["place_target_height_mm"])
+            return
+        if ctx.saved_place_uv is None:
+            return
+        active_instr_p = ctx.active_instruction or ctx.spec.instruction
+        if _COVER_OR_STACK_RE.search(active_instr_p):
+            return
+        est_rim_h = float(ctx.saved_place_target_height_mm or 0.0)
+        if ctx.scan_depth_frame is not None and ctx.handeye_calib is not None:
+            rim_auto = _dp().measure_container_rim_3d(
+                ctx.scan_depth_frame,
+                ctx.handeye_calib,
+                ctx.saved_place_uv[0],
+                ctx.saved_place_uv[1],
+            )
+            if rim_auto.get("reliable") and rim_auto.get("is_elevated"):
+                r_h = float(rim_auto["rim_height_mm"])
+                if est_rim_h <= 5.0 and r_h >= 18.0:
+                    est_rim_h = r_h
+                elif est_rim_h > 5.0 and (
+                    r_h >= est_rim_h
+                    or (est_rim_h - r_h) <= 20.0
+                    or (r_h >= 55.0 and r_h >= est_rim_h * 0.55)
+                ):
+                    est_rim_h = r_h
+        if est_rim_h >= 15.0:
+            dp_args["place_height_mm"] = round(min(170.0, max(est_rim_h + 26.0, est_rim_h + obj_h_for_place * 0.55)), 1)
+            dp_args["place_target_height_mm"] = round(est_rim_h, 1)
+        elif _CONTAINER_INSTR_RE.search(active_instr_p):
+            # 浅口框或 3D 深度未检出低矮边沿时，按安全浅框高度（>=35mm）直接接力投放，避免断链停在空中
+            fallback_rim_h = round(max(est_rim_h, 35.0), 1)
+            dp_args["place_height_mm"] = round(
+                min(170.0, max(fallback_rim_h + 26.0, fallback_rim_h + obj_h_for_place * 0.55)), 1
+            )
+            dp_args["place_target_height_mm"] = fallback_rim_h
+        else:
+            dp_args["place_height_mm"] = round(max(18.0, min(65.0, obj_h_for_place * 0.55 + 6.0)), 1)
+            dp_args["place_target_height_mm"] = 0.0
+
     # 阶段 2：悬停 7-15cm 黄金区自动近距 3D 精对准（零 VLM 延迟），悬停受阻时跳过以防歪姿误检
     if res_h.get("ok") and not res_h.get("aborted") and not res_h.get("blocked") and ctx.primary_camera:
         try:
@@ -1005,23 +1049,28 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                             "refined_target_xy_mm": [round(ref_tx, 1), round(ref_ty, 1)],
                             "refined_roll_deg": ref_roll,
                         }
-                        # D405 高置信 3D 锁定：仅在确实找准正上方（delta_norm_h3 <= 12mm）时才无缝自动垂降，
-                        # 偏差偏大时停在悬停位由实时画面 + 红线二次核验正上方，杜绝偏心盲降撞边/抓空！
-                        auto_descend_ok = (
-                            args.get("auto_descend", True) is not False
-                            and not off_center_grasp
+                        # D405 高置信 3D 锁定：
+                        # - 常规抓点偏差 <=12mm（或纠偏后高置信 <=22mm）直接无缝自动垂降；
+                        # - 偏心抓点（off_center_grasp）若已高置信锁定前景且偏差 <=14mm（未拉偏用户指定抓点），同样放行连贯垂降；
+                        # - 重试（consecutive_empty_grasps >= 1）时只要悬停 3D 高置信精准对准（<=10mm 且物高一致），不再硬停发呆。
+                        off_center_auto_ok = (
+                            off_center_grasp
+                            and ctx.consecutive_empty_grasps == 0
+                            and delta_norm_h3 <= 14.0
+                            and int(h3d.get("fg_points", 0)) >= 800
+                            and float(h3d.get("valid_ratio", 0.0)) >= 0.65
+                        )
+                        normal_auto_ok = (
+                            (not off_center_grasp)
                             and (
                                 ctx.consecutive_empty_grasps == 0
                                 or (
-                                    ctx.consecutive_empty_grasps == 1
-                                    and delta_norm_h3 <= 10.0
+                                    delta_norm_h3 <= 10.0
                                     and int(h3d.get("fg_points", 0)) >= 800
                                     and float(h3d.get("valid_ratio", 0.0)) >= 0.70
                                     and h3_height_matches_scan
                                 )
                             )
-                            and not res_h.get("blocked")
-                            and not ctx.abort_fn()()
                             and float(h3d.get("valid_ratio", 0.0)) >= 0.45
                             and int(h3d.get("fg_points", 0)) >= 120
                             and (
@@ -1035,7 +1084,13 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                                     and delta_norm_h3 <= 22.0
                                 )
                             )
-                            and 8.0 <= ref_h <= 115.0
+                        )
+                        auto_descend_ok = (
+                            args.get("auto_descend", True) is not False
+                            and (normal_auto_ok or off_center_auto_ok)
+                            and not res_h.get("blocked")
+                            and not ctx.abort_fn()()
+                            and 5.0 <= ref_h <= 115.0
                             and 8.0 <= ref_w <= 82.0
                             and not bool(h3d.get("is_hollow_container"))
                         )
@@ -1045,40 +1100,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                                 "why": "D405高置信3D锁定自动垂降抓取",
                                 "_fast_approach": True,
                             }
-                            if args.get("place_height_mm") is not None:
-                                auto_dp_args["place_height_mm"] = float(args["place_height_mm"])
-                                if args.get("place_target_height_mm") is not None:
-                                    auto_dp_args["place_target_height_mm"] = float(args["place_target_height_mm"])
-                            elif ctx.saved_place_uv is not None:
-                                # 若 VLM 已在首步给出 place_u/v（非罩盖/堆叠），自动依据口沿高度与 D405 实测物高推导安全释放高度，直接 1 步接力投放省去 S2 往返！
-                                active_instr_h = ctx.active_instruction or ctx.spec.instruction
-                                if not _COVER_OR_STACK_RE.search(active_instr_h):
-                                    est_rim_h = float(ctx.saved_place_target_height_mm or 0.0)
-                                    if ctx.scan_depth_frame is not None and ctx.handeye_calib is not None:
-                                        rim_auto = _dp().measure_container_rim_3d(
-                                            ctx.scan_depth_frame,
-                                            ctx.handeye_calib,
-                                            ctx.saved_place_uv[0],
-                                            ctx.saved_place_uv[1],
-                                        )
-                                        if rim_auto.get("reliable") and rim_auto.get("is_elevated"):
-                                            r_h = float(rim_auto["rim_height_mm"])
-                                            if est_rim_h <= 5.0 and r_h >= 18.0:
-                                                est_rim_h = r_h
-                                            elif est_rim_h > 5.0 and (
-                                                r_h >= est_rim_h
-                                                or (est_rim_h - r_h) <= 20.0
-                                                or (r_h >= 55.0 and r_h >= est_rim_h * 0.55)
-                                            ):
-                                                est_rim_h = r_h
-                                    if est_rim_h >= 15.0:
-                                        auto_place_h = round(min(170.0, max(est_rim_h + 26.0, est_rim_h + ref_h * 0.55)), 1)
-                                        auto_dp_args["place_height_mm"] = auto_place_h
-                                        auto_dp_args["place_target_height_mm"] = round(est_rim_h, 1)
-                                    elif not _CONTAINER_INSTR_RE.search(active_instr_h):
-                                        auto_place_h = round(max(18.0, min(65.0, ref_h * 0.55 + 6.0)), 1)
-                                        auto_dp_args["place_height_mm"] = auto_place_h
-                                        auto_dp_args["place_target_height_mm"] = 0.0
+                            _attach_auto_place_args(auto_dp_args, ref_h)
                             dp_out, dp_move_s, dp_done, dp_succ, dp_hold = _dp().dispatch_tool_call(
                                 ctx, "descend_and_pick", auto_dp_args, hover_ticks_now
                             )
@@ -1125,7 +1147,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
             and float(depth_target_meta.get("valid_ratio", 0.0)) >= 0.65
             and int(depth_target_meta.get("fg_points", 0)) >= 500
             and obj_h_opt is not None
-            and 8.0 <= float(obj_h_opt) <= 115.0
+            and 5.0 <= float(obj_h_opt) <= 115.0
             and 8.0 <= float(obj_w) <= 82.0
             and isinstance(h3_fallback, dict)
             and (
@@ -1144,33 +1166,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                 "why": "扫描位D405高置信锁定自动垂降抓取",
                 "_fast_approach": True,
             }
-            if args.get("place_height_mm") is not None:
-                auto_dp_args_fb["place_height_mm"] = float(args["place_height_mm"])
-                if args.get("place_target_height_mm") is not None:
-                    auto_dp_args_fb["place_target_height_mm"] = float(args["place_target_height_mm"])
-            elif ctx.saved_place_uv is not None:
-                active_instr_fb = ctx.active_instruction or ctx.spec.instruction
-                if not _COVER_OR_STACK_RE.search(active_instr_fb):
-                    est_rim_fb = float(ctx.saved_place_target_height_mm or 0.0)
-                    if ctx.scan_depth_frame is not None and ctx.handeye_calib is not None:
-                        rim_fb = _dp().measure_container_rim_3d(
-                            ctx.scan_depth_frame,
-                            ctx.handeye_calib,
-                            ctx.saved_place_uv[0],
-                            ctx.saved_place_uv[1],
-                        )
-                        if rim_fb.get("reliable") and rim_fb.get("is_elevated"):
-                            r_h = float(rim_fb["rim_height_mm"])
-                            if est_rim_fb <= 5.0 and r_h >= 18.0:
-                                est_rim_fb = r_h
-                            elif est_rim_fb > 5.0 and abs(r_h - est_rim_fb) <= 30.0:
-                                est_rim_fb = r_h
-                    if est_rim_fb >= 15.0:
-                        auto_dp_args_fb["place_height_mm"] = round(min(170.0, max(est_rim_fb + 26.0, est_rim_fb + scan_ref_h * 0.55)), 1)
-                        auto_dp_args_fb["place_target_height_mm"] = round(est_rim_fb, 1)
-                    elif not _CONTAINER_INSTR_RE.search(active_instr_fb):
-                        auto_dp_args_fb["place_height_mm"] = round(max(18.0, min(65.0, scan_ref_h * 0.55 + 6.0)), 1)
-                        auto_dp_args_fb["place_target_height_mm"] = 0.0
+            _attach_auto_place_args(auto_dp_args_fb, scan_ref_h)
             hover_ticks_fb = ctx.read_ticks_now()
             dp_out, dp_move_s, dp_done, dp_succ, dp_hold = _dp().dispatch_tool_call(
                 ctx, "descend_and_pick", auto_dp_args_fb, hover_ticks_fb
@@ -1185,6 +1181,42 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                 "elapsed_s": round(h_s + float(dp_move_s), 2),
             }
             return merged_fb, round(h_s + float(dp_move_s), 2), dp_done, dp_succ, dp_hold
+
+        # 细矮/薄小物体（如螺丝、薄片 <8mm，深度无前景但悬停 RGB 边缘检测已可靠锁定）：
+        # 直接连贯贴桌垂降抓取，避免悬停在细小物体正上方傻等 3~6s LLM 复核。
+        rgb_edge_fb = res_h.get("hover_rgb_edge")
+        if (
+            args.get("auto_descend", True) is not False
+            and not off_center_grasp
+            and ctx.consecutive_empty_grasps == 0
+            and not res_h.get("blocked")
+            and not ctx.abort_fn()()
+            and isinstance(rgb_edge_fb, dict)
+            and bool(rgb_edge_fb.get("reliable"))
+            and 4.0 <= float(rgb_edge_fb.get("span_mm", 0.0) or 0.0) <= 75.0
+            and abs(float(rgb_edge_fb.get("edge_servo_shift_mm", 0.0) or 0.0)) <= 16.0
+        ):
+            rgb_ref_h = round(max(5.0, min(15.0, float(obj_h_opt or 8.0))), 1)
+            auto_dp_args_rgb: dict[str, Any] = {
+                "object_height_mm": rgb_ref_h,
+                "why": "悬停RGB边缘锁定扁矮物体自动贴桌抓取",
+                "_fast_approach": True,
+            }
+            _attach_auto_place_args(auto_dp_args_rgb, rgb_ref_h)
+            hover_ticks_rgb = ctx.read_ticks_now()
+            dp_out, dp_move_s, dp_done, dp_succ, dp_hold = _dp().dispatch_tool_call(
+                ctx, "descend_and_pick", auto_dp_args_rgb, hover_ticks_rgb
+            )
+            h_s = float(res_h.get("elapsed_s", 0.0))
+            merged_rgb = {
+                **res_h,
+                **dp_out,
+                "auto_descend": True,
+                "auto_descend_source": "hover_rgb_edge",
+                "hover_elapsed_s": round(h_s, 2),
+                "elapsed_s": round(h_s + float(dp_move_s), 2),
+            }
+            return merged_rgb, round(h_s + float(dp_move_s), 2), dp_done, dp_succ, dp_hold
     return res_h, float(res_h.get("elapsed_s", 0.0)), False, False, False
 
 
