@@ -17,6 +17,32 @@ _QUANTITY_RE = re.compile(
     r"|各一|每类一|\b(?:\d+|one|two|three|four|five|six|single)\b",
     re.IGNORECASE,
 )
+_CN_NUM_MAP = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_COUNT_ITEM_RE = re.compile(
+    r"(?P<num>\d+|[一二两三四五六七八九十])\s*[颗件个枚只支根块瓶盒本袋粒张双对](?=(?P<after>[^\s，。、；,!！?？]{0,4}))"
+)
+_CONTAINER_AFTER_RE = re.compile(r"^(?:框|筐|盒|盘|碗|杯|桶|篮|槽|区|侧|边|处|位|层|排|列|组|类|种)")
+
+
+def _extract_explicit_item_count(instruction: str) -> int | None:
+    """提取用户指令中明确指定的目标物体总数（忽略“两个框”等容器量词），超出 1~6 或含“各一/每类一”返回 None。"""
+    if re.search(r"各[抓拿取放挑夹选分]?一|每[类种个组]一", instruction):
+        return None
+    total = 0
+    matched = False
+    for m in _COUNT_ITEM_RE.finditer(instruction):
+        after = m.group("after") or ""
+        if _CONTAINER_AFTER_RE.match(after):
+            continue
+        raw_num = m.group("num")
+        val = int(raw_num) if raw_num.isdigit() else _CN_NUM_MAP.get(raw_num, 0)
+        if val <= 0:
+            continue
+        total += val
+        matched = True
+    if not matched or not (1 <= total <= 6):
+        return None
+    return total
 
 PLANNER_TOOLS: list[dict[str, Any]] = [
     {
@@ -113,6 +139,7 @@ def _planner_system_prompt(*, inventory_sort: bool = False) -> str:
         "3. 通用拆解策略（优先高效、防错、顺序合理）：\n"
         "   - **多物体分类 / 依次搬运任务**（如“把熟番茄放到框里，把生的放到杯子里”、“把笔和胶带放进框里”）：\n"
         f"     {multi_object}\n"
+        "     **数量上限与边缘防误检**：若指令已明确写出目标数量（如“将3个打印件分类”），`[pick_place]` 子任务总数严禁超过该数量；忽略全景图最底边紧贴机械臂底座/夹爪边缘的反光、线夹或杂物（属不可达死区）。\n"
         "     **顺序规划原则**：先抓无遮挡/靠前/易抓的目标；若有遮挡物或障碍物，先拆一条 `[move]` 把障碍移到空桌面再抓目标。\n"
         "   - **罩/盖类任务**：若用于罩盖的容器当前开口已朝下且可抓取，拆为 ① `[pick]` 抓起并抬离该容器；② `[cover]` 移到被罩目标正上方垂直释放；"
         "`place_height_hint_mm` 按通用几何估算为 `被罩目标高度 + 容器半高 - 10mm`（让容器下沿刚好套住目标顶部后垂直自然落罩）。\n"
@@ -286,6 +313,38 @@ def plan_complex_task(
                     status="running" if len(subtasks) == 0 else "pending",
                 )
             )
+
+    if not has_inventory:
+        explicit_cnt = _extract_explicit_item_count(instruction)
+        if explicit_cnt is not None:
+            kept: list[SubtaskItem] = []
+            pp_kept = 0
+            trimmed = 0
+            for item in subtasks:
+                if item.goal_type == "pick_place":
+                    if pp_kept >= explicit_cnt:
+                        trimmed += 1
+                        continue
+                    pp_kept += 1
+                kept.append(item)
+            if trimmed > 0:
+                logger.warning(
+                    "Planner 拆解出 %d 个 pick_place 超出指令明确数量 %d，已截断多余 %d 项",
+                    pp_kept + trimmed,
+                    explicit_cnt,
+                    trimmed,
+                )
+                subtasks = [
+                    SubtaskItem(
+                        index=i + 1,
+                        title=s.title,
+                        instruction=s.instruction,
+                        goal_type=s.goal_type,
+                        place_height_hint_mm=s.place_height_hint_mm,
+                        status="running" if i == 0 else "pending",
+                    )
+                    for i, s in enumerate(kept)
+                ]
 
     complete_inventory = counted_groups > 0 and counted_groups == len(raw_subtasks)
     if len(subtasks) < 2 and not complete_inventory:

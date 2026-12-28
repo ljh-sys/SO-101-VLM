@@ -15,6 +15,7 @@ from so101.agent.handlers.helpers import (
     _is_depth_height_plausible,
     _is_off_center_grasp,
     _record_held_axis_from_grasp,
+    _refine_container_place_xy_from_3d,
     _resolve_auto_grasp_roll,
     _resolve_auto_place_roll,
     _workspace_reach_error,
@@ -355,8 +356,17 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
                     c_dx, c_dy, c_par = correct_ray_height_parallax(
                         calib_ref, r_dx, r_dy, r_lz, object_center_height_mm=place_target_h
                     )
+                    c_dx, c_dy, c_3d = _refine_container_place_xy_from_3d(
+                        c_dx,
+                        c_dy,
+                        depth_rim_meta,
+                        calib_ref,
+                        is_container_target=bool(is_container_instr or place_target_h >= 20.0),
+                    )
                     if _workspace_reach_error(c_dx, c_dy) is None:
                         late_res["_parallax"] = c_par
+                        if c_3d is not None:
+                            late_res["_center_3d"] = c_3d
                         return c_dx, c_dy, late_res
                 return None
 
@@ -371,6 +381,16 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
                 local_z_pl,
                 object_center_height_mm=place_target_h,
             )
+            dx, dy, place_center_3d_meta = _refine_container_place_xy_from_3d(
+                dx,
+                dy,
+                depth_rim_meta,
+                ctx.handeye_calib,
+                is_container_target=bool(is_container_instr or place_target_h >= 20.0),
+            )
+            # 当 D405 已完整锁定双侧容器口沿 3D 中心时，无需在容器上方空中刹停等待 2D 精读回调，直接走单次融合投放轨
+            if isinstance(place_center_3d_meta, dict) and place_center_3d_meta.get("mode") == "rim_center_3d":
+                refine_cb = None
             if _workspace_reach_error(dx, dy) is None:
                 post_pick_ticks = ctx.read_ticks_now()
                 fuse_scan = ctx.scan_ticks_map if ctx.next_subtask_needs_rescan else None
@@ -418,6 +438,8 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
                     res_pl["place_align"] = chain_place_align
                 if chain_corridor_obs > 15.0:
                     res_pl["corridor_obstacle_z_mm"] = chain_corridor_obs
+                if place_center_3d_meta is not None:
+                    res_pl["place_center_3d"] = place_center_3d_meta
                 late_meta = res_pl.pop("_late_refine_meta", None)
                 if isinstance(late_meta, dict) and late_meta.get("ok"):
                     refine_meta = late_meta

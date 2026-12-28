@@ -27,7 +27,7 @@ These sped-up previews come from the project’s dataset gallery. Select any pre
 
 <a href="http://82.156.246.216:8010/"><img src="./docs/media/dataset-portal.png" width="1100" alt="SO-101 VLM dataset portal with a 3D arm holding a blue block and collection totals for 11 datasets."></a>
 
-*Portal snapshot · 25 December 2026 · 3,046 episodes across 11 datasets · 62.3 hours recorded, including 21.8 hours of motion.* [Open the live gallery](http://82.156.246.216:8010/)
+*Portal snapshot · 25 December 2026 · 3,046 episodes across 11 datasets · 62.3 hours recorded, including 21.8 hours of motion.* 
 
 <a name="block-stacking"></a>
 

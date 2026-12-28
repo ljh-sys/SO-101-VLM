@@ -1027,10 +1027,23 @@ def measure_container_rim_3d(
     u_px = u_c / 1000.0 * dw
     v_px = v_c / 1000.0 * dh
 
-    rad_x = int(round(0.14 * dw))
-    rad_y = int(round(0.14 * dh))
+    rad_x = int(round(0.17 * dw))
+    rad_y = int(round(0.17 * dh))
+    x0_roi = int(u_px - rad_x)
+    x1_roi = int(u_px + rad_x)
+    y0_roi = int(v_px - rad_y)
+    y1_roi = int(v_px + rad_y)
+    clipped_edges: list[str] = []
+    if x0_roi <= 2:
+        clipped_edges.append("left")
+    if x1_roi >= dw - 2:
+        clipped_edges.append("right")
+    if y0_roi <= 2:
+        clipped_edges.append("top")
+    if y1_roi >= dh - 2:
+        clipped_edges.append("bottom")
     xyz, _, _, valid_ratio = _project_roi_to_base(
-        depth_frame, geom, int(u_px - rad_x), int(u_px + rad_x), int(v_px - rad_y), int(v_px + rad_y), scale_mm=scale
+        depth_frame, geom, x0_roi, x1_roi, y0_roi, y1_roi, scale_mm=scale
     )
     scan_ticks_rim = _scan_ticks_from_calib(calib)
     if xyz.shape[0] > 0 and scan_ticks_rim is not None:
@@ -1057,7 +1070,7 @@ def measure_container_rim_3d(
             "depth_scale_mm": scale,
         }
 
-    rim_thresh = max(12.0, p90 * 0.72)
+    rim_thresh = max(12.0, p90 * 0.62)
     rim_mask = h_rel >= rim_thresh
     if int(np.count_nonzero(rim_mask)) < 20:
         return {
@@ -1075,7 +1088,9 @@ def measure_container_rim_3d(
         "is_elevated": True,
         "rim_height_mm": round(rim_h, 1),
         "rim_center_xy_mm": [round(0.5 * (x_lo + x_hi), 1), round(0.5 * (y_lo + y_hi), 1)],
+        "rim_bounds_xy_mm": [round(x_lo, 1), round(x_hi, 1), round(y_lo, 1), round(y_hi, 1)],
         "rim_span_xy_mm": [round(max(0.0, x_hi - x_lo), 1), round(max(0.0, y_hi - y_lo), 1)],
+        "clipped_edges": clipped_edges,
         "valid_ratio": round(valid_ratio, 3),
         "depth_scale_mm": scale,
     }

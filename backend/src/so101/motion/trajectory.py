@@ -249,6 +249,10 @@ def execute_cartesian_path(
     blend_ticks: int = WAYPOINT_BLEND_TICKS,
     enable_gravity_trim: bool = True,
     contact_stop_on_load: bool = False,
+    maintain_grip: bool = False,
+    waypoint_speeds: list[float] | None = None,
+    waypoint_blends: list[int] | None = None,
+    contact_stop_from_wp_idx: int | None = None,
 ) -> MotionResult:
     """连续平滑轨迹执行器：利用舵机硬件 1kHz 加减速 + 多轴同步速度 + 中间路点无停顿融合，彻底消除步进顿挫。"""
     if not waypoints_ticks:
@@ -304,7 +308,18 @@ def execute_cartesian_path(
         pass
 
     # 用全部路点累计行程配置硬件平滑加速度与各轴同步速度，由舵机 1kHz MCU 丝滑执行
-    _apply_smooth_hardware_profile(bus, start_ref, norm_wps, max_speed_rad_s)
+    wp_speed_list: list[float] | None = (
+        [float(s) for s in waypoint_speeds]
+        if (waypoint_speeds is not None and len(waypoint_speeds) == len(norm_wps))
+        else None
+    )
+    wp_blend_list: list[int] | None = (
+        [max(12, int(b)) for b in waypoint_blends]
+        if (waypoint_blends is not None and len(waypoint_blends) == len(norm_wps))
+        else None
+    )
+    active_speed_rad_s = wp_speed_list[0] if wp_speed_list is not None else max_speed_rad_s
+    _apply_smooth_hardware_profile(bus, start_ref, norm_wps, active_speed_rad_s)
 
     history: list[tuple[float, dict[int, int]]] = []
     trim = {sid: 0 for sid in range(1, 7)}
@@ -322,6 +337,16 @@ def execute_cartesian_path(
 
     present = dict(start_ref)
     loads = {sid: 0 for sid in range(1, 7)}
+    grip_goal_tracker: int | None = None
+    last_grip_maintain_t = t0
+    if arm_only and maintain_grip:
+        try:
+            from so101.hardware.runtime import runtime as _rt
+            _, live_g_goal = _rt.get_live_motion_snapshot()
+            if live_g_goal is not None:
+                grip_goal_tracker = int(live_g_goal)
+        except Exception:
+            pass
     while True:
         if abort_fn is not None and abort_fn():
             aborted = True
@@ -337,6 +362,17 @@ def execute_cartesian_path(
         step_start = time.monotonic()
         prev_present = dict(present)
         present, loads = read_arm_state(bus, present, poll_sids)
+        if arm_only and maintain_grip and (step_start - last_grip_maintain_t) >= 0.12:
+            last_grip_maintain_t = step_start
+            try:
+                from so101.motion.gripper import maintain_grip_force_step
+                g_pos_live, grip_goal_tracker = maintain_grip_force_step(
+                    bus, current_goal=grip_goal_tracker
+                )
+                if g_pos_live is not None:
+                    present[6] = g_pos_live
+            except Exception:
+                pass
         history.append((step_start, dict(present)))
         try:
             from so101.hardware.runtime import runtime as _rt
@@ -344,14 +380,14 @@ def execute_cartesian_path(
         except Exception:
             pass
 
-        # 中间路点融合：进入融合半径，或因重力静差已停稳在路点附近（<=95 ticks）即切到下一路点，
-        # 避免中间路点（无重力积分补偿）因承重重力静差死锁直到超时
-        eff_blend = max(12, int(blend_ticks))
+        # 中间路点融合：支持按路点自定义融合半径（如越障/离沿路点用紧半径保垂直净空，高空转弯路点用宽半径保丝滑）
+        eff_blend = wp_blend_list[wp_idx] if wp_blend_list is not None else max(12, int(blend_ticks))
         arm_settled_mid = all(stopped_streak[sid] >= 4 for sid in range(1, 6))
         wp_advanced = False
         while wp_idx < len(norm_wps) - 1:
+            cur_blend = wp_blend_list[wp_idx] if wp_blend_list is not None else eff_blend
             wp_gap = max(abs(tgt[sid] - present[sid]) for sid in range(1, 6))
-            if wp_gap <= eff_blend or (arm_settled_mid and wp_gap <= max(eff_blend, 95)):
+            if wp_gap <= cur_blend or (arm_settled_mid and wp_gap <= max(cur_blend, 95)):
                 wp_idx += 1
                 tgt = norm_wps[wp_idx]
                 arm_settled_mid = False
@@ -362,18 +398,28 @@ def execute_cartesian_path(
             wp_entered_at = step_start
             stopped_streak = {sid: 0 for sid in range(1, 7)}
             history = [(step_start, dict(present))]
+            next_speed_rad_s = wp_speed_list[wp_idx] if wp_speed_list is not None else max_speed_rad_s
+            speed_changed = abs(next_speed_rad_s - active_speed_rad_s) > 0.05
             if hasattr(bus, "sync_set_goal_speeds"):
                 rem_span = max(abs(tgt[sid] - present[sid]) for sid in range(1, 6))
-                if rem_span > 80:
+                # 仅在显式变速路点（如高空快降切入末段柔顺轻抓）或大跨度轴向切换（>220 ticks）时重配速度，
+                # 避免同速融合段每过一个中间路点就打断 STS3215 内部 S 曲线造成顿挫
+                if speed_changed or rem_span > 220:
                     try:
+                        speed_wps = norm_wps[wp_idx : wp_idx + 1] if speed_changed else norm_wps[wp_idx:]
                         bus.sync_set_goal_speeds(
-                            _compute_proportional_speeds(present, norm_wps[wp_idx:], max_speed_rad_s)
+                            _compute_proportional_speeds(present, speed_wps, next_speed_rad_s)
                         )
+                        active_speed_rad_s = next_speed_rad_s
                     except ServoError:
                         pass
 
         at_final_wp = wp_idx == len(norm_wps) - 1
         wp_elapsed = step_start - wp_entered_at
+        contact_stop_active = bool(contact_stop_on_load) and (
+            contact_stop_from_wp_idx is None or wp_idx >= int(contact_stop_from_wp_idx)
+        )
+        contact_elapsed = wp_elapsed if contact_stop_from_wp_idx is not None else (step_start - t0)
         cmd_step: dict[int, int] = {}
         hard_blocked = False
         # arm_only=True（持物抬升/飞行/下探等 keep_grip=True 场景）绝不覆写 6 号夹爪 Goal_Position，
@@ -395,9 +441,9 @@ def execute_cartesian_path(
 
             # 下探动态触碰保护：垂直下探接近桌面/物体时，若俯仰承重轴 (J2/J3/J4) 负载突变且停滞，立即就地锁位防顶桌压坏舵机
             if (
-                contact_stop_on_load
+                contact_stop_active
                 and sid in (2, 3, 4)
-                and step_start - t0 >= 0.16
+                and contact_elapsed >= 0.16
                 and abs(tgt[sid] - present[sid]) > 12
                 and (
                     (loads[sid] >= 340 and stopped_streak[sid] >= 2)
@@ -526,6 +572,7 @@ def execute_cartesian_path(
                         and (
                             max(arm_gaps) <= (22 if contact_stop_on_load else 28)
                             or (not contact_stop_on_load and wp_elapsed >= 0.55 and max(arm_gaps) <= 45)
+                            or (not contact_stop_on_load and not maintain_grip and settle_after_s <= 0.0 and wp_elapsed >= 0.22 and max(arm_gaps) <= 60)
                         )
                     )
                     or (
@@ -669,6 +716,10 @@ def execute_safe_trajectory(
     blend_ticks: int = WAYPOINT_BLEND_TICKS,
     enable_gravity_trim: bool = True,
     contact_stop_on_load: bool = False,
+    maintain_grip: bool = False,
+    waypoint_speeds: list[float] | None = None,
+    waypoint_blends: list[int] | None = None,
+    contact_stop_from_wp_idx: int | None = None,
 ) -> MotionResult:
     """单目标平滑轨迹（基于舵机硬件加减速 + 多轴同步速度 + 关节限位双重裁剪）。"""
     return execute_cartesian_path(
@@ -682,6 +733,8 @@ def execute_safe_trajectory(
         max_speed_rad_s=max_speed_rad_s,
         blend_ticks=blend_ticks,
         enable_gravity_trim=enable_gravity_trim,
+        contact_stop_on_load=contact_stop_on_load,
+        maintain_grip=maintain_grip,
     )
 
 

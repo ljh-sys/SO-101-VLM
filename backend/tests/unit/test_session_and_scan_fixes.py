@@ -370,7 +370,22 @@ class TestSessionAndScanFixes(unittest.TestCase):
                 nxt.update(sol)
             return nxt, 0.25, False, False, 0.0
 
+        from so101.domain.pose import MotionResult
+
+        path_calls: list[dict[str, Any]] = []
+
+        def _fake_path(bus, ticks, wps, **kw):
+            path_calls.append(
+                {
+                    "poses": [kinematics.fk_ticks(w) for w in wps],
+                    "trim": bool(kw.get("enable_gravity_trim", True)),
+                }
+            )
+            last = dict(wps[-1])
+            return MotionResult(achieved_ticks=last, achieved_pose=kinematics.fk_ticks(last), elapsed_s=0.35, blocked=False, aborted=False)
+
         with (
+            patch.object(cp.motion, "execute_cartesian_path", side_effect=_fake_path),
             patch.object(cp, "_move_cartesian_linear", side_effect=_fake_linear),
             patch.object(cp.motion, "read_arm_ticks", side_effect=lambda b, fb: dict(fb)),
             patch.object(
@@ -390,12 +405,13 @@ class TestSessionAndScanFixes(unittest.TestCase):
                 fast_approach=True,
             )
 
-        # 合并小水平对齐与高空逼近后：共 3 段线性运动（高空融合逼近 + 慢速落位 + 持物抬升），无额外水平刹停段
-        self.assertEqual(len(linear_calls), 3)
-        self.assertEqual(linear_calls[0]["tx"], round(pose_h["x_mm"] + 6.0, 1))
+        # 小水平对齐直接并入单次多速融合下探 [approach_wp, grasp_wp]（无额外水平刹停段）+ 1 段持物抬升，均禁用重力积分
+        self.assertEqual(len(path_calls), 1)
+        self.assertEqual(len(path_calls[0]["poses"]), 2)
+        self.assertAlmostEqual(path_calls[0]["poses"][0]["x_mm"], pose_h["x_mm"] + 6.0, delta=1.2)
+        self.assertFalse(path_calls[0]["trim"])
+        self.assertEqual(len(linear_calls), 1)
         self.assertFalse(linear_calls[0]["trim"])
-        self.assertFalse(linear_calls[1]["trim"])
-        self.assertFalse(linear_calls[2]["trim"])
 
     def test_place_xy_container_drop_disables_gravity_trim_for_fast_release(self) -> None:
         from unittest.mock import patch

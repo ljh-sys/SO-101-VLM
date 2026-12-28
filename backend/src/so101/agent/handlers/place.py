@@ -10,6 +10,7 @@ from so101.agent.handlers.helpers import (
     _CONTAINER_INSTR_RE,
     _OPEN_CONTAINER_DROP_RE,
     _dp,
+    _refine_container_place_xy_from_3d,
     _resolve_auto_place_roll,
     _workspace_reach_error,
     resolve_default_grasp_roll,
@@ -89,8 +90,17 @@ def handle_place_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                     c_dx, c_dy, c_par = correct_ray_height_parallax(
                         calib_pl, r_dx, r_dy, r_lz, object_center_height_mm=place_target_h
                     )
+                    c_dx, c_dy, c_3d = _refine_container_place_xy_from_3d(
+                        c_dx,
+                        c_dy,
+                        depth_rim_meta_pl,
+                        calib_pl,
+                        is_container_target=bool(is_container_instr or place_target_h >= 20.0),
+                    )
                     if _workspace_reach_error(c_dx, c_dy) is None:
                         late_r["_parallax"] = c_par
+                        if c_3d is not None:
+                            late_r["_center_3d"] = c_3d
                         return c_dx, c_dy, late_r
                 return None
 
@@ -104,6 +114,16 @@ def handle_place_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
         local_z,
         object_center_height_mm=place_target_h,
     )
+    dx, dy, place_center_3d_meta_pl = _refine_container_place_xy_from_3d(
+        dx,
+        dy,
+        depth_rim_meta_pl,
+        ctx.handeye_calib,
+        is_container_target=bool(is_container_instr or place_target_h >= 20.0),
+    )
+    # 当 D405 已完整锁定双侧容器口沿 3D 中心时，无需在容器上方空中刹停等待 2D 精读回调，直接走单次融合投放轨
+    if isinstance(place_center_3d_meta_pl, dict) and place_center_3d_meta_pl.get("mode") == "rim_center_3d":
+        refine_cb_pl = None
     reach_err = _workspace_reach_error(dx, dy)
     if reach_err is not None:
         return {
@@ -204,6 +224,8 @@ def handle_place_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
     res_pl["place_parallax_shift_mm"] = [place_parallax[0], place_parallax[1]]
     if depth_rim_meta_pl is not None:
         res_pl["depth_rim_3d"] = depth_rim_meta_pl
+    if place_center_3d_meta_pl is not None:
+        res_pl["place_center_3d"] = place_center_3d_meta_pl
     if refine_meta is not None:
         if refine_meta.get("ok"):
             res_pl["initial_uv"] = [round(u_init, 1), round(v_init, 1)]

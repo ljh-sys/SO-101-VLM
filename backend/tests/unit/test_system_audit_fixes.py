@@ -103,7 +103,12 @@ def test_descend_and_pick_pulls_far_fixed_gap_inward_and_far_droop_z() -> None:
             nxt.update(sol)
         return nxt, 0.2, False, False, 0.0
 
+    def _fake_path(bus, ticks, wps, **kw):
+        last = dict(wps[-1])
+        return MotionResult(achieved_ticks=last, achieved_pose=kinematics.fk_ticks(last), elapsed_s=0.2, blocked=False, aborted=False)
+
     with (
+        patch.object(cp.motion, "execute_cartesian_path", side_effect=_fake_path),
         patch.object(cp, "_move_cartesian_linear", side_effect=_fake_linear),
         patch.object(cp.motion, "read_arm_ticks", side_effect=lambda b, fb: dict(fb)),
         patch.object(
@@ -199,8 +204,9 @@ def test_place_xy_enables_gravity_trim_only_for_far_containers() -> None:
     assert far_paths[0]["trim"] is False
     assert far_paths[0]["settle"] == 0.0
     assert far_paths[0]["blend"] == 40
-    assert far_linears[0]["trim"] is False
-    assert far_linears[0]["settle"] == 0.0
+    if far_linears:
+        assert far_linears[0]["trim"] is False
+        assert far_linears[0]["settle"] == 0.0
     # 校验远端前馈偏移：drop_wp 相对标称 (dx, dy, drop_z) 径向适度外延且 Z 适度上抬
     nom_dx, nom_dy, _ = kinematics.compensate_single_jaw_xy(
         260.0, -145.0, float(far_res["drop_z_mm"]),
@@ -1139,3 +1145,110 @@ def test_pick_chain_depth_rim_does_not_slash_explicit_container_height() -> None
     assert _run_case(50.0, 83.1) == 83.1
     # 高容器合理精修（140 -> 86.5，>=55mm 且 >=0.55*140=77mm）正常采纳
     assert _run_case(140.0, 86.5) == 86.5
+
+
+def test_hover_blocks_inward_edge_pull_when_far_hover_drifts_past_scan_edge() -> None:
+    """复现 1e7a66cf17f7 #1：远端悬停外缘相对扫描真外缘内漂 >20mm 时，禁止正向拉近把固定爪拉进物体内部。"""
+    from so101.agent import dispatch as dp
+    from so101.domain.vision import correct_ray_height_parallax, norm_pixel_to_robot_xyz
+
+    ctx, scan_ticks, dummy_df = _make_hover_test_ctx()
+    raw_x, raw_y, lz = norm_pixel_to_robot_xyz(ctx.handeye_calib, 500.0, 500.0)
+    tx, ty, _ = correct_ray_height_parallax(ctx.handeye_calib, raw_x, raw_y, lz, object_center_height_mm=13.8)
+    scan_meta = {
+        "reliable": True,
+        "height_mm": 27.7,
+        "width_mm": 43.4,
+        "length_mm": 50.8,
+        "max_span_mm": 56.0,
+        "span_saving_mm": 12.6,
+        "elongation": 1.17,
+        "major_axis_xy": [-0.4, 0.916],
+        "fg_points": 3208,
+        "valid_ratio": 1.0,
+    }
+    plan_roll, _, _ = kinematics.solve_perpendicular_roll_deg(
+        tx, ty, 50.0, -0.4 * 50.8, 0.916 * 50.8, pitch_deg=90.0, preferred_roll_deg=0.0, seed_ticks=scan_ticks
+    )
+    tip_px, tip_py, _ = kinematics.compensate_single_jaw_xy(
+        tx, ty, 75.0, object_width_mm=43.0, pitch_deg=90.0, roll_deg=plan_roll, seed_ticks=scan_ticks, clearance_mm=7.0
+    )
+    sol_h, _, _ = kinematics.solve_ik_flexible_pitch(tip_px, tip_py, 75.0, preferred_pitch_deg=90.0, roll_deg=plan_roll, seed_ticks=scan_ticks)
+    assert sol_h is not None
+    hover_ticks = {**scan_ticks, **sol_h, 6: kinematics.gripper_open_tick()}
+    ux, uy, _ = kinematics.jaw_opening_dir_world(hover_ticks)
+    # 扫描真外缘沿真实张合轴位于中心 ±22mm，悬停规划爪尖在 -29mm（净隙 ~7mm）
+    scan_fe = [round(tx - 22.0 * ux, 1), round(ty - 22.0 * uy, 1)]
+    scan_me = [round(tx + 22.0 * ux, 1), round(ty + 22.0 * uy, 1)]
+    scan_edge = {
+        "span_mm": 44.0,
+        "jaw_dir_xy": [round(ux, 4), round(uy, 4)],
+        "s_fixed_mm": -22.0,
+        "s_moving_mm": 22.0,
+        "band_points": 3208,
+        "fixed_edge_xy_mm": scan_fe,
+        "moving_edge_xy_mm": scan_me,
+    }
+    # 模拟远端悬停下垂导致点云外缘沿张合轴内漂 +24mm
+    hover_fe = [round(tx + 2.0 * ux, 1), round(ty + 2.0 * uy, 1)]
+    hover_me = [round(tx + 44.0 * ux, 1), round(ty + 44.0 * uy, 1)]
+    hover_res = {
+        "ok": True,
+        "aborted": False,
+        "blocked": False,
+        "object_center_xy_mm": [tx, ty],
+        "target_xy_mm": [round(tx - 29.0 * ux, 1), round(ty - 29.0 * uy, 1)],
+        "hover_z_mm": 75.0,
+        "achieved": kinematics.fk_ticks(hover_ticks),
+        "elapsed_s": 0.6,
+    }
+    hover_3d = {
+        "reliable": True,
+        "reason": None,
+        "height_mm": 33.8,
+        "width_mm": 42.0,
+        "length_mm": 45.3,
+        "max_span_mm": 49.4,
+        "span_saving_mm": 12.0,
+        "elongation": 1.21,
+        "center_xy_mm": [round(tx + 23.0 * ux, 1), round(ty + 23.0 * uy, 1)],
+        "delta_xy_mm": [round(23.0 * ux, 1), round(23.0 * uy, 1)],
+        "delta_norm_mm": 23.0,
+        "recommended_roll_deg": None,
+        "valid_ratio": 0.924,
+        "fg_points": 8648,
+        "is_hollow_container": False,
+        "table_bias_mm": 12.1,
+        "jaw_edge_3d": {
+            "span_mm": 42.0,
+            "s_fixed_mm": 31.0,
+            "s_moving_mm": 73.0,
+            "band_points": 7176,
+            "fixed_edge_xy_mm": hover_fe,
+            "moving_edge_xy_mm": hover_me,
+            "jaw_dir_xy": [round(ux, 4), round(uy, 4)],
+        },
+    }
+    with (
+        patch.object(dp, "measure_scan_target_3d", return_value=dict(scan_meta)),
+        patch.object(dp, "execute_hover_xy", return_value=dict(hover_res)),
+        patch.object(dp, "analyze_hover_target_3d", return_value=dict(hover_3d)),
+        patch("so101.domain.rgbd_perception.measure_scan_jaw_edges_3d", return_value=dict(scan_edge)),
+        patch("so101.hardware.camera_hub.camera_hub.get_camera_params_for_device", return_value=("/dev/video2", 640, 480, 0)),
+        patch("so101.hardware.depth_cam.depth_hub.capture_for_rgb", return_value=dummy_df),
+        patch.object(ctx, "read_ticks_now", return_value=dict(hover_ticks)),
+    ):
+        out, _, _, _, _ = dp.dispatch_tool_call(
+            ctx,
+            "hover_pixel",
+            {"u": 500, "v": 500, "object_width_mm": 43, "object_height_mm": 28, "auto_descend": False},
+            scan_ticks,
+        )
+    h3 = out["hover_3d_servo"]
+    assert float(h3["hover_edge_inward_drift_mm"]) > 15.0
+    # 必须保留扫描位真实外缘（不被内漂后的悬停外缘覆写）
+    assert ctx.hover_jaw_edges_xy_mm == ((scan_fe[0], scan_fe[1]), (scan_me[0], scan_me[1]))
+    # 绝不允许把固定爪目标拉进扫描真外缘内侧（保持 >= 6.0mm 安全净隙）
+    assert ctx.last_hover_target_xy is not None
+    final_gap = (scan_fe[0] - ctx.last_hover_target_xy[0]) * ux + (scan_fe[1] - ctx.last_hover_target_xy[1]) * uy
+    assert final_gap >= 6.0

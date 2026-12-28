@@ -104,8 +104,16 @@ def test_descend_and_pick_brisk_approach_but_gentle_table_touch_and_smooth_lift(
     bus = MagicMock()
     bus.read_status.return_value = SimpleNamespace(position=1850, load=180, error=None)
 
-    # 1. fast_approach=True：高空逼近 >= 2.5 rad/s，末段触桌 contact_stop_on_load=True <= 1.15 rad/s，持物抬升平滑温和
+    # 1. fast_approach=True：高空逼近与末段触桌融合为单次多速轨迹（高空 >= 2.5 rad/s，末段 <= 1.15 rad/s 且末段启用 contact_stop_on_load），持物抬升平滑温和
+    path_calls: list[dict[str, Any]] = []
+
+    def _fake_path(bus_arg, ticks_arg, wps_arg, **kw):
+        path_calls.append(dict(kw, n_wps=len(wps_arg)))
+        last = dict(wps_arg[-1])
+        return MotionResult(achieved_ticks=last, achieved_pose=kinematics.fk_ticks(last), elapsed_s=0.35, blocked=False, aborted=False)
+
     with (
+        patch.object(cp.motion, "execute_cartesian_path", side_effect=_fake_path),
         patch.object(cp, "_move_cartesian_linear", side_effect=_fake_linear),
         patch.object(cp.motion, "read_arm_ticks", side_effect=lambda b, fb: {**fb, 6: 1850}),
         patch.object(
@@ -126,12 +134,15 @@ def test_descend_and_pick_brisk_approach_but_gentle_table_touch_and_smooth_lift(
         )
 
     assert res_fast["ok"] is True
-    assert len(linear_calls) == 3
-    high_approach, final_touch, post_lift = linear_calls
-    assert high_approach["contact_stop_on_load"] is False
-    assert float(high_approach["max_speed_rad_s"]) >= 2.5
-    assert final_touch["contact_stop_on_load"] is True
-    assert 0.8 <= float(final_touch["max_speed_rad_s"]) <= 1.15
+    assert len(path_calls) == 1
+    fused_desc = path_calls[0]
+    assert fused_desc["n_wps"] == 2
+    assert fused_desc["contact_stop_on_load"] is True
+    assert fused_desc["contact_stop_from_wp_idx"] == 1
+    assert float(fused_desc["waypoint_speeds"][0]) >= 2.5
+    assert 0.8 <= float(fused_desc["waypoint_speeds"][1]) <= 1.15
+    assert len(linear_calls) == 1
+    post_lift = linear_calls[0]
     assert post_lift["keep_grip"] is True
     assert 2.1 <= float(post_lift["max_speed_rad_s"]) <= 2.45
 
@@ -184,7 +195,9 @@ def test_descend_and_pick_brisk_approach_but_gentle_table_touch_and_smooth_lift(
 
     # 3. 扁矮贴桌物（<=18mm）末段触桌保持更轻柔 <= 0.90 rad/s 防砸桌
     linear_calls.clear()
+    path_calls.clear()
     with (
+        patch.object(cp.motion, "execute_cartesian_path", side_effect=_fake_path),
         patch.object(cp, "_move_cartesian_linear", side_effect=_fake_linear),
         patch.object(cp.motion, "read_arm_ticks", side_effect=lambda b, fb: {**fb, 6: 1850}),
         patch.object(
@@ -203,8 +216,9 @@ def test_descend_and_pick_brisk_approach_but_gentle_table_touch_and_smooth_lift(
             fast_approach=True,
         )
     assert res_flush["ok"] is True
-    flush_touch = [c for c in linear_calls if c["contact_stop_on_load"]]
-    assert flush_touch and all(float(c["max_speed_rad_s"]) <= 0.90 for c in flush_touch)
+    assert len(path_calls) == 1
+    assert path_calls[0]["contact_stop_on_load"] is True
+    assert float(path_calls[0]["waypoint_speeds"][-1]) <= 0.90
 
 
 def test_safe_move_to_preset_defaults_brisk_and_honors_override(monkeypatch) -> None:

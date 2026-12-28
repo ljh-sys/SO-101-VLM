@@ -138,6 +138,7 @@ def _move_cartesian_linear(
     enable_gravity_trim: bool = True,
     blend_ticks: int | None = None,
     contact_stop_on_load: bool = False,
+    maintain_grip: bool = False,
 ) -> tuple[dict[int, int], float, bool, bool, float]:
     """笛卡尔直线连续融合轨迹：先预解终点可行俯仰角并线性规划逐点 IK，再由 execute_cartesian_path 单次无缝平滑走完。"""
     if abort():
@@ -200,6 +201,8 @@ def _move_cartesian_linear(
         extra_kw["blend_ticks"] = blend_ticks
     if contact_stop_on_load:
         extra_kw["contact_stop_on_load"] = True
+    if maintain_grip:
+        extra_kw["maintain_grip"] = True
     mr = _cp().motion.execute_cartesian_path(
         bus,
         ticks,

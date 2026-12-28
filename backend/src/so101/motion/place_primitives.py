@@ -21,9 +21,25 @@ def _cp():
 
 
 
-def _release_gripper_fast(bus: ServoBus, abort: Callable[[], bool]) -> dict[str, Any]:
-    """放置释放时全速松爪（兼容未声明 fast_release 参数的单测 mock）。"""
+def _release_gripper_fast(
+    bus: ServoBus,
+    abort: Callable[[], bool],
+    *,
+    early_release_ticks: int | None = None,
+) -> dict[str, Any]:
+    """放置释放时全速松爪；敞口容器支持张开过脱物阈值后即刻交接垂直撤离，由舵机在抬升期间后台完成剩余张爪。"""
     fn = _cp().motion.execute_gripper
+    if early_release_ticks is not None:
+        try:
+            return fn(
+                bus,
+                open_gripper=True,
+                abort_fn=abort,
+                fast_release=True,
+                early_release_ticks=early_release_ticks,
+            )
+        except TypeError:
+            pass
     try:
         return fn(bus, open_gripper=True, abort_fn=abort, fast_release=True)
     except TypeError:
@@ -82,6 +98,7 @@ def execute_place_here(
             pitch_deg=90.0, roll_deg=use_roll, keep_grip=True, abort=abort, timeout_s=5.5,
             settle_after_s=0.0,
             max_speed_rad_s=1.95,
+            maintain_grip=True,
         )
     except RuntimeError as exc:
         return {
@@ -143,17 +160,17 @@ def _compute_far_drop_ff(
     *,
     is_container_drop: bool,
 ) -> tuple[float, float, float, bool]:
-    """远端容器投放（r > 255mm）前馈下垂补偿：将径向短少与 Z 下垂直接融入落点，免除到位后二次蠕动。"""
+    """远端容器投放重力下垂前馈补偿（r > 250mm）：按实测径向短少与 Z 下垂直接外延落点，免除到位后二次蠕动且直达容器中心。"""
     r = math.hypot(dx, dy)
-    far_container_drop = bool(is_container_drop and r > 255.0)
+    far_container_drop = bool(is_container_drop and r > 250.0)
     if not far_container_drop:
         return dx, dy, drop_z, False
-    excess_r = max(0.0, r - 255.0)
-    ff_r = min(6.0, excess_r * 0.12)
-    if r > 300.0:
-        ff_r *= max(0.0, (325.0 - r) / 25.0)
-    ff_dx, ff_dy = _clamp_xy(dx + ff_r * (dx / r), dy + ff_r * (dy / r))
-    ff_z = min(3.5, excess_r * 0.07)
+    excess_r = max(0.0, r - 250.0)
+    ff_r = min(17.5, 4.0 + excess_r * 0.16)
+    if r > 360.0:
+        ff_r *= max(0.0, (390.0 - r) / 30.0)
+    ff_dx, ff_dy = _clamp_xy(dx + ff_r * (dx / r), dy + ff_r * (dy / r), drop_z)
+    ff_z = min(12.5, 2.0 + excess_r * 0.13)
     z_cap = min(_cp().kinematics.Z_MAX_MM, clear_z - 5.0)
     ff_drop_z = min(z_cap, drop_z + ff_z) if z_cap >= drop_z else drop_z
     return ff_dx, ff_dy, ff_drop_z, True
@@ -274,11 +291,32 @@ def execute_place_xy(
     total_s = 0.0
     blocked = False
 
-    # 1~2. 高空越障段：
-    # 只要目标越障高度显著高于当前高度（> 42mm），先原地纯垂直爬升至 clear_z 再水平平移，
-    # 通用杜绝任何高物体或跨容器任务因斜切拐角导致的侧撞；若当前已在安全高度则直接单段平移。
+    is_container_drop = float(target_height_mm) >= 15.0 or rel_h >= 35.0
+    fuse_transit_and_drop = (refine_xy_callback is None) and is_container_drop
     need_vertical_lift_first = curr_pose["z_mm"] < (clear_z - 42.0)
-    if need_vertical_lift_first:
+
+    # 1~2. 高空越障段：
+    # - 融合模式（fuse_transit_and_drop=True）：把低空垂直爬升直接作为首路点（保持当前 lift_roll + 紧融合半径 25 ticks），
+    #   垂直脱离桌面/近旁物体后再在高空顺滑横飞、同步转腕至 use_roll 并下切至容器中心，彻底消除空中两次刹停；
+    # - 非融合模式：若当前远低于 clear_z 仍先纯垂直爬升再平移。
+    climb_fused = False
+    transit_wps: list[dict[int, int]] = []
+    transit_blends: list[int] = []
+    seed = dict(ticks)
+    grip_val = ticks.get(6, _cp().kinematics.gripper_open_tick())
+
+    if need_vertical_lift_first and fuse_transit_and_drop:
+        sol_climb, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
+            cur_x_c, cur_y_c, clear_z, preferred_pitch_deg=82.0, roll_deg=lift_roll, seed_ticks=seed
+        )
+        if sol_climb is not None:
+            wp_climb = {**seed, **sol_climb, 6: grip_val}
+            transit_wps.append(wp_climb)
+            transit_blends.append(25)
+            seed = wp_climb
+            climb_fused = True
+
+    if need_vertical_lift_first and not climb_fused:
         try:
             ticks, dt_up, ab_up, blk_up, _ = _cp()._move_cartesian_linear(
                 bus,
@@ -294,6 +332,7 @@ def execute_place_xy(
                 settle_after_s=0.0,
                 max_speed_rad_s=2.65,
                 enable_gravity_trim=False,
+                maintain_grip=True,
             )
         except RuntimeError as exc:
             return {
@@ -311,18 +350,19 @@ def execute_place_xy(
         blocked = blocked or blk_up
         if ab_up:
             return {"ok": False, "aborted": True, "placed": False, "holding": True, "achieved": _cp().kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
+        seed = dict(ticks)
+        grip_val = ticks.get(6, _cp().kinematics.gripper_open_tick())
 
-    transit_targets: list[tuple[float, float, float, float]] = []
+    transit_targets: list[tuple[float, float, float, float, float, int]] = []
     if not need_vertical_lift_first and curr_pose["z_mm"] < clear_z - 22.0:
-        transit_targets.append((cur_x_c, cur_y_c, clear_z, 82.0))
-    transit_targets.append((dx, dy, clear_z, 82.0))
+        transit_targets.append((cur_x_c, cur_y_c, clear_z, 82.0, lift_roll, 25))
+    # 抵达高容器正上方采用较紧融合半径（30 ticks），确保先水平完全越过容器口沿再向下落位，绝不斜切擦边
+    over_blend = 30 if float(target_height_mm) >= 15.0 else 40
+    transit_targets.append((dx, dy, clear_z, 82.0, use_roll, over_blend))
 
-    transit_wps: list[dict[int, int]] = []
-    seed = dict(ticks)
-    grip_val = ticks.get(6, _cp().kinematics.gripper_open_tick())
-    for wx, wy, wz, wp in transit_targets:
+    for wx, wy, wz, wp, wroll, wblend in transit_targets:
         sol, _, msg = _cp().kinematics.solve_ik_flexible_pitch(
-            wx, wy, wz, preferred_pitch_deg=wp, roll_deg=use_roll, seed_ticks=seed
+            wx, wy, wz, preferred_pitch_deg=wp, roll_deg=wroll, seed_ticks=seed
         )
         if sol is None:
             return {
@@ -340,17 +380,16 @@ def execute_place_xy(
         wp_ticks.update(sol)
         wp_ticks[6] = grip_val
         transit_wps.append(wp_ticks)
+        transit_blends.append(wblend)
         seed = wp_ticks
 
-    is_container_drop = float(target_height_mm) >= 15.0 or rel_h >= 35.0
-    fuse_transit_and_drop = (refine_xy_callback is None) and is_container_drop
     late_refine_meta: dict[str, Any] | None = None
     blk = False
     ff_dx, ff_dy, ff_drop_z = dx, dy, drop_z
 
     if fuse_transit_and_drop:
-        # 无需等待后台精读的敞口容器投放：将高空越障与前馈补偿垂降融合为单次连续轨迹（blend_ticks=40），
-        # 越过容器口沿后顺滑下切落位，零空中刹停且关闭重力积分防到位后二次蹭动。
+        # 无需等待后台精读的敞口容器投放：将垂直爬升/高空越障/转腕与前馈补偿垂降融合为单次连续轨迹，
+        # 低位垂直爬升与容器上方拐点使用紧融合半径保净空防碰沿，全程零空中刹停。
         ff_dx, ff_dy, ff_drop_z, far_container_drop = _compute_far_drop_ff(
             dx, dy, drop_z, clear_z, is_container_drop=True
         )
@@ -358,10 +397,18 @@ def execute_place_xy(
             ff_dx, ff_dy, ff_drop_z, preferred_pitch_deg=90.0, roll_deg=use_roll, seed_ticks=seed
         )
         if drop_sol is None and far_container_drop:
-            ff_dx, ff_dy, ff_drop_z = dx, dy, drop_z
+            half_dx, half_dy = round(0.5 * (dx + ff_dx), 1), round(0.5 * (dy + ff_dy), 1)
+            half_z = round(0.5 * (drop_z + ff_drop_z), 1)
             drop_sol, _, drop_msg = _cp().kinematics.solve_ik_flexible_pitch(
-                dx, dy, drop_z, preferred_pitch_deg=90.0, roll_deg=use_roll, seed_ticks=seed
+                half_dx, half_dy, half_z, preferred_pitch_deg=90.0, roll_deg=use_roll, seed_ticks=seed
             )
+            if drop_sol is not None:
+                ff_dx, ff_dy, ff_drop_z = half_dx, half_dy, half_z
+            else:
+                ff_dx, ff_dy, ff_drop_z = dx, dy, drop_z
+                drop_sol, _, drop_msg = _cp().kinematics.solve_ik_flexible_pitch(
+                    dx, dy, drop_z, preferred_pitch_deg=90.0, roll_deg=use_roll, seed_ticks=seed
+                )
         if drop_sol is None:
             return {
                 "ok": False,
@@ -377,17 +424,21 @@ def execute_place_xy(
         drop_wp = dict(seed)
         drop_wp.update(drop_sol)
         drop_wp[6] = grip_val
+        fused_wps = [*transit_wps, drop_wp]
+        fused_blends = [*transit_blends, 16]
         mr_fused = _cp().motion.execute_cartesian_path(
             bus,
             ticks,
-            [*transit_wps, drop_wp],
-            timeout_s=7.5,
+            fused_wps,
+            timeout_s=7.5 if not climb_fused else 9.0,
             keep_vertical=False,
             abort_fn=abort,
             settle_after_s=0.0,
             blend_ticks=40,
             max_speed_rad_s=2.75,
             enable_gravity_trim=False,
+            maintain_grip=True,
+            waypoint_blends=fused_blends,
         )
         ticks = dict(mr_fused.achieved_ticks)
         total_s += mr_fused.elapsed_s
@@ -408,6 +459,7 @@ def execute_place_xy(
             blend_ticks=80,
             max_speed_rad_s=transit_speed,
             enable_gravity_trim=False,
+            maintain_grip=True,
         )
         ticks = dict(mr_transit.achieved_ticks)
         total_s += mr_transit.elapsed_s
@@ -484,6 +536,7 @@ def execute_place_xy(
                                 settle_after_s=0.0,
                                 max_speed_rad_s=transit_speed,
                                 enable_gravity_trim=False,
+                                maintain_grip=True,
                             )
                             ticks = dict(mr_adj.achieved_ticks)
                             total_s += mr_adj.elapsed_s
@@ -511,6 +564,7 @@ def execute_place_xy(
                 settle_after_s=0.0 if is_container_drop else 0.02,
                 max_speed_rad_s=drop_speed,
                 enable_gravity_trim=(not is_container_drop),
+                maintain_grip=True,
             )
         except RuntimeError as exc:
             if far_container_drop:
@@ -530,6 +584,7 @@ def execute_place_xy(
                         settle_after_s=0.0,
                         max_speed_rad_s=drop_speed,
                         enable_gravity_trim=False,
+                        maintain_grip=True,
                     )
                 except RuntimeError as exc2:
                     return {
@@ -562,8 +617,51 @@ def execute_place_xy(
 
     arrived_pose = _cp().kinematics.fk_ticks(ticks)
     xy_err_mm = math.hypot(arrived_pose["x_mm"] - dx, arrived_pose["y_mm"] - dy)
+    radial_shortfall_mm = math.hypot(dx, dy) - math.hypot(float(arrived_pose["x_mm"]), float(arrived_pose["y_mm"]))
     z_above_drop_mm = float(arrived_pose["z_mm"]) - float(drop_z)
     stuck_high = bool(blk) and z_above_drop_mm > 35.0
+    # 远端/重载容器投放若一次性前馈后仍向底座侧短少 > 8.5mm（且未遇阻），补发一拍直推微调避免落在容器近边
+    if (
+        is_container_drop
+        and (not blk)
+        and (not stuck_high)
+        and (not abort())
+        and radial_shortfall_mm > 8.5
+        and 9.0 < xy_err_mm <= 24.5
+    ):
+        corr_x, corr_y = _clamp_xy(
+            dx + (dx - float(arrived_pose["x_mm"])) * 0.55,
+            dy + (dy - float(arrived_pose["y_mm"])) * 0.55,
+            drop_z,
+        )
+        z_cap_corr = min(_cp().kinematics.Z_MAX_MM, clear_z - 4.0)
+        corr_z = min(z_cap_corr, drop_z + max(0.0, drop_z - float(arrived_pose["z_mm"])) * 0.80) if z_cap_corr >= drop_z else drop_z
+        sol_corr, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
+            corr_x, corr_y, corr_z, preferred_pitch_deg=90.0, roll_deg=use_roll, seed_ticks=ticks
+        )
+        if sol_corr is not None:
+            corr_wp = dict(ticks)
+            corr_wp.update(sol_corr)
+            corr_wp[6] = ticks.get(6, grip_val)
+            mr_corr = _cp().motion.execute_cartesian_path(
+                bus,
+                ticks,
+                [corr_wp],
+                timeout_s=1.0,
+                keep_vertical=False,
+                abort_fn=abort,
+                settle_after_s=0.0,
+                max_speed_rad_s=1.8,
+                enable_gravity_trim=False,
+                maintain_grip=True,
+            )
+            ticks = dict(mr_corr.achieved_ticks)
+            total_s += mr_corr.elapsed_s
+            if mr_corr.aborted:
+                return {"ok": False, "aborted": True, "placed": False, "holding": True, "achieved": _cp().kinematics.fk_ticks(ticks), "elapsed_s": round(total_s, 2)}
+            arrived_pose = _cp().kinematics.fk_ticks(ticks)
+            xy_err_mm = math.hypot(arrived_pose["x_mm"] - dx, arrived_pose["y_mm"] - dy)
+            z_above_drop_mm = float(arrived_pose["z_mm"]) - float(drop_z)
     if xy_err_mm > 25.0 or stuck_high:
         logger.warning(
             "放置垂直下探受阻或偏离（blocked=%s, xy_err=%.1fmm, z_above_drop=%.1fmm），保持夹紧取消松爪",
@@ -588,8 +686,14 @@ def execute_place_xy(
             "elapsed_s": round(total_s, 2),
         }
 
-    # 4. 松爪释放
-    g_rel = _release_gripper_fast(bus, abort)
+    # 4. 松爪释放：敞口容器投放使用 early_release_ticks 重叠释放（张开过脱物安全行程后立刻垂直抬升，
+    #    剩余张爪行程由舵机 MCU 在抬升途中并行完成），彻底省去 0.5s 原地等爪张满的停顿
+    early_rel_ticks = (
+        min(420, max(300, int(round(eff_held_w * 5.5))))
+        if is_container_drop
+        else None
+    )
+    g_rel = _release_gripper_fast(bus, abort, early_release_ticks=early_rel_ticks)
     total_s += float(g_rel["elapsed_s"])
     ticks = _cp().motion.read_arm_ticks(bus, ticks)
 
@@ -619,7 +723,7 @@ def execute_place_xy(
         ]
 
     r_ret = math.hypot(dx, dy)
-    ret_ff_z = min(22.0, max(0.0, (r_ret - 255.0) * 0.38)) if (is_elevated_target and r_ret > 255.0) else 0.0
+    ret_ff_z = min(32.0, 10.0 + (r_ret - 245.0) * 0.45) if (is_elevated_target and r_ret > 245.0) else 0.0
 
     post_rel_pose = _cp().kinematics.fk_ticks(ticks)
     cur_z_after_rel = float(post_rel_pose["z_mm"])
@@ -644,7 +748,8 @@ def execute_place_xy(
                 retreat_candidates.append(cand_c)
 
     if post_release_scan_ticks is not None and not abort():
-        open_g = ticks.get(6, _cp().kinematics.gripper_open_tick())
+        # 使用全张 open_tick（而非 ticks[6]）作为回撤/回扫夹爪目标，确保 early_release 重叠撤离期间 J6 顺滑完成剩余张爪
+        open_g = _cp().kinematics.gripper_open_tick()
         scan_wp = dict(post_release_scan_ticks)
         scan_wp[6] = open_g
         if lifted_clear:
@@ -694,6 +799,7 @@ def execute_place_xy(
                     blend_ticks=25,
                     max_speed_rad_s=2.90,
                     enable_gravity_trim=True,
+                    waypoint_blends=[25, 16],
                 )
                 ticks = dict(mr_ret.achieved_ticks)
                 total_s += mr_ret.elapsed_s

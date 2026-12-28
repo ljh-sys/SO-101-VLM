@@ -229,7 +229,7 @@ def run_closed_loop(
         first_empty_scan_b64: str | None = None
         first_empty_scan_img_bytes: bytes | None = None
         scan_epoch = 0
-        next_subtask_prefetch: dict[str, Any] | None = None
+        subtask_prefetches: dict[tuple[int, int], dict[str, Any]] = {}
         completed_scan_picks: list[tuple[str, tuple[float, float]]] = []
         effective_max_motion_s = float(spec.max_motion_s)
 
@@ -368,110 +368,107 @@ def run_closed_loop(
             cur_step_idx: int,
             cur_ticks: dict[int, int],
             cur_pose: dict[str, Any],
-            existing: dict[str, Any] | None,
             cur_epoch: int,
-        ) -> dict[str, Any] | None:
+            upfront: bool = False,
+        ) -> None:
             if (
                 spec.dry_run
                 or abort_event.is_set()
                 or not (subtask_runner.active and subtask_runner.has_next)
                 or not first_empty_scan_b64
                 or not ctx.has_initial_empty_scan
-                or cur_tool not in ("hover_pixel", "descend_and_pick", "pick_pixel", "place_pixel")
             ):
-                return existing
-            nxt = subtask_runner.peek_next()
-            if nxt is None or nxt.goal_type not in ("pick", "pick_place", "move"):
-                return existing
-            next_idx = subtask_runner._idx + 1
-            if (
-                isinstance(existing, dict)
-                and existing.get("subtask_idx") == next_idx
-                and existing.get("scan_epoch") == cur_epoch
-            ):
-                return existing
+                return
+            if not upfront and cur_tool not in ("hover_pixel", "descend_and_pick", "pick_pixel", "place_pixel"):
+                return
             cur_title = subtask_runner.current.title if subtask_runner.current else ""
             cur_uv: tuple[float, float] | None = None
-            if cur_tool in ("hover_pixel", "pick_pixel") and "u" in cur_args and "v" in cur_args:
-                try:
-                    cur_uv = (round(float(cur_args["u"]), 1), round(float(cur_args["v"]), 1))
-                except (TypeError, ValueError):
+            if not upfront:
+                if cur_tool in ("hover_pixel", "pick_pixel") and "u" in cur_args and "v" in cur_args:
+                    try:
+                        cur_uv = (round(float(cur_args["u"]), 1), round(float(cur_args["v"]), 1))
+                    except (TypeError, ValueError):
+                        cur_uv = ctx.last_pick_scan_uv
+                else:
                     cur_uv = ctx.last_pick_scan_uv
-            else:
-                cur_uv = ctx.last_pick_scan_uv
-            projected_picks = list(completed_scan_picks) + (
-                [(cur_title or f"阶段{next_idx}", cur_uv)] if cur_uv is not None else []
-            )
-            next_sys_prompt = build_system_prompt(
-                nxt.instruction,
-                camera_view="wrist_eye_in_hand",
-                dry_run=False,
-                camera_rotation=primary_rotation,
-                cruise_z_mm=cruise_z,
-                grasp_z_mm=grasp_z,
-                handeye_calibrated=ctx.handeye_calib is not None,
-                surface_z_mm=ctx.surface_z_mm,
-                subtask_note=subtask_runner.build_subtask_prompt_note_for_index(next_idx),
-                depth_available=bool(depth_pair_available or ctx.scan_depth_frame is not None),
-            )
-            next_user_content = _build_cached_scan_user_content(
-                step_no=cur_step_idx,
-                instruction=nxt.instruction,
-                is_place=(nxt.goal_type in ("place", "pick_place", "cover", "move")),
-                wants_home_flag=(wants_home and (next_idx + 1 >= len(subtask_runner._subtasks))),
-                curr_ticks=dict(cur_ticks),
-                curr_pose=dict(cur_pose),
-                picked_markers=projected_picks,
-                scan_b64=first_empty_scan_b64,
-            )
-            pref_messages: list[dict[str, Any]] = [
-                {"role": "system", "content": next_sys_prompt},
-                {"role": "user", "content": next_user_content},
-            ]
-            done_ev = threading.Event()
-            entry: dict[str, Any] = {
-                "subtask_idx": next_idx,
-                "scan_epoch": cur_epoch,
-                "done": done_ev,
-                "result": None,
-            }
             surface_z_snap = ctx.surface_z_mm
+            for offset in range(1, 5):
+                target_idx = subtask_runner._idx + offset
+                if target_idx >= len(subtask_runner._subtasks):
+                    break
+                nxt = subtask_runner._subtasks[target_idx]
+                if nxt.goal_type not in ("pick", "pick_place", "move"):
+                    continue
+                key = (cur_epoch, target_idx)
+                if key in subtask_prefetches:
+                    continue
+                projected_picks = list(completed_scan_picks) + (
+                    [(cur_title or f"阶段{target_idx}", cur_uv)] if cur_uv is not None else []
+                )
+                next_sys_prompt = build_system_prompt(
+                    nxt.instruction,
+                    camera_view="wrist_eye_in_hand",
+                    dry_run=False,
+                    camera_rotation=primary_rotation,
+                    cruise_z_mm=cruise_z,
+                    grasp_z_mm=grasp_z,
+                    handeye_calibrated=ctx.handeye_calib is not None,
+                    surface_z_mm=surface_z_snap,
+                    subtask_note=subtask_runner.build_subtask_prompt_note_for_index(target_idx),
+                    depth_available=bool(depth_pair_available or ctx.scan_depth_frame is not None),
+                )
+                next_user_content = _build_cached_scan_user_content(
+                    step_no=cur_step_idx,
+                    instruction=nxt.instruction,
+                    is_place=(nxt.goal_type in ("place", "pick_place", "cover", "move")),
+                    wants_home_flag=(wants_home and (target_idx + 1 >= len(subtask_runner._subtasks))),
+                    curr_ticks=dict(cur_ticks),
+                    curr_pose=dict(cur_pose),
+                    picked_markers=projected_picks,
+                    scan_b64=first_empty_scan_b64,
+                )
+                pref_messages: list[dict[str, Any]] = [
+                    {"role": "system", "content": next_sys_prompt},
+                    {"role": "user", "content": next_user_content},
+                ]
+                done_ev = threading.Event()
+                entry: dict[str, Any] = {
+                    "subtask_idx": target_idx,
+                    "scan_epoch": cur_epoch,
+                    "done": done_ev,
+                    "result": None,
+                }
+                subtask_prefetches[key] = entry
 
-            def _run_next_prefetch() -> None:
-                try:
-                    # 错开 0.25s 并等待本件的 3x 局部精读先完成，避免抢占专属 VLM 并发槽
-                    if abort_event.wait(0.25):
-                        return
-                    wait_deadline = time.monotonic() + 3.5
-                    while time.monotonic() < wait_deadline and not abort_event.is_set():
-                        pp = ctx._place_prefetch
-                        pp_done = pp.get("done") if isinstance(pp, dict) else None
-                        if pp_done is None or (isinstance(pp_done, threading.Event) and pp_done.is_set()):
-                            break
-                        abort_event.wait(0.1)
-                    if abort_event.is_set():
-                        return
-                    res_p = _call_llm_with_format_retry(
-                        cfg,
-                        pref_messages,
-                        surface_z_mm=surface_z_snap,
-                        keep_first_image=False,
-                        keep_last_images=1,
-                        thinking_budget=768,
-                        abort_event=abort_event,
-                    )
-                    entry["result"] = res_p
-                except Exception as exc:
-                    logger.debug("下一子任务后台预取跳过（回退主循环直调）: %s", exc)
-                finally:
-                    done_ev.set()
+                def _run_next_prefetch(
+                    _msgs: list[dict[str, Any]] = pref_messages,
+                    _entry: dict[str, Any] = entry,
+                    _done: threading.Event = done_ev,
+                    _sz: float | None = surface_z_snap,
+                ) -> None:
+                    try:
+                        if abort_event.is_set():
+                            return
+                        res_p = _call_llm_with_format_retry(
+                            cfg,
+                            _msgs,
+                            surface_z_mm=_sz,
+                            keep_first_image=False,
+                            keep_last_images=1,
+                            thinking_budget=512,
+                            abort_event=abort_event,
+                        )
+                        _entry["result"] = res_p
+                    except Exception as exc:
+                        logger.debug("下一子任务后台预取跳过（回退主循环直调）: %s", exc)
+                    finally:
+                        _done.set()
 
-            threading.Thread(
-                target=_run_next_prefetch,
-                daemon=True,
-                name=f"next-subtask-{next_idx + 1}",
-            ).start()
-            return entry
+                threading.Thread(
+                    target=_run_next_prefetch,
+                    daemon=True,
+                    name=f"next-subtask-{target_idx + 1}",
+                ).start()
 
         if recorder_hook is not None:
             recorder_hook._read_ticks_fallback = ctx.read_ticks_now
@@ -671,7 +668,7 @@ def run_closed_loop(
                         first_empty_scan_img_bytes = obs.img_primary
                         first_empty_scan_b64 = base64.b64encode(obs.img_primary).decode("ascii")
                     scan_epoch += 1
-                    next_subtask_prefetch = None
+                    subtask_prefetches.clear()
                     completed_scan_picks.clear()
                     # 首次空爪扫描位执行 <5ms 腕部相机防碰撞漂移自检（仅温和提示，不打断任务）
                     if not watchdog_checked_session and is_6dof_calib(ctx.handeye_calib):
@@ -883,6 +880,22 @@ def run_closed_loop(
                     active_wants_home = wants_home and not (subtask_runner.active and subtask_runner.has_next)
                     ctx.active_instruction = active_instruction
                     ctx.next_subtask_needs_rescan = _should_fuse_post_release_scan()
+                    if (
+                        not spec.dry_run
+                        and first_empty_scan_b64
+                        and ctx.has_initial_empty_scan
+                        and subtask_runner.current is not None
+                        and subtask_runner.current.goal_type == "pick_place"
+                    ):
+                        _maybe_start_next_subtask_prefetch(
+                            cur_tool="",
+                            cur_args={},
+                            cur_step_idx=step_idx,
+                            cur_ticks=obs.curr_ticks,
+                            cur_pose=obs.curr_pose,
+                            cur_epoch=scan_epoch,
+                            upfront=True,
+                        )
                     messages[0] = {"role": "system", "content": _make_system_prompt()}
                     if isinstance(obs.content, list) and obs.content and isinstance(obs.content[0], dict):
                         combined_depth_note = "\n".join(
@@ -988,20 +1001,19 @@ def run_closed_loop(
             step_thinking_budget = 0 if is_quick_step else (384 if is_hover_check else 768)
             ctx.next_subtask_needs_rescan = _should_fuse_post_release_scan()
             llm_res: dict[str, Any] | None = None
-            if (
-                ctx.awaiting_next_pick_from_cached_scan
-                and isinstance(next_subtask_prefetch, dict)
-                and next_subtask_prefetch.get("subtask_idx") == subtask_runner._idx
-                and next_subtask_prefetch.get("scan_epoch") == scan_epoch
-            ):
+            pref_entry = (
+                subtask_prefetches.pop((scan_epoch, subtask_runner._idx), None)
+                if ctx.awaiting_next_pick_from_cached_scan
+                else None
+            )
+            if isinstance(pref_entry, dict):
                 t_pref_wait = time.monotonic()
-                pref_done = next_subtask_prefetch.get("done")
+                pref_done = pref_entry.get("done")
                 if isinstance(pref_done, threading.Event):
                     wait_end = t_pref_wait + 25.0
                     while not pref_done.is_set() and not abort_event.is_set() and time.monotonic() < wait_end:
                         pref_done.wait(timeout=0.05)
-                pref_res = next_subtask_prefetch.get("result")
-                next_subtask_prefetch = None
+                pref_res = pref_entry.get("result")
                 pref_wait_ms = int((time.monotonic() - t_pref_wait) * 1000)
                 if (
                     isinstance(pref_res, dict)
@@ -1070,14 +1082,13 @@ def run_closed_loop(
 
             no_tool_strikes = 0
             ctx.metrics.record_llm(latency_ms, llm_res.get("usage"))
-            # 流水线并行：在本件抓放物理运动期间后台预推理下一件目标坐标，实现放下即直飞
-            next_subtask_prefetch = _maybe_start_next_subtask_prefetch(
+            # 流水线并行：在本件抓放物理运动期间后台预推理后续各件目标坐标，实现放下即直飞
+            _maybe_start_next_subtask_prefetch(
                 cur_tool=tool_name,
                 cur_args=tool_args,
                 cur_step_idx=step_idx,
                 cur_ticks=obs.curr_ticks,
                 cur_pose=obs.curr_pose,
-                existing=next_subtask_prefetch,
                 cur_epoch=scan_epoch,
             )
             if recorder_hook is not None:
@@ -1259,7 +1270,7 @@ def run_closed_loop(
                             first_empty_scan_b64 = None
                             first_empty_scan_img_bytes = None
                             scan_epoch += 1
-                            next_subtask_prefetch = None
+                            subtask_prefetches.clear()
                         inject_initial_scan_once = False
                     ctx.awaiting_next_pick_from_cached_scan = bool(handover.reuse_initial_scan)
                     if handover.reuse_initial_scan:

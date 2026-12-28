@@ -55,6 +55,95 @@ def _workspace_reach_error(
     return None
 
 
+def _refine_container_place_xy_from_3d(
+    dx: float,
+    dy: float,
+    depth_rim_meta: dict[str, Any] | None,
+    calib: dict[str, Any] | None,
+    *,
+    is_container_target: bool,
+) -> tuple[float, float, dict[str, Any] | None]:
+    """用 D405 实测 3D 容器口沿中心校准 2D 视差投放点，消除斜视或视野边缘裁切导致的落到容器近边/外侧偏差。"""
+    if not is_container_target or not isinstance(depth_rim_meta, dict):
+        return dx, dy, None
+    if not (depth_rim_meta.get("reliable") and depth_rim_meta.get("is_elevated")):
+        return dx, dy, None
+    if float(depth_rim_meta.get("valid_ratio", 0.0) or 0.0) < 0.45:
+        return dx, dy, None
+    rim_c = depth_rim_meta.get("rim_center_xy_mm")
+    rim_span = depth_rim_meta.get("rim_span_xy_mm")
+    if not (isinstance(rim_c, (list, tuple)) and len(rim_c) == 2 and isinstance(rim_span, (list, tuple)) and len(rim_span) == 2):
+        return dx, dy, None
+
+    cx, cy = float(rim_c[0]), float(rim_c[1])
+    sx, sy = float(rim_span[0]), float(rim_span[1])
+    if max(sx, sy) > 220.0:
+        return dx, dy, None
+
+    cand_x: float | None = None
+    cand_y: float | None = None
+    mode = ""
+
+    if sx >= 42.0 and sy >= 42.0:
+        # 完整识别容器两侧口沿：直接使用 3D 点云实测口沿几何中心（避开 2D 斜视内偏 20~44mm）
+        if math.hypot(cx - dx, cy - dy) <= 65.0:
+            cand_x, cand_y = cx, cy
+            mode = "rim_center_3d"
+    else:
+        # 画面边缘裁切导致仅拍到近侧单壁：当且仅当 ROI 触及外侧画幅边界且单壁紧贴视差落点（<=22mm）时，
+        # 沿远离相机方向推入容器内部半宽，彻底避免直接丢在近侧框沿上。
+        clipped_raw = depth_rim_meta.get("clipped_edges") or []
+        clipped = {str(e) for e in clipped_raw}
+        if clipped:
+            cam_x, cam_y = 200.0, 0.0
+            if isinstance(calib, dict) and isinstance(calib.get("scan_ticks"), dict) and len(calib["scan_ticks"]) >= 5:
+                try:
+                    from so101.domain.vision import estimate_scan_camera_pos_mm
+                    from so101.kinematics.fk import wrist_camera_pos_mm
+
+                    st = {int(k): int(v) for k, v in calib["scan_ticks"].items()}
+                    cam_x, cam_y, _ = estimate_scan_camera_pos_mm(calib, wrist_camera_pos_mm(st))
+                except Exception:
+                    pass
+            if sy < 42.0 and sx >= 50.0 and ("left" in clipped or "right" in clipped):
+                if abs(cy - dy) <= 22.0 and abs(cx - dx) <= 35.0:
+                    out_y = -1.0 if cy < cam_y else 1.0
+                    inward_shift = min(38.0, max(28.0, sx * 0.40))
+                    cand_x, cand_y = cx, cy + out_y * inward_shift
+                    mode = "border_wall_offset_y"
+            elif sx < 42.0 and sy >= 50.0 and ("top" in clipped or "bottom" in clipped):
+                if abs(cx - dx) <= 22.0 and abs(cy - dy) <= 35.0:
+                    out_x = 1.0 if cx >= cam_x else -1.0
+                    inward_shift = min(38.0, max(28.0, sy * 0.40))
+                    cand_x, cand_y = cx + out_x * inward_shift, cy
+                    mode = "border_wall_offset_x"
+
+    if cand_x is None or cand_y is None:
+        return dx, dy, None
+
+    # 可达性兜底：若目标中心逼近三维球形包络外沿，则沿 (dx, dy)->(cand_x, cand_y) 连线按比例回拉至安全可达点
+    chosen_x, chosen_y = None, None
+    for alpha in (1.0, 0.75, 0.5, 0.25):
+        tx = dx + (cand_x - dx) * alpha
+        ty = dy + (cand_y - dy) * alpha
+        if _workspace_reach_error(tx, ty) is None:
+            chosen_x, chosen_y = round(tx, 1), round(ty, 1)
+            break
+    if chosen_x is None or chosen_y is None:
+        return dx, dy, None
+
+    shift_x = round(chosen_x - dx, 1)
+    shift_y = round(chosen_y - dy, 1)
+    if math.hypot(shift_x, shift_y) < 1.5:
+        return dx, dy, None
+    return chosen_x, chosen_y, {
+        "mode": mode,
+        "raw_dst_xy_mm": [round(dx, 1), round(dy, 1)],
+        "center_xy_mm": [chosen_x, chosen_y],
+        "shift_mm": [shift_x, shift_y],
+    }
+
+
 def _is_depth_height_plausible(
     d_h: float,
     footprint_meta: dict[str, float] | None,

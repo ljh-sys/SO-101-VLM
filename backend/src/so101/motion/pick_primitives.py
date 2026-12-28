@@ -38,7 +38,7 @@ def _compute_far_hover_ff(tx: float, ty: float, hover_z: float) -> tuple[float, 
     if r <= 240.0:
         return tx, ty, hover_z
     excess_r = r - 240.0
-    ff_r = min(12.0, excess_r * 0.22)
+    ff_r = min(8.5, excess_r * 0.16)
     if r > 305.0:
         ff_r *= max(0.0, (328.0 - r) / 23.0)
     ff_z = min(10.0, excess_r * 0.16)
@@ -138,13 +138,19 @@ def execute_hover_xy(
     pre_grasp_tick = compute_pre_grasp_tick(object_width_mm, fixed_jaw_clear, object_height_mm=object_height_mm)
     grip_val = ticks.get(6, _cp().kinematics.gripper_open_tick()) if not open_gripper else pre_grasp_tick
     corridor_obs = float(corridor_obstacle_z_mm) if (corridor_obstacle_z_mm is not None and float(corridor_obstacle_z_mm) > 15.0) else 0.0
-    transit_z = min(_cp().kinematics.Z_MAX_MM, max(hover_z, local_z + corridor_obs + 18.0)) if corridor_obs > 0.0 else hover_z
-    if xy_dist > 20.0 and (curr_pose["z_mm"] < transit_z - 12.0 or transit_z > hover_z + 10.0):
-        if curr_pose["z_mm"] < transit_z - 12.0:
+    start_local_z = eval_table_z(table_plane, curr_pose["x_mm"], curr_pose["y_mm"], surface_z_mm)
+    ref_table_z = max(local_z, start_local_z)
+    transit_z = min(_cp().kinematics.Z_MAX_MM, max(hover_z, ref_table_z + corridor_obs + 38.0)) if corridor_obs > 0.0 else hover_z
+    lifted_over_obstacle = False
+    hover_wp_blends: list[int] = []
+    if xy_dist > 20.0 and (curr_pose["z_mm"] < transit_z - 4.0 or transit_z > hover_z + 10.0):
+        if curr_pose["z_mm"] < transit_z - 4.0:
+            # 垂直起飞越障段保持当前腕角 curr_pose["roll_deg"]，杜绝在容器/物体正上方原地拧转 J5 导致顿挫或刮壁；
+            # J5 旋转与接下来的高空水平飞行（wp_over -> wp_hover）完全并行同步完成。
             sol_lift, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
                 curr_pose["x_mm"], curr_pose["y_mm"], transit_z,
                 preferred_pitch_deg=85.0 if transit_z > hover_z + 10.0 else 90.0,
-                roll_deg=roll_deg, seed_ticks=seed_h,
+                roll_deg=float(curr_pose["roll_deg"]), seed_ticks=seed_h,
             )
             if sol_lift is not None:
                 wp_lift = dict(seed_h)
@@ -152,6 +158,9 @@ def execute_hover_xy(
                 wp_lift[6] = grip_val
                 hover_wps.append(wp_lift)
                 seed_h = wp_lift
+                if corridor_obs > 35.0:
+                    lifted_over_obstacle = True
+                hover_wp_blends.append(30 if corridor_obs > 35.0 else 55)
         if transit_z > hover_z + 10.0:
             sol_over, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
                 tx, ty, transit_z, preferred_pitch_deg=85.0, roll_deg=roll_deg, seed_ticks=seed_h,
@@ -162,6 +171,7 @@ def execute_hover_xy(
                 wp_over[6] = grip_val
                 hover_wps.append(wp_over)
                 seed_h = wp_over
+                hover_wp_blends.append(85)
 
     ff_tx, ff_ty, ff_hz = _compute_far_hover_ff(tx, ty, hover_z)
     sol_hover, ik_err_raw, msg_h = _cp().kinematics.solve_ik_flexible_pitch(
@@ -218,7 +228,11 @@ def execute_hover_xy(
                 prev_wp[6] = grip_val
     wp_hover[6] = grip_val
     hover_wps.append(wp_hover)
+    hover_wp_blends.append(16)
 
+    hover_extra_kw: dict[str, Any] = {}
+    if len(hover_wps) > 1 and len(hover_wp_blends) == len(hover_wps):
+        hover_extra_kw["waypoint_blends"] = hover_wp_blends
     mr_hover = _cp().motion.execute_cartesian_path(
         bus,
         ticks,
@@ -227,9 +241,10 @@ def execute_hover_xy(
         keep_vertical=False,
         abort_fn=abort,
         settle_after_s=0.02,
-        blend_ticks=100,
+        blend_ticks=35 if lifted_over_obstacle else 100,
         max_speed_rad_s=2.85,
         enable_gravity_trim=False,
+        **hover_extra_kw,
     )
     ticks = dict(mr_hover.achieved_ticks)
     total_s += mr_hover.elapsed_s
@@ -446,13 +461,25 @@ def execute_descend_and_pick(
             grip_probe = compute_pre_grasp_tick(w_gap, base_clear, object_height_mm=object_height_mm)
             any_gap_solved = False
             recentered_on_gap_unknown = False
-            for _ in range(4):
+            last_eff_need_fixed = need_fixed
+            for _ in range(5):
                 sol_gap, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
                     px, py, grasp_z, preferred_pitch_deg=descent_pitch, roll_deg=use_roll, seed_ticks=ticks
                 )
                 if sol_gap is None:
                     break
                 any_gap_solved = True
+                ex_chk, ey_chk, _ = _cp().kinematics.jaw_opening_dir_world(sol_gap)
+                exy_chk = max(1e-6, math.hypot(ex_chk, ey_chk))
+                reach_r_chk = math.hypot(px, py)
+                # 远端且固定爪处于 +X 外侧时，无积分下探的 -X 回缩会把定爪拖向物体顶面，额外预留安全余量
+                outer_droop_pad = (
+                    min(4.0, (reach_r_chk - 245.0) * 0.065)
+                    if (reach_r_chk > 245.0 and (ex_chk / exy_chk) < -0.35)
+                    else 0.0
+                )
+                eff_need_fixed = round(need_fixed + outer_droop_pad, 1)
+                last_eff_need_fixed = eff_need_fixed
                 probe = {**ticks, **sol_gap, 6: grip_probe}
                 gaps = _projected_grasp_gaps(
                     probe,
@@ -536,12 +563,12 @@ def execute_descend_and_pick(
                     grip_probe = wider_t
                     gap_meta["widened_gripper"] = True
                     continue
-                if fixed_gap >= need_fixed - 0.3:
-                    # 已有悬停 3D 实测外缘且定爪侧净隙明显偏远时，沿 +e_x 主动拉近贴边防空夹
-                    if object_jaw_edges_xy_mm is not None and fixed_gap > need_fixed + 4.5:
+                if fixed_gap >= eff_need_fixed - 0.3:
+                    # 已有悬停 3D 实测外缘且定爪侧净隙明显偏远时，沿 +e_x 温和拉近贴边防空夹
+                    if object_jaw_edges_xy_mm is not None and fixed_gap > eff_need_fixed + 6.0:
                         pull_used = float(gap_meta.get("fixed_gap_pull_mm", 0.0))
                         pull_cap_total = max(0.0, 28.0 - pull_used)
-                        pull = min(22.0, pull_cap_total, fixed_gap - need_fixed)
+                        pull = min(14.0, pull_cap_total, fixed_gap - eff_need_fixed)
                         if pull > 0.5:
                             ex_p2, ey_p2, _ = _cp().kinematics.jaw_opening_dir_world(sol_gap)
                             exy_p2 = math.hypot(ex_p2, ey_p2)
@@ -557,14 +584,26 @@ def execute_descend_and_pick(
                 # 总位移必须封顶：过度平移会把物体推出两爪包夹区，反而夹不住。
                 total_shift = float(gap_meta.get("fixed_gap_shift_mm", 0.0))
                 shift_cap_total = max(0.0, min(40.0, open_span_gap * 0.35) - total_shift)
-                shift = min(24.0, shift_cap_total, (need_fixed - fixed_gap) + 1.0)
+                shift = min(24.0, shift_cap_total, (eff_need_fixed - fixed_gap) + 1.0)
                 if shift <= 0.05:
                     gap_meta["fixed_gap_clamped"] = True
                     break
-                # 平移会让物体相对动爪侧更近，若动爪侧剩余净隙将不足则停止（宁可靠近定爪，不夹不住）
+                # 动爪侧余量不足时禁止一刀切退让 0mm 硬砸：先尝试张到全开腾出动爪空间，
+                # 仍受限时按可用余量部分退让；fixed_gap < 4.5mm（明确会砸物）优先退离物体。
                 if moving_gap - shift < need_moving - 0.5:
+                    open_t_chk = _cp().kinematics.gripper_open_tick()
+                    if grip_probe != open_t_chk:
+                        grip_probe = open_t_chk
+                        gap_meta["widened_gripper"] = True
+                        continue
+                    avail_mov_shift = max(0.0, moving_gap - (need_moving - 0.5))
+                    if fixed_gap < 4.5:
+                        shift = max(avail_mov_shift, min(shift, max(0.0, moving_gap - 2.0)))
+                    else:
+                        shift = min(shift, avail_mov_shift)
                     gap_meta["fixed_gap_clamped"] = True
-                    break
+                    if shift <= 0.5:
+                        break
                 ex, ey, _ = _cp().kinematics.jaw_opening_dir_world(sol_gap)
                 exy = math.hypot(ex, ey)
                 if exy < 1e-6:
@@ -578,7 +617,7 @@ def execute_descend_and_pick(
                 gap_meta["fixed_gap_shift_mm"] = round(float(gap_meta.get("fixed_gap_shift_mm", 0.0)) + shift, 1)
             if any_gap_solved:
                 resolved_pre_tick = grip_probe
-            gap_meta["need_fixed_mm"] = need_fixed
+            gap_meta["need_fixed_mm"] = last_eff_need_fixed
         except Exception as exc:
             gap_meta["gap_check_error"] = str(exc)[:120]
 
@@ -660,11 +699,93 @@ def execute_descend_and_pick(
                     ticks[6] = pre_tick
             except Exception:
                 pass
-    # 中间过渡段（水平对齐与两段高空逼近）统一关闭重力积分微调：
-    # 当启用两段逼近且水平偏差 <=20mm 时，直接在安全高空 (approach_z >= 物顶+20mm) 将对齐与逼近合并为单段融合运动，消除空中二次刹停
-    merge_align_into_approach = bool(use_two_stage and align_xy_err <= 20.0)
+    # 中间过渡段与末段轻柔触桌下探融合（快慢变速连续轨迹）：
+    # - 高空对齐+逼近段使用 2.75 rad/s 全速下压，过 approach_z 融合半径后不停顿、在运动中平滑切速至 final_descent_speed
+    #   并动态激活末段负载触停保护（contact_stop_from_wp_idx），彻底消除物顶上方刹停顿挫且不砸桌偏移。
+    merge_align_into_approach = bool(
+        use_two_stage
+        and align_xy_err <= 6.5
+        and align_roll_err <= 8.0
+        and float(gap_meta.get("fixed_gap_shift_mm", 0.0)) <= 0.5
+    )
+    final_descent_speed = 0.85 if is_flush_grasp else (1.05 if fast_approach else 0.95)
+    descent_start_z = _safe_tip_z(ticks)
+    did_fused_full_descent = False
+    did_fused_approach = False
+    aborted = False
+    blk_descend = False
+    if use_two_stage and float(curr_pose["z_mm"]) > grasp_z + 25.0 and not abort():
+        try:
+            need_align_wp = (not merge_align_into_approach) and (align_xy_err > 1.5 or align_roll_err > 8.0)
+            desc_wps: list[dict[int, int]] = []
+            desc_speeds: list[float] = []
+            desc_blends: list[int] = []
+            seed_d = dict(ticks)
+            g_hold = ticks.get(6, pre_tick)
+            ik_ok = True
+            if need_align_wp:
+                sol_al, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
+                    px, py, float(curr_pose["z_mm"]), preferred_pitch_deg=descent_pitch, roll_deg=use_roll, seed_ticks=seed_d
+                )
+                if sol_al is None:
+                    ik_ok = False
+                else:
+                    wp_al = {**seed_d, **sol_al, 6: g_hold}
+                    desc_wps.append(wp_al)
+                    desc_speeds.append(2.75)
+                    desc_blends.append(30)
+                    seed_d = wp_al
+            if ik_ok:
+                sol_ap, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
+                    px, py, approach_z, preferred_pitch_deg=descent_pitch, roll_deg=use_roll, seed_ticks=seed_d
+                )
+                if sol_ap is None:
+                    ik_ok = False
+                else:
+                    wp_ap = {**seed_d, **sol_ap, 6: g_hold}
+                    desc_wps.append(wp_ap)
+                    desc_speeds.append(2.80 if merge_align_into_approach else 2.75)
+                    desc_blends.append(35)
+                    seed_d = wp_ap
+            if ik_ok:
+                sol_gr, _, _ = _cp().kinematics.solve_ik_flexible_pitch(
+                    px, py, grasp_z, preferred_pitch_deg=descent_pitch, roll_deg=use_roll, seed_ticks=seed_d
+                )
+                if sol_gr is not None:
+                    wp_gr = {**seed_d, **sol_gr, 6: g_hold}
+                    desc_wps.append(wp_gr)
+                    desc_speeds.append(final_descent_speed)
+                    desc_blends.append(16)
+                    descent_start_z = _safe_tip_z(ticks)
+                    mr_desc = _cp().motion.execute_cartesian_path(
+                        bus,
+                        ticks,
+                        desc_wps,
+                        timeout_s=6.0,
+                        keep_vertical=False,
+                        abort_fn=abort,
+                        settle_after_s=0.05,
+                        blend_ticks=35,
+                        max_speed_rad_s=desc_speeds[0],
+                        enable_gravity_trim=False,
+                        contact_stop_on_load=True,
+                        waypoint_speeds=desc_speeds,
+                        waypoint_blends=desc_blends,
+                        contact_stop_from_wp_idx=len(desc_wps) - 1,
+                    )
+                    ticks = dict(mr_desc.achieved_ticks)
+                    total_s += mr_desc.elapsed_s
+                    aborted = bool(mr_desc.aborted)
+                    blk_descend = bool(mr_desc.blocked)
+                    did_fused_full_descent = True
+                    did_fused_approach = True
+        except (RuntimeError, TypeError):
+            pass
+
     if (
-        (not merge_align_into_approach)
+        (not did_fused_full_descent)
+        and (not merge_align_into_approach)
+        and (not did_fused_approach)
         and (align_xy_err > 1.5 or align_roll_err > 8.0)
         and float(curr_pose["z_mm"]) > grasp_z + 25.0
         and not abort()
@@ -683,8 +804,8 @@ def execute_descend_and_pick(
         except RuntimeError:
             pass
 
-    # 2. 两段变速垂直下探：高空段快速逼近物顶+20mm，末段切换轻柔慢速落位防惯性砸桌偏移
-    if use_two_stage and not abort():
+    # 2. 两段变速垂直下探（未走单次多速融合时的安全回退路径）
+    if (not did_fused_full_descent) and use_two_stage and (not did_fused_approach) and not abort():
         try:
             ticks, dt_fast, ab_fast, _, _ = _cp()._move_cartesian_linear(
                 bus, ticks,
@@ -700,29 +821,29 @@ def execute_descend_and_pick(
             pass
 
     # 末段下探低速平稳落至桌面 +1.5mm 以上，关闭重力积分微调并开启负载动态触停，杜绝惯性砸桌导致底盘/爪尖偏移
-    descent_start_z = _safe_tip_z(ticks)
-    final_descent_speed = 0.85 if is_flush_grasp else (1.05 if fast_approach else 0.95)
-    try:
-        ticks, dt, aborted, blk_descend, _ = _cp()._move_cartesian_linear(
-            bus, ticks,
-            tx=px, ty=py, tz=grasp_z,
-            pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
-            timeout_s=5.0, settle_after_s=0.05, max_speed_rad_s=final_descent_speed,
-            enable_gravity_trim=False, contact_stop_on_load=True,
-        )
-    except RuntimeError as exc:
-        return {
-            "ok": False,
-            "unreachable": True,
-            "aborted": False,
-            "blocked": False,
-            "holding": False,
-            "error": str(exc),
-            "reason": str(exc),
-            "achieved": _cp().kinematics.fk_ticks(ticks),
-            "elapsed_s": round(total_s, 2),
-        }
-    total_s += dt
+    if not did_fused_full_descent:
+        descent_start_z = _safe_tip_z(ticks)
+        try:
+            ticks, dt, aborted, blk_descend, _ = _cp()._move_cartesian_linear(
+                bus, ticks,
+                tx=px, ty=py, tz=grasp_z,
+                pitch_deg=descent_pitch, roll_deg=use_roll, keep_grip=True, abort=abort,
+                timeout_s=5.0, settle_after_s=0.05, max_speed_rad_s=final_descent_speed,
+                enable_gravity_trim=False, contact_stop_on_load=True,
+            )
+        except RuntimeError as exc:
+            return {
+                "ok": False,
+                "unreachable": True,
+                "aborted": False,
+                "blocked": False,
+                "holding": False,
+                "error": str(exc),
+                "reason": str(exc),
+                "achieved": _cp().kinematics.fk_ticks(ticks),
+                "elapsed_s": round(total_s, 2),
+            }
+        total_s += dt
 
     # 下探落点 Z 闭环：
     # - 扁矮物（<=18mm）若初探偏高（高于桌面 +3.0mm）仅轻柔补降到桌面 +1.2mm，严禁向下探破桌面砸桌；
@@ -912,6 +1033,7 @@ def execute_descend_and_pick(
                 settle_after_s=settle_after_lift_s if holding_pre_lift else max(0.10, settle_after_lift_s),
                 max_speed_rad_s=2.35 if holding_pre_lift else 2.65,
                 enable_gravity_trim=not holding_pre_lift,
+                maintain_grip=holding_pre_lift,
             )
         except RuntimeError as exc:
             return {
@@ -988,7 +1110,7 @@ def execute_descend_and_pick(
             if preload_ticks > 8:
                 reached_unloaded_goal = all(
                     (p - contact_t) * close_dir > 8
-                    and abs(p - goal_t) <= 8
+                    and (p - goal_t) * close_dir >= -8
                     and ld is not None
                     and ld < _cp().kinematics.GRIPPER_LIGHT_CONTACT_LOAD
                     for p, ld in latest_pairs
@@ -999,6 +1121,16 @@ def execute_descend_and_pick(
             and not reached_unloaded_goal
             and all(_cp().kinematics.is_gripper_holding(p, load=ld) for p, ld in latest_pairs)
         )
+        if holding_post_lift and post_lift_load is not None:
+            try:
+                from so101.motion.gripper import GRIPPER_GRIP_LOAD_MIN, maintain_grip_force_step
+                if post_lift_load < GRIPPER_GRIP_LOAD_MIN:
+                    g_pos_re, _ = maintain_grip_force_step(bus, current_goal=goal_t if isinstance(goal_t, int) else None)
+                    if g_pos_re is not None:
+                        post_lift_tick = g_pos_re
+                        ticks[6] = g_pos_re
+            except Exception:
+                pass
         if not holding_post_lift:
             holding = False
             slipped_after_lift = True

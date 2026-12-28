@@ -396,7 +396,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
         try:
             hover_corridor_obs = float(
                 ctx.elevation_map.query_corridor_max_z(
-                    (curr_pose["x_mm"], curr_pose["y_mm"]), (tx, ty), half_width_mm=22.0
+                    (curr_pose["x_mm"], curr_pose["y_mm"]), (tx, ty), half_width_mm=36.0
                 )
             )
         except Exception as exc:
@@ -896,25 +896,67 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                         jx, jy = float(jdir[0]), float(jdir[1])
                         fe_3d = jedge.get("fixed_edge_xy_mm")
                         me_3d = jedge.get("moving_edge_xy_mm")
+                        scan_fe_xy = (
+                            scan_jaw_edge_meta.get("fixed_edge_xy_mm")
+                            if isinstance(scan_jaw_edge_meta, dict)
+                            else None
+                        )
+                        has_scan_fe = isinstance(scan_fe_xy, (list, tuple)) and len(scan_fe_xy) == 2
+                        scan_fe_proj_drift = (
+                            (float(fe_3d[0]) - float(scan_fe_xy[0])) * jx
+                            + (float(fe_3d[1]) - float(scan_fe_xy[1])) * jy
+                            if (
+                                has_scan_fe
+                                and math.hypot(jx, jy) > 0.5
+                                and isinstance(fe_3d, (list, tuple))
+                                and len(fe_3d) == 2
+                            )
+                            else 0.0
+                        )
                         if 6.0 <= live_span <= open_span_now - 10.0 and isinstance(fe_3d, (list, tuple)) and isinstance(me_3d, (list, tuple)):
-                            ctx.hover_jaw_edges_xy_mm = ((float(fe_3d[0]), float(fe_3d[1])), (float(me_3d[0]), float(me_3d[1])))
-                            # 双向校核 ref_tx/ref_ty 相对实测外缘的净隙：过近则外退防撞边，过远(>g_target+2.5mm)则主动拉近贴边
-                            ref_edge_gap = (float(fe_3d[0]) - ref_tx) * jx + (float(fe_3d[1]) - ref_ty) * jy
+                            if scan_fe_proj_drift <= 6.0:
+                                ctx.hover_jaw_edges_xy_mm = ((float(fe_3d[0]), float(fe_3d[1])), (float(me_3d[0]), float(me_3d[1])))
+                            else:
+                                h3d["hover_edge_inward_drift_mm"] = round(scan_fe_proj_drift, 1)
+                            # 双向校核 ref_tx/ref_ty 相对实测外缘的净隙：过近则外退防撞边，过远(>g_target+2.5mm)则主动拉近贴边；
+                            # 若扫描位已有无下垂真外缘（或悬停桌面偏置偏大），严禁正向拉近突破扫描安全净隙以免把定爪拉进物体内部。
+                            eff_fe = scan_fe_xy if (has_scan_fe and scan_fe_proj_drift > 6.0) else fe_3d
+                            ref_edge_gap = (float(eff_fe[0]) - ref_tx) * jx + (float(eff_fe[1]) - ref_ty) * jy
                             if math.hypot(jx, jy) > 0.5 and (ref_edge_gap < g_target - 1.2 or ref_edge_gap > g_target + 2.5):
                                 shift_ref = ref_edge_gap - g_target  # 正=拉近物体，负=远离物体
                                 if abs(shift_ref) <= 40.0 and (open_span_now - (live_span + g_target)) >= 6.0:
-                                    shift_ref = max(-24.0, min(28.0, shift_ref))
-                                    cand_tx = round(ref_tx + shift_ref * jx, 1)
-                                    cand_ty = round(ref_ty + shift_ref * jy, 1)
-                                    if _workspace_reach_error(cand_tx, cand_ty) is None:
-                                        ref_tx, ref_ty = cand_tx, cand_ty
-                                        h3d["edge_servo_shift_mm"] = round(shift_ref, 1)
-                                        h3d["target_graze_mm"] = g_target
+                                    shift_ref = max(-28.0, min(28.0, shift_ref))
+                                    if shift_ref > 0.0:
+                                        if has_scan_fe:
+                                            scan_edge_gap = (
+                                                (float(scan_fe_xy[0]) - ref_tx) * jx
+                                                + (float(scan_fe_xy[1]) - ref_ty) * jy
+                                            )
+                                            shift_ref = min(shift_ref, max(0.0, scan_edge_gap - g_target))
+                                        elif abs_h3_bias >= 8.0:
+                                            shift_ref = min(shift_ref, 6.0)
+                                    if abs(shift_ref) > 0.5:
+                                        cand_tx = round(ref_tx + shift_ref * jx, 1)
+                                        cand_ty = round(ref_ty + shift_ref * jy, 1)
+                                        if _workspace_reach_error(cand_tx, cand_ty) is None:
+                                            ref_tx, ref_ty = cand_tx, cand_ty
+                                            h3d["edge_servo_shift_mm"] = round(shift_ref, 1)
+                                            h3d["target_graze_mm"] = g_target
                         shift_along = live_clear - g_target
+                        if shift_along > 0.0 and math.hypot(jx, jy) > 0.5:
+                            if has_scan_fe:
+                                scan_edge_gap_tip = (
+                                    (float(scan_fe_xy[0]) - float(tip_live["x_mm"])) * jx
+                                    + (float(scan_fe_xy[1]) - float(tip_live["y_mm"])) * jy
+                                )
+                                shift_along = min(shift_along, max(0.0, scan_edge_gap_tip - g_target))
+                            elif abs_h3_bias >= 8.0:
+                                shift_along = min(shift_along, 6.0)
                         new_mov_clear = open_span_now - (live_mov - shift_along)
                         need_shift = (live_clear < g_target - 1.2) or (live_clear > g_target + 2.5)
                         if (
                             6.0 <= live_span <= open_span_now - 8.0
+                            and abs(shift_along) > 0.5
                             and abs(shift_along) <= 24.0
                             and new_mov_clear >= 6.0
                             and need_shift

@@ -329,3 +329,192 @@ def test_fast_release_10ms_poll_does_not_false_reset_or_early_abort() -> None:
     assert res["timed_out"] is False
     assert res["warning"] == ""
     assert res["gripper_tick"] >= target_expected - 55
+
+
+def test_regulate_grip_force_never_backs_off_to_open_side_when_load_lags_at_500() -> None:
+    """复现真实日志（1350->1370 load=500）：即使 STS3215 内部斜坡回退滞后导致负载持续读 500，目标也必须锁在闭合侧绝不反向松爪。"""
+    from so101.motion.gripper import GRIPPER_GRIP_MIN_PRELOAD_TICKS
+
+    class _Laggy500Bus:
+        def __init__(self) -> None:
+            self.pos = 1650
+            self.target = 2560
+            self.sent_goals: list[int] = []
+
+        def read_status(self, sid: int) -> _Reading:
+            return _Reading(position=self.pos, load=500, error=None)
+
+        def set_torque(self, sid: int, enable: bool, ignore_status: bool = False) -> None:
+            pass
+
+        def set_goal_pos_ex(
+            self, sid: int, position: int, speed: int, accel: int, ignore_status: bool = False
+        ) -> None:
+            self.target = int(position)
+            self.sent_goals.append(self.target)
+
+    try:
+        set_hardware_joint_limits({6: (1415, 2888)})
+        bus = _Laggy500Bus()
+        res = execute_gripper(bus, open_gripper=False, timeout_s=1.5)  # type: ignore[arg-type]
+        assert res["holding"] is True
+        # 最终驻留目标与返回目标一致，且严格位于 cur_pos 闭合侧 >= MIN_PRELOAD（绝不再出现 goal = pos + 20 张开泄力）
+        assert res["gripper_goal_tick"] == bus.target
+        assert bus.target <= res["gripper_tick"] - GRIPPER_GRIP_MIN_PRELOAD_TICKS
+        assert bus.target >= 1415
+        # 调力期间发出的所有目标均严格在闭合侧
+        assert all(g <= bus.pos - GRIPPER_GRIP_MIN_PRELOAD_TICKS for g in bus.sent_goals[1:])
+    finally:
+        clear_hardware_joint_limits()
+
+
+def test_regulate_grip_force_tightens_soft_compressible_object_to_firm_load() -> None:
+    """软质可压缩物体初始负载偏低时，闭环稳力须继续向闭合侧加深预紧直至达到 180~235 稳固区间。"""
+    try:
+        set_hardware_joint_limits({6: (1415, 2888)})
+        bus = _SmallObjectGripBus(start_pos=2400, object_pos=1620, stiffness=4.5)
+        res = execute_gripper(bus, open_gripper=False, timeout_s=2.0)  # type: ignore[arg-type]
+        assert res["holding"] is True
+        assert GRIPPER_GRIP_LOAD_MIN <= res["load"] <= GRIPPER_GRIP_LOAD_MAX
+        assert bus.target == res["gripper_goal_tick"]
+        assert bus.target < bus.pos
+    finally:
+        clear_hardware_joint_limits()
+
+
+def test_clamp_closing_preload_goal_supports_reversed_installation() -> None:
+    """反向装机（open_tick < close_tick）时，闭合侧预紧约束对称成立（goal >= cur_pos + MIN_PRELOAD）。"""
+    from so101.motion.gripper import GRIPPER_GRIP_MIN_PRELOAD_TICKS, _clamp_closing_preload_goal
+
+    try:
+        set_hardware_joint_limits({6: (1200, 2800)})
+        # 试图往张开侧（更小刻度）回退时，必须被钳回闭合侧（更大刻度）
+        clamped = _clamp_closing_preload_goal(
+            goal_tick=2000,
+            cur_pos=2100,
+            open_tick=1200,
+            close_tick=2800,
+            safe_close_bound=2800,
+        )
+        assert clamped >= 2100 + GRIPPER_GRIP_MIN_PRELOAD_TICKS
+        assert clamped <= 2800
+    finally:
+        clear_hardware_joint_limits()
+
+
+def test_maintain_grip_during_transport_retightens_on_load_drop_and_skips_when_firm() -> None:
+    """搬运期间 maintain_grip=True：负载因物体移位跌破下限时自动闭合补压；负载稳固或已空闭时不乱写 J6。"""
+    from so101.motion.gripper import maintain_grip_force_step
+
+    class _DynamicCarryBus:
+        def __init__(self, j6_pos: int, j6_load: int) -> None:
+            self.j6_pos = j6_pos
+            self.j6_load = j6_load
+            self.j6_cmds: list[tuple[int, int, int]] = []
+
+        def read_status(self, sid: int) -> _Reading:
+            if sid == 6:
+                return _Reading(position=self.j6_pos, load=self.j6_load, error=None)
+            return _Reading(position=2048, load=0, error=None)
+
+        def sync_set_goals(self, pos_dict: dict[int, int]) -> None:
+            pass
+
+        def sync_set_torque(self, ids: list[int], enable: bool) -> None:
+            pass
+
+        def sync_set_acceleration(self, ids: list[int], accel: int) -> None:
+            pass
+
+        def sync_set_goal_speeds(self, speeds: dict[int, int]) -> None:
+            pass
+
+        def set_goal_pos_ex(
+            self, sid: int, position: int, speed: int, accel: int, ignore_status: bool = False
+        ) -> None:
+            if sid == 6:
+                self.j6_cmds.append((int(position), int(speed), int(accel)))
+                # 补压后模拟负载恢复到稳固区
+                self.j6_load = 210
+
+    try:
+        set_hardware_joint_limits({6: (1156, 2568)})
+        # 1) 负载已稳固（210）时不写总线
+        firm_bus = _DynamicCarryBus(j6_pos=1600, j6_load=210)
+        pos1, goal1 = maintain_grip_force_step(firm_bus, current_goal=1580)  # type: ignore[arg-type]
+        assert pos1 == 1600
+        assert goal1 == 1580
+        assert firm_bus.j6_cmds == []
+
+        # 2) 已空闭（1156, load=43）时不往硬限位顶压
+        empty_bus = _DynamicCarryBus(j6_pos=1156, j6_load=43)
+        maintain_grip_force_step(empty_bus, current_goal=1156)  # type: ignore[arg-type]
+        assert empty_bus.j6_cmds == []
+
+        # 3) 搬运中途负载跌至 75 时，execute_cartesian_path(..., maintain_grip=True) 自动向闭合侧补压
+        slip_bus = _DynamicCarryBus(j6_pos=1600, j6_load=75)
+        start = {1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048, 6: 1600}
+        wp = {1: 2050, 2: 2048, 3: 2048, 4: 2048, 5: 2048, 6: 1600}
+        execute_cartesian_path(
+            slip_bus,  # type: ignore[arg-type]
+            start,
+            [wp],
+            timeout_s=0.35,
+            settle_after_s=0.0,
+            enable_gravity_trim=False,
+            maintain_grip=True,
+        )
+        assert len(slip_bus.j6_cmds) >= 1
+        assert all(g < 1600 for g, _, _ in slip_bus.j6_cmds)
+    finally:
+        clear_hardware_joint_limits()
+
+
+def test_gripper_fast_release_early_handover_keeps_open_goal() -> None:
+    """敞口容器松爪启用 early_release_ticks 时，张开过脱物行程即刻交接垂直抬升且绝不把目标改写回半开位。"""
+    import time
+
+    from so101.kinematics.gripper import gripper_open_tick
+
+    clear_hardware_joint_limits()
+    open_t = gripper_open_tick()
+    start_t = open_t - 1100
+    goal_writes: list[int] = []
+
+    class _EarlyReleaseBus:
+        def __init__(self) -> None:
+            self.t0: float | None = None
+
+        def read_status(self, sid: int) -> _Reading:
+            if self.t0 is None:
+                self.t0 = time.monotonic()
+                return _Reading(position=start_t, load=180, error=None)
+            dt = time.monotonic() - self.t0
+            # 模拟张开速度：0.16s 时已张开 360 ticks（>300），但距全张仍差 740 ticks
+            pos = min(open_t, int(start_t + dt * 2250))
+            return _Reading(position=pos, load=80, error=None)
+
+        def set_torque(self, sid: int, enable: bool, ignore_status: bool = False) -> None:
+            pass
+
+        def set_goal_pos_ex(
+            self, sid: int, position: int, speed: int, accel: int, ignore_status: bool = False
+        ) -> None:
+            goal_writes.append(int(position))
+
+        def set_goal(self, sid: int, position: int, ignore_status: bool = False) -> None:
+            goal_writes.append(int(position))
+
+    res = execute_gripper(
+        _EarlyReleaseBus(),  # type: ignore[arg-type]
+        open_gripper=True,
+        timeout_s=2.0,
+        fast_release=True,
+        early_release_ticks=300,
+    )
+    assert res["timed_out"] is False
+    assert res["warning"] == ""
+    assert res["elapsed_s"] < 0.40
+    # 舵机内保持完整 open_tick 目标（绝未改写为半开位置），由 MCU 在抬升期间后台完成剩余张爪
+    assert res["gripper_goal_tick"] == open_t
+    assert goal_writes == [open_t]

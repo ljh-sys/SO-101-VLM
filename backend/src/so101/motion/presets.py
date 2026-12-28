@@ -90,6 +90,7 @@ def safe_move_to_preset(
     bus.sync_set_torque(pre_sids, True)
     pose = fk_ticks(ticks)
     waypoints: list[dict[int, int]] = []
+    wp_blends: list[int] = []
     cur_ref = dict(ticks)
     if pose["z_mm"] < 35.0:
         lift_z = min(95.0, max(55.0, pose["z_mm"] + 65.0))
@@ -100,23 +101,35 @@ def safe_move_to_preset(
             pose["x_mm"], pose["y_mm"], lift_z, preferred_pitch_deg=85.0, roll_deg=roll, seed_ticks=cur_ref
         )
         if sol_up is not None:
-            up_wp = {**sol_up, 6: cur_ref.get(6, gripper_open_tick())}
-            if require_exact_j5:
-                # 原地抬升保留实际腕翻刻度，避免把跨圈等价角换算到另一侧
+            # 空爪回扫描位时，夹爪开度在抬升瞬间即同步朝预设目标过渡；低位（<15mm，可能仍在桌面/容器附近）保持原腕角垂直离桌防刮壁，
+            # 较高位（>=15mm）可平滑开始旋转 J5 融合进抬升飞行，消除回扫末段甩腕顿挫。
+            up_grip = cur_ref.get(6, gripper_open_tick()) if arm_only_pre else preset_ticks.get(6, gripper_open_tick())
+            up_wp = {**sol_up, 6: up_grip}
+            if require_exact_j5 or pose["z_mm"] < 15.0:
                 up_wp[5] = cur_ref[5]
+            elif not arm_only_pre and 5 in preset_ticks and 5 in cur_ref:
+                up_wp[5] = clamp_joint_tick_to_limits(5, int(round(0.5 * (int(cur_ref[5]) + int(preset_ticks[5])))))
             waypoints.append(up_wp)
+            wp_blends.append(35)
             cur_ref = up_wp
 
     should_pre_park = use_pre_park if use_pre_park is not None else _needs_pre_park(cur_ref, preset_ticks)
     if should_pre_park:
         pre_ticks = build_pre_park_ticks(cur_ref, preset_ticks)
+        if not arm_only_pre:
+            pre_ticks[6] = preset_ticks.get(6, gripper_open_tick())
         if any(abs(cur_ref.get(sid, 0) - pre_ticks[sid]) > 45 for sid in (2, 3, 4, 5)):
             waypoints.append(pre_ticks)
+            wp_blends.append(85)
 
     waypoints.append(dict(preset_ticks))
-    # 合并抬升 / pre-park / 最终预设位为单次连续融合轨迹（不中途刹停；标定扫描位允许末段精准重力补偿到位）
+    wp_blends.append(16)
+    # 合并抬升 / pre-park / 最终预设位为单次连续融合轨迹（低位抬升路点用紧半径保垂直脱障，高空转弯用宽半径保丝滑）
     total_timeout = max(float(timeout_s), 3.0 * len(waypoints))
     eff_speed_rad_s = float(max_speed_rad_s) if max_speed_rad_s is not None else 2.65
+    preset_extra_kw: dict[str, object] = {}
+    if len(waypoints) > 1 and len(wp_blends) == len(waypoints):
+        preset_extra_kw["waypoint_blends"] = wp_blends
     mr = execute_cartesian_path(
         bus,
         ticks,
@@ -128,5 +141,6 @@ def safe_move_to_preset(
         blend_ticks=85,
         enable_gravity_trim=enable_gravity_trim,
         max_speed_rad_s=eff_speed_rad_s,
+        **preset_extra_kw,  # type: ignore[arg-type]
     )
     return False, mr

@@ -266,7 +266,10 @@ def test_tall_held_cup_transit_clearance_lifts_high_above_ball() -> None:
             nxt.update(sol)
         return nxt, 0.4, False, False, ""
 
+    path_wps_list: list[list[dict[str, float]]] = []
+
     def fake_path(bus, ticks, wps, **kwargs):
+        path_wps_list.append([kinematics.fk_ticks(w) for w in wps])
         last = dict(wps[-1])
         return MotionResult(achieved_ticks=last, achieved_pose=kinematics.fk_ticks(last), elapsed_s=0.6, blocked=False, aborted=False)
 
@@ -289,11 +292,11 @@ def test_tall_held_cup_transit_clearance_lifts_high_above_ball() -> None:
         )
 
     assert res["ok"] is True
-    # 连续物理模型：90mm 高物体自动抬高至 >= 180mm，且先原地纯垂直抬升防斜切
+    # 连续物理模型：90mm 高物体自动抬高至 >= 180mm，且首路点先原地纯垂直抬升（紧融合）防斜切
     assert res["clear_z_mm"] >= 180.0, f"clear_z_mm too low: {res['clear_z_mm']}"
-    assert len(linear_calls) >= 2
-    assert abs(linear_calls[0][0] - 194.7) < 3.0
-    assert abs(linear_calls[0][2] - res["clear_z_mm"]) < 1.0
+    assert len(path_wps_list) >= 1 and len(path_wps_list[0]) >= 3
+    assert abs(path_wps_list[0][0]["x_mm"] - 194.7) < 3.0
+    assert abs(path_wps_list[0][0]["z_mm"] - res["clear_z_mm"]) < 2.0
 
     # 同样逻辑对 12mm 扁平小物体自动保持紧凑低巡航，不虚高浪费时间
     linear_calls.clear()
@@ -754,6 +757,170 @@ def test_multi_pick_place_handover_isolates_steps_and_clears_place_cache() -> No
     assert "用户任务：把绿球放到左盒" in txt2
     assert "（尚无历史步骤）" in txt2
     assert "placed=true" not in txt2
+
+
+def test_planner_caps_pick_place_subtasks_to_explicit_instruction_count() -> None:
+    """复现 f29f407cf3c6：指令明确写“3个打印件分类到两个框”，Planner 误拆 4 条 pick_place 时须截断为 3 条。"""
+    from so101.agent.planning.decomposer import _extract_explicit_item_count, plan_complex_task
+
+    assert _extract_explicit_item_count("根据颜色不同，将3个打印件分类到两个框中") == 3
+    assert _extract_explicit_item_count("把桌面上的两个螺丝刀捡起来放到收纳筐里") == 2
+    assert _extract_explicit_item_count("把2个红果和1个青果放到框里") == 3
+    assert _extract_explicit_item_count("把水果分类到两个框中") is None
+    assert _extract_explicit_item_count("各拿一个放到框里") is None
+
+    def fake_caller(cfg, messages, tools, **kwargs):
+        return {
+            "tool_name": "submit_task_plan",
+            "tool_args": {
+                "feasible": True,
+                "subtasks": [
+                    {"title": "中上黑件放右上框", "instruction": "抓中上黑件放右上框", "goal_type": "pick_place"},
+                    {"title": "中左黑件放右上框", "instruction": "抓中左黑件放右上框", "goal_type": "pick_place"},
+                    {"title": "中间白件放右下框", "instruction": "抓中间白件放右下框", "goal_type": "pick_place"},
+                    {"title": "左下白件放右下框", "instruction": "抓左下白件放右下框", "goal_type": "pick_place"},
+                ],
+            },
+            "latency_ms": 1200,
+        }
+
+    plan = plan_complex_task(
+        instruction="根据颜色不同，将3个打印件分类到两个框中",
+        scan_image_b64="AA==",
+        cfg={"llm_model": "qwen3.8-flash", "llm_base_url": "http://x", "llm_api_key": "k"},
+        llm_caller=fake_caller,
+    )
+    assert plan.used_planner is True
+    assert len(plan.subtasks) == 3
+    assert [s.index for s in plan.subtasks] == [1, 2, 3]
+    assert [s.status for s in plan.subtasks] == ["running", "pending", "pending"]
+    assert all("左下白件" not in s.title for s in plan.subtasks)
+
+
+def test_loop_upfront_prefetches_all_pick_place_subtasks_without_blocking_on_place_prefetch() -> None:
+    """激活 3 项 pick_place 计划后，非 dry_run 下须立刻并行预取阶段 2 与阶段 3（不等待 _place_prefetch），放下后零等待命中。"""
+    import threading
+    import time as _t
+    from unittest.mock import MagicMock
+
+    from so101.agent.loop import run_closed_loop
+    from so101.agent.planning.models import SubtaskItem, TaskPlan
+    from so101.agent.state import state
+
+    fake_plan = TaskPlan(
+        feasible=True,
+        used_planner=True,
+        subtasks=[
+            SubtaskItem(index=1, title="黑件放右上框", instruction="把黑件放到右上框", goal_type="pick_place", status="running"),
+            SubtaskItem(index=2, title="左白件放右下框", instruction="把左白件放到右下框", goal_type="pick_place", status="pending"),
+            SubtaskItem(index=3, title="中白件放右下框", instruction="把中白件放到右下框", goal_type="pick_place", status="pending"),
+        ],
+    )
+    lock = threading.Lock()
+    prefetch_calls: list[tuple[str, float]] = []
+    stage1_done_ev = threading.Event()
+    main_calls: list[str] = []
+    handover_times: list[float] = []
+
+    def fake_llm(cfg, messages, *args, **kwargs):
+        sys_txt = str(messages[0].get("content", ""))
+        is_pref = threading.current_thread().name.startswith("next-subtask-")
+        if is_pref:
+            with lock:
+                prefetch_calls.append((threading.current_thread().name, _t.monotonic()))
+            return {
+                "tool_name": "hover_pixel",
+                "tool_args": {"u": 300, "v": 300, "object_width_mm": 35, "object_height_mm": 25},
+                "thought": f"pref-{threading.current_thread().name}",
+                "latency_ms": 120,
+                "has_native_tool_call": True,
+                "assistant_message": {"role": "assistant", "content": ""},
+                "tool_call_id": f"p-{threading.current_thread().name}",
+            }
+        main_calls.append(sys_txt[:40])
+        if len(main_calls) == 1:
+            return {
+                "tool_name": "hover_pixel",
+                "tool_args": {"u": 400, "v": 200, "object_width_mm": 35, "object_height_mm": 25},
+                "thought": "stage1",
+                "latency_ms": 50,
+                "has_native_tool_call": True,
+                "assistant_message": {"role": "assistant", "content": ""},
+                "tool_call_id": "m1",
+            }
+        return {
+            "tool_name": "done",
+            "tool_args": {"success": True, "summary": "ok"},
+            "thought": "done",
+            "latency_ms": 10,
+            "has_native_tool_call": True,
+            "assistant_message": {"role": "assistant", "content": ""},
+            "tool_call_id": "m_done",
+        }
+
+    def fake_dispatch(ctx, tool_name, tool_args, curr_ticks):
+        if tool_name == "hover_pixel":
+            # 模拟阶段 1 放置预取未完成（done Event 未 set），验证后台子任务预取不会因此阻塞
+            if not stage1_done_ev.is_set():
+                ctx._place_prefetch = {"done": threading.Event()}
+                stage1_done_ev.set()
+            ctx.ever_held = True
+            ctx.placed_ok = True
+            ctx.last_holding = False
+            handover_times.append(_t.monotonic())
+            return (
+                {"ok": True, "placed": True, "holding": False, "achieved": {"x_mm": 200.0, "y_mm": 0.0, "z_mm": 80.0}},
+                0.5,
+                False,
+                False,
+                False,
+            )
+        return ({"ok": True, "summary": "ok"}, 0.0, True, True, False)
+
+    spec = AgentRunSpec(instruction="根据颜色不同，将3个打印件分类到两个框中", max_motion_s=40.0, dry_run=False)
+    state.begin("sess_upfront_prefetch", spec.instruction, False, 40.0)
+    fake_bus = MagicMock()
+    scan_ticks = {**kinematics.SAFE_HOME_TICKS, 6: kinematics.gripper_open_tick()}
+    fake_calib = {
+        "calibrated": True,
+        "record_roll_deg": 0.0,
+        "surface_z_mm": -100.0,
+        "scan_ticks": dict(scan_ticks),
+        "homography": [[0.2, 0, 140], [0, 0.2, -100], [0, 0, 1]],
+    }
+    with (
+        patch("so101.agent.loop.settings_repo.get", side_effect=lambda k, *a: "/dev/video2" if k == "camera_device" else None),
+        patch("so101.agent.loop.depth_hub.acquire_keepalive", return_value=None),
+        patch("so101.agent.loop.depth_hub.release_keepalive"),
+        patch("so101.agent.loop.load_handeye_calibration", return_value=fake_calib),
+        patch("so101.agent.loop.check_handeye_reprojection", return_value={"ok": True}),
+        patch("so101.agent.loop.safe_move_to_preset", return_value=(True, MagicMock(elapsed_s=0.0, aborted=False, blocked=False))),
+        patch("so101.agent.loop.plan_complex_task", return_value=fake_plan),
+        patch("so101.agent.loop._call_llm_with_format_retry", side_effect=fake_llm),
+        patch("so101.agent.loop.dispatch_tool_call", side_effect=fake_dispatch),
+        patch("so101.agent.loop.agent_repo.add_step"),
+        patch("so101.agent.loop.agent_repo.finish_session"),
+        patch("so101.agent.loop.camera_hub.get_camera_params_for_device", return_value=(30, 640, 480, 0)),
+        patch("so101.agent.loop.camera_hub.current_seq", return_value=1),
+        patch("so101.agent.loop.camera_hub.latest_jpeg", return_value=(1, 1.0, b"\xff\xd8\xff\xd9")),
+        patch("so101.agent.loop.depth_hub.status_for_rgb", return_value={"available": False}),
+        patch("so101.agent.loop.depth_hub.capture_for_rgb", return_value=None),
+        patch("so101.agent.observe.capture_fresh_frame", return_value=b"\xff\xd8\xff\xd9"),
+    ):
+        run_closed_loop(
+            "sess_upfront_prefetch",
+            spec,
+            {"llm_model": "qwen3.8-flash", "llm_base_url": "http://x", "llm_api_key": "k"},
+            get_bus=lambda: fake_bus,
+            get_ticks=lambda: dict(scan_ticks),
+            append_step=state.append_step,
+        )
+
+    names = {n for n, _ in prefetch_calls}
+    assert "next-subtask-2" in names
+    assert "next-subtask-3" in names
+    # 阶段 2 和阶段 3 均在主循环直接命中预取缓存，因此除阶段 1 外无需再调 main_calls 的 hover_pixel
+    assert len(main_calls) == 1
 
 
 

@@ -431,6 +431,8 @@ def test_execute_place_xy_keeps_current_roll_during_low_vertical_lift(monkeypatc
     assert start_sol is not None
     start_ticks = {**start_sol, 6: kinematics.gripper_close_tick() + 260}
     recorded_linear_rolls: list[float] = []
+    recorded_path_wp_rolls: list[list[float]] = []
+    recorded_path_blends: list[Any] = []
 
     def fake_linear(bus, cur_t, *, tx, ty, tz, pitch_deg, roll_deg, keep_grip, abort, **kwargs):
         recorded_linear_rolls.append(float(roll_deg))
@@ -440,6 +442,8 @@ def test_execute_place_xy_keeps_current_roll_during_low_vertical_lift(monkeypatc
         return nxt, 0.2, False, False, 0.0
 
     def fake_cart_path(bus, cur_t, wps, **kwargs):
+        recorded_path_wp_rolls.append([float(fk.fk_ticks(w)["roll_deg"]) for w in wps])
+        recorded_path_blends.append(kwargs.get("waypoint_blends"))
         final_t = dict(wps[-1])
         return kinematics.MotionResult(
             aborted=False, blocked=False, elapsed_s=0.3, achieved_ticks=final_t, achieved_pose=fk.fk_ticks(final_t)
@@ -467,10 +471,14 @@ def test_execute_place_xy_keeps_current_roll_during_low_vertical_lift(monkeypatc
         roll_deg=0.0,
     )
     assert res["ok"] is True and res["placed"] is True
-    # 第 1 次线性运动为低空垂直抬升，必须保持起始 roll=-90° 不在低空旋腕；后续下探与退回使用目标放置 roll=0°
-    assert len(recorded_linear_rolls) >= 2
-    assert abs(recorded_linear_rolls[0] - (-90.0)) < 2.0
-    assert abs(recorded_linear_rolls[1] - 0.0) < 2.0
+    # 低空垂直爬升已融合进主轨迹首路点：首路点保持起始 roll=-90° 且紧融合 25 ticks 防低空旋腕刮碰，高空转至目标 roll=0°
+    assert len(recorded_path_wp_rolls) >= 1 and len(recorded_path_wp_rolls[0]) == 3
+    assert abs(recorded_path_wp_rolls[0][0] - (-90.0)) < 2.0
+    assert abs(recorded_path_wp_rolls[0][1] - 0.0) < 2.0
+    assert abs(recorded_path_wp_rolls[0][2] - 0.0) < 2.0
+    assert recorded_path_blends[0][0] == 25
+    assert recorded_path_blends[0][1] == 30
+    assert len(recorded_linear_rolls) >= 1 and abs(recorded_linear_rolls[0] - 0.0) < 2.0
     # 确认 shaft_tip_drop_mm 已抬高最小口沿释放高度：target_h(30) + max(8, 12*0.45)=8 + tip_drop(10) + 8 = 56mm
     assert res["drop_z_mm"] >= 55.5
 
