@@ -21,26 +21,46 @@ _CN_NUM_MAP = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六"
 _COUNT_ITEM_RE = re.compile(
     r"(?P<num>\d+|[一二两三四五六七八九十])\s*[颗件个枚只支根块瓶盒本袋粒张双对](?=(?P<after>[^\s，。、；,!！?？]{0,4}))"
 )
-_CONTAINER_AFTER_RE = re.compile(r"^(?:框|筐|盒|盘|碗|杯|桶|篮|槽|区|侧|边|处|位|层|排|列|组|类|种)")
+_CONTAINER_AFTER_RE = re.compile(r"^(?:框|筐|盒|盘|碗|杯|桶|篮|槽|区|侧|边|处|位|层|排|列|组|类|种|箱)")
+_TOTAL_RESTATE_CLAUSE_RE = re.compile(r"保证|确保|一共|总共|共计|凑齐|凑满|里要有|里有|中有")
 
 
 def _extract_explicit_item_count(instruction: str) -> int | None:
-    """提取用户指令中明确指定的目标物体总数（忽略“两个框”等容器量词），超出 1~6 或含“各一/每类一”返回 None。"""
+    """提取用户指令中明确指定的目标物体总数（忽略“两个框”等容器量词，以及“保证框里有4个”类总数重申防重复累加）。"""
     if re.search(r"各[抓拿取放挑夹选分]?一|每[类种个组]一", instruction):
         return None
-    total = 0
-    matched = False
-    for m in _COUNT_ITEM_RE.finditer(instruction):
-        after = m.group("after") or ""
-        if _CONTAINER_AFTER_RE.match(after):
+    clauses = [c.strip() for c in re.split(r"[，,；;。]", instruction) if c.strip()]
+    action_total = 0
+    action_matched = False
+    restate_totals: list[int] = []
+    for clause in clauses:
+        is_restate = bool(_TOTAL_RESTATE_CLAUSE_RE.search(clause))
+        clause_sum = 0
+        clause_matched = False
+        for m in _COUNT_ITEM_RE.finditer(clause):
+            after = m.group("after") or ""
+            if _CONTAINER_AFTER_RE.match(after):
+                continue
+            raw_num = m.group("num")
+            val = int(raw_num) if raw_num.isdigit() else _CN_NUM_MAP.get(raw_num, 0)
+            if val <= 0:
+                continue
+            clause_sum += val
+            clause_matched = True
+        if not clause_matched:
             continue
-        raw_num = m.group("num")
-        val = int(raw_num) if raw_num.isdigit() else _CN_NUM_MAP.get(raw_num, 0)
-        if val <= 0:
-            continue
-        total += val
-        matched = True
-    if not matched or not (1 <= total <= 6):
+        if is_restate:
+            restate_totals.append(clause_sum)
+        else:
+            action_total += clause_sum
+            action_matched = True
+    if action_matched:
+        total = action_total
+    elif restate_totals:
+        total = restate_totals[0]
+    else:
+        return None
+    if not (1 <= total <= 6):
         return None
     return total
 
@@ -139,7 +159,7 @@ def _planner_system_prompt(*, inventory_sort: bool = False) -> str:
         "3. 通用拆解策略（优先高效、防错、顺序合理）：\n"
         "   - **多物体分类 / 依次搬运任务**（如“把熟番茄放到框里，把生的放到杯子里”、“把笔和胶带放进框里”）：\n"
         f"     {multi_object}\n"
-        "     **数量上限与边缘防误检**：若指令已明确写出目标数量（如“将3个打印件分类”），`[pick_place]` 子任务总数严禁超过该数量；忽略全景图最底边紧贴机械臂底座/夹爪边缘的反光、线夹或杂物（属不可达死区）。\n"
+        "     **数量上限与边缘防误检**：若指令已明确写出目标数量（如“将3个打印件分类”“把四个打印件放到框里”），`[pick_place]` 子任务总数严禁超过该数量；若指令要求“保证框里有 N 个”且框内已有部分物体，先核对框内已有件数并只为桌面上尚未入框的剩余物体生成子任务以凑齐 N 个；忽略全景图最底边紧贴机械臂底座/夹爪边缘的反光、线夹或杂物（属不可达死区）。\n"
         "     **顺序规划原则**：先抓无遮挡/靠前/易抓的目标；若有遮挡物或障碍物，先拆一条 `[move]` 把障碍移到空桌面再抓目标。\n"
         "   - **罩/盖类任务**：若用于罩盖的容器当前开口已朝下且可抓取，拆为 ① `[pick]` 抓起并抬离该容器；② `[cover]` 移到被罩目标正上方垂直释放；"
         "`place_height_hint_mm` 按通用几何估算为 `被罩目标高度 + 容器半高 - 10mm`（让容器下沿刚好套住目标顶部后垂直自然落罩）。\n"

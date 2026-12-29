@@ -18,9 +18,21 @@ _COMPLEX_VERB_RE = re.compile(
     re.IGNORECASE,
 )
 _SEQUENTIAL_RE = re.compile(
-    r"先.{1,20}再|然后|接着|依次|分别|全部|所有|逐个|一个个|两个|三个|多个|都放|全放|都拿|全拿|都抓|全抓|"
+    r"先.{1,20}再|然后|接着|依次|分别|全部|所有|逐个|一个个|几个|几件|每个|每件|每颗|每只|这些|那些|多个|"
+    r"都放|全放|都拿|全拿|都抓|全抓|保证.{0,12}(?:有|共)|确保.{0,12}(?:有|共)|"
     r"之后再|再把|并把|另外|还有|同时|顺便|以及|"
     r"first\b.{1,30}\bthen\b|after\s+that|and\s+then|one\s+by\s+one|both\b|all\s+the\b",
+    re.IGNORECASE,
+)
+_MULTI_QTY_CN_RE = re.compile(
+    r"(?P<before>[^\s，,。；;]{0,4})(?P<num>(?<!\d)(?:[2-9]|[1-9]\d)|[二两三四五六七八九十几])\s*"
+    r"(?P<unit>[个件颗枚只支根块瓶盒本袋粒张双对把条份组排堆])(?P<after>[^\s，,。；;]{0,4})"
+)
+_DEST_PREP_RE = re.compile(r"(?:到|入|进|至|分到|放到|放入|放进|装进|移到)$")
+_CONTAINER_NOUN_RE = re.compile(r"^(?:框|筐|盒|盘|碗|杯|桶|篮|槽|区|侧|边|处|位|层|排|列|组|类|种|箱)")
+_MULTI_QTY_EN_RE = re.compile(
+    r"\b(?:two|three|four|five|six|seven|eight|nine|ten|several|multiple|[2-9])\s+"
+    r"(?!boxes?\b|baskets?\b|bins?\b|bowls?\b|cups?\b|trays?\b|plates?\b|containers?\b)[a-z]+",
     re.IGNORECASE,
 )
 _BA_CLAUSE_RE = re.compile(r"把|将")
@@ -35,6 +47,24 @@ _MULTI_OBJ_CONJ_RE = re.compile(
 )
 
 
+def _has_multi_object_quantity(text: str) -> bool:
+    """检测指令是否包含 >=2 个目标物体（如“四个打印件”“4个零件”“2颗水果”），排除“放到两个框中”等容器修饰。"""
+    for m in _MULTI_QTY_CN_RE.finditer(text):
+        before = m.group("before") or ""
+        after = m.group("after") or ""
+        unit = m.group("unit") or ""
+        # 排除“放到两个框里/装进2个盒子/两个框中左边那个”这类目的地容器数量描述；
+        # 若用户直接操作容器本身（如“把两个盒子拿起来”）则仍按多物体触发拆解。
+        has_dest_ctx = bool(_DEST_PREP_RE.search(before)) or bool(re.search(r"[中里内]", after))
+        is_container_noun = bool(_CONTAINER_NOUN_RE.match(after)) or (
+            unit in ("盒", "袋", "瓶") and bool(_DEST_PREP_RE.search(before))
+        )
+        if is_container_noun and has_dest_ctx:
+            continue
+        return True
+    return bool(_MULTI_QTY_EN_RE.search(text))
+
+
 def is_complex_instruction(instruction: str) -> bool:
     """判断指令是否需要高层任务拆解；常规简单单目标任务严格返回 False。"""
     text = (instruction or "").strip()
@@ -43,6 +73,8 @@ def is_complex_instruction(instruction: str) -> bool:
     if _COMPLEX_VERB_RE.search(text):
         return True
     if _SEQUENTIAL_RE.search(text):
+        return True
+    if _has_multi_object_quantity(text):
         return True
     # 出现 2 次及以上“把/将”（如“把熟番茄放到框里，把生的放到杯子里”）
     if len(_BA_CLAUSE_RE.findall(text)) >= 2:

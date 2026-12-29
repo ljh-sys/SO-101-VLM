@@ -923,4 +923,138 @@ def test_loop_upfront_prefetches_all_pick_place_subtasks_without_blocking_on_pla
     assert len(main_calls) == 1
 
 
+def test_router_and_decomposer_detect_arbitrary_multi_item_quantities_and_restate() -> None:
+    """复现 37761396fce7 / c9f73e69f84e：“把这四个打印件放到框里”与“保证框里有4个”须进入拆解且正确提取数量4。"""
+    from so101.agent.planning.decomposer import _extract_explicit_item_count
+    from so101.agent.planning.router import is_complex_instruction
+
+    # 必须识别为多物体复杂任务
+    for instr in (
+        "把这四个打印件放到框里",
+        "把四个打印件放到框里，保证框里有4个打印件",
+        "把4个零件放到白框里",
+        "把5颗水果放进篮子",
+        "把2件黑色物体放到框里",
+        "把这些打印件放到框里",
+        "把两个盒子拿起来",
+        "put four parts into the basket",
+    ):
+        assert is_complex_instruction(instr) is True, f"expected complex: {instr}"
+
+    # 单物体任务仍走 Fast-Path，绝不误触发拆解
+    for instr in (
+        "把这个零件抓起来放白框里面",
+        "把黑色打印件放到框里",
+        "把一个黑色打印件放到两个框中左边那个",
+        "把小球放到杯子里",
+        "把盘子的螺丝拿起来",
+        "把1个零件放到框里",
+    ):
+        assert is_complex_instruction(instr) is False, f"expected simple: {instr}"
+
+    # 显式数量提取：避免“四个”与“保证框里有4个”重复累加变成 8
+    assert _extract_explicit_item_count("把这四个打印件放到框里") == 4
+    assert _extract_explicit_item_count("把四个打印件放到框里，保证框里有4个打印件") == 4
+    assert _extract_explicit_item_count("保证框里有4个打印件") == 4
+    assert _extract_explicit_item_count("把2个红果和3个青果放到框里") == 5
+
+
+def test_loop_returns_to_home_after_success_only_when_gripper_empty() -> None:
+    """智能体任务完成后：空爪自动回到示教初始位姿（保留示教夹爪刻度）；持物任务（如拿起来）绝不回初始位姿。"""
+    from unittest.mock import MagicMock
+
+    from so101.agent.loop import run_closed_loop
+    from so101.agent.state import state
+
+    home_ticks = {1: 2048, 2: 1450, 3: 2700, 4: 2250, 5: 2048, 6: 1200}
+    scan_ticks = {1: 2048, 2: 1650, 3: 2500, 4: 2600, 5: 2048, 6: kinematics.gripper_open_tick()}
+    place_end_ticks = {1: 2400, 2: 2000, 3: 2100, 4: 2700, 5: 2200, 6: kinematics.gripper_open_tick()}
+    pick_hold_ticks = {1: 2200, 2: 1900, 3: 2200, 4: 2600, 5: 2048, 6: 1550}
+    fake_calib = {
+        "calibrated": True,
+        "record_roll_deg": 0.0,
+        "surface_z_mm": -100.0,
+        "scan_ticks": dict(scan_ticks),
+        "homography": [[0.2, 0, 140], [0, 0.2, -100], [0, 0, 1]],
+    }
+
+    def _run_case(instruction: str, holding_after: bool, end_ticks: dict[int, int]) -> list[dict[int, int]]:
+        preset_targets: list[dict[int, int]] = []
+        step_done = [False]
+
+        def fake_preset(_bus, _cur, tgt, **_kw):
+            preset_targets.append(dict(tgt))
+            return True, MagicMock(elapsed_s=0.4, aborted=False, blocked=False, achieved_ticks=dict(tgt))
+
+        def fake_llm(*_a, **_kw):
+            return {
+                "tool_name": "hover_pixel",
+                "tool_args": {"u": 400, "v": 300, "object_width_mm": 30, "object_height_mm": 25},
+                "thought": "go",
+                "latency_ms": 20,
+                "has_native_tool_call": True,
+                "assistant_message": {"role": "assistant", "content": ""},
+                "tool_call_id": "c1",
+            }
+
+        def fake_dispatch(ctx, _name, _args, _ticks):
+            step_done[0] = True
+            ctx.ever_held = True
+            ctx.placed_ok = not holding_after
+            ctx.last_holding = holding_after
+            ctx.close_commanded = holding_after
+            return (
+                {
+                    "ok": True,
+                    "placed": not holding_after,
+                    "holding": holding_after,
+                    "achieved": {"x_mm": 200.0, "y_mm": 0.0, "z_mm": 60.0},
+                },
+                0.8,
+                False,
+                False,
+                holding_after,
+            )
+
+        spec = AgentRunSpec(instruction=instruction, max_motion_s=40.0, dry_run=False)
+        state.begin("sess_auto_home", spec.instruction, False, 40.0)
+        with (
+            patch("so101.agent.loop.settings_repo.get", side_effect=lambda k, *a: "/dev/video2" if k == "camera_device" else None),
+            patch("so101.agent.loop.depth_hub.acquire_keepalive", return_value=None),
+            patch("so101.agent.loop.depth_hub.release_keepalive"),
+            patch("so101.agent.loop.load_handeye_calibration", return_value=fake_calib),
+            patch("so101.agent.loop.check_handeye_reprojection", return_value={"ok": True}),
+            patch("so101.agent.loop.safe_move_to_preset", side_effect=fake_preset),
+            patch("so101.agent.loop._call_llm_with_format_retry", side_effect=fake_llm),
+            patch("so101.agent.loop.dispatch_tool_call", side_effect=fake_dispatch),
+            patch("so101.agent.loop.agent_repo.add_step"),
+            patch("so101.agent.loop.agent_repo.finish_session"),
+            patch("so101.agent.loop.camera_hub.get_camera_params_for_device", return_value=(30, 640, 480, 0)),
+            patch("so101.agent.loop.camera_hub.current_seq", return_value=1),
+            patch("so101.agent.loop.camera_hub.latest_jpeg", return_value=(1, 1.0, b"\xff\xd8\xff\xd9")),
+            patch("so101.agent.loop.depth_hub.status_for_rgb", return_value={"available": False}),
+            patch("so101.agent.loop.depth_hub.capture_for_rgb", return_value=None),
+            patch("so101.agent.observe.capture_fresh_frame", return_value=b"\xff\xd8\xff\xd9"),
+        ):
+            run_closed_loop(
+                "sess_auto_home",
+                spec,
+                {"llm_model": "qwen3.8-flash", "llm_base_url": "http://x", "llm_api_key": "k"},
+                get_bus=lambda: MagicMock(),
+                get_ticks=lambda: dict(end_ticks if step_done[0] else scan_ticks),
+                append_step=state.append_step,
+                get_home_ticks=lambda: dict(home_ticks),
+            )
+        return preset_targets
+
+    # 1) 放物完成且空爪：必须自动回到示教初始位姿（含示教 J6=1200）
+    targets_empty = _run_case("把黑色打印件放到框里", holding_after=False, end_ticks=place_end_ticks)
+    assert targets_empty[-1] == home_ticks
+
+    # 2) 纯抓取完成且仍夹着物体：绝不回初始位姿
+    targets_holding = _run_case("把盘子的螺丝拿起来", holding_after=True, end_ticks=pick_hold_ticks)
+    assert home_ticks not in targets_holding
+
+
+
 

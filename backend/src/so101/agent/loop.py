@@ -1507,6 +1507,50 @@ def run_closed_loop(
                     )
                 except Exception:
                     pass
+        elif (
+            final_status == "success"
+            and not spec.dry_run
+            and not abort_event.is_set()
+            and bus is not None
+        ):
+            # 智能体普通任务成功完成且夹爪为空时，自动平滑回到初始位置（保留示教初始位姿夹爪刻度）；
+            # 若夹爪仍持物（如纯抓取“拿起来”任务）则绝不归位，保持当前举起姿态交给用户。
+            try:
+                already_home = "ctx" in locals() and bool(ctx.at_home_after_task)
+                ctx_holding = "ctx" in locals() and bool(ctx.last_holding)
+                if not already_home and not ctx_holding:
+                    cur_t = get_ticks()
+                    live_g = cur_t.get(6)
+                    live_holding = (
+                        bool(kinematics.is_gripper_holding(live_g))
+                        if live_g is not None
+                        else False
+                    )
+                    if not live_holding:
+                        raw_home = get_home_ticks() if get_home_ticks is not None else None
+                        if raw_home:
+                            home_target = {int(k): int(v) for k, v in raw_home.items()}
+                        else:
+                            home_target = {
+                                **kinematics.SAFE_HOME_TICKS,
+                                6: cur_t.get(6, kinematics.gripper_open_tick()),
+                            }
+                        if not _is_at_scan_pose(cur_t, home_target) or (
+                            6 in home_target and live_g is not None and abs(int(live_g) - int(home_target[6])) > 25
+                        ):
+                            _, mr_home = safe_move_to_preset(
+                                bus,
+                                cur_t,
+                                home_target,
+                                abort_fn=abort_event.is_set,
+                                enable_gravity_trim=False,
+                                settle_after_s=0.06,
+                                max_speed_rad_s=2.85,
+                            )
+                            if not mr_home.aborted and not mr_home.blocked:
+                                logger.info("任务完成且空爪，已自动回到初始位置 (%.2fs)", float(mr_home.elapsed_s))
+            except Exception as home_exc:
+                logger.warning("任务完成后自动回初始位置失败（已忽略）: %s", home_exc)
         try:
             db_writer.shutdown(wait=True)
         except Exception:
