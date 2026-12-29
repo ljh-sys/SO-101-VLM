@@ -38,8 +38,9 @@ _ARM_CHAIN_LEN_MM = sum(
 )
 
 
-# 实用三维灵巧球形包络比例（避开肘部完全拉直奇异点与 J2 极限重力力矩区，兼顾远端可达性与精度）
-_DEXTROUS_SPHERICAL_REACH_RATIO = 0.85
+# 实用三维灵巧球形包络比例（0.91 对应 ~376mm 球距，覆盖桌面 pitch>=62° 的全部实用抓取空间，
+# 同时严格挡住 >91% 肘部拉直奇异点与极限力矩区，具体姿态可行性由 solve_ik_flexible_pitch 结合真实限位裁决）
+_DEXTROUS_SPHERICAL_REACH_RATIO = 0.91
 
 
 def max_spherical_reach_mm() -> float:

@@ -1,6 +1,7 @@
 <template>
   <a-config-provider :locale="zhCN" :theme="theme">
     <a-app :message="messageConfig">
+      <AppHeader v-if="showHeader" :has-sidebar="true" />
       <router-view v-slot="{ Component, route }">
         <keep-alive v-if="!route.meta.public">
           <component :is="Component" />
@@ -12,8 +13,14 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
+import { useRoute } from 'vue-router'
 import { App as AApp, ConfigProvider as AConfigProvider } from 'ant-design-vue'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
+import AppHeader from './components/AppHeader.vue'
+
+const currentRoute = useRoute()
+const showHeader = computed(() => Boolean(currentRoute.matched.length) && !currentRoute.meta.public)
 
 const messageConfig = { top: '68px', duration: 1, maxCount: 2 }
 

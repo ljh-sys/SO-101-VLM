@@ -1984,3 +1984,26 @@ def test_empty_grasp_returns_rapidly_to_scan_pose_and_clears_hover_state(monkeyp
     assert ctx.last_hover_target_xy is None
     assert ctx.hover_obj_center_xy_mm is None
     assert ctx.hover_jaw_edges_xy_mm is None
+
+
+def test_far_desktop_reach_allows_physically_reachable_target_and_blocks_overstretch() -> None:
+    """复现实机远端误报 (320.4, 159.0, -90.0)：354.3mm 球距可精准逆解(误差<1mm)须放行，真正超限(>93%)仍严格拦截。"""
+    from so101.motion.cartesian_primitives import preflight_cartesian_waypoints
+    from so101.motion.pick_primitives import _select_descent_pitch
+
+    # 截图实测点 (320.4, 159.0, -90.0) 与更深贴桌 -98.0mm 均须通过球形包络与端点预检
+    for z_val in (-90.0, -98.0):
+        ok_env, msg_env = kinematics.check_spherical_reach(320.4, 159.0, z_val)
+        assert ok_env is True, f"z={z_val} unexpectedly rejected: {msg_env}"
+        p_sel = _select_descent_pitch(320.4, 159.0, z_val, 80.0, 0.0, dict(kinematics.SAFE_HOME_TICKS))
+        ok_pre, err_pre, sols = preflight_cartesian_waypoints(
+            [("抓取深度", 320.4, 159.0, z_val, p_sel, 0.0)],
+            seed_ticks=dict(kinematics.SAFE_HOME_TICKS),
+        )
+        assert ok_pre is True, f"preflight failed at z={z_val}: {err_pre}"
+        assert len(sols) == 1
+
+    # 真正超过物理展长的远点 (430.0, 150.0, -90.0) 仍必须被球形包络拦截
+    ok_far, _ = kinematics.check_spherical_reach(430.0, 150.0, -90.0)
+    assert ok_far is False
+

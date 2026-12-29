@@ -1,5 +1,4 @@
 <template>
-  <AppHeader :has-sidebar="true" :connected="connected" :status-text="connected ? '串口已连接' : '未连接'" />
   <div class="mobile-drawer-backdrop" :class="{ 'is-open': mobileSidebarOpen }" @click="closeMobileSidebar" />
 
   <main class="dataset-workspace">
@@ -271,8 +270,8 @@
           <div class="kpi-row">
             <div class="kpi-item">
               <span class="kpi-value">
-                {{ activeDataset.total_episodes }}
-                <span class="kpi-sub">/ {{ activeDataset.target_episodes }}</span>
+                <NumberFlow :value="activeDataset.total_episodes" />
+                <span class="kpi-sub">/ <NumberFlow :value="activeDataset.target_episodes" /></span>
               </span>
               <span class="kpi-label">已收录条数</span>
             </div>
@@ -280,9 +279,9 @@
             <div class="kpi-item">
               <span class="kpi-value">
                 <template v-if="rawDurationParts.mins > 0">
-                  {{ rawDurationParts.mins }}<span class="kpi-sub kpi-unit">m</span>
+                  <NumberFlow :value="rawDurationParts.mins" /><span class="kpi-sub kpi-unit">m</span>
                 </template>
-                {{ rawDurationParts.secs }}<span class="kpi-sub">s</span>
+                <NumberFlow :value="Number(rawDurationParts.secs)" :format="rawDurationParts.mins > 0 ? { minimumIntegerDigits: 2 } : undefined" /><span class="kpi-sub">s</span>
               </span>
               <span class="kpi-label">总原始时长</span>
             </div>
@@ -290,9 +289,9 @@
             <div class="kpi-item">
               <span class="kpi-value">
                 <template v-if="procDurationParts.mins > 0">
-                  {{ procDurationParts.mins }}<span class="kpi-sub kpi-unit">m</span>
+                  <NumberFlow :value="procDurationParts.mins" /><span class="kpi-sub kpi-unit">m</span>
                 </template>
-                {{ procDurationParts.secs }}<span class="kpi-sub">s</span>
+                <NumberFlow :value="Number(procDurationParts.secs)" :format="procDurationParts.mins > 0 ? { minimumIntegerDigits: 2 } : undefined" /><span class="kpi-sub">s</span>
               </span>
               <span class="kpi-label">总处理后时长</span>
             </div>
@@ -719,6 +718,7 @@
 </template>
 
 <script setup lang="ts">
+import NumberFlow from '@number-flow/vue'
 import { computed, onMounted, reactive, ref } from 'vue'
 import {
   App as AntApp,
@@ -746,7 +746,6 @@ import {
   VideoCameraOutlined,
 } from '@ant-design/icons-vue'
 import { api, errorMessage } from '../api'
-import AppHeader from '../components/AppHeader.vue'
 import CameraPanel from '../components/CameraPanel.vue'
 import { useRobotStatus } from '../composables/useRobotStatus'
 import { useMobileSidebar } from '../composables/useMobileSidebar'

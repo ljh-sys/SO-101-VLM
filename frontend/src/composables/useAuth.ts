@@ -38,6 +38,10 @@ interface BootWindow extends Window {
   __so101AuthBoot?: Promise<AuthStatusResp | null>
 }
 
+export function getAuthCheckedSync(): boolean | null {
+  return checked.value ? authenticated.value : null
+}
+
 export async function ensureAuthChecked(force = false): Promise<boolean> {
   if (checked.value && !force) return authenticated.value
   if (inflightCheck && !force) return inflightCheck

@@ -326,11 +326,24 @@ def _select_descent_pitch(
             err0 = 99.0
             best_pitch = max(78.0, min(90.0, float(curr_pitch) + 6.0))
             best_score = (-1, -99.0)
-        raw_cands = [88.0, 86.0, 84.0, 82.0, 80.0, round(float(curr_pitch), 1), 78.0, 76.0, 74.0]
+        raw_cands = [
+            88.0,
+            86.0,
+            84.0,
+            82.0,
+            80.0,
+            round(float(curr_pitch), 1),
+            78.0,
+            76.0,
+            74.0,
+            70.0,
+            66.0,
+            62.0,
+        ]
         seen: set[float] = set()
         cands: list[float] = []
         for p in sorted(raw_cands, reverse=True):
-            if 72.0 <= p < nominal - 0.5 and p not in seen:
+            if 60.0 <= p < nominal - 0.5 and p not in seen:
                 seen.add(p)
                 cands.append(p)
         for cand_p in cands:

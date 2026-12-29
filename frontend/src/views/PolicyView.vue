@@ -1,5 +1,4 @@
 <template>
-  <AppHeader :has-sidebar="true" :connected="connected" :status-text="connected ? '串口已连接' : '未连接'" />
   <div class="mobile-drawer-backdrop" :class="{ 'is-open': mobileSidebarOpen }" @click="closeMobileSidebar" />
 
   <main class="policy-workspace">
@@ -138,20 +137,20 @@
         <section class="hero-strip">
           <div class="kpi-row">
             <div class="kpi-item">
-              <span class="kpi-value">{{ activeRunner.chunk_count }}</span>
+              <span class="kpi-value"><NumberFlow :value="activeRunner.chunk_count" /></span>
               <span class="kpi-label">推理块数</span>
             </div>
             <div class="kpi-sep" />
             <div class="kpi-item">
               <span class="kpi-value">
-                {{ activeRunner.avg_infer_ms > 0 ? Math.round(activeRunner.avg_infer_ms) : '—' }}<span v-if="activeRunner.avg_infer_ms > 0" class="kpi-sub">ms</span>
+                <NumberFlow v-if="activeRunner.avg_infer_ms > 0" :value="Math.round(activeRunner.avg_infer_ms)" /><template v-else>—</template><span v-if="activeRunner.avg_infer_ms > 0" class="kpi-sub">ms</span>
               </span>
               <span class="kpi-label">推理耗时</span>
             </div>
             <div class="kpi-sep" />
             <div class="kpi-item">
               <span class="kpi-value">
-                {{ activeRunner.elapsed_s > 0 ? activeRunner.elapsed_s.toFixed(1) : '0.0' }}<span class="kpi-sub">s</span>
+                <NumberFlow :value="activeRunner.elapsed_s > 0 ? activeRunner.elapsed_s : 0" :format="{ minimumFractionDigits: 1, maximumFractionDigits: 1 }" /><span class="kpi-sub">s</span>
               </span>
               <span class="kpi-label">本次时长</span>
             </div>
@@ -374,6 +373,7 @@
 </template>
 
 <script setup lang="ts">
+import NumberFlow from '@number-flow/vue'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
@@ -396,7 +396,6 @@ import {
   StopOutlined,
 } from '@ant-design/icons-vue'
 import { api, errorMessage } from '../api'
-import AppHeader from '../components/AppHeader.vue'
 import CameraPanel from '../components/CameraPanel.vue'
 import { useAuth } from '../composables/useAuth'
 import { useRobotStatus } from '../composables/useRobotStatus'

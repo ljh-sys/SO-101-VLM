@@ -1,7 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import type { RouteRecordRaw } from 'vue-router'
 import { setUnauthorizedHandler } from './api'
-import { clearAuthState, ensureAuthChecked } from './composables/useAuth'
+import { clearAuthState, ensureAuthChecked, getAuthCheckedSync } from './composables/useAuth'
 
 const routeLoaders: Record<string, () => Promise<unknown>> = {
   '/': () => import('./views/HomeView.vue'),
@@ -75,8 +75,7 @@ setUnauthorizedHandler(() => {
   }
 })
 
-router.beforeEach(async (to) => {
-  const ok = await ensureAuthChecked()
+function resolveAuthGuard(to: { path: string; fullPath: string; meta: Record<string, unknown> }, ok: boolean) {
   if (to.meta.public) {
     if (ok && to.path === '/login') {
       return { path: '/' }
@@ -87,6 +86,14 @@ router.beforeEach(async (to) => {
     return { path: '/login', query: { redirect: to.fullPath } }
   }
   return true
+}
+
+router.beforeEach((to) => {
+  const cached = getAuthCheckedSync()
+  if (cached !== null) {
+    return resolveAuthGuard(to, cached)
+  }
+  return ensureAuthChecked().then((ok) => resolveAuthGuard(to, ok))
 })
 
 router.afterEach((to) => {

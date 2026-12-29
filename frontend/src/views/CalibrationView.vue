@@ -1,9 +1,4 @@
 <template>
-  <AppHeader
-    :has-sidebar="true"
-    :connected="headerConnected"
-    :status-text="headerStatusText"
-  />
   <div class="mobile-drawer-backdrop" :class="{ 'is-open': mobileSidebarOpen }" @click="closeMobileSidebar" />
 
   <main class="calib-workspace">
@@ -371,12 +366,12 @@
                   </div>
                   <div class="res-box">
                     <span class="res-k">标定精度</span>
-                    <span class="res-v good">{{ calib.mean_error_mm != null ? `${calib.mean_error_mm} mm` : '--' }}</span>
+                    <span class="res-v good"><NumberFlow v-if="calib.mean_error_mm != null" :value="Number(calib.mean_error_mm)" suffix=" mm" /><template v-else>--</template></span>
                   </div>
                   <div class="res-box">
                     <span class="res-k">P0 检验</span>
                     <span class="res-v" :class="{ good: (calib.check_error_mm ?? 99) < 3.5 }">
-                      {{ calib.check_error_mm != null ? `${calib.check_error_mm} mm` : '未录 P0' }}
+                      <NumberFlow v-if="calib.check_error_mm != null" :value="Number(calib.check_error_mm)" suffix=" mm" /><template v-else>未录 P0</template>
                     </span>
                   </div>
                 </div>
@@ -1011,12 +1006,12 @@
                   </div>
                   <div class="res-box">
                     <span class="res-k">拟合误差{{ calib.residual_field ? ' · RBF' : '' }}</span>
-                    <span class="res-v good">{{ calib.mean_error_mm ?? '--' }} mm</span>
+                    <span class="res-v good"><NumberFlow v-if="calib.mean_error_mm != null" :value="Number(calib.mean_error_mm)" suffix=" mm" /><template v-else>-- mm</template></span>
                   </div>
                   <div class="res-box">
                     <span class="res-k">P0 检验</span>
                     <span class="res-v" :class="{ good: (calib.check_error_mm ?? 99) < 3.5 }">
-                      {{ calib.check_error_mm != null ? `${calib.check_error_mm} mm` : '未录 P0' }}
+                      <NumberFlow v-if="calib.check_error_mm != null" :value="Number(calib.check_error_mm)" suffix=" mm" /><template v-else>未录 P0</template>
                     </span>
                   </div>
                 </div>
@@ -1072,6 +1067,7 @@
 </template>
 
 <script setup lang="ts">
+import NumberFlow from '@number-flow/vue'
 import { computed, onActivated, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
@@ -1099,7 +1095,6 @@ import {
   UndoOutlined,
   UploadOutlined,
 } from '@ant-design/icons-vue'
-import AppHeader from '../components/AppHeader.vue'
 import EndEffectorCalibPanel from '../components/EndEffectorCalibPanel.vue'
 import PostureCalibPanel from '../components/PostureCalibPanel.vue'
 import Handeye6DoFPanel from '../components/Handeye6DoFPanel.vue'
@@ -1225,24 +1220,6 @@ const robot = reactive<CalibrationStateResponse['robot']>({
   pose: null,
 })
 
-const headerConnected = computed(() => {
-  if (activeTab.value === 'posture') return postureStatus.connected || robot.connected
-  if (activeTab.value === 'end-effector') return eeStatus.connected
-  return robot.connected
-})
-
-const headerStatusText = computed(() => {
-  if (activeTab.value === 'posture') {
-    if (postureStatus.configured) return '已配置姿态校准'
-    return headerConnected.value ? '串口已连接' : '未连接'
-  }
-  if (activeTab.value === 'end-effector') {
-    if (eeStatus.calibrated) return '已完成夹爪标定'
-    return eeStatus.connected ? '串口已连接' : '未连接'
-  }
-  if (calib.calibrated) return '已完成手眼标定'
-  return robot.connected ? '串口已连接' : '未连接'
-})
 
 const activeIoBusy = computed(() => {
   if (activeTab.value === 'handeye') return busy.value
@@ -1985,6 +1962,7 @@ watch(activeTab, (tab) => {
 
 onActivated(() => {
   pageActive.value = true
+  if (route.path !== '/calibration') return
   const qTab = route.query.tab
   if (qTab !== undefined && qTab !== null && qTab !== '') {
     activeTab.value = resolveTab(qTab)

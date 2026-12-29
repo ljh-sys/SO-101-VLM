@@ -13,6 +13,7 @@ export default defineConfig({
           groups: [
             { name: 'vendor-vue', test: /[\\/]node_modules[\\/](vue|vue-router|@vue)[\\/]/ },
             { name: 'vendor-three', test: /[\\/]node_modules[\\/](three|urdf-loader)[\\/]/ },
+            { name: 'vendor-motion', test: /[\\/]node_modules[\\/](motion|motion-dom|motion-utils|@number-flow|number-flow)[\\/]/ },
           ],
         },
       },

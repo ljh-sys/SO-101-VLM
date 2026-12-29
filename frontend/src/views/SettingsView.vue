@@ -1,5 +1,4 @@
 <template>
-  <AppHeader :has-sidebar="true" :connected="connected" :status-text="statusText" />
   <div class="mobile-drawer-backdrop" :class="{ 'is-open': mobileSidebarOpen }" @click="closeMobileSidebar" />
 
   <main class="settings-workspace">
@@ -345,7 +344,6 @@ import {
   SyncOutlined,
 } from '@ant-design/icons-vue'
 import AccountManagePanel from '../components/AccountManagePanel.vue'
-import AppHeader from '../components/AppHeader.vue'
 import CameraPanel from '../components/CameraPanel.vue'
 import CloudStoragePanel from '../components/CloudStoragePanel.vue'
 import { api, errorMessage } from '../api'
@@ -448,6 +446,7 @@ watch(
 )
 
 onActivated(() => {
+  if (route.path !== '/settings') return
   const qTab = route.query.tab
   if (qTab !== undefined && qTab !== null && qTab !== '') {
     activeSection.value = normalizeSection(qTab)
@@ -481,11 +480,6 @@ const portOptions = computed(() => {
     options.unshift({ label: `${serialPort.value} (未检测到)`, value: serialPort.value })
   }
   return options
-})
-
-const statusText = computed(() => {
-  if (connected.value) return `已连接 ${activePort.value ?? '--'}`
-  return serialPort.value ? `未连接 · ${serialPort.value}` : '未连接'
 })
 
 async function refreshPorts(): Promise<void> {

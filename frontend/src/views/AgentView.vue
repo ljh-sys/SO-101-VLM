@@ -1,5 +1,4 @@
 <template>
-  <AppHeader :has-sidebar="true" :connected="connected" :status-text="connected ? '串口已连接' : '未连接'" />
   <div class="mobile-drawer-backdrop" :class="{ 'is-open': mobileSidebarOpen }" @click="closeMobileSidebar" />
 
   <main class="agent-workspace">
@@ -202,7 +201,7 @@
                       {{ statusLabel(displayedTurn.status) }}
                     </span>
                     <span class="meta-stats">
-                      {{ displayedTurn.step_count }} 步<template v-if="!historyView && displayedTurn.elapsed_s > 0"> · {{ displayedTurn.elapsed_s }}s</template>
+                      <NumberFlow :value="displayedTurn.step_count" /> 步<template v-if="!historyView && displayedTurn.elapsed_s > 0"> · <NumberFlow :value="Number(displayedTurn.elapsed_s)" :format="{ minimumFractionDigits: 1, maximumFractionDigits: 1 }" suffix="s" /></template>
                     </span>
                   </div>
 
@@ -391,6 +390,7 @@
 </template>
 
 <script setup lang="ts">
+import NumberFlow from '@number-flow/vue'
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
@@ -415,7 +415,6 @@ import {
   RollbackOutlined,
   SettingOutlined,
 } from '@ant-design/icons-vue'
-import AppHeader from '../components/AppHeader.vue'
 import AgentPlanBar from '../components/AgentPlanBar.vue'
 import CameraPanel from '../components/CameraPanel.vue'
 import { useRobotStatus } from '../composables/useRobotStatus'
@@ -531,6 +530,7 @@ const runStatus = ref<AgentRunStatusResponse>({
 const liveTurn = ref<AgentTurn | null>(null)
 const clearedRunSignature = ref<string | null>(null)
 const historyView = ref<AgentRunStatusResponse | null>(null)
+let historyLoadSeq = 0
 const sessions = ref<AgentSessionRecord[]>([])
 
 const loopRunning = computed(() => runStatus.value.running)
@@ -890,59 +890,99 @@ function syncLoopIntoTurn(loopData: AgentRunStatusResponse): void {
   }
 }
 
+function buildHistoryDetailResponse(res: AgentSessionDetailResponse): AgentRunStatusResponse {
+  const s = res.session
+  const steps: AgentLoopStep[] = res.steps.map((row) => {
+    let parsedArgs: Record<string, unknown> = {}
+    let parsedRes: Record<string, unknown> = {}
+    try { parsedArgs = JSON.parse(row.tool_args || '{}') } catch { /* 忽略 */ }
+    try { parsedRes = JSON.parse(row.result || '{}') } catch { /* 忽略 */ }
+    return {
+      step: row.step_index,
+      tool: row.tool_name,
+      args: parsedArgs,
+      thought: row.thought,
+      result: parsedRes,
+      failure_tag: typeof parsedRes.failure_tag === 'string' ? parsedRes.failure_tag : undefined,
+      xyz: { x: row.tcp_x, y: row.tcp_y, z: row.tcp_z },
+      holding: Boolean(row.holding),
+      blocked: Boolean(row.blocked),
+      latency_ms: row.latency_ms,
+      move_s: typeof parsedRes.elapsed_s === 'number' ? parsedRes.elapsed_s : undefined,
+    }
+  })
+  return {
+    session_id: s.id,
+    running: s.status === 'running',
+    status: s.status,
+    instruction: s.instruction,
+    dry_run: Boolean(s.dry_run),
+    step_count: Math.max(s.total_steps, steps.length),
+    motion_s: 0,
+    max_motion_s: 45,
+    elapsed_s: 0,
+    summary: s.summary,
+    error: '',
+    steps,
+  }
+}
+
 async function openHistorySession(sessionId: string): Promise<void> {
   closeMobileSidebar()
+  // 若点击的正是当前正在运行（或当前实时视图已持有）的会话，直接切回实时流，绝不锁死在静态历史快照中
+  if (
+    runStatus.value.session_id === sessionId &&
+    (runStatus.value.running || liveTurn.value?.sessionId === sessionId)
+  ) {
+    historyLoadSeq += 1
+    historyView.value = null
+    syncLoopIntoTurn(runStatus.value)
+    void fetchState()
+    agentPoller.kick(false)
+    void scrollThreadToBottom()
+    return
+  }
+
+  const reqSeq = ++historyLoadSeq
   try {
     const res = await api<AgentSessionDetailResponse>(`/api/agent/sessions/${sessionId}`)
-    const s = res.session
-    const steps: AgentLoopStep[] = res.steps.map((row) => {
-      let parsedArgs: Record<string, unknown> = {}
-      let parsedRes: Record<string, unknown> = {}
-      try { parsedArgs = JSON.parse(row.tool_args || '{}') } catch { /* 忽略 */ }
-      try { parsedRes = JSON.parse(row.result || '{}') } catch { /* 忽略 */ }
-      return {
-        step: row.step_index,
-        tool: row.tool_name,
-        args: parsedArgs,
-        thought: row.thought,
-        result: parsedRes,
-        failure_tag: typeof parsedRes.failure_tag === 'string' ? parsedRes.failure_tag : undefined,
-        xyz: { x: row.tcp_x, y: row.tcp_y, z: row.tcp_z },
-        holding: Boolean(row.holding),
-        blocked: Boolean(row.blocked),
-        latency_ms: row.latency_ms,
-        move_s: typeof parsedRes.elapsed_s === 'number' ? parsedRes.elapsed_s : undefined,
-      }
-    })
-    historyView.value = {
-      session_id: s.id,
-      running: false,
-      status: s.status,
-      instruction: s.instruction,
-      dry_run: Boolean(s.dry_run),
-      step_count: s.total_steps,
-      motion_s: 0,
-      max_motion_s: 45,
-      elapsed_s: 0,
-      summary: s.summary,
-      error: '',
-      steps,
+    if (reqSeq !== historyLoadSeq) return
+    const detail = buildHistoryDetailResponse(res)
+    // 请求返回期间实时轮询已同步到同一会话时，同样交由实时视图展示
+    if (
+      runStatus.value.session_id === detail.session_id &&
+      (runStatus.value.running || liveTurn.value?.sessionId === detail.session_id)
+    ) {
+      historyView.value = null
+      syncLoopIntoTurn(runStatus.value)
+      void scrollThreadToBottom()
+      return
+    }
+    historyView.value = detail
+    if (detail.status === 'running') {
+      // 左侧点击了一条刚启动的运行中记录但 runStatus 尚未追上时，立即拉取实时状态接管
+      void fetchState()
+      agentPoller.kick(false)
     }
     await nextTick()
     chatThreadEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
   } catch (err) {
+    if (reqSeq !== historyLoadSeq) return
     message.error(`加载历史会话失败: ${errorMessage(err)}`)
   }
 }
 
 function exitHistoryView(): void {
+  historyLoadSeq += 1
   historyView.value = null
+  void fetchState()
   void scrollThreadToBottom()
 }
 
 function startNewChat(): void {
   closeMobileSidebar()
   if (loopRunning.value) return
+  historyLoadSeq += 1
   if (runStatus.value.status !== 'idle' && runStatus.value.instruction) {
     clearedRunSignature.value = runSignature(runStatus.value)
   }
@@ -964,10 +1004,35 @@ async function fetchState(): Promise<void> {
   if (resetting.value) return
   try {
     const wasRunning = loopRunning.value
+    const prevSessionId = runStatus.value.session_id
     const loopData = await api<AgentRunStatusResponse>('/api/agent/run/status')
     if (loopData.status !== 'idle' || runStatus.value.status === 'running') {
       runStatus.value = loopData
       syncLoopIntoTurn(loopData)
+    }
+    // 1) 若当前 historyView 展示的正好就是正在运行/刚同步的实时会话，立即自动切回实时流，杜绝卡死在「执行中 0 步」
+    // 2) 若后台刚启动了全新运行中任务（例如从数采页启动后切回智能体页），自动退出旧的「历史回放」展示实时进度
+    if (historyView.value) {
+      const hvSid = historyView.value.session_id
+      const isSameAsLive = Boolean(hvSid && loopData.session_id && hvSid === loopData.session_id)
+      const startedNewLiveRun = Boolean(
+        loopData.running && loopData.session_id && loopData.session_id !== prevSessionId,
+      )
+      if (isSameAsLive || startedNewLiveRun) {
+        historyLoadSeq += 1
+        historyView.value = null
+        syncLoopIntoTurn(loopData)
+        void scrollThreadToBottom()
+      } else if (historyView.value.status === 'running' && hvSid) {
+        // 兜底：若回放中的非当前会话在库里仍标记为 running，持续刷新详情直到终态
+        const refreshSeq = historyLoadSeq
+        void api<AgentSessionDetailResponse>(`/api/agent/sessions/${hvSid}`)
+          .then((detailRes) => {
+            if (refreshSeq !== historyLoadSeq || historyView.value?.session_id !== hvSid) return
+            historyView.value = buildHistoryDetailResponse(detailRes)
+          })
+          .catch(() => { /* 忽略 */ })
+      }
     }
     const staleSession =
       Boolean(loopData.session_id) &&
@@ -979,7 +1044,10 @@ async function fetchState(): Promise<void> {
     const missingActiveSession =
       Boolean(loopData.session_id) &&
       !sessions.value.some((s) => s.id === loopData.session_id)
-    if ((wasRunning && !loopData.running) || staleSession || missingActiveSession) {
+    const staleRunningInList = sessions.value.some(
+      (s) => s.status === 'running' && s.id !== loopData.session_id,
+    )
+    if ((wasRunning && !loopData.running) || staleSession || missingActiveSession || staleRunningInList) {
       void loadSessions()
     }
   } catch {
@@ -988,7 +1056,7 @@ async function fetchState(): Promise<void> {
 }
 
 const agentPoller = useSmartPoll(fetchState, {
-  getIntervalMs: () => (loopRunning.value ? 700 : 2500),
+  getIntervalMs: () => (loopRunning.value || historyView.value?.status === 'running' ? 700 : 2500),
 })
 
 function onComposerKeydown(e: KeyboardEvent): void {

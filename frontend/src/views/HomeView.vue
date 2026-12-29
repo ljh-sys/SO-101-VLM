@@ -1,5 +1,4 @@
 <template>
-  <AppHeader :has-sidebar="true" :connected="connected" :status-text="headerStatus" />
   <div class="mobile-drawer-backdrop" :class="{ 'is-open': mobileSidebarOpen }" @click="closeMobileSidebar" />
 
   <main class="home-workbench">
@@ -220,7 +219,7 @@
             暂无动作，点击右上角「+」保存当前位姿（安全归位需先示教一次初始位姿）
           </div>
 
-          <template v-else>
+          <template v-else-if="actionsLoaded">
             <div v-if="!hasHomeAction" class="home-missing-hint">
               尚未示教初始位姿，安全归位需先点击右上角「+」记录一次初始位姿
             </div>
@@ -308,7 +307,7 @@
               class="speed-slider"
               @after-change="onSpeedChange"
             />
-            <button type="button" class="speed-pill" @click="resetSpeed">{{ speedPercent }}%</button>
+            <button type="button" class="speed-pill" @click="resetSpeed"><NumberFlow :value="speedPercent" suffix="%" /></button>
           </div>
 
           <div class="play-row">
@@ -372,6 +371,7 @@
 </template>
 
 <script setup lang="ts">
+import NumberFlow from '@number-flow/vue'
 import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
@@ -399,7 +399,6 @@ import {
   PlusOutlined,
   ReloadOutlined,
 } from '@ant-design/icons-vue'
-import AppHeader from '../components/AppHeader.vue'
 import type RobotViewerType from '../components/RobotViewer.vue'
 import { clearAuthState } from '../composables/useAuth'
 
@@ -527,12 +526,6 @@ const hasHomeAction = computed(() => actions.value.some((a) => isHomeAction(a)))
 
 let wsUnsub: (() => void) | null = null
 let playTimer: ReturnType<typeof setInterval> | null = null
-
-const headerStatus = computed(() => {
-  if (!connected.value) return '未连接'
-  if (freeze.value) return '姿态预览'
-  return socketState.value === 'open' ? '已连接' : '重连中'
-})
 
 const liveTicks = computed<Record<string, number>>(() => {
   const out: Record<string, number> = {}

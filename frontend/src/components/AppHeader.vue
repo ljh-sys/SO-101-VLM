@@ -20,11 +20,13 @@
       </RouterLink>
     </div>
 
-    <nav class="app-tabs" aria-label="主导航">
+    <nav ref="tabsNavRef" class="app-tabs" aria-label="主导航">
+      <span ref="tabIndicatorRef" class="tab-indicator" aria-hidden="true" />
       <RouterLink
         v-for="tab in NAV_TABS"
         :key="tab.to"
         :to="tab.to"
+        :data-to="tab.to"
         class="app-tab"
         :class="{ active: isTabActive(tab.to) }"
         :aria-current="isTabActive(tab.to) ? 'page' : undefined"
@@ -181,7 +183,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   App as AntApp,
   Dropdown as ADropdown,
@@ -197,6 +199,7 @@ import { useRobotStatus } from '../composables/useRobotStatus'
 import { useTeachMode } from '../composables/useTeachMode'
 import { useMobileSidebar } from '../composables/useMobileSidebar'
 import RobotLogo from './RobotLogo.vue'
+import { animate, prefersReducedMotion } from '../utils/motionKit'
 
 interface NavTab {
   to: string
@@ -347,12 +350,89 @@ async function onToggleTeachMode(): Promise<void> {
   }
 }
 
+const tabsNavRef = ref<HTMLElement | null>(null)
+const tabIndicatorRef = ref<HTMLElement | null>(null)
+let indicatorAnim: { stop?: () => void } | null = null
+let tabsResizeObs: ResizeObserver | null = null
+let indicatorInitialized = false
+let lastNavWidth = 0
+
+function stopIndicatorAnim(): void {
+  if (indicatorAnim && typeof indicatorAnim.stop === 'function') {
+    try {
+      indicatorAnim.stop()
+    } catch {
+      // ignore
+    }
+    indicatorAnim = null
+  }
+}
+
+function syncTabIndicator(instant = false): void {
+  const nav = tabsNavRef.value
+  const ind = tabIndicatorRef.value
+  if (!nav || !ind || !nav.isConnected) return
+  const active =
+    nav.querySelector<HTMLElement>(`.app-tab[data-to="${route.path}"]`)
+    || nav.querySelector<HTMLElement>('.app-tab.active')
+  if (!active) return
+  const x = active.offsetLeft
+  const w = active.offsetWidth
+  if (w <= 0) return
+
+  lastNavWidth = nav.clientWidth
+  const doSpring = !instant && indicatorInitialized && !prefersReducedMotion()
+  ind.style.opacity = '1'
+
+  if (doSpring) {
+    indicatorAnim = animate(
+      ind,
+      { x, width: w },
+      { type: 'spring', stiffness: 460, damping: 34, mass: 0.78 },
+    )
+  } else {
+    stopIndicatorAnim()
+    ind.style.transform = `translateX(${x}px)`
+    ind.style.width = `${w}px`
+  }
+  indicatorInitialized = true
+}
+
+watch(
+  () => route.path,
+  () => {
+    syncTabIndicator(false)
+  },
+)
+
 onMounted(() => {
   void syncTeachModeState()
   retainRobotStatusPolling()
+  void nextTick(() => syncTabIndicator(true))
+  const nav = tabsNavRef.value
+  if (typeof ResizeObserver !== 'undefined' && nav) {
+    lastNavWidth = nav.clientWidth
+    tabsResizeObs = new ResizeObserver(() => {
+      if (!tabsNavRef.value) return
+      const nw = tabsNavRef.value.clientWidth
+      if (nw > 0 && nw !== lastNavWidth) {
+        lastNavWidth = nw
+        syncTabIndicator(true)
+      }
+    })
+    tabsResizeObs.observe(nav)
+  }
+  if (typeof document !== 'undefined' && document.fonts && document.fonts.status !== 'loaded') {
+    void document.fonts.ready.then(() => syncTabIndicator(true))
+  }
 })
 
 onUnmounted(() => {
+  if (tabsResizeObs) {
+    tabsResizeObs.disconnect()
+    tabsResizeObs = null
+  }
+  stopIndicatorAnim()
   releaseRobotStatusPolling()
 })
 </script>
@@ -452,6 +532,7 @@ onUnmounted(() => {
 
 /* 顶部悬浮分段胶囊导航（选中白卡浮起 + 零宽度抖动，与右侧胶囊操作区视觉统一） */
 .app-tabs {
+  position: relative;
   justify-self: center;
   display: inline-flex;
   align-items: center;
@@ -472,8 +553,26 @@ onUnmounted(() => {
   display: none;
 }
 
+.tab-indicator {
+  position: absolute;
+  top: 3px;
+  left: 0;
+  height: 32px;
+  border-radius: 9px;
+  background: #ffffff;
+  box-shadow:
+    0 1px 3px rgba(15, 23, 42, 0.09),
+    0 0.5px 1px rgba(15, 23, 42, 0.05),
+    0 0 0 0.5px rgba(15, 23, 42, 0.05);
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0;
+  will-change: transform, width;
+}
+
 .app-tab {
   position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -511,18 +610,12 @@ onUnmounted(() => {
   outline-offset: -1px;
 }
 
-.app-tab.active {
+.app-tab.active,
+.app-tab.active:hover {
   color: #0f172a;
   font-weight: 600;
-  background: #ffffff;
-  box-shadow:
-    0 1px 3px rgba(15, 23, 42, 0.09),
-    0 0.5px 1px rgba(15, 23, 42, 0.05),
-    0 0 0 0.5px rgba(15, 23, 42, 0.05);
-}
-
-.app-tab.active:hover {
-  background: #ffffff;
+  background: transparent;
+  box-shadow: none;
 }
 
 .tab-label {
@@ -891,6 +984,7 @@ onUnmounted(() => {
   .brand-subtitle { display: none; }
   .app-tabs, .ctrl-dock { height: 36px; padding: 2.5px; border-radius: 10px; }
   .app-tab, .status-pill, .dock-btn { height: 29px; border-radius: 7.5px; }
+  .tab-indicator { top: 2.5px; height: 29px; border-radius: 7.5px; }
   .app-tab { padding: 0 9px; font-size: 13px; gap: 5px; }
   .tab-icon { width: 14px; height: 14px; }
   .account-btn { height: 36px; border-radius: 10px; padding: 0 9px 0 10px; }
@@ -946,6 +1040,11 @@ onUnmounted(() => {
     scrollbar-width: none;
   }
   .app-tabs::-webkit-scrollbar { display: none; }
+  .tab-indicator {
+    top: 2px;
+    height: 28px;
+    border-radius: 7.5px;
+  }
   .app-tab {
     flex: 1 1 0;
     min-width: 0;
