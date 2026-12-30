@@ -124,6 +124,13 @@ PLANNER_TOOLS: list[dict[str, Any]] = [
                                     "type": "number",
                                     "description": "仅 place/pick_place/cover 时可选：按现场物体真实尺寸估算的释放时指尖距桌面高度（mm），遵循通用几何：目标口沿/顶高 + 手持物体在指尖下方的悬垂半高（罩扣时略减 10~15mm 以便顺沿落罩）。",
                                 },
+                                "destination_label": {
+                                    "type": "string",
+                                    "description": (
+                                        "仅 place/pick_place/cover 时推荐填写：目标容器/区域的唯一短标签（如“右上浅口实心框”“右下镂空高篮”“左木框”“右杯子”）。"
+                                        "当存在多个容器时，必须包含可区分的画面方位+外观特征；同一类物品必须使用完全一致的 destination_label，不同类物品必须使用不同的 destination_label。"
+                                    ),
+                                },
                             },
                             "required": ["title", "instruction", "goal_type"],
                         },
@@ -168,6 +175,7 @@ def _planner_system_prompt(*, inventory_sort: bool = False) -> str:
         "   - **归位要求**：若原始指令要求最后回到初始位置，在末尾追加 1 条 `[home]` 子任务。\n"
         "4. 每条子指令必须独立、具体、精短（<= 50 字），只包含当前这一步的单一目标：\n"
         "   - **同类多物体必须给出唯一方位与外观区分**（例如标题用“左青物放右框 / 右青物放右框”，指令写明“画面偏中下/偏右下的青色圆物”，严禁多条子任务使用完全相同的模糊标题）；\n"
+        "   - **多容器分类必须显式区分每个容器的唯一方位与外观**：当画面有 2 个及以上容器（尤其是上下或左右紧挨的同色容器）时，每条子任务的 `title`、`instruction` 和 `destination_label` 都必须明确区分相对方位与结构特征（例如“右上实心浅框” vs “右下镂空高篮”），严禁笼统全部写成“右框/白框”；同一类别必须共用完全一致的 `destination_label`，不同类别必须指向不同容器；\n"
         "   - **严禁臆测毫米尺寸**，仅描述外观特征（如“小尺寸/细长/高容器”）并由底层通过网格跨度 `(span_u, span_v)` 实测真实尺寸。"
     )
 
@@ -297,6 +305,7 @@ def plan_complex_task(
         hint_mm: float | None = None
         if isinstance(hint_raw, (int, float)) and 0.0 <= float(hint_raw) <= 220.0:
             hint_mm = round(float(hint_raw), 1)
+        dest_label = str(raw.get("destination_label") or "").strip()[:18]
         actions = [(title, sub_inst)]
         instances = raw.get("source_instances")
         if (
@@ -330,6 +339,7 @@ def plan_complex_task(
                     instruction=action_instruction,
                     goal_type=gtype,
                     place_height_hint_mm=hint_mm,
+                    destination_label=dest_label,
                     status="running" if len(subtasks) == 0 else "pending",
                 )
             )
@@ -361,6 +371,7 @@ def plan_complex_task(
                         instruction=s.instruction,
                         goal_type=s.goal_type,
                         place_height_hint_mm=s.place_height_hint_mm,
+                        destination_label=s.destination_label,
                         status="running" if i == 0 else "pending",
                     )
                     for i, s in enumerate(kept)

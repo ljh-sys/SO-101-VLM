@@ -8,7 +8,9 @@ from so101 import kinematics
 from so101.agent.context import SessionContext
 from so101.agent.handlers.helpers import (
     _CONTAINER_INSTR_RE,
+    _COVER_OR_STACK_RE,
     _OPEN_CONTAINER_DROP_RE,
+    _WALLED_CONTAINER_RE,
     _dp,
     _refine_container_place_xy_from_3d,
     _resolve_auto_place_roll,
@@ -42,10 +44,12 @@ def handle_place_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
     else:
         place_target_h = 0.0
     depth_rim_meta_pl: dict[str, Any] | None = None
+    rim_elevated_pl = False
     if ctx.scan_depth_frame is not None and ctx.dry_arm is None:
         depth_rim_meta_pl = _dp().measure_container_rim_3d(ctx.scan_depth_frame, ctx.handeye_calib, u_init, v_init)
         if depth_rim_meta_pl.get("reliable"):
             if depth_rim_meta_pl.get("is_elevated"):
+                rim_elevated_pl = True
                 rim_h = float(depth_rim_meta_pl["rim_height_mm"])
                 if (
                     args.get("place_target_height_mm") is None
@@ -60,6 +64,15 @@ def handle_place_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                     place_h = min_safe_drop
             elif not is_container_instr and float(depth_rim_meta_pl.get("valid_ratio", 0.0)) >= 0.55:
                 place_target_h = 0.0
+    if (
+        _WALLED_CONTAINER_RE.search(active_instr)
+        and not _COVER_OR_STACK_RE.search(active_instr)
+        and place_target_h < 38.0
+    ):
+        place_target_h = 38.0
+        min_walled_pl = round(place_target_h + max(18.0, min(35.0, eff_w_est * 0.45)), 1)
+        if place_h < min_walled_pl:
+            place_h = min_walled_pl
     refine_meta: dict[str, Any] | None = None
     refine_cb_pl: Callable[[], tuple[float, float, dict[str, Any] | None] | None] | None = None
     # 非阻塞检查精读缓存/后台预取；未就绪时立即起飞与精读并行重叠，绝不原地发呆等待

@@ -1332,3 +1332,165 @@ def test_hover_suppresses_hallucinated_off_center_grasp_on_compact_round_object(
     assert out.get("auto_descend") is True
     assert holding is True
 
+
+def test_adjacent_unequal_height_containers_do_not_cross_contaminate_rim_or_pull_across_wall():
+    """复现 ae1b63335706：上下紧挨的矮浅盒（45mm）与高网框（87mm）严禁跨筐污染口沿高度或跨隔墙拉偏落点。"""
+    from so101.agent.handlers.helpers import _refine_container_place_xy_from_3d
+
+    calib = _make_vertical_scan_calib(zc_mm=220.0, z_table_mm=-6.0)
+    h_scene = np.zeros((480, 640), dtype=np.float64)
+
+    # 上方矮浅盒（口沿 45mm，x_px∈[390, 570], y_px∈[30, 160]，中心约 u=750, v=200 -> (480, 96)）
+    wall_t = 12
+    h_scene[30 : 30 + wall_t, 390:570] = 45.0
+    h_scene[160 - wall_t : 160, 390:570] = 45.0
+    h_scene[30:160, 390 : 390 + wall_t] = 45.0
+    h_scene[30:160, 570 - wall_t : 570] = 45.0
+
+    # 下方紧邻高网框（口沿 87mm，x_px∈[390, 570], y_px∈[164, 330]，中心约 u=750, v=515 -> (480, 247)）
+    h_scene[164 : 164 + wall_t, 390:570] = 87.0
+    h_scene[330 - wall_t : 330, 390:570] = 87.0
+    h_scene[164:330, 390 : 390 + wall_t] = 87.0
+    h_scene[164:330, 570 - wall_t : 570] = 87.0
+
+    d_frame = _make_depth_frame(h_scene)
+
+    # 1a) 查询上方矮浅盒中心 (u=750, v=200)：少量邻框高墙渗入 ROI（双峰拆分隔离）
+    rim_upper = measure_container_rim_3d(d_frame, calib, 750.0, 200.0)
+    assert rim_upper["reliable"] is True
+    assert rim_upper["is_elevated"] is True
+    assert rim_upper.get("rim_encloses_seed") is True
+    assert 38.0 <= rim_upper["rim_height_mm"] <= 52.0
+    assert rim_upper["rim_center_xy_mm"][0] >= 270.0
+
+    # 1b) 查询上方矮浅盒略靠下内部 (u=750, v=245)：大面积邻框高墙推高 p90 至 87mm（低层回退隔离）
+    rim_upper_near = measure_container_rim_3d(d_frame, calib, 750.0, 245.0)
+    assert rim_upper_near["reliable"] is True
+    assert rim_upper_near["is_elevated"] is True
+    assert rim_upper_near.get("rim_encloses_seed") is True
+    assert 38.0 <= rim_upper_near["rim_height_mm"] <= 52.0
+    assert rim_upper_near["rim_center_xy_mm"][0] >= 270.0
+
+    # 2) 查询紧贴两框隔墙 (u=750, v=350 -> y_px=168)：只拍到高框上沿单侧条带，
+    #    rim_encloses_seed 必须为 False，且 _refine_container_place_xy_from_3d 严禁跨墙拉偏进下框。
+    rim_div = measure_container_rim_3d(d_frame, calib, 750.0, 350.0)
+    assert rim_div["reliable"] is True
+    assert rim_div.get("rim_encloses_seed") is False
+    rx, ry, ref_meta = _refine_container_place_xy_from_3d(
+        245.0, -90.0, rim_div, calib, is_container_target=True
+    )
+    assert ref_meta is None
+    assert (rx, ry) == (245.0, -90.0)
+
+    # 3) 查询下方高网框中心 (u=750, v=515)：应正常识别 87mm 高框且 rim_encloses_seed=True
+    rim_lower = measure_container_rim_3d(d_frame, calib, 750.0, 515.0)
+    assert rim_lower["reliable"] is True
+    assert rim_lower["is_elevated"] is True
+    assert rim_lower.get("rim_encloses_seed") is True
+    assert 80.0 <= rim_lower["rim_height_mm"] <= 93.0
+
+
+def test_wide_thin_walled_shallow_box_detected_without_flat_table_false_positive(monkeypatch):
+    """复现 7f28a04fbe98：宽口薄壁浅框主 ROI 90% 为平底时，扩窗兜底须测出 ~46mm 框壁与中心，且空桌面邻旁不误触发；同时校验有壁容器 38mm 兜底。"""
+    calib = _make_vertical_scan_calib(zc_mm=220.0, z_table_mm=-6.0)
+    h_scene = np.zeros((480, 640), dtype=np.float64)
+
+    # 宽口薄壁浅框（壁厚仅 6px、高 46mm，x_px∈[365, 615], y_px∈[8, 178]，中心约 u=765, v=194 -> (490, 93)）
+    # 在 (u=765, v=194) 处 ±17% ROI 为 x∈[381, 599], y∈[11, 175] -> 几乎全落在框内平底，主 ROI p90=0！
+    wt = 6
+    h_scene[8 : 8 + wt, 365:615] = 46.0
+    h_scene[178 - wt : 178, 365:615] = 46.0
+    h_scene[8:178, 365 : 365 + wt] = 46.0
+    h_scene[8:178, 615 - wt : 615] = 46.0
+    # 下方紧挨 87mm 高网框
+    h_scene[182 : 182 + 10, 365:615] = 87.0
+    h_scene[350 - 10 : 350, 365:615] = 87.0
+    h_scene[182:350, 365 : 365 + 10] = 87.0
+    h_scene[182:350, 615 - 10 : 615] = 87.0
+
+    d_frame = _make_depth_frame(h_scene)
+
+    # 1) 浅框正中 (u=765, v=194)：必须通过宽口薄壁扩窗检出 ~46mm 浅框，不被平底漏检为 0 也不被邻框 87mm 污染
+    rim_wide = measure_container_rim_3d(d_frame, calib, 765.0, 194.0)
+    assert rim_wide["reliable"] is True
+    assert rim_wide["is_elevated"] is True
+    assert rim_wide.get("rim_encloses_seed") is True
+    assert 40.0 <= rim_wide["rim_height_mm"] <= 52.0
+
+    # 2) 浅框左侧空桌面 (u=420, v=200 -> x=269, y=96)：虽距浅框左壁较近，但像素未包围查询点 -> 仍为平桌 0mm
+    rim_table = measure_container_rim_3d(d_frame, calib, 420.0, 200.0)
+    assert rim_table["reliable"] is True
+    assert rim_table["is_elevated"] is False
+    assert rim_table["rim_height_mm"] == 0.0
+
+    # 3) 有壁容器（"放浅框"）即使 3D 未测出高沿且 VLM 低估 place_target_height_mm=20，仍强制 38mm 安全壁高保底；
+    #    平盘（"放盘子里"）保持 20mm 不虚抬。
+    seen_place: list[dict] = []
+
+    def fake_place(_bus, _ticks, **kw):
+        seen_place.append(dict(kw))
+        return {"ok": True, "aborted": False, "blocked": False, "placed": True, "holding": False, "achieved": kinematics.fk_ticks(_ticks), "elapsed_s": 0.4}
+
+    monkeypatch.setattr("so101.agent.dispatch.execute_place_xy", fake_place)
+    init_ticks = dict(kinematics.SAFE_HOME_TICKS)
+    flat_depth = _make_depth_frame(np.zeros((480, 640), dtype=np.float64))
+
+    for instr, expected_min_h in (("中上黑件放浅框", 38.0), ("把零件放盘子里", 20.0)):
+        ctx = SessionContext(
+            spec=AgentRunSpec(instruction=instr, dry_run=False),
+            bus=SimpleNamespace(),
+            dry_arm=None,
+            init_ticks=init_ticks,
+            handeye_calib=calib,
+            surface_z_mm=-6.0,
+            table_plane=[0.0, 0.0, -6.0],
+            scan_ticks_map=dict(init_ticks),
+            cruise_z=95.0,
+            grasp_z=18.0,
+            at_scan_pose=True,
+            has_initial_empty_scan=True,
+            scan_depth_frame=flat_depth,
+            last_holding=True,
+            close_commanded=True,
+            held_object_width_mm=30.0,
+        )
+        out_p, _, _, _, _ = dispatch_tool_call(
+            ctx, "place_pixel", {"u": 500, "v": 500, "place_target_height_mm": 20, "place_height_mm": 40}, init_ticks
+        )
+        assert out_p["ok"] is True
+        assert out_p["place_target_height_mm"] == expected_min_h
+    assert seen_place[0]["target_height_mm"] == 38.0
+    assert seen_place[0]["place_height_mm"] >= 56.0
+    assert seen_place[1]["target_height_mm"] == 20.0
+
+
+def test_shallow_box_with_raised_glossy_floor_preserves_true_rim_height_and_far_ff_z():
+    """复现 15f74336964a / e90664acb2d8：浅框凸起/反光内底 (+18mm) 不得被局部 table_bias 当桌面扣除，且超远端前馈补足 6~7mm 下垂。"""
+    from so101.motion.place_primitives import _compute_far_drop_ff
+
+    calib = _make_vertical_scan_calib(zc_mm=220.0, z_table_mm=-6.0)
+    h_scene = np.zeros((480, 640), dtype=np.float64)
+
+    # 右上宽浅框：内底整体高出桌面 +18mm（模拟反光/厚底），四壁真高 48mm（壁厚 8px）
+    h_scene[20:190, 380:600] = 18.0
+    wt = 8
+    h_scene[20 : 20 + wt, 380:600] = 48.0
+    h_scene[190 - wt : 190, 380:600] = 48.0
+    h_scene[20:190, 380 : 380 + wt] = 48.0
+    h_scene[20:190, 600 - wt : 600] = 48.0
+
+    rim = measure_container_rim_3d(_make_depth_frame(h_scene), calib, 765.0, 218.0)
+    assert rim["reliable"] is True
+    assert rim["is_elevated"] is True
+    assert rim.get("rim_encloses_seed") is True
+    # 必须测出真实 48mm 口沿，绝不能被 +18mm 盒底误扣成 24~30mm
+    assert 43.0 <= rim["rim_height_mm"] <= 53.0
+
+    # 超远端 r≈342mm 前馈上抬须 >=18mm 以抵消实测 6~7mm 残余下垂
+    _, _, ff_z_far, is_far = _compute_far_drop_ff(305.0, -155.0, -35.0, 40.0, is_container_drop=True)
+    assert is_far is True
+    assert (ff_z_far - (-35.0)) >= 18.0
+
+
+
+

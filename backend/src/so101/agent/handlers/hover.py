@@ -11,6 +11,7 @@ from so101.agent.context import SessionContext
 from so101.agent.handlers.helpers import (
     _CONTAINER_INSTR_RE,
     _COVER_OR_STACK_RE,
+    _WALLED_CONTAINER_RE,
     _dp,
     _extract_place_axis_uv,
     _fuse_homography_object_size,
@@ -486,6 +487,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
         if _COVER_OR_STACK_RE.search(active_instr_p):
             return
         est_rim_h = float(ctx.saved_place_target_height_mm or 0.0)
+        rim_elevated_3d = False
         if ctx.scan_depth_frame is not None and ctx.handeye_calib is not None:
             rim_auto = _dp().measure_container_rim_3d(
                 ctx.scan_depth_frame,
@@ -494,6 +496,7 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                 ctx.saved_place_uv[1],
             )
             if rim_auto.get("reliable") and rim_auto.get("is_elevated"):
+                rim_elevated_3d = True
                 r_h = float(rim_auto["rim_height_mm"])
                 if est_rim_h <= 5.0 and r_h >= 18.0:
                     est_rim_h = r_h
@@ -503,6 +506,9 @@ def handle_hover_pixel(ctx: SessionContext, args: dict[str, Any], curr_ticks: di
                     or (r_h >= 55.0 and r_h >= est_rim_h * 0.55)
                 ):
                     est_rim_h = r_h
+        if _WALLED_CONTAINER_RE.search(active_instr_p) and est_rim_h < 38.0:
+            # 有壁容器（框/盒/篮/杯等）严禁因浅框薄壁/反光底面导致 3D 测矮或模型低估而被压低至 38mm 以下撞壁
+            est_rim_h = 38.0
         if est_rim_h >= 15.0:
             dp_args["place_height_mm"] = round(min(170.0, max(est_rim_h + 26.0, est_rim_h + obj_h_for_place * 0.55)), 1)
             dp_args["place_target_height_mm"] = round(est_rim_h, 1)

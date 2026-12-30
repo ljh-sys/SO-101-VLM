@@ -435,6 +435,41 @@ def _estimate_table_bias_from_h(
     return 0.0
 
 
+def _estimate_global_table_bias(
+    depth_frame: DepthFrame,
+    geom: ScanDepthGeometry,
+    *,
+    scale_mm: float,
+    calib: dict[str, Any] | None = None,
+) -> float:
+    """用全帧稀疏采样桌面带估计全局 Z 偏置（与 2.5D 高度图同口径），杜绝宽容器底面被局部窗口误判为桌面而扣矮口沿 20+mm。"""
+    dh, dw = depth_frame.depth_u16.shape
+    step = 4 if dw >= 480 else 2
+    sub_u16 = depth_frame.depth_u16[::step, ::step]
+    d_mm = sub_u16.astype(np.float64) * float(scale_mm)
+    mask = (d_mm >= DEPTH_MIN_VALID_MM) & (d_mm <= DEPTH_MAX_VALID_MM)
+    if int(np.count_nonzero(mask)) < 80:
+        return 0.0
+    vs, us = np.nonzero(mask)
+    sx = geom.img_w / float(dw)
+    sy = geom.img_h / float(dh)
+    u_cal = (us.astype(np.float64) * step) * sx
+    v_cal = (vs.astype(np.float64) * step) * sy
+    z_c = d_mm[mask] + float(geom.depth_z_bias_mm or 0.0)
+    x_c = (u_cal - geom.cx) * z_c / geom.fx
+    y_c = (v_cal - geom.cy) * z_c / geom.fy
+    p_cam = np.column_stack([x_c, y_c, z_c])
+    xyz = (p_cam @ geom.r_c2b.T) + geom.c_base
+    if xyz.shape[0] > 0 and calib is not None:
+        scan_ticks = _scan_ticks_from_calib(calib)
+        if scan_ticks is not None:
+            xyz = xyz[filter_robot_self_points(xyz, scan_ticks, is_hover=False)]
+    if xyz.shape[0] < 60:
+        return 0.0
+    h_raw = _relative_heights_mm(xyz, geom)
+    return _estimate_table_bias_from_h(h_raw)
+
+
 def _estimate_local_table_bias(
     depth_frame: DepthFrame,
     geom: ScanDepthGeometry,
@@ -1042,12 +1077,15 @@ def measure_container_rim_3d(
         clipped_edges.append("top")
     if y1_roi >= dh - 2:
         clipped_edges.append("bottom")
-    xyz, _, _, valid_ratio = _project_roi_to_base(
+    xyz, u_cal, v_cal, valid_ratio = _project_roi_to_base(
         depth_frame, geom, x0_roi, x1_roi, y0_roi, y1_roi, scale_mm=scale
     )
     scan_ticks_rim = _scan_ticks_from_calib(calib)
     if xyz.shape[0] > 0 and scan_ticks_rim is not None:
-        xyz = xyz[filter_robot_self_points(xyz, scan_ticks_rim, is_hover=False)]
+        keep_rim = filter_robot_self_points(xyz, scan_ticks_rim, is_hover=False)
+        xyz = xyz[keep_rim]
+        u_cal = u_cal[keep_rim]
+        v_cal = v_cal[keep_rim]
     if valid_ratio < MIN_RELIABLE_VALID_RATIO or xyz.shape[0] < 60:
         return {
             "reliable": False,
@@ -1056,40 +1094,191 @@ def measure_container_rim_3d(
             "depth_scale_mm": scale,
         }
 
-    table_bias = _estimate_local_table_bias(
-        depth_frame, geom, u_px, v_px, max(rad_x, rad_y) + 55, scale_mm=scale, calib=calib
+    # 容器口沿测高必须采用全帧桌面基准（与 2.5D 高度图一致），绝不能用容器中心局部窗口估计 table_bias，
+    # 否则宽容器凸起/反光内底（+15~22mm）会被当成“桌面偏移”整体扣除，把 48mm 浅框腰斩成 24mm 导致撞壁。
+    table_bias = _estimate_global_table_bias(
+        depth_frame, geom, scale_mm=scale, calib=calib
     )
     h_rel = _relative_heights_mm(xyz, geom) - table_bias
-    p90 = float(np.percentile(h_rel, 90))
-    if p90 < 12.0:
+    u_seed_cal = u_c / 1000.0 * geom.img_w
+    v_seed_cal = v_c / 1000.0 * geom.img_h
+
+    def _rim_encloses_seed_px(u_pts: np.ndarray, v_pts: np.ndarray) -> bool:
+        if u_pts.size < 20:
+            return False
+        u_lo, u_hi = float(np.percentile(u_pts, 5)), float(np.percentile(u_pts, 95))
+        v_lo, v_hi = float(np.percentile(v_pts, 5)), float(np.percentile(v_pts, 95))
+        span_u = u_hi - u_lo
+        span_v = v_hi - v_lo
+        if span_u < 0.06 * geom.img_w or span_v < 0.06 * geom.img_h:
+            return False
+        inset_u = 0.12 * span_u
+        inset_v = 0.12 * span_v
+        return bool(
+            (u_lo + inset_u) <= u_seed_cal <= (u_hi - inset_u)
+            and (v_lo + inset_v) <= v_seed_cal <= (v_hi - inset_v)
+        )
+
+    def _extract_rim_from_roi(
+        xyz_arr: np.ndarray,
+        u_arr: np.ndarray,
+        v_arr: np.ndarray,
+        h_arr: np.ndarray,
+        *,
+        thin_wide_mode: bool = False,
+    ) -> dict[str, Any] | None:
+        if xyz_arr.shape[0] < 60:
+            return None
+        p90_loc = float(np.percentile(h_arr, 90))
+        if p90_loc < 12.0:
+            if not thin_wide_mode:
+                return None
+            elev_mask = h_arr >= 14.0
+            if int(np.count_nonzero(elev_mask)) < 40:
+                return None
+            p_ref = float(np.percentile(h_arr[elev_mask], 90))
+            if p_ref < 15.0:
+                return None
+            rim_thresh_loc = max(14.0, p_ref * 0.62)
+        else:
+            p98_loc = float(np.percentile(h_arr, 98))
+            if p98_loc > p90_loc * 1.35 + 10.0:
+                hi_thresh = max(14.0, p98_loc * 0.62)
+                hi_mask = h_arr >= hi_thresh
+                if int(np.count_nonzero(hi_mask)) >= 30 and _rim_encloses_seed_px(
+                    u_arr[hi_mask], v_arr[hi_mask]
+                ):
+                    rim_thresh_loc = hi_thresh
+                else:
+                    rim_thresh_loc = max(12.0, p90_loc * 0.62)
+            else:
+                rim_thresh_loc = max(12.0, p90_loc * 0.62)
+
+        rim_mask_loc = h_arr >= rim_thresh_loc
+        if int(np.count_nonzero(rim_mask_loc)) < 20:
+            return None
+
+        encloses_loc = _rim_encloses_seed_px(u_arr[rim_mask_loc], v_arr[rim_mask_loc])
+        # 相邻不等高容器隔离 & 凸起盒底分离：
+        # 1) 若最高层点云（如紧邻高筐一侧隔墙）在像素空间并未包围查询中心，
+        #    检查较低高度层是否存在完整包围查询中心的本容器口沿（如紧挨高筐的矮浅盒），避免跨筐污染高度与中心；
+        # 2) 若 rim_mask 内出现双峰高度：
+        #    - 若更高峰自身完整包围查询中心，说明低峰是凸起/厚盒底，切至更高峰提取真实口沿；
+        #    - 若更高峰未包围查询中心而低峰包围，说明更高峰是邻近高筐壁，切至低峰剔除邻筐干扰。
+        if not encloses_loc:
+            low_mask = (h_arr >= 12.0) & (h_arr < rim_thresh_loc)
+            if int(np.count_nonzero(low_mask)) >= 25:
+                p90_low = float(np.percentile(h_arr[low_mask], 90))
+                sub_thresh = max(12.0, p90_low * 0.62)
+                sub_mask = (h_arr >= sub_thresh) & (h_arr < rim_thresh_loc)
+                if int(np.count_nonzero(sub_mask)) >= 20 and _rim_encloses_seed_px(
+                    u_arr[sub_mask], v_arr[sub_mask]
+                ):
+                    rim_mask_loc = sub_mask
+                    encloses_loc = True
+        else:
+            h_rim_cur = h_arr[rim_mask_loc]
+            p50_rim = float(np.median(h_rim_cur))
+            p95_rim = float(np.percentile(h_rim_cur, 95))
+            if p95_rim > p50_rim * 1.35 + 10.0:
+                hi_cut = p50_rim * 1.25 + 8.0
+                upper_band = rim_mask_loc & (h_arr >= hi_cut)
+                main_band = rim_mask_loc & (h_arr < hi_cut)
+                upper_encloses = int(np.count_nonzero(upper_band)) >= 30 and _rim_encloses_seed_px(
+                    u_arr[upper_band], v_arr[upper_band]
+                )
+                if upper_encloses:
+                    rim_mask_loc = upper_band
+                elif (
+                    int(np.count_nonzero(main_band)) >= 20
+                    and not _rim_encloses_seed_px(u_arr[upper_band], v_arr[upper_band])
+                    and _rim_encloses_seed_px(u_arr[main_band], v_arr[main_band])
+                ):
+                    rim_mask_loc = main_band
+
+        rim_xyz_loc = xyz_arr[rim_mask_loc]
+        rim_h_loc = float(max(12.0, min(180.0, np.percentile(h_arr[rim_mask_loc], 92))))
+        x_lo, x_hi = float(np.percentile(rim_xyz_loc[:, 0], 5)), float(np.percentile(rim_xyz_loc[:, 0], 95))
+        y_lo, y_hi = float(np.percentile(rim_xyz_loc[:, 1], 5)), float(np.percentile(rim_xyz_loc[:, 1], 95))
+        sx_loc, sy_loc = max(0.0, x_hi - x_lo), max(0.0, y_hi - y_lo)
+
+        if thin_wide_mode:
+            # 宽口薄壁浅盒兜底必须同时满足：像素包围查询中心 + 开口跨度 >=55mm + 中心确实中空低陷，
+            # 严防空桌面旁邻近容器或实心小物体误触发。
+            if not encloses_loc or max(sx_loc, sy_loc) < 55.0 or rim_h_loc < 15.0:
+                return None
+            center_mask = (
+                (np.abs(u_arr - u_seed_cal) <= 0.05 * geom.img_w)
+                & (np.abs(v_arr - v_seed_cal) <= 0.05 * geom.img_h)
+            )
+            if int(np.count_nonzero(center_mask)) >= 15:
+                if float(np.median(h_arr[center_mask])) >= rim_h_loc * 0.55:
+                    return None
+
         return {
-            "reliable": True,
-            "is_elevated": False,
-            "rim_height_mm": 0.0,
-            "valid_ratio": round(valid_ratio, 3),
-            "depth_scale_mm": scale,
+            "rim_height_mm": round(rim_h_loc, 1),
+            "rim_center_xy_mm": [round(0.5 * (x_lo + x_hi), 1), round(0.5 * (y_lo + y_hi), 1)],
+            "rim_bounds_xy_mm": [round(x_lo, 1), round(x_hi, 1), round(y_lo, 1), round(y_hi, 1)],
+            "rim_span_xy_mm": [round(sx_loc, 1), round(sy_loc, 1)],
+            "rim_encloses_seed": encloses_loc,
         }
 
-    rim_thresh = max(12.0, p90 * 0.62)
-    rim_mask = h_rel >= rim_thresh
-    if int(np.count_nonzero(rim_mask)) < 20:
-        return {
-            "reliable": False,
-            "reason": "too_few_rim_points",
-            "valid_ratio": round(valid_ratio, 3),
-            "depth_scale_mm": scale,
-        }
-    rim_xyz = xyz[rim_mask]
-    rim_h = float(max(12.0, min(180.0, np.percentile(h_rel[rim_mask], 92))))
-    x_lo, x_hi = float(np.percentile(rim_xyz[:, 0], 5)), float(np.percentile(rim_xyz[:, 0], 95))
-    y_lo, y_hi = float(np.percentile(rim_xyz[:, 1], 5)), float(np.percentile(rim_xyz[:, 1], 95))
+    p90 = float(np.percentile(h_rel, 90))
+    rim_info: dict[str, Any] | None = None
+    if p90 >= 12.0:
+        rim_info = _extract_rim_from_roi(xyz, u_cal, v_cal, h_rel, thin_wide_mode=False)
+        if rim_info is None:
+            return {
+                "reliable": False,
+                "reason": "too_few_rim_points",
+                "valid_ratio": round(valid_ratio, 3),
+                "depth_scale_mm": scale,
+            }
+    else:
+        # 宽口薄壁浅盒回退：先在主 ROI 检查 <10% 面积薄壁，再扩窗至 ±24% 搜索完整包围查询中心的浅盒四壁
+        rim_info = _extract_rim_from_roi(xyz, u_cal, v_cal, h_rel, thin_wide_mode=True)
+        if rim_info is None:
+            rad_x2 = int(round(0.24 * dw))
+            rad_y2 = int(round(0.24 * dh))
+            xyz2, u2, v2, vr2 = _project_roi_to_base(
+                depth_frame,
+                geom,
+                int(u_px - rad_x2),
+                int(u_px + rad_x2),
+                int(v_px - rad_y2),
+                int(v_px + rad_y2),
+                scale_mm=scale,
+            )
+            if xyz2.shape[0] > 0 and scan_ticks_rim is not None:
+                keep2 = filter_robot_self_points(xyz2, scan_ticks_rim, is_hover=False)
+                xyz2, u2, v2 = xyz2[keep2], u2[keep2], v2[keep2]
+            if vr2 >= MIN_RELIABLE_VALID_RATIO and xyz2.shape[0] >= 80:
+                h_rel2 = _relative_heights_mm(xyz2, geom) - table_bias
+                rim_info = _extract_rim_from_roi(xyz2, u2, v2, h_rel2, thin_wide_mode=True)
+                if rim_info is not None:
+                    clipped_edges = []
+                    if int(u_px - rad_x2) <= 2:
+                        clipped_edges.append("left")
+                    if int(u_px + rad_x2) >= dw - 2:
+                        clipped_edges.append("right")
+                    if int(v_px - rad_y2) <= 2:
+                        clipped_edges.append("top")
+                    if int(v_px + rad_y2) >= dh - 2:
+                        clipped_edges.append("bottom")
+                    valid_ratio = vr2
+        if rim_info is None:
+            return {
+                "reliable": True,
+                "is_elevated": False,
+                "rim_height_mm": 0.0,
+                "valid_ratio": round(valid_ratio, 3),
+                "depth_scale_mm": scale,
+            }
+
     return {
         "reliable": True,
         "is_elevated": True,
-        "rim_height_mm": round(rim_h, 1),
-        "rim_center_xy_mm": [round(0.5 * (x_lo + x_hi), 1), round(0.5 * (y_lo + y_hi), 1)],
-        "rim_bounds_xy_mm": [round(x_lo, 1), round(x_hi, 1), round(y_lo, 1), round(y_hi, 1)],
-        "rim_span_xy_mm": [round(max(0.0, x_hi - x_lo), 1), round(max(0.0, y_hi - y_lo), 1)],
+        **rim_info,
         "clipped_edges": clipped_edges,
         "valid_ratio": round(valid_ratio, 3),
         "depth_scale_mm": scale,

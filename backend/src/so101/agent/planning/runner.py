@@ -103,6 +103,19 @@ class SubtaskRunner:
                 "- **抓放一体阶段提示**：在空爪扫描位调用 `hover_pixel` 时，请一并传入当前目标的 `(u, v)` 与其对应目的地的 `(place_u, place_v, place_target_height_mm)`，"
                 "并在 `descend_and_pick` 传入 `place_height_mm` 以便抓稳后无缝接力投放。"
             )
+            if cur.destination_label:
+                other_dests = list(
+                    dict.fromkeys(
+                        item.destination_label
+                        for item in self._subtasks
+                        if item.destination_label and item.destination_label != cur.destination_label
+                    )
+                )
+                if other_dests:
+                    lines.append(
+                        f"- **目的地防混框**：本阶段指定容器为「{cur.destination_label}」，严禁投放到其他类别容器（{'、'.join(other_dests)}）；"
+                        "若两个容器紧邻，请务必将 `(place_u, place_v)` 瞄准本容器自身开口正中心，切勿点在两框交界隔墙上。"
+                    )
             if cur.place_height_hint_mm is not None:
                 lines.append(f"- **建议放置高度**：`place_height_mm ≈ {cur.place_height_hint_mm:.0f} mm`。")
         elif cur.goal_type == "cover":

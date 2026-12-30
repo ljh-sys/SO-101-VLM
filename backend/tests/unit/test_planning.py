@@ -1056,5 +1056,311 @@ def test_loop_returns_to_home_after_success_only_when_gripper_empty() -> None:
     assert home_ticks not in targets_holding
 
 
+def test_destination_label_prompt_note_and_anti_mixup_guardrail() -> None:
+    """多容器分类：校验 destination_label 解析/防混框提示、跨类冲突拦截纠偏与同类大幅漂移回锁。"""
+    from unittest.mock import MagicMock
+
+    plan = plan_complex_task(
+        instruction="根据颜色不同，将3个打印件分类到两个框中",
+        scan_image_b64="AAAA",
+        cfg={"llm_model": "qwen3.8-flash"},
+        llm_caller=lambda *a, **k: {
+            "tool_name": "submit_task_plan",
+            "tool_args": {
+                "feasible": True,
+                "subtasks": [
+                    {
+                        "title": "左上黑件放右上浅盒",
+                        "instruction": "抓取左上黑色打印件放到右上浅白盒中",
+                        "goal_type": "pick_place",
+                        "destination_label": "右上浅白盒",
+                    },
+                    {
+                        "title": "中上黑件放右上浅盒",
+                        "instruction": "抓取中上黑色打印件放到右上浅白盒中",
+                        "goal_type": "pick_place",
+                        "destination_label": "右上浅白盒",
+                    },
+                    {
+                        "title": "中左白件放右下高网框",
+                        "instruction": "抓取中左白色打印件放到右下高网框中",
+                        "goal_type": "pick_place",
+                        "destination_label": "右下高网框",
+                    },
+                ],
+            },
+            "latency_ms": 500,
+        },
+    )
+    assert [s.destination_label for s in plan.subtasks] == ["右上浅白盒", "右上浅白盒", "右下高网框"]
+
+    runner = SubtaskRunner("根据颜色不同，将3个打印件分类到两个框中")
+    assert runner.activate(plan) is True
+    note_s3 = runner.build_subtask_prompt_note_for_index(2)
+    assert "右下高网框" in note_s3 and "右上浅白盒" in note_s3 and "防混框" in note_s3
+
+    scan_ticks = {1: 2048, 2: 1650, 3: 2500, 4: 2600, 5: 2048, 6: kinematics.gripper_open_tick()}
+    fake_calib = {
+        "calibrated": True,
+        "record_roll_deg": 0.0,
+        "surface_z_mm": -100.0,
+        "scan_ticks": dict(scan_ticks),
+        "homography": [[0.2, 0, 140], [0, 0.2, -100], [0, 0, 1]],
+    }
+
+    # 模拟 4 次主循环 LLM 调用（包含阶段 3 冲突后的原地纠偏重试）：
+    # 1) 阶段 1（黑件 -> 右上浅白盒）：正常输出 (750, 200)
+    # 2) 阶段 2（黑件 -> 右上浅白盒）：误漂移到 (780, 520) -> 护栏自动回锁至 (750, 200)
+    # 3) 阶段 3（白件 -> 右下高网框）：误指向已占用容器「右上浅白盒」附近的 (760, 210) -> 护栏拦截并重试
+    # 4) 阶段 3 纠偏重试：收到【防混框纠偏】后正确输出 (780, 520)
+    llm_responses = [
+        {
+            "tool_name": "hover_pixel",
+            "tool_args": {"u": 250, "v": 200, "place_u": 750, "place_v": 200, "object_width_mm": 30, "object_height_mm": 25},
+            "thought": "s1",
+            "latency_ms": 20,
+            "has_native_tool_call": True,
+            "assistant_message": {"role": "assistant", "content": ""},
+            "tool_call_id": "c1",
+        },
+        {
+            "tool_name": "hover_pixel",
+            "tool_args": {"u": 350, "v": 250, "place_u": 780, "place_v": 520, "object_width_mm": 30, "object_height_mm": 25},
+            "thought": "s2_drift",
+            "latency_ms": 20,
+            "has_native_tool_call": True,
+            "assistant_message": {"role": "assistant", "content": ""},
+            "tool_call_id": "c2",
+        },
+        {
+            "tool_name": "hover_pixel",
+            "tool_args": {"u": 280, "v": 500, "place_u": 760, "place_v": 210, "object_width_mm": 30, "object_height_mm": 25},
+            "thought": "s3_conflict",
+            "latency_ms": 20,
+            "has_native_tool_call": True,
+            "assistant_message": {"role": "assistant", "content": ""},
+            "tool_call_id": "c3",
+        },
+        {
+            "tool_name": "hover_pixel",
+            "tool_args": {"u": 280, "v": 500, "place_u": 780, "place_v": 520, "object_width_mm": 30, "object_height_mm": 25},
+            "thought": "s3_fixed",
+            "latency_ms": 25,
+            "has_native_tool_call": True,
+            "assistant_message": {"role": "assistant", "content": ""},
+            "tool_call_id": "c4",
+        },
+    ]
+    llm_idx = [0]
+    retry_prompts: list[str] = []
+    dispatched_places: list[tuple[float, float]] = []
+
+    import threading
+
+    def fake_llm(_cfg, msgs, **_kw):
+        # 后台 prefetch 线程快速返回空工具以回退主循环直调，避免单元测试串行竞态或等待
+        if threading.current_thread().name.startswith("next-subtask-"):
+            return {"tool_name": "", "tool_args": {}, "thought": "", "latency_ms": 1}
+        if msgs and isinstance(msgs[-1].get("content"), str) and "防混框纠偏" in msgs[-1]["content"]:
+            retry_prompts.append(msgs[-1]["content"])
+        i = llm_idx[0]
+        llm_idx[0] += 1
+        return dict(llm_responses[min(i, len(llm_responses) - 1)])
+
+    def fake_dispatch(ctx, name, args, _ticks):
+        assert name == "hover_pixel"
+        pu, pv = float(args["place_u"]), float(args["place_v"])
+        dispatched_places.append((pu, pv))
+        ctx.last_pick_scan_uv = (float(args["u"]), float(args["v"]))
+        ctx.saved_place_uv = (pu, pv)
+        ctx.ever_held = True
+        ctx.placed_ok = True
+        ctx.last_holding = False
+        ctx.close_commanded = False
+        return (
+            {
+                "ok": True,
+                "placed": True,
+                "holding": False,
+                "achieved": {"x_mm": 200.0, "y_mm": 0.0, "z_mm": 60.0},
+            },
+            0.6,
+            False,
+            False,
+            False,
+        )
+
+    spec = AgentRunSpec(instruction="根据颜色不同，将3个打印件分类到两个框中", max_motion_s=80.0, dry_run=False)
+    state.begin("sess_anti_mixup", spec.instruction, False, 80.0)
+    with (
+        patch("so101.agent.loop.settings_repo.get", side_effect=lambda k, *a: "/dev/video2" if k == "camera_device" else None),
+        patch("so101.agent.loop.depth_hub.acquire_keepalive", return_value=None),
+        patch("so101.agent.loop.depth_hub.release_keepalive"),
+        patch("so101.agent.loop.load_handeye_calibration", return_value=fake_calib),
+        patch("so101.agent.loop.check_handeye_reprojection", return_value={"ok": True}),
+        patch("so101.agent.loop.safe_move_to_preset", return_value=(True, MagicMock(elapsed_s=0.3, aborted=False, blocked=False, achieved_ticks=dict(scan_ticks)))),
+        patch("so101.agent.loop.plan_complex_task", return_value=plan),
+        patch("so101.agent.loop._call_llm_with_format_retry", side_effect=fake_llm),
+        patch("so101.agent.loop.dispatch_tool_call", side_effect=fake_dispatch),
+        patch("so101.agent.loop.agent_repo.add_step"),
+        patch("so101.agent.loop.agent_repo.finish_session"),
+        patch("so101.agent.loop.camera_hub.get_camera_params_for_device", return_value=(30, 640, 480, 0)),
+        patch("so101.agent.loop.camera_hub.current_seq", return_value=1),
+        patch("so101.agent.loop.camera_hub.latest_jpeg", return_value=(1, 1.0, b"\xff\xd8\xff\xd9")),
+        patch("so101.agent.loop.depth_hub.status_for_rgb", return_value={"available": False}),
+        patch("so101.agent.loop.depth_hub.capture_for_rgb", return_value=None),
+        patch("so101.agent.observe.capture_fresh_frame", return_value=b"\xff\xd8\xff\xd9"),
+    ):
+        run_closed_loop(
+            "sess_anti_mixup",
+            spec,
+            {"llm_model": "qwen3.8-flash", "llm_base_url": "http://x", "llm_api_key": "k"},
+            get_bus=lambda: MagicMock(),
+            get_ticks=lambda: dict(scan_ticks),
+            append_step=state.append_step,
+        )
+
+    assert len(retry_prompts) == 1
+    assert "右上浅白盒" in retry_prompts[0] and "右下高网框" in retry_prompts[0]
+    assert dispatched_places == [
+        (750.0, 200.0),  # 阶段 1：右上浅白盒
+        (750.0, 200.0),  # 阶段 2：同目的地漂移自动回锁至 (750, 200)
+        (780.0, 520.0),  # 阶段 3：跨类冲突纠偏后落入右下高网框
+    ]
+
+
+def test_same_container_verified_center_converges_edge_drift() -> None:
+    """复现 7f28a04fbe98 第 2 步：阶段 1 精准投放在精读中心 (830, 125) 后，阶段 2 偏左 70 格 (760, 130) 须自动收敛至 (830, 125) 防撞框壁。"""
+    import threading
+    from unittest.mock import MagicMock
+
+    plan = plan_complex_task(
+        instruction="把两个黑件放到右上浅框中",
+        scan_image_b64="AAAA",
+        cfg={"llm_model": "qwen3.8-flash"},
+        llm_caller=lambda *a, **k: {
+            "tool_name": "submit_task_plan",
+            "tool_args": {
+                "feasible": True,
+                "subtasks": [
+                    {
+                        "title": "左上黑件放浅框",
+                        "instruction": "抓取左上黑色打印件放到右上浅白框中",
+                        "goal_type": "pick_place",
+                        "destination_label": "右上浅白框",
+                    },
+                    {
+                        "title": "中上黑件放浅框",
+                        "instruction": "抓取中上黑色打印件放到右上浅白框中",
+                        "goal_type": "pick_place",
+                        "destination_label": "右上浅白框",
+                    },
+                ],
+            },
+            "latency_ms": 400,
+        },
+    )
+    scan_ticks = {1: 2048, 2: 1650, 3: 2500, 4: 2600, 5: 2048, 6: kinematics.gripper_open_tick()}
+    fake_calib = {
+        "calibrated": True,
+        "record_roll_deg": 0.0,
+        "surface_z_mm": -100.0,
+        "scan_ticks": dict(scan_ticks),
+        "homography": [[0.2, 0, 140], [0, 0.2, -100], [0, 0, 1]],
+    }
+    calls = [
+        {
+            "tool_name": "hover_pixel",
+            "tool_args": {"u": 250, "v": 105, "place_u": 830, "place_v": 130, "object_width_mm": 35, "object_height_mm": 25},
+            "thought": "s1",
+            "latency_ms": 20,
+            "has_native_tool_call": True,
+            "assistant_message": {"role": "assistant", "content": ""},
+            "tool_call_id": "c1",
+        },
+        {
+            "tool_name": "hover_pixel",
+            "tool_args": {"u": 450, "v": 160, "place_u": 760, "place_v": 130, "object_width_mm": 35, "object_height_mm": 25},
+            "thought": "s2_edge_drift",
+            "latency_ms": 20,
+            "has_native_tool_call": True,
+            "assistant_message": {"role": "assistant", "content": ""},
+            "tool_call_id": "c2",
+        },
+    ]
+    idx = [0]
+    dispatched_places: list[tuple[float, float]] = []
+
+    def fake_llm(_cfg, _msgs, **_kw):
+        if threading.current_thread().name.startswith("next-subtask-"):
+            return {"tool_name": "", "tool_args": {}, "thought": "", "latency_ms": 1}
+        i = idx[0]
+        idx[0] += 1
+        return dict(calls[min(i, len(calls) - 1)])
+
+    def fake_dispatch(ctx, _name, args, _ticks):
+        pu, pv = float(args["place_u"]), float(args["place_v"])
+        dispatched_places.append((pu, pv))
+        ctx.last_pick_scan_uv = (float(args["u"]), float(args["v"]))
+        ctx.saved_place_uv = (pu, pv)
+        ctx.ever_held = True
+        ctx.placed_ok = True
+        ctx.last_holding = False
+        ctx.close_commanded = False
+        # 阶段 1 模拟 3x 精读微调至 (830.0, 125.0) 且无碰撞精准落位（release_xy_err_mm=3.6）
+        refined_uv = [830.0, 125.0] if len(dispatched_places) == 1 else [pu, pv]
+        return (
+            {
+                "ok": True,
+                "placed": True,
+                "holding": False,
+                "pixel_uv": refined_uv,
+                "release_xy_err_mm": 3.6,
+                "achieved": {"x_mm": 307.0, "y_mm": -160.0, "z_mm": -38.0},
+            },
+            0.5,
+            False,
+            False,
+            False,
+        )
+
+    spec = AgentRunSpec(instruction="把两个黑件放到右上浅框中", max_motion_s=60.0, dry_run=False)
+    state.begin("sess_center_conv", spec.instruction, False, 60.0)
+    with (
+        patch("so101.agent.loop.settings_repo.get", side_effect=lambda k, *a: "/dev/video2" if k == "camera_device" else None),
+        patch("so101.agent.loop.depth_hub.acquire_keepalive", return_value=None),
+        patch("so101.agent.loop.depth_hub.release_keepalive"),
+        patch("so101.agent.loop.load_handeye_calibration", return_value=fake_calib),
+        patch("so101.agent.loop.check_handeye_reprojection", return_value={"ok": True}),
+        patch("so101.agent.loop.safe_move_to_preset", return_value=(True, MagicMock(elapsed_s=0.3, aborted=False, blocked=False, achieved_ticks=dict(scan_ticks)))),
+        patch("so101.agent.loop.plan_complex_task", return_value=plan),
+        patch("so101.agent.loop._call_llm_with_format_retry", side_effect=fake_llm),
+        patch("so101.agent.loop.dispatch_tool_call", side_effect=fake_dispatch),
+        patch("so101.agent.loop.agent_repo.add_step"),
+        patch("so101.agent.loop.agent_repo.finish_session"),
+        patch("so101.agent.loop.camera_hub.get_camera_params_for_device", return_value=(30, 640, 480, 0)),
+        patch("so101.agent.loop.camera_hub.current_seq", return_value=1),
+        patch("so101.agent.loop.camera_hub.latest_jpeg", return_value=(1, 1.0, b"\xff\xd8\xff\xd9")),
+        patch("so101.agent.loop.depth_hub.status_for_rgb", return_value={"available": False}),
+        patch("so101.agent.loop.depth_hub.capture_for_rgb", return_value=None),
+        patch("so101.agent.observe.capture_fresh_frame", return_value=b"\xff\xd8\xff\xd9"),
+    ):
+        run_closed_loop(
+            "sess_center_conv",
+            spec,
+            {"llm_model": "qwen3.8-flash", "llm_base_url": "http://x", "llm_api_key": "k"},
+            get_bus=lambda: MagicMock(),
+            get_ticks=lambda: dict(scan_ticks),
+            append_step=state.append_step,
+        )
+
+    assert dispatched_places == [
+        (830.0, 130.0),
+        (830.0, 125.0),  # 阶段 2 偏左 70 格自动回锁至阶段 1 精读并验证的浅框中心 (830, 125)
+    ]
+
+
+
+
 
 

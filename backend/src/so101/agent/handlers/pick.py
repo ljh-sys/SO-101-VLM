@@ -8,7 +8,9 @@ from so101 import kinematics
 from so101.agent.context import SessionContext
 from so101.agent.handlers.helpers import (
     _CONTAINER_INSTR_RE,
+    _COVER_OR_STACK_RE,
     _OPEN_CONTAINER_DROP_RE,
+    _WALLED_CONTAINER_RE,
     _dp,
     _extract_place_axis_uv,
     _fuse_homography_object_size,
@@ -408,8 +410,10 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
         eff_place_h_chain = float(place_h_opt)
         if depth_rim_meta is None and ctx.scan_depth_frame is not None and ctx.dry_arm is None:
             depth_rim_meta = _dp().measure_container_rim_3d(ctx.scan_depth_frame, ctx.handeye_calib, u_init, v_init)
+        rim_elevated_chain = False
         if depth_rim_meta is not None and depth_rim_meta.get("reliable"):
             if depth_rim_meta.get("is_elevated"):
+                rim_elevated_chain = True
                 rim_h = float(depth_rim_meta["rim_height_mm"])
                 explicit_target_h = (
                     args.get("place_target_height_mm") is not None
@@ -431,6 +435,15 @@ def handle_descend_and_pick(ctx: SessionContext, args: dict[str, Any], curr_tick
                     eff_place_h_chain = min_safe_drop
             elif not is_container_instr and float(depth_rim_meta.get("valid_ratio", 0.0)) >= 0.55:
                 place_target_h = 0.0
+        if (
+            _WALLED_CONTAINER_RE.search(active_instr)
+            and not _COVER_OR_STACK_RE.search(active_instr)
+            and place_target_h < 38.0
+        ):
+            place_target_h = 38.0
+            min_walled_drop = round(place_target_h + max(18.0, min(35.0, eff_w_est * 0.45)), 1)
+            if eff_place_h_chain < min_walled_drop:
+                eff_place_h_chain = min_walled_drop
 
         # 非阻塞检查精读是否已就绪；若尚未完成不原地发呆，立即向初估点起飞，高空抵达后再收口精读结果
         ready_now, refine_meta = ctx.peek_place_pixel(u_init, v_init, target_height_mm=place_target_h)

@@ -24,6 +24,7 @@ from so101.agent.llm_caller import (
     _call_llm_with_format_retry,
     _compact_tool_result_for_llm,
 )
+from so101.agent.handlers.helpers import _CONTAINER_INSTR_RE
 from so101.agent.harness import HarnessMetrics, LoopGuard, validate_tool_call
 from so101.agent.observe import (
     ObservationFrame,
@@ -231,6 +232,8 @@ def run_closed_loop(
         scan_epoch = 0
         subtask_prefetches: dict[tuple[int, int], dict[str, Any]] = {}
         completed_scan_picks: list[tuple[str, tuple[float, float]]] = []
+        dest_anchors: dict[str, tuple[float, float]] = {}
+        verified_dest_anchors: set[str] = set()
         effective_max_motion_s = float(spec.max_motion_s)
 
         ctx = SessionContext(
@@ -304,6 +307,32 @@ def run_closed_loop(
                 return False
             return not (subtask_runner.active and subtask_runner.has_next)
 
+        def _build_dest_anchor_note(
+            cur_dest: str,
+            anchors: dict[str, tuple[float, float]],
+        ) -> str:
+            cur_d = (cur_dest or "").strip()
+            if not cur_d or not anchors:
+                return ""
+            parts: list[str] = []
+            if cur_d in anchors:
+                su, sv = anchors[cur_d]
+                parts.append(
+                    f"【同目的地坐标参考】本阶段目的地「{cur_d}」前序已投放于 ({su:.0f},{sv:.0f})，请继续投向该容器内部中心附近。"
+                )
+            other_items = [
+                f"「{k}」@({uv[0]:.0f},{uv[1]:.0f})"
+                for k, uv in anchors.items()
+                if k and k != cur_d
+            ]
+            if other_items:
+                parts.append(
+                    "【防混框禁区】以下坐标属于其他类别容器，本阶段严禁将 place_u/place_v 或 place_pixel 落在其附近或两容器隔墙上："
+                    + "、".join(other_items)
+                    + "。"
+                )
+            return "\n".join(parts) + ("\n" if parts else "")
+
         def _build_cached_scan_user_content(
             *,
             step_no: int,
@@ -315,6 +344,7 @@ def run_closed_loop(
             picked_markers: list[tuple[str, tuple[float, float]]],
             scan_b64: str,
             stage_steps: list[dict[str, Any]] | None = None,
+            dest_anchor_note: str = "",
         ) -> list[dict[str, Any]]:
             obs_text = build_observation_text(
                 step_idx=step_no,
@@ -352,6 +382,7 @@ def run_closed_loop(
                     "type": "text",
                     "text": (
                         picked_note
+                        + dest_anchor_note
                         + "【初始空爪扫描位全景图（无遮挡，已标定 0..1000 网格；请直接从此图读取本阶段待抓目标的 (u, v) 与对应目的地 (place_u, place_v)，直接调用 hover_pixel 飞往下一目标，无需回扫描位）】"
                     ),
                 },
@@ -382,15 +413,39 @@ def run_closed_loop(
             if not upfront and cur_tool not in ("hover_pixel", "descend_and_pick", "pick_pixel", "place_pixel"):
                 return
             cur_title = subtask_runner.current.title if subtask_runner.current else ""
+            cur_dest_label = (
+                (subtask_runner.current.destination_label or "").strip()
+                if subtask_runner.current
+                else ""
+            )
             cur_uv: tuple[float, float] | None = None
+            cur_place_uv: tuple[float, float] | None = None
             if not upfront:
                 if cur_tool in ("hover_pixel", "pick_pixel") and "u" in cur_args and "v" in cur_args:
                     try:
                         cur_uv = (round(float(cur_args["u"]), 1), round(float(cur_args["v"]), 1))
                     except (TypeError, ValueError):
                         cur_uv = ctx.last_pick_scan_uv
+                    if cur_args.get("place_u") is not None and cur_args.get("place_v") is not None:
+                        try:
+                            cur_place_uv = (
+                                round(float(cur_args["place_u"]), 1),
+                                round(float(cur_args["place_v"]), 1),
+                            )
+                        except (TypeError, ValueError):
+                            cur_place_uv = None
                 else:
                     cur_uv = ctx.last_pick_scan_uv
+                    if cur_tool == "place_pixel" and "u" in cur_args and "v" in cur_args:
+                        try:
+                            cur_place_uv = (round(float(cur_args["u"]), 1), round(float(cur_args["v"]), 1))
+                        except (TypeError, ValueError):
+                            cur_place_uv = None
+                if cur_place_uv is None and ctx.saved_place_uv is not None:
+                    cur_place_uv = ctx.saved_place_uv
+            projected_anchors = dict(dest_anchors)
+            if cur_dest_label and cur_place_uv is not None:
+                projected_anchors.setdefault(cur_dest_label, cur_place_uv)
             surface_z_snap = ctx.surface_z_mm
             for offset in range(1, 5):
                 target_idx = subtask_runner._idx + offset
@@ -426,6 +481,7 @@ def run_closed_loop(
                     curr_pose=dict(cur_pose),
                     picked_markers=projected_picks,
                     scan_b64=first_empty_scan_b64,
+                    dest_anchor_note=_build_dest_anchor_note(nxt.destination_label, projected_anchors),
                 )
                 pref_messages: list[dict[str, Any]] = [
                     {"role": "system", "content": next_sys_prompt},
@@ -572,6 +628,11 @@ def run_closed_loop(
                             live_thumb = latest_jpg
                     except Exception:
                         pass
+                cur_dest_fast = (
+                    (subtask_runner.current.destination_label or "").strip()
+                    if subtask_runner.active and subtask_runner.current is not None
+                    else ""
+                )
                 fast_content = _build_cached_scan_user_content(
                     step_no=step_idx,
                     instruction=active_instruction,
@@ -582,6 +643,7 @@ def run_closed_loop(
                     picked_markers=completed_scan_picks,
                     scan_b64=first_empty_scan_b64,
                     stage_steps=stage_recent_steps,
+                    dest_anchor_note=_build_dest_anchor_note(cur_dest_fast, dest_anchors),
                 )
                 obs = ObservationFrame(
                     curr_ticks=fast_ticks,
@@ -670,6 +732,8 @@ def run_closed_loop(
                     scan_epoch += 1
                     subtask_prefetches.clear()
                     completed_scan_picks.clear()
+                    dest_anchors.clear()
+                    verified_dest_anchors.clear()
                     # 首次空爪扫描位执行 <5ms 腕部相机防碰撞漂移自检（仅温和提示，不打断任务）
                     if not watchdog_checked_session and is_6dof_calib(ctx.handeye_calib):
                         watchdog_checked_session = True
@@ -939,11 +1003,18 @@ def run_closed_loop(
                         f"{t}@({uv[0]:.0f},{uv[1]:.0f})" for t, uv in completed_scan_picks
                     )
                     picked_note = f"【已搬走标记：以下位置对应物体已在前序阶段搬走，严禁重复抓取：{picked_items}】\n"
+                cur_dest_live = (
+                    (subtask_runner.current.destination_label or "").strip()
+                    if subtask_runner.active and subtask_runner.current is not None
+                    else ""
+                )
+                dest_note_live = _build_dest_anchor_note(cur_dest_live, dest_anchors)
                 obs.content[1:] = [
                     {
                         "type": "text",
                         "text": (
                             picked_note
+                            + dest_note_live
                             + "【初始空爪扫描位全景图（无遮挡，已标定 0..1000 网格；请直接从此图读取本阶段待抓目标的 (u, v) 与对应目的地 (place_u, place_v)，直接调用 hover_pixel 飞往下一目标，无需回扫描位）】"
                         ),
                     },
@@ -1055,6 +1126,154 @@ def run_closed_loop(
                 final_status = "aborted"
                 final_summary = "模型推理期间收到急停指令"
                 break
+
+            # 多容器分类防混框与同目的地一致性护栏：
+            # 1) 若不同 destination_label 的放置点落入已占用的其他容器附近（<110 像素），原地纠偏重试 1 次；
+            # 2) 若同一 destination_label 的放置点无冲突却大幅漂移（>135 像素），自动回锁至该容器已验证中心。
+            if (
+                subtask_runner.active
+                and subtask_runner.current is not None
+                and dest_anchors
+                and tool_name in ("hover_pixel", "pick_pixel", "place_pixel")
+                and isinstance(tool_args, dict)
+            ):
+                cur_dest_guard = (subtask_runner.current.destination_label or "").strip()
+                pu_k, pv_k = ("u", "v") if tool_name == "place_pixel" else ("place_u", "place_v")
+                if cur_dest_guard and tool_args.get(pu_k) is not None and tool_args.get(pv_k) is not None:
+                    try:
+                        pu_val = float(tool_args[pu_k])
+                        pv_val = float(tool_args[pv_k])
+                    except (TypeError, ValueError):
+                        pu_val = pv_val = -1.0
+                    if 0.0 <= pu_val <= 1000.0 and 0.0 <= pv_val <= 1000.0:
+                        conflict_other: tuple[str, tuple[float, float], float] | None = None
+                        for o_lbl, o_uv in dest_anchors.items():
+                            if o_lbl and o_lbl != cur_dest_guard:
+                                d_other = math.hypot(pu_val - o_uv[0], pv_val - o_uv[1])
+                                if d_other < 110.0 and (conflict_other is None or d_other < conflict_other[2]):
+                                    conflict_other = (o_lbl, o_uv, d_other)
+                        if conflict_other is not None:
+                            o_lbl, o_uv, d_other = conflict_other
+                            logger.warning(
+                                "防混框护栏拦截: 阶段 %d 目的地「%s」误将放置点 (%.0f, %.0f) 指向其他容器「%s」@(%.0f, %.0f) (dist=%.1f)，触发原地纠偏重试",
+                                subtask_runner._idx + 1,
+                                cur_dest_guard,
+                                pu_val,
+                                pv_val,
+                                o_lbl,
+                                o_uv[0],
+                                o_uv[1],
+                                d_other,
+                            )
+                            retry_msgs = list(messages)
+                            retry_msgs.append(
+                                {
+                                    "role": "assistant",
+                                    "content": f"拟调用 {tool_name}，放置坐标 ({pu_val:.0f}, {pv_val:.0f})。",
+                                }
+                            )
+                            same_hint = ""
+                            if cur_dest_guard in dest_anchors:
+                                su, sv = dest_anchors[cur_dest_guard]
+                                same_hint = f"（前序同类别容器「{cur_dest_guard}」中心在 ({su:.0f}, {sv:.0f}) 附近）"
+                            retry_msgs.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        f"【防混框纠偏】你刚才给出的放置坐标 ({pu_val:.0f}, {pv_val:.0f}) 落在了其他类别已使用的容器"
+                                        f"「{o_lbl}」@({o_uv[0]:.0f}, {o_uv[1]:.0f}) 内部（仅距 {d_other:.0f} 格）！"
+                                        f"本阶段要求放入「{cur_dest_guard}」{same_hint}。"
+                                        f"请重新核对扫描网格图，避开「{o_lbl}」及两容器隔墙，重新调用 `{tool_name}` 并将 {pu_k}/{pv_k} 设为「{cur_dest_guard}」内部中心坐标。"
+                                    ),
+                                }
+                            )
+                            retry_res = _call_llm_with_format_retry(
+                                cfg,
+                                retry_msgs,
+                                surface_z_mm=ctx.surface_z_mm,
+                                keep_first_image=True,
+                                keep_last_images=1,
+                                thinking_budget=384,
+                                abort_event=abort_event,
+                            )
+                            if abort_event.is_set():
+                                final_status = "aborted"
+                                final_summary = "模型推理期间收到急停指令"
+                                break
+                            if retry_res.get("tool_name"):
+                                llm_res = retry_res
+                                tool_name = retry_res["tool_name"]
+                                tool_args = retry_res["tool_args"]
+                                thought = retry_res["thought"]
+                                latency_ms = int(latency_ms) + int(retry_res.get("latency_ms", 0))
+                                pu_k, pv_k = ("u", "v") if tool_name == "place_pixel" else ("place_u", "place_v")
+                                if (
+                                    isinstance(tool_args, dict)
+                                    and tool_args.get(pu_k) is not None
+                                    and tool_args.get(pv_k) is not None
+                                ):
+                                    try:
+                                        pu_val = float(tool_args[pu_k])
+                                        pv_val = float(tool_args[pv_k])
+                                    except (TypeError, ValueError):
+                                        pu_val = pv_val = -1.0
+                            # 若纠偏后仍冲突且当前目的地已有同类别锚点，强制回锁至同类别锚点兜底
+                            if (
+                                cur_dest_guard in dest_anchors
+                                and isinstance(tool_args, dict)
+                                and tool_name in ("hover_pixel", "pick_pixel", "place_pixel")
+                                and 0.0 <= pu_val <= 1000.0
+                                and 0.0 <= pv_val <= 1000.0
+                                and math.hypot(pu_val - o_uv[0], pv_val - o_uv[1]) < 110.0
+                            ):
+                                su, sv = dest_anchors[cur_dest_guard]
+                                logger.warning(
+                                    "防混框兜底回锁: 将阶段 %d「%s」放置点 (%.0f, %.0f) 回锁至同类别锚点 (%.0f, %.0f)",
+                                    subtask_runner._idx + 1,
+                                    cur_dest_guard,
+                                    pu_val,
+                                    pv_val,
+                                    su,
+                                    sv,
+                                )
+                                tool_args[pu_k] = round(su, 1)
+                                tool_args[pv_k] = round(sv, 1)
+                                pu_val, pv_val = su, sv
+                        # 同类别漂移收敛：
+                        # - 对已精准验证过的同容器目的地（无阻挡且误差 <=14mm），偏离 >55 格（~25mm）即回锁至框心防擦壁；
+                        # - 其他场景超过 >135 格（跨到另一容器）时对齐已有同类别锚点。
+                        if (
+                            cur_dest_guard in dest_anchors
+                            and isinstance(tool_args, dict)
+                            and tool_name in ("hover_pixel", "pick_pixel", "place_pixel")
+                            and 0.0 <= pu_val <= 1000.0
+                            and 0.0 <= pv_val <= 1000.0
+                        ):
+                            su, sv = dest_anchors[cur_dest_guard]
+                            drift_same = math.hypot(pu_val - su, pv_val - sv)
+                            is_container_dest = bool(
+                                _CONTAINER_INSTR_RE.search(cur_dest_guard)
+                                or _CONTAINER_INSTR_RE.search(active_instruction)
+                            )
+                            same_drift_thresh = (
+                                55.0
+                                if (is_container_dest and cur_dest_guard in verified_dest_anchors)
+                                else 135.0
+                            )
+                            if drift_same > same_drift_thresh:
+                                logger.info(
+                                    "同目的地一致化回锁: 阶段 %d「%s」放置点 (%.0f, %.0f) 偏离已验证锚点 (%.0f, %.0f) 达 %.1f 格（阈值 %.0f），自动对齐",
+                                    subtask_runner._idx + 1,
+                                    cur_dest_guard,
+                                    pu_val,
+                                    pv_val,
+                                    su,
+                                    sv,
+                                    drift_same,
+                                    same_drift_thresh,
+                                )
+                                tool_args[pu_k] = round(su, 1)
+                                tool_args[pv_k] = round(sv, 1)
 
             if not tool_name:
                 no_tool_strikes += 1
@@ -1229,6 +1448,43 @@ def run_closed_loop(
             # 复杂任务子阶段物理自动交接：当前子任务达成后清空冗余对话历史、切换到下一原子子指令
             if subtask_runner.active and subtask_runner.has_next:
                 finished_subtask_title = subtask_runner.current.title if subtask_runner.current else ""
+                finished_dest_label = (
+                    (subtask_runner.current.destination_label or "").strip()
+                    if subtask_runner.current
+                    else ""
+                )
+                finished_place_uv: tuple[float, float] | None = None
+                if (
+                    bool(tool_out.get("placed"))
+                    and isinstance(tool_out.get("pixel_uv"), (list, tuple))
+                    and len(tool_out["pixel_uv"]) == 2
+                ):
+                    try:
+                        finished_place_uv = (
+                            round(float(tool_out["pixel_uv"][0]), 1),
+                            round(float(tool_out["pixel_uv"][1]), 1),
+                        )
+                    except (TypeError, ValueError):
+                        finished_place_uv = None
+                if finished_place_uv is None and ctx.saved_place_uv is not None:
+                    finished_place_uv = (
+                        round(float(ctx.saved_place_uv[0]), 1),
+                        round(float(ctx.saved_place_uv[1]), 1),
+                    )
+                elif finished_place_uv is None and isinstance(tool_args, dict) and tool_args.get("place_u") is not None and tool_args.get("place_v") is not None:
+                    try:
+                        finished_place_uv = (
+                            round(float(tool_args["place_u"]), 1),
+                            round(float(tool_args["place_v"]), 1),
+                        )
+                    except (TypeError, ValueError):
+                        finished_place_uv = None
+                rel_err_fin = tool_out.get("release_xy_err_mm")
+                finished_place_clean = bool(
+                    tool_out.get("placed")
+                    and (not blocked_flag)
+                    and (rel_err_fin is None or float(rel_err_fin) <= 14.0)
+                )
                 has_cached_now = bool(first_empty_scan_b64 and ctx.has_initial_empty_scan)
                 handover = subtask_runner.evaluate_handover(
                     tool_name=tool_name,
@@ -1251,6 +1507,13 @@ def run_closed_loop(
                         completed_scan_picks.append(
                             (finished_subtask_title or f"阶段{subtask_runner._idx}", ctx.last_pick_scan_uv)
                         )
+                    if handover.reuse_initial_scan and finished_dest_label and finished_place_uv is not None:
+                        if finished_dest_label not in dest_anchors or (
+                            finished_place_clean and finished_dest_label not in verified_dest_anchors
+                        ):
+                            dest_anchors[finished_dest_label] = finished_place_uv
+                        if finished_place_clean:
+                            verified_dest_anchors.add(finished_dest_label)
                     if handover.reset_place_flags:
                         ctx.placed_ok = False
                         ctx.ever_held = False
@@ -1276,6 +1539,8 @@ def run_closed_loop(
                             first_empty_scan_img_bytes = None
                             scan_epoch += 1
                             subtask_prefetches.clear()
+                            dest_anchors.clear()
+                            verified_dest_anchors.clear()
                         inject_initial_scan_once = False
                     ctx.awaiting_next_pick_from_cached_scan = bool(handover.reuse_initial_scan)
                     if handover.reuse_initial_scan:

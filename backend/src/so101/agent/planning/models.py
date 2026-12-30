@@ -14,6 +14,7 @@ class SubtaskItem:
     instruction: str
     goal_type: str
     place_height_hint_mm: float | None = None
+    destination_label: str = ""
     status: str = "pending"  # pending | running | done | failed
 
     def to_dict(self) -> dict[str, Any]:
@@ -23,6 +24,7 @@ class SubtaskItem:
             "instruction": self.instruction,
             "goal_type": self.goal_type,
             "place_height_hint_mm": self.place_height_hint_mm,
+            "destination_label": self.destination_label,
             "status": self.status,
         }
 

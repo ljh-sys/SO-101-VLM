@@ -784,12 +784,12 @@ def test_far_drop_ff_tapers_near_outer_reach_boundary() -> None:
     lead_325, z_325, far_325 = _lead(325.0)
     assert far_325 is True
     assert 15.0 <= lead_325 <= 17.6
-    assert 11.0 <= z_325 <= 12.6
+    assert 15.0 <= z_325 <= 17.5
 
     lead_380, z_380, far_380 = _lead(380.0)
     assert far_380 is True
     assert lead_380 < lead_325
-    assert z_380 == pytest.approx(12.5, abs=1e-6)
+    assert z_380 == pytest.approx(19.5, abs=1e-6)
 
 
 def test_container_drop_skips_redundant_lift_when_already_safely_above_rim(

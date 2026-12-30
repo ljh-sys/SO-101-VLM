@@ -32,6 +32,10 @@ _CONTAINER_INSTR_RE = re.compile(
     r"杯|盒|桶|碗|框|篮|盘|碟|槽|袋|罐|cup|box|bin|mug|bowl|basket|plate|tray|jar|container",
     re.IGNORECASE,
 )
+_WALLED_CONTAINER_RE = re.compile(
+    r"杯|盒|桶|碗|框|篮|槽|罐|cup|box|bin|mug|bowl|basket|jar|container",
+    re.IGNORECASE,
+)
 _OPEN_CONTAINER_DROP_RE = re.compile(
     r"杯|盒|桶|碗|框|篮|盘|碟|槽|袋|罐|cup|box|bin|mug|bowl|basket|plate|tray|jar|container|drop",
     re.IGNORECASE,
@@ -84,8 +88,12 @@ def _refine_container_place_xy_from_3d(
     cand_y: float | None = None
     mode = ""
 
-    if sx >= 42.0 and sy >= 42.0:
-        # 完整识别容器两侧口沿：直接使用 3D 点云实测口沿几何中心（避开 2D 斜视内偏 20~44mm）
+    rim_encloses_seed = bool(depth_rim_meta.get("rim_encloses_seed", True))
+    aspect_ok = (min(sx, sy) / max(sx, sy, 1.0)) >= 0.35
+
+    if sx >= 48.0 and sy >= 48.0 and rim_encloses_seed and aspect_ok:
+        # 完整识别容器两侧口沿且像素空间包围查询中心：直接使用 3D 点云实测口沿几何中心（避开 2D 斜视内偏 20~44mm），
+        # 同时防止紧邻两容器隔墙条带（如 44×123mm 单壁或未包围查询点的邻筐壁）把落点跨墙拉偏到错误容器。
         if math.hypot(cx - dx, cy - dy) <= 65.0:
             cand_x, cand_y = cx, cy
             mode = "rim_center_3d"
