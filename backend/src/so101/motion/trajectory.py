@@ -237,7 +237,18 @@ def read_arm_ticks(bus: ServoBus, fallback: dict[int, int]) -> dict[int, int]:
     return positions
 
 
-def execute_cartesian_path(
+def execute_cartesian_path(*args, **kwargs) -> MotionResult:
+    try:
+        from so101.hardware.runtime import runtime as _rt
+        cm = _rt.motion_busy()
+    except Exception:
+        import contextlib
+        cm = contextlib.nullcontext()
+    with cm:
+        return _execute_cartesian_path_impl(*args, **kwargs)
+
+
+def _execute_cartesian_path_impl(
     bus: ServoBus,
     start_ticks: dict[int, int],
     waypoints_ticks: list[dict[int, int]],
@@ -377,7 +388,7 @@ def execute_cartesian_path(
         history.append((step_start, dict(present)))
         try:
             from so101.hardware.runtime import runtime as _rt
-            _rt.note_live_motion(present)
+            _rt.note_live_motion(present, loads=loads)
         except Exception:
             pass
 

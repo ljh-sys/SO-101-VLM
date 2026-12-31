@@ -399,6 +399,7 @@ class _StreamWorker:
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
+        self._async_waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
         self._proc: subprocess.Popen[bytes] | None = None
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
@@ -678,6 +679,7 @@ class _StreamWorker:
                         self._restart_failures = 0
                         self._error = None
                         self._cond.notify_all()
+                        self._notify_async_waiters_locked()
         except Exception as exc:
             logger.warning("CameraHub reader stopped (%s): %s", self.device, exc)
             with self._cond:
@@ -714,6 +716,33 @@ class _StreamWorker:
         if proc is not None:
             self._terminate_proc(proc)
         self._cond.notify_all()
+        self._notify_async_waiters_locked()
+
+    def _notify_async_waiters_locked(self) -> None:
+        if not self._async_waiters:
+            return
+        stale: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+        for pair in self._async_waiters:
+            loop, ev = pair
+            try:
+                if loop.is_closed():
+                    stale.append(pair)
+                else:
+                    loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                stale.append(pair)
+        for pair in stale:
+            self._async_waiters.discard(pair)
+
+    def register_async_waiter(self) -> tuple[asyncio.AbstractEventLoop, asyncio.Event]:
+        pair = (asyncio.get_running_loop(), asyncio.Event())
+        with self._lock:
+            self._async_waiters.add(pair)
+        return pair
+
+    def unregister_async_waiter(self, pair: tuple[asyncio.AbstractEventLoop, asyncio.Event]) -> None:
+        with self._lock:
+            self._async_waiters.discard(pair)
 
     def stop(self) -> None:
         with self._cond:
@@ -963,6 +992,7 @@ class CameraHub:
         worker = self.get_worker(device, width, height, fps, rotate)
         await asyncio.to_thread(worker.ensure_started)
         worker.add_client()
+        waiter = worker.register_async_waiter()
         last_sent_seq = max(0, worker.current_seq() - 1)
         min_interval = (1.0 / float(max(1, min(60, max_fps)))) if (max_fps and max_fps < fps) else 0.0
         last_sent_ts = 0.0
@@ -973,8 +1003,9 @@ class CameraHub:
                 if min_interval > 0.0:
                     wait_left = min_interval - (time.monotonic() - last_sent_ts)
                     if wait_left > 0.002:
-                        await asyncio.sleep(min(wait_left, 0.03))
+                        await asyncio.sleep(min(wait_left, 0.05))
                         continue
+                waiter[1].clear()
                 seq, jpg, closed, needs_restart = worker.peek_state(last_sent_seq, stall_s=3.5)
                 if closed:
                     if self._shutdown:
@@ -983,9 +1014,11 @@ class CameraHub:
                     next_worker = self.get_active_worker(device)
                     if next_worker is None:
                         next_worker = self.get_worker(device, width, height, fps, rotate)
+                    worker.unregister_async_waiter(waiter)
                     worker.remove_client()
                     worker = next_worker
                     worker.add_client()
+                    waiter = worker.register_async_waiter()
                     try:
                         await asyncio.to_thread(worker.ensure_started)
                     except Exception:
@@ -1001,8 +1034,6 @@ class CameraHub:
                         + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
                     )
                     yield header + jpg + b"\r\n"
-                    # 短暂让出事件循环，避免单连接独占协程调度
-                    await asyncio.sleep(0.005)
                     continue
                 if needs_restart:
                     try:
@@ -1010,8 +1041,12 @@ class CameraHub:
                     except Exception:
                         await asyncio.sleep(0.5)
                         continue
-                await asyncio.sleep(0.015)
+                try:
+                    await asyncio.wait_for(waiter[1].wait(), timeout=0.4)
+                except asyncio.TimeoutError:
+                    pass
         finally:
+            worker.unregister_async_waiter(waiter)
             worker.remove_client()
 
     def pause_for_depth_probe(self, device: str | None) -> bool:

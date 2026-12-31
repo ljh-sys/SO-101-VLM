@@ -1,6 +1,7 @@
 """串口运行时状态与状态轮询。"""
 from __future__ import annotations
 
+import time
 import contextlib
 import logging
 import statistics
@@ -188,6 +189,7 @@ class ArmRuntime:
         self._live_motion_ts: float = 0.0
         self._live_gripper_goal: int | None = None
         self._live_gripper_goal_ts: float = 0.0
+        self._motion_depth: int = 0
 
     def bus(self) -> ServoBus:
         """返回已打开的串口，未连接时抛 409。"""
@@ -218,21 +220,46 @@ class ArmRuntime:
                 ticks[int(sid_str)] = s["position"]
         return ticks
 
+    @property
+    def is_motion_active(self) -> bool:
+        return self._motion_depth > 0
+
+    @contextlib.contextmanager
+    def motion_busy(self):
+        """标记闭环轨迹运动中，暂停后台冗余串口轮询以杜绝总线锁争抢。"""
+        with self.lock:
+            self._motion_depth += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self._motion_depth = max(0, self._motion_depth - 1)
+
     def note_live_motion(
         self,
         positions: dict[int, int] | None = None,
         *,
+        loads: dict[int, int] | None = None,
         gripper_goal_tick: int | None = None,
     ) -> None:
-        """由轨迹/夹爪底层循环高频写入实时位置与夹爪目标，供 30Hz 数采录制器零冲突读取。"""
+        """由轨迹/夹爪底层循环高频写入实时位置/负载与夹爪目标，供数采与前端 3D 零冲突复用。"""
         import time
 
         now = time.monotonic()
         with self.lock:
             if positions:
+                servos = self.state.get("servos")
                 for sid, pos in positions.items():
                     if pos is not None:
-                        self._live_motion_ticks[int(sid)] = int(pos)
+                        sid_int = int(sid)
+                        pos_int = int(pos)
+                        self._live_motion_ticks[sid_int] = pos_int
+                        if isinstance(servos, dict):
+                            entry = servos.get(str(sid_int))
+                            if isinstance(entry, dict):
+                                entry["position"] = pos_int
+                                if loads is not None and sid_int in loads:
+                                    entry["load"] = int(loads[sid_int])
                 self._live_motion_ts = now
             if gripper_goal_tick is not None:
                 self._live_gripper_goal = int(gripper_goal_tick)
@@ -358,11 +385,17 @@ class ArmRuntime:
         }
 
     def _poll_loop(self) -> None:
+        last_motion_seen = time.monotonic()
         while not self._poll_stop.is_set():
+            if self._motion_depth > 0:
+                last_motion_seen = time.monotonic()
+                self._poll_stop.wait(0.04)
+                continue
             with self.lock:
                 bus: ServoBus | None = self.state["bus"]
                 ids: list[int] = list(self.state["ids"])
                 prev_servos: dict[str, Any] = dict(self.state.get("servos") or {})
+                in_teach = bool(self.state.get("teach_mode") or self.state.get("vertical_teach_mode"))
             if bus is None or not bus.is_open:
                 self._poll_stop.wait(0.5)
                 continue
@@ -410,7 +443,20 @@ class ArmRuntime:
                 logger.error("硬件健康严重告警: %s", "; ".join(health["alerts"]))
             elif health["level"] == "warn" and prev_level == "ok":
                 logger.warning("硬件健康预警: %s", "; ".join(health["alerts"]))
-            self._poll_stop.wait(0.03)
+            moved = False
+            for sid_str, cur in snapshot.items():
+                prev = prev_servos.get(sid_str)
+                if not isinstance(prev, dict) or cur.get("position") is None or prev.get("position") is None:
+                    moved = True
+                    break
+                if abs(int(cur["position"]) - int(prev["position"])) >= 2:
+                    moved = True
+                    break
+            now_poll = time.monotonic()
+            if moved or in_teach:
+                last_motion_seen = now_poll
+            poll_wait = 0.035 if (in_teach or (now_poll - last_motion_seen) < 1.0) else 0.15
+            self._poll_stop.wait(poll_wait)
 
     def start_polling(self) -> None:
         self._poll_stop.clear()

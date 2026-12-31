@@ -196,6 +196,7 @@ async def camera_ws_stream(
         return
 
     worker.add_client()
+    waiter = worker.register_async_waiter()
     min_interval = 1.0 / float(max(1, min(60, max_fps)))
     eff_quality = int(quality) if 35 <= int(quality) <= 88 else 0
     eff_max_w = int(max_width) if 160 <= int(max_width) < width else 0
@@ -203,23 +204,26 @@ async def camera_ws_stream(
     last_sent_ts = 0.0
     try:
         while True:
-            # 1. 等待最新一帧（跳过客户端消费期间产生的所有陈旧中间帧）
+            # 1. 事件唤醒等待最新一帧（零轮询空转，跳过客户端消费期间产生的所有陈旧中间帧）
             jpg: bytes | None = None
             seq = last_sent_seq
             while True:
                 now = time.monotonic()
                 wait_left = min_interval - (now - last_sent_ts)
                 if wait_left > 0.002:
-                    await asyncio.sleep(min(wait_left, 0.03))
+                    await asyncio.sleep(min(wait_left, 0.05))
                     continue
+                waiter[1].clear()
                 s, frame, closed, needs_restart = worker.peek_state(last_sent_seq, stall_s=3.5)
                 if closed:
                     next_worker = camera_hub.get_active_worker(device)
                     if next_worker is None:
                         next_worker = camera_hub.get_worker(device, width, height, fps, rotate)
+                    worker.unregister_async_waiter(waiter)
                     worker.remove_client()
                     worker = next_worker
                     worker.add_client()
+                    waiter = worker.register_async_waiter()
                     try:
                         await asyncio.to_thread(worker.ensure_started)
                     except Exception:
@@ -236,7 +240,10 @@ async def camera_ws_stream(
                     except Exception:
                         await asyncio.sleep(0.5)
                         continue
-                await asyncio.sleep(0.012)
+                try:
+                    await asyncio.wait_for(waiter[1].wait(), timeout=0.4)
+                except asyncio.TimeoutError:
+                    pass
 
             last_sent_seq = seq
             last_sent_ts = time.monotonic()
@@ -256,6 +263,7 @@ async def camera_ws_stream(
     except Exception:
         return
     finally:
+        worker.unregister_async_waiter(waiter)
         worker.remove_client()
 
 

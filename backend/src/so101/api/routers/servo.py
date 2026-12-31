@@ -254,6 +254,8 @@ async def ws_endpoint(ws: WebSocket) -> None:
         await ws.close(code=4401)
         return
     await ws.accept()
+    last_sig: object = None
+    last_sent_ts = 0.0
     try:
         while True:
             snapshot = runtime.status_snapshot()
@@ -263,17 +265,34 @@ async def ws_endpoint(ws: WebSocket) -> None:
                 for sid, s in servos.items()
                 if s.get("position") is not None
             }
-            # 任一关节缺失时不下发姿态，避免展示错误位姿
-            complete = all(sid in ticks for sid in range(1, 7))
-            # 所有舵机都读不到时按未连接处理
             telemetry_ok = any(servo.get("position") is not None for servo in servos.values())
-            payload = {
-                "type": "state",
-                "connected": snapshot["connected"] and telemetry_ok,
-                "servos": servos,
-                "pose": kinematics.fk_ticks(ticks) if complete else None,
-            }
-            await ws.send_json(payload)
+            conn_flag = bool(snapshot["connected"] and telemetry_ok)
+            sig = (
+                conn_flag,
+                tuple(
+                    (
+                        sid,
+                        s.get("position"),
+                        s.get("load"),
+                        s.get("temperature"),
+                        s.get("voltage"),
+                        s.get("error"),
+                    )
+                    for sid, s in sorted(servos.items())
+                ),
+            )
+            now_ws = time.monotonic()
+            if sig != last_sig or (now_ws - last_sent_ts) >= 0.25:
+                complete = all(sid in ticks for sid in range(1, 7))
+                payload = {
+                    "type": "state",
+                    "connected": conn_flag,
+                    "servos": servos,
+                    "pose": kinematics.fk_ticks(ticks) if complete else None,
+                }
+                await ws.send_json(payload)
+                last_sig = sig
+                last_sent_ts = now_ws
             await asyncio.sleep(0.04)
     except WebSocketDisconnect:
         return
