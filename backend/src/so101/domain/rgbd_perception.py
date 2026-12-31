@@ -235,15 +235,22 @@ def verify_depth_scale_mm(
     depth_u16: np.ndarray,
     nominal_scale_mm: float,
     calib: dict[str, Any] | None = None,
+    *,
+    expected_dz_mm: float | None = None,
 ) -> float:
-    """结合已知扫描位相机距桌高度对 Z16 深度单位做数量级自校验（防 0.1mm vs 1.0mm 误配）。"""
+    """结合已知相机距桌高度对 Z16 深度单位做数量级自校验（防 0.1mm vs 1.0mm 误配，同时支持扫描位与悬停位）。"""
     scale = float(nominal_scale_mm) if nominal_scale_mm > 0 else 1.0
-    if depth_u16.size == 0 or calib is None:
+    if depth_u16.size == 0:
         return scale
-    geom = build_scan_depth_geometry(calib)
-    if geom is None:
-        return scale
-    expected_dz = float(geom.c_base[2] - geom.z_table)
+    if expected_dz_mm is not None and math.isfinite(float(expected_dz_mm)):
+        expected_dz = float(expected_dz_mm)
+    else:
+        if calib is None:
+            return scale
+        geom = build_scan_depth_geometry(calib)
+        if geom is None:
+            return scale
+        expected_dz = float(geom.c_base[2] - geom.z_table)
     if expected_dz < 60.0 or expected_dz > 550.0:
         return scale
     h, w = depth_u16.shape
@@ -1434,7 +1441,13 @@ def analyze_hover_target_3d(
         return {"reliable": False, "reason": "invalid_pose_geometry"}
 
     dh, dw = depth_frame.depth_u16.shape
-    scale = float(depth_frame.depth_scale_mm) if depth_frame.depth_scale_mm > 0 else 0.1
+    hover_expected_dz = max(65.0, float(geom.c_base[2] - geom.z_table))
+    scale = verify_depth_scale_mm(
+        depth_frame.depth_u16,
+        float(depth_frame.depth_scale_mm) if depth_frame.depth_scale_mm > 0 else 0.1,
+        calib,
+        expected_dz_mm=hover_expected_dz,
+    )
     # 悬停视角聚焦画面中核 76%，规避边缘畸变
     xyz, _, _, valid_ratio = _project_roi_to_base(
         depth_frame,
@@ -1615,17 +1628,35 @@ def analyze_hover_target_3d(
     dy = cy - exp_y
     delta_norm = float(math.hypot(dx, dy))
 
-    # 中空容器识别：中心明显凹陷且外环高出中心 >=18mm（实体球/水果中心最高，绝不误判）
+    # 中空容器识别：真杯/碗须同时满足宽 >=28mm、高 >=48mm、近圆形（elongation<=1.38）且外环高壁覆盖中心四周 >=3 个象限，
+    # 杜绝带孔/凹槽的矮 3D 打印零件（如 29×41mm）被误判成水杯导致自动垂降断链停顿 7s+
     is_hollow = False
-    if width_mm >= 26.0 and height_mm >= 30.0:
-        r_from_c = np.hypot(xyz[:, 0] - cx, xyz[:, 1] - cy)
+    if width_mm >= 28.0 and height_mm >= 48.0 and elongation <= 1.38:
+        dx_c = xyz[:, 0] - cx
+        dy_c = xyz[:, 1] - cy
+        r_from_c = np.hypot(dx_c, dy_c)
         inner_pts = h_rel[r_from_c <= max(7.0, width_mm * 0.22)]
-        outer_pts = h_rel[(r_from_c >= max(10.0, width_mm * 0.32)) & (r_from_c <= max(18.0, width_mm * 0.56))]
+        outer_mask = (r_from_c >= max(10.0, width_mm * 0.32)) & (r_from_c <= max(18.0, width_mm * 0.56))
+        outer_pts = h_rel[outer_mask]
         if inner_pts.size >= 15 and outer_pts.size >= 25:
             inner_med = float(np.median(inner_pts))
             outer_p85 = float(np.percentile(outer_pts, 85))
             if outer_p85 - inner_med >= 18.0 and inner_med <= height_mm * 0.65:
-                is_hollow = True
+                high_outer = outer_mask & (h_rel >= inner_med + 12.0)
+                if int(np.count_nonzero(high_outer)) >= 20:
+                    q_dx = dx_c[high_outer]
+                    q_dy = dy_c[high_outer]
+                    quads = sum(
+                        int(np.count_nonzero(cond)) >= 4
+                        for cond in (
+                            (q_dx >= 0.0) & (q_dy >= 0.0),
+                            (q_dx < 0.0) & (q_dy >= 0.0),
+                            (q_dx < 0.0) & (q_dy < 0.0),
+                            (q_dx >= 0.0) & (q_dy < 0.0),
+                        )
+                    )
+                    if quads >= 3:
+                        is_hollow = True
 
     jaw_edge_3d: dict[str, Any] | None = None
     try:

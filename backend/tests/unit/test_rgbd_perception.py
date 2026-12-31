@@ -1492,5 +1492,83 @@ def test_shallow_box_with_raised_glossy_floor_preserves_true_rim_height_and_far_
     assert (ff_z_far - (-35.0)) >= 18.0
 
 
+def test_depth_worker_matches_invalidates_on_camera_swap_and_hover_3d_auto_verifies_scale():
+    """复现 c8e3e5bee7fe：热插拔换相机后 _DepthWorker 须按尺度/RGB节点重建，且悬停 3D 对准须自动纠正 1.0->0.1mm 尺度避免 valid_ratio=0 卡顿。"""
+    from dataclasses import replace
+
+    from so101.domain.rgbd_perception import analyze_hover_target_3d, camera_pose_at_ticks
+    from so101.hardware.depth_cam import _DepthWorker
+
+    # 1) 同为 /dev/video0 640x480，但从 1.0mm 旧相机换成 0.1mm D405（或换了 RGB 节点）时，matches 必须返回 False 触发重建
+    w = _DepthWorker(
+        depth_device="/dev/video0",
+        width=640,
+        height=480,
+        rotate=0,
+        depth_scale_mm=1.0,
+        usb_speed_mbps=5000,
+        rgb_device="/dev/video6",
+    )
+    assert w.matches("/dev/video0", 640, 480, 0, depth_scale_mm=1.0, rgb_device="/dev/video6") is True
+    assert w.matches("/dev/video0", 640, 480, 0, depth_scale_mm=0.1, rgb_device="/dev/video6") is False
+    assert w.matches("/dev/video0", 640, 480, 0, depth_scale_mm=1.0, rgb_device="/dev/video4") is False
+
+    # 2) 即使悬停深度帧名义 depth_scale_mm 被错标为 1.0（实为 0.1mm/count 的 D405 原始计数），
+    #    analyze_hover_target_3d 仍须自动纠回 0.1mm 并可靠检出前景，绝不返回 valid_ratio=0.0
+    scan_ticks = {1: 2048, 2: 1700, 3: 2150, 4: 3000, 5: 2048, 6: 3054}
+    calib = _make_vertical_scan_calib(zc_mm=220.0, z_table_mm=-6.0)
+    calib["scan_ticks"] = {str(k): v for k, v in scan_ticks.items()}
+    g_scan = camera_pose_at_ticks(calib, scan_ticks)
+    assert g_scan is not None
+    zc_eff = float(g_scan.c_base[2])
+
+    yy, xx = np.mgrid[0:480, 0:640]
+    h_part = np.zeros((480, 640), dtype=np.float64)
+    h_part[np.hypot(xx - 320.0, yy - 240.0) <= 26.0] = 36.0
+    # 用 0.1mm/count 编码 Z16，但故意把 DepthFrame.depth_scale_mm 篡改为 1.0 模拟旧尺度泄漏
+    d_true = _make_depth_frame(h_part, zc_mm=zc_eff, scale_mm=0.1)
+    d_wrong_scale = replace(d_true, depth_scale_mm=1.0)
+
+    h3d = analyze_hover_target_3d(
+        d_wrong_scale,
+        scan_ticks,
+        calib,
+        expected_obj_xy_mm=(205.0, 0.0),
+        expected_obj_height_mm=36.0,
+    )
+    assert h3d["reliable"] is True
+    assert float(h3d["valid_ratio"]) >= 0.90
+    assert 30.0 <= float(h3d["height_mm"]) <= 42.0
+
+
+def test_narrow_holed_printed_part_not_flagged_as_hollow_container():
+    """复现 bbf81fb4c5d1：带中心孔/凹槽的窄 3D 打印零件（~30×40mm）不得被误判为中空水杯导致阻断自动垂降。"""
+    from so101.domain.rgbd_perception import analyze_hover_target_3d, camera_pose_at_ticks
+
+    scan_ticks = {1: 2048, 2: 1700, 3: 2150, 4: 3000, 5: 2048, 6: 3054}
+    calib = _make_vertical_scan_calib(zc_mm=220.0, z_table_mm=-6.0)
+    calib["scan_ticks"] = {str(k): v for k, v in scan_ticks.items()}
+    g_scan = camera_pose_at_ticks(calib, scan_ticks)
+    assert g_scan is not None
+    zc_eff = float(g_scan.c_base[2])
+
+    # 模拟宽 ~30mm（半径 ~26px）、高 41mm 且中心带孔洞的打印件
+    yy, xx = np.mgrid[0:480, 0:640]
+    h_map = np.zeros((480, 640), dtype=np.float64)
+    r_p = np.hypot(xx - 320.0, yy - 240.0)
+    h_map[(r_p >= 12.0) & (r_p <= 26.0)] = 41.0
+    h3d = analyze_hover_target_3d(
+        _make_depth_frame(h_map, zc_mm=zc_eff),
+        scan_ticks,
+        calib,
+        expected_obj_xy_mm=(205.0, 0.0),
+        expected_obj_height_mm=41.0,
+    )
+    assert h3d["reliable"] is True
+    assert h3d["is_hollow_container"] is False
+
+
+
+
 
 

@@ -333,7 +333,7 @@ class _DepthWorker:
         depth_scale_mm: float,
         usb_speed_mbps: int,
         rgb_device: str | None = None,
-        idle_timeout_s: float = 12.0,
+        idle_timeout_s: float = 45.0,
     ) -> None:
         self.depth_device = depth_device
         self.rgb_device = rgb_device
@@ -365,13 +365,28 @@ class _DepthWorker:
             self._keepalive_count = max(0, int(count))
             self._last_use_ts = time.monotonic()
 
-    def matches(self, depth_device: str, width: int, height: int, rotate: int) -> bool:
-        return (
-            self.depth_device == depth_device
-            and self.want_width == int(width)
-            and self.want_height == int(height)
-            and self.rotate == int(rotate) % 360
-        )
+    def matches(
+        self,
+        depth_device: str,
+        width: int,
+        height: int,
+        rotate: int,
+        *,
+        depth_scale_mm: float | None = None,
+        rgb_device: str | None = None,
+    ) -> bool:
+        if (
+            self.depth_device != depth_device
+            or self.want_width != int(width)
+            or self.want_height != int(height)
+            or self.rotate != int(rotate) % 360
+        ):
+            return False
+        if depth_scale_mm is not None and abs(self.depth_scale_mm - float(depth_scale_mm)) > 1e-6:
+            return False
+        if rgb_device is not None and self.rgb_device != rgb_device:
+            return False
+        return True
 
     def ensure_started(self) -> None:
         with self._lock:
@@ -723,7 +738,10 @@ class DepthHub:
             if self._shutdown:
                 return False
             worker = self._workers.get(depth_dev)
-            if worker is None or not worker.matches(depth_dev, width, height, rotate):
+            want_scale = float(info["depth_scale_mm"])
+            if worker is None or not worker.matches(
+                depth_dev, width, height, rotate, depth_scale_mm=want_scale, rgb_device=rgb_device
+            ):
                 if worker is not None:
                     worker.stop()
                 worker = _DepthWorker(
@@ -731,7 +749,7 @@ class DepthHub:
                     width=width,
                     height=height,
                     rotate=rotate,
-                    depth_scale_mm=float(info["depth_scale_mm"]),
+                    depth_scale_mm=want_scale,
                     usb_speed_mbps=int(info["usb_speed_mbps"]),
                     rgb_device=rgb_device,
                 )
@@ -767,7 +785,10 @@ class DepthHub:
             if self._shutdown:
                 return None
             worker = self._workers.get(depth_dev)
-            if worker is None or not worker.matches(depth_dev, width, height, rotate):
+            want_scale = float(info["depth_scale_mm"])
+            if worker is None or not worker.matches(
+                depth_dev, width, height, rotate, depth_scale_mm=want_scale, rgb_device=rgb_device
+            ):
                 if worker is not None:
                     worker.stop()
                 worker = _DepthWorker(
@@ -775,7 +796,7 @@ class DepthHub:
                     width=width,
                     height=height,
                     rotate=rotate,
-                    depth_scale_mm=float(info["depth_scale_mm"]),
+                    depth_scale_mm=want_scale,
                     usb_speed_mbps=int(info["usb_speed_mbps"]),
                     rgb_device=rgb_device,
                 )
@@ -813,13 +834,20 @@ class DepthHub:
         depth_dev = info["depth_device"]
         with self._lock:
             worker = self._workers.get(depth_dev)
+            want_scale = float(info["depth_scale_mm"])
+            if worker is not None and not worker.matches(
+                depth_dev, width, height, rotate, depth_scale_mm=want_scale, rgb_device=rgb_device
+            ):
+                worker.stop()
+                self._workers.pop(depth_dev, None)
+                worker = None
             if worker is None and ensure_running and not self._shutdown:
                 worker = _DepthWorker(
                     depth_device=depth_dev,
                     width=width,
                     height=height,
                     rotate=rotate,
-                    depth_scale_mm=float(info["depth_scale_mm"]),
+                    depth_scale_mm=want_scale,
                     usb_speed_mbps=int(info["usb_speed_mbps"]),
                     rgb_device=rgb_device,
                 )

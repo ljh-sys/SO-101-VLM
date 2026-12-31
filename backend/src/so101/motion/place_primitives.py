@@ -238,6 +238,15 @@ def execute_place_xy(
         clearance_mm=0.0,
         grip_center_up_mm=grip_center_up_mm,
     )
+    # 若仅因单动爪偏移把外缘容器落点微推出三维球形包络（<=18mm），柔和回拉至安全球形包络内，
+    # 杜绝 0.1mm 边界抖动导致抓放接力空中断链（需多等 3s+ 重调 place_pixel）
+    ok_env_drop, _ = _cp().kinematics.check_spherical_reach(dx, dy, drop_z, margin_mm=10.0)
+    if not ok_env_drop:
+        clamped_dx, clamped_dy = _clamp_xy(dx, dy, drop_z)
+        pull_mm = math.hypot(clamped_dx - dx, clamped_dy - dy)
+        ok_env_clamped, _ = _cp().kinematics.check_spherical_reach(clamped_dx, clamped_dy, drop_z, margin_mm=10.0)
+        if ok_env_clamped and pull_mm <= 18.0:
+            dx, dy = clamped_dx, clamped_dy
 
     # 通用连续越障净空模型：由被夹物体宽度与高度共同推导指尖下方的真实悬垂长度，
     # 连续适配任意尺寸物体（薄件/圆球/高容器/堆叠块），不依赖特定物体硬编码；远端不可达时自动阶梯回退。

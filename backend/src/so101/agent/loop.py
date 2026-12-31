@@ -53,7 +53,11 @@ from so101.domain.handeye_6dof import (
     is_6dof_calib,
     refresh_6dof_calib_for_pose,
 )
-from so101.domain.rgbd_perception import build_elevation_map, verify_depth_region_delta
+from so101.domain.rgbd_perception import (
+    build_elevation_map,
+    verify_depth_region_delta,
+    verify_depth_scale_mm,
+)
 from so101.hardware.depth_cam import depth_hub
 from so101.hardware.runtime import runtime
 from so101.hardware.servo_bus import ServoBus
@@ -511,7 +515,7 @@ def run_closed_loop(
                             surface_z_mm=_sz,
                             keep_first_image=False,
                             keep_last_images=1,
-                            thinking_budget=512,
+                            thinking_budget=384,
                             abort_event=abort_event,
                         )
                         _entry["result"] = res_p
@@ -784,9 +788,14 @@ def run_closed_loop(
                                             if isinstance(ctx.handeye_calib.get("physical_table_plane"), list)
                                             else None
                                         )
-                                        _r_res = fit_live_table_plane_ransac(
+                                        _scan_d_scale = verify_depth_scale_mm(
                                             d_frame.depth_u16,
                                             float(d_frame.depth_scale_mm or 0.1),
+                                            ctx.handeye_calib,
+                                        )
+                                        _r_res = fit_live_table_plane_ransac(
+                                            d_frame.depth_u16,
+                                            _scan_d_scale,
                                             ctx.handeye_calib["camera_matrix"],
                                             ctx.handeye_calib.get("dist_coeffs"),
                                             _tbc,
@@ -1086,7 +1095,7 @@ def run_closed_loop(
                 t_pref_wait = time.monotonic()
                 pref_done = pref_entry.get("done")
                 if isinstance(pref_done, threading.Event):
-                    wait_end = t_pref_wait + 25.0
+                    wait_end = t_pref_wait + 12.0
                     while not pref_done.is_set() and not abort_event.is_set() and time.monotonic() < wait_end:
                         pref_done.wait(timeout=0.05)
                 pref_res = pref_entry.get("result")
